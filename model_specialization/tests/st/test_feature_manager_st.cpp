@@ -62,6 +62,19 @@ TEST_F(FeatureManagerSt, PublicApiInitializesAndQueriesMultipleKernels) {
       {nullptr, 1, globalArgs},     {"addcustom.*", 2, addArgs},         {"leakyrelu_.*", 2, reluArgs},
       {"matmul_.*", 2, matmulArgs}, {"matmul_leakyrelu_.*", 1, mixArgs},
   };
+  options.jobs = 4;
+  options.specCompileOptionCount = sizeof(basic) / sizeof(basic[0]);
+  options.specCompileOptions = basic;
+  ASSERT_TRUE(manager.Init(&options));
+
+  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), 4U);
+  EXPECT_EQ(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("addcustom_tiling"),
+            (Arguments{"-DGLOBAL=1", "-O2", "-DADD=1"}));
+  EXPECT_EQ(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("matmul_leakyrelu_123"),
+            (Arguments{"-DGLOBAL=1", "-O3", "-DMATMUL=1", "-DFUSED_RELU=1"}));
+}
+
+TEST_F(FeatureManagerSt, PublicApiQueriesSkFeaturesForMultipleKernels) {
   const char *debugVectorNames[] = {"addcustom.*", "leakyrelu_.*"};
   const char *debugMatmulNames[] = {"matmul_.*", "matmul_leakyrelu_.*"};
   const char *dcciNames[] = {"addcustom.*", "matmul_leakyrelu_.*"};
@@ -82,19 +95,11 @@ TEST_F(FeatureManagerSt, PublicApiInitializesAndQueriesMultipleKernels) {
       {"UBUF_LOCK_IGNORE_KERNEL", 1, ignoredAllNames},
       {"EARLY_START", 1, ignoredReluNames},
   };
-  options.jobs = 4;
   options.enableSK = true;
-  options.specCompileOptionCount = 5;
-  options.specCompileOptions = basic;
   options.specSKFeatureCount = sizeof(skFeatures) / sizeof(skFeatures[0]);
   options.specSKFeatures = skFeatures;
   ASSERT_TRUE(manager.Init(&options));
 
-  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), 4U);
-  EXPECT_EQ(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("addcustom_tiling"),
-            (Arguments{"-DGLOBAL=1", "-O2", "-DADD=1"}));
-  EXPECT_EQ(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("matmul_leakyrelu_123"),
-            (Arguments{"-DGLOBAL=1", "-O3", "-DMATMUL=1", "-DFUSED_RELU=1"}));
   EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("addcustom_tiling"),
             (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_DEBUG__",
                        "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__",
