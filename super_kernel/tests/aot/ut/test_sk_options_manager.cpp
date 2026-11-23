@@ -8,6 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include "../../../../common/kernel_name_pattern.h"
+
 #include <gtest/gtest.h>
 #include "mockcpp/mockcpp.hpp"
 #include <cmath>
@@ -984,6 +986,37 @@ TEST_F(SuperKernelOptionsManagerTest, ParseOptions_LargeNumberOptions) {
 // 仅支持 "." 和 "*" 的正则表达式匹配（完全匹配，非部分匹配）
 //   .   - 匹配任意单个字符
 //   *   - 匹配前一个字符0次或多次
+
+TEST_F(SuperKernelOptionsManagerTest, SharedPatternValidationReportsFailureReason) {
+  using graph_autofusion::KernelNamePatternStatus;
+  using graph_autofusion::TrimAndValidateKernelNamePattern;
+  std::string normalized;
+  EXPECT_EQ(TrimAndValidateKernelNamePattern("*add", normalized), KernelNamePatternStatus::LeadingWildcard);
+  EXPECT_EQ(TrimAndValidateKernelNamePattern("", normalized), KernelNamePatternStatus::Empty);
+  EXPECT_EQ(TrimAndValidateKernelNamePattern("add[0]", normalized), KernelNamePatternStatus::InvalidCharacter);
+  EXPECT_EQ(TrimAndValidateKernelNamePattern(" \tadd.*\n", normalized), KernelNamePatternStatus::Valid);
+  EXPECT_EQ(normalized, "add.*");
+  EXPECT_EQ(graph_autofusion::TrimString(" \tadd.*\n"), "add.*");
+
+  EXPECT_FALSE(opts_test->MatchRegex("*add", "add"));
+  EXPECT_TRUE(opts_test->MatchRegex(" \tadd.*\n", "addcustom"));
+  EXPECT_FALSE(opts_test->MatchRegex(" \t ", "add"));
+  EXPECT_FALSE(opts_test->MatchRegex("add[0]", "add0"));
+  const auto invalidMatch = graph_autofusion::MatchKernelNamePattern("add[0]", "add[0]");
+  EXPECT_EQ(invalidMatch.status, KernelNamePatternStatus::InvalidCharacter);
+  EXPECT_FALSE(invalidMatch.matched);
+}
+
+TEST_F(SuperKernelOptionsManagerTest, SharedSuperKernelRuleSemantics) {
+  EXPECT_TRUE(opts_test->MatchRegex("Add*", "Ad"));
+  EXPECT_TRUE(opts_test->MatchRegex("Add*", "Adddd"));
+  EXPECT_FALSE(opts_test->MatchRegex("Add*", "Add_123"));
+  EXPECT_TRUE(opts_test->MatchRegex("a.c", "abc"));
+  EXPECT_FALSE(opts_test->MatchRegex("a.c", "ac"));
+  EXPECT_TRUE(opts_test->MatchRegex("a*", ""));
+  EXPECT_TRUE(opts_test->MatchRegex(" \t.*Add.*\n", "xAdd_1"));
+  EXPECT_FALSE(opts_test->MatchRegex("Add", "add"));
+}
 
 TEST_F(SuperKernelOptionsManagerTest, MatchRegex_ExactMatch) {
   // 精确匹配（无特殊字符）

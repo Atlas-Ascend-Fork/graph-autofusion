@@ -8,25 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "kernel_compile_features.h"
-#include "common/pattern_common.h"
+#include "../../common/kernel_name_pattern.h"
 
 #include <algorithm>
 #include <iterator>
 #include <limits>
 #include <utility>
-#include "sk_log.h"
+#include "model_spec_log.h"
 
 namespace model_spec {
 namespace detail {
 namespace {
 bool PrepareKernelNamePattern(const std::string &pattern, std::string &normalized) {
-  // 对 kernelName 做 trim，然后校验匹配模式是否合法，并拒绝以 * 开头的非法模式
-  normalized = sk::TrimString(pattern);
-  return sk::IsValidRegexPattern(normalized) && normalized[0] != '*';
+  return graph_autofusion::TrimAndValidateKernelNamePattern(pattern, normalized) ==
+         graph_autofusion::KernelNamePatternStatus::Valid;
 }
 
 bool Invalid(const std::string &field, const char *reason) {
-  SK_DLOGE("Static compile options: %s: %s", field.c_str(), reason);
+  MODEL_SPEC_DLOGE("Static compile options: %s: %s", field.c_str(), reason);
   return false;
 }
 
@@ -226,7 +225,7 @@ bool CompileOptionFeature::InitSk(const aclmdlRISpecOptions *options) {
 std::vector<std::string> CompileOptionFeature::Get(CompileOptionType type, std::string_view entry,
                                                    bool enableSk) const {
   if (type != CompileOptionType::BASIC && type != CompileOptionType::SK) {
-    SK_DLOGE("Unknown static compile option channel: %u (expected BASIC or SK)", static_cast<unsigned>(type));
+    MODEL_SPEC_DLOGE("Unknown static compile option channel: %u (expected BASIC or SK)", static_cast<unsigned>(type));
     return {};
   }
   std::vector<std::string> result;
@@ -239,7 +238,12 @@ std::vector<std::string> CompileOptionFeature::Get(CompileOptionType type, std::
   }
   const std::string kernelName(entry);
   for (const auto &rule : rules->second) {
-    if (sk::MatchKernelNamePattern(rule.kernelPattern, kernelName)) {
+    const auto match = graph_autofusion::MatchKernelNamePattern(rule.kernelPattern, kernelName);
+    if (match.status != graph_autofusion::KernelNamePatternStatus::Valid) {
+      MODEL_SPEC_DLOGE("invalid SuperKernel name pattern: [%s]", rule.kernelPattern.c_str());
+      continue;
+    }
+    if (match.matched) {
       for (const auto &argument : rule.compileArguments) {
         if (type == CompileOptionType::BASIC) {
           result.push_back(argument);

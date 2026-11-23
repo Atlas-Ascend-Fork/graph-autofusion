@@ -14,7 +14,6 @@ set(LOCAL_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(super_kernel_aot_utest
     ${CMAKE_CURRENT_SOURCE_DIR}/test_model_fixture.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_pattern_common.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_options_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_super_kernel.cpp
@@ -68,13 +67,12 @@ add_executable(super_kernel_aot_utest
     ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/sk_resource_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/sk_scope_postprocess.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/sk_event_recorder.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common/pattern_common.cpp
+    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/kernel_name_pattern.cpp
 )
 
 target_include_directories(super_kernel_aot_utest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common/
     ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/include/super_kernel/
 )
 

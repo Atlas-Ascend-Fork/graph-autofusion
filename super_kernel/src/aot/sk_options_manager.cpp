@@ -23,7 +23,7 @@
 
 #include "sk_options_manager.h"
 #include "sk_common.h"
-#include "common/pattern_common.h"
+#include "../../../common/kernel_name_pattern.h"
 #include "sk_log.h"
 #include <nlohmann/json.hpp>
 
@@ -206,7 +206,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
     return false;
   }
 
-  const std::string trimmedInput = sk::TrimString(input);
+  const std::string trimmedInput = graph_autofusion::TrimString(input);
   if (trimmedInput.empty()) {
     SK_LOGW("OptionName:%s, raw extend value is empty after trim", optionName.c_str());
     return false;
@@ -215,7 +215,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
   std::unordered_map<std::string, std::vector<std::string>> tmpResult;
   const std::vector<std::string> pairs = SplitString(trimmedInput, ':');
   for (const std::string &rawPair : pairs) {
-    const std::string pair = sk::TrimString(rawPair);
+    const std::string pair = graph_autofusion::TrimString(rawPair);
     if (pair.empty()) {
       SK_LOGW("OptionName:%s, extend pair is empty", optionName.c_str());
       return false;
@@ -231,7 +231,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
       return false;
     }
 
-    const std::string key = sk::TrimString(pair.substr(0, eqPos));
+    const std::string key = graph_autofusion::TrimString(pair.substr(0, eqPos));
     if (!IsValidExtendOptionToken(key, false)) {
       SK_LOGW("OptionName:%s, extend key is invalid: %s, expected non-empty alphanumeric/_/-/. token",
               optionName.c_str(), key.c_str());
@@ -246,7 +246,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
     std::vector<std::string> valueList;
     valueList.reserve(rawValues.size());
     for (const std::string &rawSubValue : rawValues) {
-      const std::string value = sk::TrimString(rawSubValue);
+      const std::string value = graph_autofusion::TrimString(rawSubValue);
       if (!IsValidExtendOptionToken(value, true)) {
         SK_LOGW(
             "OptionName:%s, extend value is invalid: %s, expected non-empty token using alphanumeric, '_', '-', '.', "
@@ -261,6 +261,26 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
 
   parsedValue = std::move(tmpResult);
   return true;
+}
+
+bool MatchKernelNamePattern(const std::string &pattern, const std::string &opName) {
+  using graph_autofusion::KernelNamePatternStatus;
+  const auto match = graph_autofusion::MatchKernelNamePattern(pattern, opName);
+  const auto status = match.status;
+  if (status == KernelNamePatternStatus::Empty) {
+    SK_LOGE("pattern is empty after trim");
+    return false;
+  }
+  if (status == KernelNamePatternStatus::InvalidCharacter) {
+    SK_LOGE("pattern contains invalid characters, only alphanumeric, '_', '-', '.', '*' are allowed: %s",
+            match.normalized.c_str());
+    return false;
+  }
+  if (status == KernelNamePatternStatus::LeadingWildcard) {
+    SK_LOGE("invalid pattern starts with '*': %s", match.normalized.c_str());
+    return false;
+  }
+  return match.matched;
 }
 }  // namespace
 
@@ -386,7 +406,7 @@ bool SuperKernelOptionsManager::JudgeUbufLockIgnoreKernel(const std::vector<std:
 }
 
 bool SuperKernelOptionsManager::MatchRegex(const std::string &pattern, const std::string &opName) {
-  return sk::MatchKernelNamePattern(pattern, opName);
+  return MatchKernelNamePattern(pattern, opName);
 }
 
 bool SuperKernelOptionsManager::EnableDebug() const {

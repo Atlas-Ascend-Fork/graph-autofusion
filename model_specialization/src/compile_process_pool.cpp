@@ -27,7 +27,7 @@
 #include <unistd.h>
 #include <utility>
 
-#include "sk_log.h"
+#include "model_spec_log.h"
 namespace model_spec::compile {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -264,14 +264,15 @@ bool CompileProcessPool::Impl::StartWorkers(size_t count) {
     if (std::any_of(workers_.begin(), workers_.end(), [](const auto &worker) {
           return worker->state != WorkerState::Starting && worker->state != WorkerState::Idle;
         })) {
-      SK_DLOGW("[SpecCompile] Compile pool startup failed: worker failed before all READY messages were accepted");
+      MODEL_SPEC_DLOGW(
+          "[SpecCompile] Compile pool startup failed: worker failed before all READY messages were accepted");
       return false;
     }
     ready = std::all_of(workers_.begin(), workers_.end(),
                         [](const auto &worker) { return worker->state == WorkerState::Idle; });
     if (!ready) {
       if (Clock::now() >= startupDeadline_) {
-        SK_DLOGW("[SpecCompile] Compile pool startup failed: worker READY deadline expired");
+        MODEL_SPEC_DLOGW("[SpecCompile] Compile pool startup failed: worker READY deadline expired");
         return false;
       }
       if (PollWorkers() != 0) {
@@ -280,7 +281,7 @@ bool CompileProcessPool::Impl::StartWorkers(size_t count) {
       AdvanceWorkers();
     }
   }
-  SK_DLOGI("[SpecCompile] All compile workers ready: count=%zu", workers_.size());
+  MODEL_SPEC_DLOGI("[SpecCompile] All compile workers ready: count=%zu", workers_.size());
   return true;
 }
 
@@ -288,7 +289,7 @@ bool CompileProcessPool::Impl::SpawnWorker(WorkerSlot &worker, size_t index) {
   int sockets[2] = {-1, -1};
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) != 0) {
     const auto detail = SystemError("socketpair", errno);
-    SK_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
+    MODEL_SPEC_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
     return false;
   }
   OwnedFd parent{sockets[0]};
@@ -297,14 +298,14 @@ bool CompileProcessPool::Impl::SpawnWorker(WorkerSlot &worker, size_t index) {
   OwnedFd child{fcntl(childOriginal.fd, F_DUPFD_CLOEXEC, MIN_DUPLICATED_SOCKET_FD)};
   if (child.fd < 0) {
     const auto detail = SystemError("duplicate worker socket", errno);
-    SK_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
+    MODEL_SPEC_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
     return false;
   }
   const std::string logPath = config_.outputDirectory + "/worker_" + std::to_string(index) + ".log";
   OwnedFd log{open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR)};
   if (log.fd < 0) {
     const auto detail = SystemError("open worker log", errno);
-    SK_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
+    MODEL_SPEC_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
     return false;
   }
   auto channel = std::make_unique<FramedChannel>(parent.fd);
@@ -313,15 +314,15 @@ bool CompileProcessPool::Impl::SpawnWorker(WorkerSlot &worker, size_t index) {
   pid_t childPid = -1;
   if (!SpawnWorkerProcess(config_.workerPath, channel->Fd(), child.fd, log.fd, childPid, code)) {
     const auto detail = SystemError("posix_spawn", code);
-    SK_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
+    MODEL_SPEC_DLOGW("[SpecCompile] Compile worker startup failed: workerIndex=%zu reason=%s", index, detail.c_str());
     return false;
   }
   worker.pid = childPid;
   worker.state = WorkerState::Starting;
   worker.channel = std::move(channel);
   worker.deadline = startupDeadline_;
-  SK_DLOGI("[SpecCompile] Compile worker spawned: workerIndex=%zu workerPid=%d logPath=%s", index,
-           static_cast<int>(worker.pid), logPath.c_str());
+  MODEL_SPEC_DLOGI("[SpecCompile] Compile worker spawned: workerIndex=%zu workerPid=%d logPath=%s", index,
+                   static_cast<int>(worker.pid), logPath.c_str());
   return true;
 }
 
@@ -346,9 +347,9 @@ void CompileProcessPool::Impl::Dispatch(const std::vector<CompileJob> &jobs, siz
       continue;
     }
     worker.state = WorkerState::Working;
-    SK_DLOGI("[SpecCompile] Queued JOB for worker: workerPid=%d jobId=%" PRIu64 " kernel=%s timeoutMs=%" PRId64,
-             static_cast<int>(worker.pid), message.jobId, message.job.kernelEntry.c_str(),
-             static_cast<int64_t>(config_.taskTimeout.count()));
+    MODEL_SPEC_DLOGI("[SpecCompile] Queued JOB for worker: workerPid=%d jobId=%" PRIu64 " kernel=%s timeoutMs=%" PRId64,
+                     static_cast<int>(worker.pid), message.jobId, message.job.kernelEntry.c_str(),
+                     static_cast<int64_t>(config_.taskTimeout.count()));
   }
 }
 
@@ -422,8 +423,8 @@ void CompileProcessPool::Impl::FlushWorkerMessage(WorkerSlot &worker) {
       BeginStopping(worker, false);
     }
   } else if (worker.state == WorkerState::Working && hadPendingWrite && !worker.channel->WantsWrite()) {
-    SK_DLOGI("[SpecCompile] Sent JOB to worker: workerPid=%d jobId=%zu", static_cast<int>(worker.pid),
-             *worker.currentJob);
+    MODEL_SPEC_DLOGI("[SpecCompile] Sent JOB to worker: workerPid=%d jobId=%zu", static_cast<int>(worker.pid),
+                     *worker.currentJob);
   }
 }
 
@@ -435,7 +436,7 @@ void CompileProcessPool::Impl::HandleMessage(WorkerSlot &worker, const Message &
       return;
     }
     worker.state = WorkerState::Idle;
-    SK_DLOGI("[SpecCompile] Received READY from worker: workerPid=%d", static_cast<int>(worker.pid));
+    MODEL_SPEC_DLOGI("[SpecCompile] Received READY from worker: workerPid=%d", static_cast<int>(worker.pid));
     return;
   }
   if (worker.state != WorkerState::Working || worker.channel->WantsWrite() || !worker.currentJob ||
@@ -458,8 +459,8 @@ void CompileProcessPool::Impl::HandleMessage(WorkerSlot &worker, const Message &
   result.detail = message.reply.detail;
   result.outcome = message.reply.aclrtcCode == 0 ? CompileOutcome::Success : CompileOutcome::CompileFailed;
   const char *outcome = result.outcome == CompileOutcome::Success ? "Success" : "CompileFailed";
-  SK_DLOGI("[SpecCompile] Received RESULT from worker: workerPid=%d jobId=%" PRIu64 " outcome=%s aclrtcCode=%d",
-           static_cast<int>(worker.pid), message.jobId, outcome, message.reply.aclrtcCode);
+  MODEL_SPEC_DLOGI("[SpecCompile] Received RESULT from worker: workerPid=%d jobId=%" PRIu64 " outcome=%s aclrtcCode=%d",
+                   static_cast<int>(worker.pid), message.jobId, outcome, message.reply.aclrtcCode);
   worker.currentJob.reset();
   worker.state = WorkerState::Idle;
 }
@@ -475,8 +476,8 @@ void CompileProcessPool::Impl::FailWorker(WorkerSlot &worker, CompileOutcome out
   if (worker.channel != nullptr) {
     worker.channel->Close();
   }
-  SK_DLOGW("[SpecCompile] Worker disabled; cleanup deferred until batch completion: workerPid=%d reason=%s",
-           static_cast<int>(worker.pid), detail.c_str());
+  MODEL_SPEC_DLOGW("[SpecCompile] Worker disabled; cleanup deferred until batch completion: workerPid=%d reason=%s",
+                   static_cast<int>(worker.pid), detail.c_str());
 }
 
 void CompileProcessPool::Impl::BeginStopping(WorkerSlot &worker, bool graceful) {
@@ -492,11 +493,11 @@ void CompileProcessPool::Impl::BeginStopping(WorkerSlot &worker, bool graceful) 
     shutdown.kind = MessageKind::SHUTDOWN;
     std::string error;
     if (worker.channel->Queue(shutdown, error)) {
-      SK_DLOGI("[SpecCompile] Queued SHUTDOWN for worker: workerPid=%d", static_cast<int>(worker.pid));
+      MODEL_SPEC_DLOGI("[SpecCompile] Queued SHUTDOWN for worker: workerPid=%d", static_cast<int>(worker.pid));
       return;
     }
-    SK_DLOGW("[SpecCompile] Failed to queue SHUTDOWN for worker: workerPid=%d reason=%s", static_cast<int>(worker.pid),
-             error.c_str());
+    MODEL_SPEC_DLOGW("[SpecCompile] Failed to queue SHUTDOWN for worker: workerPid=%d reason=%s",
+                     static_cast<int>(worker.pid), error.c_str());
   }
   if (!worker.termSent) {
     if (worker.channel != nullptr) {
@@ -509,10 +510,11 @@ void CompileProcessPool::Impl::BeginStopping(WorkerSlot &worker, bool graceful) 
 }
 
 void CompileProcessPool::Impl::SignalGroup(WorkerSlot &worker, int signal) {
-  SK_DLOGI("[SpecCompile] Stopping worker process group: workerPid=%d signal=%d", static_cast<int>(worker.pid), signal);
+  MODEL_SPEC_DLOGI("[SpecCompile] Stopping worker process group: workerPid=%d signal=%d", static_cast<int>(worker.pid),
+                   signal);
   if (worker.pid > 0 && killpg(worker.pid, signal) != 0 && errno != ESRCH) {
-    SK_DLOGW("[SpecCompile] Failed to signal worker process group: workerPid=%d signal=%d errno=%d reason=%s",
-             static_cast<int>(worker.pid), signal, errno, std::strerror(errno));
+    MODEL_SPEC_DLOGW("[SpecCompile] Failed to signal worker process group: workerPid=%d signal=%d errno=%d reason=%s",
+                     static_cast<int>(worker.pid), signal, errno, std::strerror(errno));
     worker.groupUnknown = true;
   }
 }
@@ -548,8 +550,8 @@ void CompileProcessPool::Impl::CheckWorkerExit(WorkerSlot &worker) {
   if (waitid(P_PID, worker.pid, &status, WEXITED | WNOHANG | WNOWAIT) != 0) {
     const int error = errno;
     if (error != EINTR) {
-      SK_DLOGW("[SpecCompile] Failed to inspect worker exit: workerPid=%d errno=%d reason=%s",
-               static_cast<int>(worker.pid), error, std::strerror(error));
+      MODEL_SPEC_DLOGW("[SpecCompile] Failed to inspect worker exit: workerPid=%d errno=%d reason=%s",
+                       static_cast<int>(worker.pid), error, std::strerror(error));
       worker.groupUnknown = true;
       if (error == ECHILD) {
         FailWorker(worker, CompileOutcome::ExecutionFailed, "worker exit status unavailable");
@@ -574,8 +576,8 @@ void CompileProcessPool::Impl::TryReapWorker(WorkerSlot &worker) {
   if (waited < 0) {
     const int error = errno;
     if (error != EINTR) {
-      SK_DLOGW("[SpecCompile] Failed to reap worker: workerPid=%d errno=%d reason=%s", static_cast<int>(worker.pid),
-               error, std::strerror(error));
+      MODEL_SPEC_DLOGW("[SpecCompile] Failed to reap worker: workerPid=%d errno=%d reason=%s",
+                       static_cast<int>(worker.pid), error, std::strerror(error));
       worker.groupUnknown = true;
     }
     if (error != ECHILD) {
@@ -607,10 +609,10 @@ void CompileProcessPool::Impl::AdvanceStoppingWorker(WorkerSlot &worker, TimePoi
     // waitpid 只回收 worker 本身，还要确认它的进程组里没有残留的编译进程。
     if (killpg(worker.pid, 0) < 0 && errno == ESRCH) {
       worker.state = WorkerState::Reaped;
-      SK_DLOGI("[SpecCompile] Worker process group exited: workerPid=%d exitCode=%d exitSignal=%d",
-               static_cast<int>(worker.pid),
-               worker.exitStatusKnown && WIFEXITED(worker.exitStatus) ? WEXITSTATUS(worker.exitStatus) : -1,
-               worker.exitStatusKnown && WIFSIGNALED(worker.exitStatus) ? WTERMSIG(worker.exitStatus) : 0);
+      MODEL_SPEC_DLOGI("[SpecCompile] Worker process group exited: workerPid=%d exitCode=%d exitSignal=%d",
+                       static_cast<int>(worker.pid),
+                       worker.exitStatusKnown && WIFEXITED(worker.exitStatus) ? WEXITSTATUS(worker.exitStatus) : -1,
+                       worker.exitStatusKnown && WIFSIGNALED(worker.exitStatus) ? WTERMSIG(worker.exitStatus) : 0);
       if (worker.channel != nullptr) {
         worker.channel->Close();
       }
@@ -628,7 +630,7 @@ void CompileProcessPool::Impl::AdvanceStoppingWorker(WorkerSlot &worker, TimePoi
   if (worker.leaderReaped && worker.killSent && now >= worker.groupCheckUntil) {
     worker.groupUnknown = true;
     worker.state = WorkerState::Reaped;
-    SK_DLOGW("[SpecCompile] Worker cleanup could not be confirmed: workerPid=%d", static_cast<int>(worker.pid));
+    MODEL_SPEC_DLOGW("[SpecCompile] Worker cleanup could not be confirmed: workerPid=%d", static_cast<int>(worker.pid));
     if (worker.channel != nullptr) {
       worker.channel->Close();
     }
@@ -669,7 +671,7 @@ CleanupReport CompileProcessPool::Impl::CloseAndReap(bool graceful) {
   const bool needsCleanup = !AllReaped();
   closing_ = true;
   if (needsCleanup) {
-    SK_DLOGI("[SpecCompile] Closing compile pool: workers=%zu graceful=%d", workers_.size(), graceful ? 1 : 0);
+    MODEL_SPEC_DLOGI("[SpecCompile] Closing compile pool: workers=%zu graceful=%d", workers_.size(), graceful ? 1 : 0);
   }
   bool pollForShutdown = graceful;
   for (auto &worker : workers_) {
@@ -704,15 +706,15 @@ CleanupReport CompileProcessPool::Impl::CloseAndReap(bool graceful) {
     }
   }
   if (needsCleanup) {
-    SK_DLOGI("[SpecCompile] Compile pool closed: workers=%zu preserveOutputDirectory=%d", workers_.size(),
-             report.preserveOutputDirectory ? 1 : 0);
+    MODEL_SPEC_DLOGI("[SpecCompile] Compile pool closed: workers=%zu preserveOutputDirectory=%d", workers_.size(),
+                     report.preserveOutputDirectory ? 1 : 0);
   }
   return report;
 }
 
 void CompileProcessPool::Impl::MarkAllJobsFailed(int pollError) {
   const std::string detail = PollErrorDetail(pollError);
-  SK_DLOGW("[SpecCompile] Compile pool stopped: reason=%s", detail.c_str());
+  MODEL_SPEC_DLOGW("[SpecCompile] Compile pool stopped: reason=%s", detail.c_str());
   for (auto &job : result_.jobs) {
     job.outcome = CompileOutcome::ExecutionFailed;
     job.aclrtcCode.reset();

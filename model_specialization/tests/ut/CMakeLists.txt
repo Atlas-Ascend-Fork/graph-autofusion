@@ -14,17 +14,13 @@ add_executable(model_specialization_utest
     ${CMAKE_CURRENT_SOURCE_DIR}/test_feature_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/feature_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/kernel_compile_features.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common/pattern_common.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/sk_log.cpp
+    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/kernel_name_pattern.cpp
 )
 
 target_include_directories(model_specialization_utest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/include/model_specialization
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/include/super_kernel
 )
 
 target_compile_options(model_specialization_utest PRIVATE
@@ -57,8 +53,7 @@ add_executable(acl_spec_optimize_ut
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/spec_scope_launch.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/feature_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/kernel_compile_features.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common/pattern_common.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/sk_log.cpp
+    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/kernel_name_pattern.cpp
 )
 
 target_include_directories(acl_spec_optimize_ut PRIVATE
@@ -66,9 +61,6 @@ target_include_directories(acl_spec_optimize_ut PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/include/model_specialization
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/include/super_kernel
 )
 
 target_compile_options(acl_spec_optimize_ut PRIVATE
@@ -112,7 +104,6 @@ add_executable(aclrtc_compile_worker_stub
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/aclrtc_compile_worker.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/tests/stub/worker_acl_rtc_stub.cpp
 )
-target_include_directories(aclrtc_compile_worker_stub PRIVATE ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot)
 target_link_libraries(aclrtc_compile_worker_stub PRIVATE model_spec_compile_common acl_rt_headers unified_dlog)
 set_target_properties(aclrtc_compile_worker_stub PROPERTIES OUTPUT_NAME aclrtc_compile_worker)
 add_dependencies(acl_spec_optimize_ut aclrtc_compile_worker_stub)
@@ -123,7 +114,6 @@ add_executable(compile_process_ut
     test_compile_worker.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/compile_process_pool.cpp
 )
-target_include_directories(compile_process_ut PRIVATE ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot)
 target_link_libraries(compile_process_ut PRIVATE
     model_spec_compile_common
     Boost::filesystem

@@ -8,28 +8,27 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include "pattern_common.h"
-#include <cctype>
-#include <vector>
-#include "sk_log.h"
+#include "kernel_name_pattern.h"
 
-namespace sk {
+#include <cctype>
+#include <cstddef>
+#include <vector>
+
+namespace graph_autofusion {
 std::string TrimString(const std::string &pattern) {
-  size_t start = 0;
+  std::size_t start = 0;
   while (start < pattern.size() && std::isspace(static_cast<unsigned char>(pattern[start])) != 0) {
     ++start;
   }
-  size_t end = pattern.size();
+  std::size_t end = pattern.size();
   while (end > start && std::isspace(static_cast<unsigned char>(pattern[end - 1])) != 0) {
     --end;
   }
   return pattern.substr(start, end - start);
 }
 
-bool IsValidRegexPattern(const std::string &pattern) {
-  if (pattern.empty()) {
-    return false;
-  }
+namespace {
+bool HasValidPatternCharacters(const std::string &pattern) {
   for (char ch : pattern) {
     const unsigned char uchar = static_cast<unsigned char>(ch);
     if (std::isalnum(uchar) != 0 || ch == '_' || ch == '-' || ch == '.' || ch == '*') {
@@ -39,26 +38,28 @@ bool IsValidRegexPattern(const std::string &pattern) {
   }
   return true;
 }
+}  // namespace
 
-bool MatchKernelNamePattern(const std::string &pattern, const std::string &opName) {
-  const std::string trimmedPattern = TrimString(pattern);
-  if (trimmedPattern.empty()) {
-    SK_LOGE("pattern is empty after trim");
-    return false;
+KernelNamePatternStatus TrimAndValidateKernelNamePattern(const std::string &pattern, std::string &normalized) {
+  normalized = TrimString(pattern);
+  if (normalized.empty()) {
+    return KernelNamePatternStatus::Empty;
   }
-  if (!IsValidRegexPattern(trimmedPattern)) {
-    SK_LOGE("pattern contains invalid characters, only alphanumeric, '_', '-', '.', '*' are allowed: %s",
-            trimmedPattern.c_str());
-    return false;
+  if (!HasValidPatternCharacters(normalized)) {
+    return KernelNamePatternStatus::InvalidCharacter;
   }
-  if (trimmedPattern[0] == '*') {
-    SK_LOGE("invalid pattern starts with '*': %s", trimmedPattern.c_str());
-    return false;
+  if (normalized.front() == '*') {
+    return KernelNamePatternStatus::LeadingWildcard;
   }
-  size_t m = opName.size();
-  size_t n = trimmedPattern.size();
+  return KernelNamePatternStatus::Valid;
+}
 
-  auto matches = [&](size_t i, size_t j) {
+namespace {
+bool MatchValidatedKernelNamePattern(const std::string &trimmedPattern, const std::string &opName) {
+  std::size_t m = opName.size();
+  std::size_t n = trimmedPattern.size();
+
+  auto matches = [&](std::size_t i, std::size_t j) {
     if (i == 0 || j == 0) {
       return false;
     }
@@ -68,10 +69,10 @@ bool MatchKernelNamePattern(const std::string &pattern, const std::string &opNam
     return opName[i - 1] == trimmedPattern[j - 1];
   };
 
-  std::vector<std::vector<size_t>> matchFlag(m + 1, std::vector<size_t>(n + 1));
+  std::vector<std::vector<std::size_t>> matchFlag(m + 1, std::vector<std::size_t>(n + 1));
   matchFlag[0][0] = true;
-  for (size_t i = 0; i <= m; ++i) {
-    for (size_t j = 1; j <= n; ++j) {
+  for (std::size_t i = 0; i <= m; ++i) {
+    for (std::size_t j = 1; j <= n; ++j) {
       if (trimmedPattern[j - 1] == '*') {
         if (j >= 2) {
           matchFlag[i][j] |= matchFlag[i][j - 2];
@@ -88,4 +89,13 @@ bool MatchKernelNamePattern(const std::string &pattern, const std::string &opNam
   }
   return matchFlag[m][n];
 }
-}  // namespace sk
+}  // namespace
+
+KernelNamePatternMatchResult MatchKernelNamePattern(const std::string &pattern, const std::string &opName) {
+  KernelNamePatternMatchResult result{};
+  result.status = TrimAndValidateKernelNamePattern(pattern, result.normalized);
+  result.matched =
+      result.status == KernelNamePatternStatus::Valid && MatchValidatedKernelNamePattern(result.normalized, opName);
+  return result;
+}
+}  // namespace graph_autofusion

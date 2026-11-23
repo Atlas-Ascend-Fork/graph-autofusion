@@ -10,8 +10,8 @@ include_guard(GLOBAL)
 get_filename_component(ASCENDSK_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 file(GLOB ASCENDSK_HOST_SOURCES CONFIGURE_DEPENDS
     "${ASCENDSK_ROOT_DIR}/src/aot/*.cpp"
-    "${ASCENDSK_ROOT_DIR}/src/aot/common/*.cpp"
 )
+list(APPEND ASCENDSK_HOST_SOURCES "${ASCENDSK_ROOT_DIR}/../common/kernel_name_pattern.cpp")
 
 function(configure_ascendsk_host target)
     target_compile_options(${target} PRIVATE
@@ -34,7 +34,6 @@ function(configure_ascendsk_host target)
     target_include_directories(${target}
         PUBLIC ${ASCENDSK_ROOT_DIR}/include/super_kernel
         PRIVATE ${ASCENDSK_ROOT_DIR} ${ASCENDSK_ROOT_DIR}/src/aot
-                ${ASCENDSK_ROOT_DIR}/src/aot/common
     )
     target_link_options(${target} PRIVATE
         -Wl,-z,relro

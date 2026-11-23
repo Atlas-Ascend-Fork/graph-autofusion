@@ -10,10 +10,11 @@
 
 #include "compile_protocol.h"
 #include "acl/acl_rt_compile.h"
-#include "sk_log.h"
+#include "model_spec_log.h"
 
 #include <fcntl.h>
 #include <poll.h>
+#include <unistd.h>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
@@ -60,10 +61,10 @@ bool ParseControlFd(int argc, char **argv, int &fd) {
 
 int RunWorker(int fd) {
   const auto workerPid = static_cast<int>(getpid());
-  SK_DLOGI("[SpecCompile] Compile worker started: workerPid=%d controlFd=%d", workerPid, fd);
+  MODEL_SPEC_DLOGI("[SpecCompile] Compile worker started: workerPid=%d controlFd=%d", workerPid, fd);
   FramedChannel channel(fd);
   if (!SendReady(channel)) {
-    SK_DLOGE("[SpecCompile] Worker failed to send READY: workerPid=%d", workerPid);
+    MODEL_SPEC_DLOGE("[SpecCompile] Worker failed to send READY: workerPid=%d", workerPid);
     return 1;
   }
   while (channel.Fd() >= 0) {
@@ -73,7 +74,7 @@ int RunWorker(int fd) {
     // 一次读取可能同时得到完整任务和 EOF，先处理完整任务，再结束连接。
     for (const auto &message : messages) {
       if (message.kind == MessageKind::SHUTDOWN) {
-        SK_DLOGI("[SpecCompile] Received SHUTDOWN from parent: workerPid=%d", workerPid);
+        MODEL_SPEC_DLOGI("[SpecCompile] Received SHUTDOWN from parent: workerPid=%d", workerPid);
         return 0;
       }
       if (!CompileAndReply(channel, message)) {
@@ -81,17 +82,17 @@ int RunWorker(int fd) {
       }
     }
     if (status == IoStatus::PeerClosed) {
-      SK_DLOGI("[SpecCompile] Parent closed compile channel: workerPid=%d", workerPid);
+      MODEL_SPEC_DLOGI("[SpecCompile] Parent closed compile channel: workerPid=%d", workerPid);
       channel.Close();
       return 0;
     }
     if (status == IoStatus::Error) {
-      SK_DLOGE("[SpecCompile] Worker protocol error: workerPid=%d reason=%s", workerPid, error.c_str());
+      MODEL_SPEC_DLOGE("[SpecCompile] Worker protocol error: workerPid=%d reason=%s", workerPid, error.c_str());
       std::fprintf(stderr, "[SpecCompile] Worker protocol error: workerPid=%d reason=%s\n", workerPid, error.c_str());
       return 1;
     }
     if (!WaitForEvent(channel, POLLIN)) {
-      SK_DLOGE("[SpecCompile] Worker receive wait failed: workerPid=%d", workerPid);
+      MODEL_SPEC_DLOGE("[SpecCompile] Worker receive wait failed: workerPid=%d", workerPid);
       std::fprintf(stderr, "[SpecCompile] Worker receive wait failed: workerPid=%d\n", workerPid);
       return 1;
     }
@@ -105,8 +106,8 @@ bool SendReady(FramedChannel &channel) {
   ready.buildId = WORKER_BUILD_ID;
   std::string error;
   if (!channel.Queue(ready, error)) {
-    SK_DLOGE("[SpecCompile] Worker failed to queue READY: workerPid=%d reason=%s", static_cast<int>(getpid()),
-             error.c_str());
+    MODEL_SPEC_DLOGE("[SpecCompile] Worker failed to queue READY: workerPid=%d reason=%s", static_cast<int>(getpid()),
+                     error.c_str());
     std::fprintf(stderr, "[SpecCompile] Worker failed to queue READY: workerPid=%d reason=%s\n",
                  static_cast<int>(getpid()), error.c_str());
     return false;
@@ -114,7 +115,7 @@ bool SendReady(FramedChannel &channel) {
   if (!Flush(channel)) {
     return false;
   }
-  SK_DLOGI("[SpecCompile] Sent READY to parent: workerPid=%d", static_cast<int>(getpid()));
+  MODEL_SPEC_DLOGI("[SpecCompile] Sent READY to parent: workerPid=%d", static_cast<int>(getpid()));
   return true;
 }
 
@@ -125,19 +126,19 @@ bool CompileAndReply(FramedChannel &channel, const Message &message) {
     return false;
   }
   const auto workerPid = static_cast<int>(getpid());
-  SK_DLOGI("[SpecCompile] Received JOB from parent: workerPid=%d jobId=%" PRIu64 " kernel=%s", workerPid, message.jobId,
-           message.job.kernelEntry.c_str());
+  MODEL_SPEC_DLOGI("[SpecCompile] Received JOB from parent: workerPid=%d jobId=%" PRIu64 " kernel=%s", workerPid,
+                   message.jobId, message.job.kernelEntry.c_str());
   try {
     const Message result = Compile(message);
     std::string error;
     if (!channel.Queue(result, error) || !Flush(channel)) {
-      SK_DLOGE("[SpecCompile] Worker failed to send RESULT: workerPid=%d jobId=%" PRIu64 " reason=%s", workerPid,
-               result.jobId, error.empty() ? "channel closed or write failed" : error.c_str());
+      MODEL_SPEC_DLOGE("[SpecCompile] Worker failed to send RESULT: workerPid=%d jobId=%" PRIu64 " reason=%s",
+                       workerPid, result.jobId, error.empty() ? "channel closed or write failed" : error.c_str());
       std::fprintf(stderr, "[SpecCompile] Worker failed to send RESULT: workerPid=%d jobId=%" PRIu64 " reason=%s\n",
                    workerPid, result.jobId, error.empty() ? "channel closed or write failed" : error.c_str());
       return false;
     }
-    SK_DLOGI("[SpecCompile] Sent RESULT to parent: workerPid=%d jobId=%" PRIu64, workerPid, result.jobId);
+    MODEL_SPEC_DLOGI("[SpecCompile] Sent RESULT to parent: workerPid=%d jobId=%" PRIu64, workerPid, result.jobId);
     return true;
   } catch (const std::exception &exception) {
     ReportJobError(channel, message.jobId, exception.what());
@@ -152,14 +153,14 @@ bool Flush(FramedChannel &channel) {
   while (channel.WantsWrite()) {
     const IoStatus status = channel.PumpWrite(error);
     if (status == IoStatus::Error || status == IoStatus::PeerClosed) {
-      SK_DLOGE("[SpecCompile] Worker channel write failed: workerPid=%d reason=%s", static_cast<int>(getpid()),
-               error.empty() ? "peer closed" : error.c_str());
+      MODEL_SPEC_DLOGE("[SpecCompile] Worker channel write failed: workerPid=%d reason=%s", static_cast<int>(getpid()),
+                       error.empty() ? "peer closed" : error.c_str());
       std::fprintf(stderr, "[SpecCompile] Worker channel write failed: workerPid=%d reason=%s\n",
                    static_cast<int>(getpid()), error.empty() ? "peer closed" : error.c_str());
       return false;
     }
     if (channel.WantsWrite() && !WaitForEvent(channel, POLLOUT)) {
-      SK_DLOGE("[SpecCompile] Worker send wait failed: workerPid=%d", static_cast<int>(getpid()));
+      MODEL_SPEC_DLOGE("[SpecCompile] Worker send wait failed: workerPid=%d", static_cast<int>(getpid()));
       std::fprintf(stderr, "[SpecCompile] Worker send wait failed: workerPid=%d\n", static_cast<int>(getpid()));
       return false;
     }
@@ -213,15 +214,16 @@ Message Compile(const Message &message) {
   result.kind = MessageKind::RESULT;
   result.jobId = message.jobId;
   const auto workerPid = static_cast<int>(getpid());
-  SK_DLOGI("[SpecCompile] Kernel compilation started: workerPid=%d jobId=%" PRIu64 " kernel=%s", workerPid,
-           message.jobId, job.kernelEntry.c_str());
+  MODEL_SPEC_DLOGI("[SpecCompile] Kernel compilation started: workerPid=%d jobId=%" PRIu64 " kernel=%s", workerPid,
+                   message.jobId, job.kernelEntry.c_str());
   const auto started = std::chrono::steady_clock::now();
   result.reply.aclrtcCode = aclrtcKernelSpecialization(&request, job.outputElfPath.c_str());
   const auto elapsedUs =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
-  SK_DLOGI("[SpecCompile] Kernel compilation finished: workerPid=%d jobId=%" PRIu64
-           " kernel=%s aclrtcCode=%d elapsedUs=%" PRId64,
-           workerPid, message.jobId, job.kernelEntry.c_str(), result.reply.aclrtcCode, static_cast<int64_t>(elapsedUs));
+  MODEL_SPEC_DLOGI("[SpecCompile] Kernel compilation finished: workerPid=%d jobId=%" PRIu64
+                   " kernel=%s aclrtcCode=%d elapsedUs=%" PRId64,
+                   workerPid, message.jobId, job.kernelEntry.c_str(), result.reply.aclrtcCode,
+                   static_cast<int64_t>(elapsedUs));
   if (result.reply.aclrtcCode != 0) {
     result.reply.detail = "aclrtcKernelSpecialization failed";
   }
@@ -229,8 +231,8 @@ Message Compile(const Message &message) {
 }
 
 void ReportJobError(FramedChannel &channel, uint64_t jobId, const char *detail) {
-  SK_DLOGW("[SpecCompile] Worker job failed: workerPid=%d jobId=%" PRIu64 " detail=%s", static_cast<int>(getpid()),
-           jobId, detail);
+  MODEL_SPEC_DLOGW("[SpecCompile] Worker job failed: workerPid=%d jobId=%" PRIu64 " detail=%s",
+                   static_cast<int>(getpid()), jobId, detail);
   // 此类错误会结束 worker；stderr 作为 CANN 日志之外的兜底，保留原始失败原因。
   std::fprintf(stderr, "[SpecCompile] Worker job failed: workerPid=%d jobId=%" PRIu64 " detail=%s\n",
                static_cast<int>(getpid()), jobId, detail);
@@ -243,15 +245,15 @@ void ReportJobError(FramedChannel &channel, uint64_t jobId, const char *detail) 
     if (channel.Queue(message, error)) {
       Flush(channel);
     } else {
-      SK_DLOGE("[SpecCompile] Worker failed to report JOB_ERROR: workerPid=%d jobId=%" PRIu64 " reason=%s",
-               static_cast<int>(getpid()), jobId, error.c_str());
+      MODEL_SPEC_DLOGE("[SpecCompile] Worker failed to report JOB_ERROR: workerPid=%d jobId=%" PRIu64 " reason=%s",
+                       static_cast<int>(getpid()), jobId, error.c_str());
       std::fprintf(stderr,
                    "[SpecCompile] Worker failed to report JOB_ERROR: workerPid=%d jobId=%" PRIu64 " reason=%s\n",
                    static_cast<int>(getpid()), jobId, error.c_str());
     }
   } catch (...) {
-    SK_DLOGE("[SpecCompile] Worker failed to report JOB_ERROR: workerPid=%d jobId=%" PRIu64, static_cast<int>(getpid()),
-             jobId);
+    MODEL_SPEC_DLOGE("[SpecCompile] Worker failed to report JOB_ERROR: workerPid=%d jobId=%" PRIu64,
+                     static_cast<int>(getpid()), jobId);
     std::fprintf(stderr,
                  "[SpecCompile] Worker failed to report JOB_ERROR: workerPid=%d jobId=%" PRIu64
                  " reason=unknown exception\n",
@@ -265,7 +267,7 @@ void ReportJobError(FramedChannel &channel, uint64_t jobId, const char *detail) 
 int main(int argc, char **argv) {
   int controlFd = -1;
   if (!model_spec::compile::ParseControlFd(argc, argv, controlFd)) {
-    SK_DLOGE("[SpecCompile] Invalid worker arguments: usage=aclrtc_compile_worker --control-fd <open-fd>");
+    MODEL_SPEC_DLOGE("[SpecCompile] Invalid worker arguments: usage=aclrtc_compile_worker --control-fd <open-fd>");
     std::fprintf(stderr,
                  "[SpecCompile] Invalid worker arguments: usage=aclrtc_compile_worker --control-fd <open-fd>\n");
     return 1;
@@ -273,11 +275,11 @@ int main(int argc, char **argv) {
   try {
     return model_spec::compile::RunWorker(controlFd);
   } catch (const std::exception &exception) {
-    SK_DLOGE("[SpecCompile] Worker terminated by exception: reason=%s", exception.what());
+    MODEL_SPEC_DLOGE("[SpecCompile] Worker terminated by exception: reason=%s", exception.what());
     std::fprintf(stderr, "[SpecCompile] Worker terminated by exception: reason=%s\n", exception.what());
     return 1;
   } catch (...) {
-    SK_DLOGE("[SpecCompile] Worker terminated by unknown exception");
+    MODEL_SPEC_DLOGE("[SpecCompile] Worker terminated by unknown exception");
     std::fprintf(stderr, "[SpecCompile] Worker terminated by unknown exception\n");
     return 1;
   }
