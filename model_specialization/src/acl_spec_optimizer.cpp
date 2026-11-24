@@ -49,7 +49,7 @@ namespace fs = boost::filesystem;
 
 constexpr size_t MAX_KERNEL_ENTRY_LEN = 256;
 
-ScopeTaskKind ClassifyKernelEntry(std::string_view kernelEntry) {
+ScopeTaskKind ClassifyKernelEntryTaskKind(std::string_view kernelEntry) {
   if (kernelEntry == SPEC_SCOPE_BEGIN_DAV_2201 || kernelEntry == SPEC_SCOPE_BEGIN_DAV_3510) {
     return ScopeTaskKind::BEGIN;
   }
@@ -57,6 +57,85 @@ ScopeTaskKind ClassifyKernelEntry(std::string_view kernelEntry) {
     return ScopeTaskKind::END;
   }
   return ScopeTaskKind::KERNEL;
+}
+
+aclError QueryAndValidateKernelFunctionName(aclrtFuncHandle function, std::string &kernelEntry, const char *&reason) {
+  std::array<char, MAX_KERNEL_ENTRY_LEN> name{};
+  const aclError result = aclrtGetFunctionName(function, name.size(), name.data());
+  if (result != ACL_SUCCESS) {
+    reason = "function name query failed";
+    return result;
+  }
+  if (name[0] == '\0') {
+    reason = "empty function name";
+    return ACL_ERROR_FAILURE;
+  }
+  if (std::memchr(name.data(), '\0', name.size()) == nullptr) {
+    reason = "unterminated function name";
+    return ACL_ERROR_FAILURE;
+  }
+  kernelEntry = name.data();
+  return ACL_SUCCESS;
+}
+
+aclError QueryModelStreamHandles(aclmdlRI model, std::vector<aclrtStream> &streams, uint32_t &streamCount) {
+  aclError result = aclmdlRIGetStreams(model, nullptr, &streamCount);
+  if (result != ACL_SUCCESS) {
+    MODEL_SPEC_DLOGE("aclmdlRISpecOptimize stream count unavailable: model=%p ret=%d", model, result);
+    return result;
+  }
+  if (streamCount == 0) {
+    MODEL_SPEC_DLOGW("aclmdlRISpecOptimize model has no stream: model=%p", model);
+    return ACL_SUCCESS;
+  }
+  streams.resize(streamCount);
+  result = aclmdlRIGetStreams(model, streams.data(), &streamCount);
+  if (result != ACL_SUCCESS) {
+    MODEL_SPEC_DLOGE("aclmdlRISpecOptimize streams unavailable: model=%p count=%u ret=%d", model, streamCount, result);
+    return result;
+  }
+  if (streamCount > streams.size()) {
+    MODEL_SPEC_DLOGE("Runtime returned more streams than the allocated capacity: streamCount=%u capacity=%zu",
+                     streamCount, streams.size());
+    return ACL_ERROR_FAILURE;
+  }
+  return ACL_SUCCESS;
+}
+
+aclError QueryStreamIdAndTaskHandles(aclrtStream stream, uint32_t streamIndex, std::vector<aclmdlRITask> &tasks,
+                                     uint32_t &taskCount, int32_t &streamId) {
+  if (stream == nullptr) {
+    MODEL_SPEC_DLOGE("Runtime returned a null stream handle: streamIndex=%u", streamIndex);
+    return ACL_ERROR_FAILURE;
+  }
+  aclError result = aclmdlRIGetTasksByStream(stream, nullptr, &taskCount);
+  if (result != ACL_SUCCESS) {
+    MODEL_SPEC_DLOGE("Failed to get the stream task count: streamIndex=%u ret=%d", streamIndex, result);
+    return result;
+  }
+  if (taskCount == 0) {
+    return ACL_SUCCESS;
+  }
+  result = aclrtStreamGetId(stream, &streamId);
+  if (result != ACL_SUCCESS) {
+    streamId = -1;
+    MODEL_SPEC_DLOGW("Failed to get stream ID: streamIndex=%u ret=%d; continuing specialization", streamIndex, result);
+  }
+  tasks.resize(taskCount);
+  result = aclmdlRIGetTasksByStream(stream, tasks.data(), &taskCount);
+  if (result != ACL_SUCCESS) {
+    MODEL_SPEC_DLOGE("Failed to get the stream task list: streamId=%d streamIndex=%u capacity=%zu ret=%d", streamId,
+                     streamIndex, tasks.size(), result);
+    return result;
+  }
+  if (taskCount > tasks.size()) {
+    MODEL_SPEC_DLOGE(
+        "Runtime returned more tasks than the allocated capacity: streamId=%d streamIndex=%u taskCount=%u "
+        "capacity=%zu",
+        streamId, streamIndex, taskCount, tasks.size());
+    return ACL_ERROR_FAILURE;
+  }
+  return ACL_SUCCESS;
 }
 
 void CompileWorkerLocationAnchor() {}
@@ -72,7 +151,7 @@ std::string CompileWorkerPath() {
   return error ? std::string{} : (libraryPath.parent_path() / "aclrtc_compile_worker").string();
 }
 
-std::unique_ptr<KernelSpecRequest> MakeKernelSpecRequest(const ScopeTaskRecord &record) {
+std::unique_ptr<KernelSpecRequest> CreateKernelSpecRequestFromTaskRecord(const ScopeTaskRecord &record) {
   auto request = std::make_unique<KernelSpecRequest>();
   request->task = record.task;
   request->streamIndex = record.streamIndex;
@@ -391,28 +470,14 @@ aclError AclSpecOptimizer::ReadTaskIdentity(TaskIdentity &identity) const {
                      record.streamId, record.taskId, ACL_ERROR_FAILURE);
     return ACL_ERROR_FAILURE;
   }
-  std::array<char, MAX_KERNEL_ENTRY_LEN> name{};
-  result = aclrtGetFunctionName(function, name.size(), name.data());
+  const char *reason = nullptr;
+  result = QueryAndValidateKernelFunctionName(function, identity.kernelEntry, reason);
   if (result != ACL_SUCCESS) {
-    MODEL_SPEC_DLOGE("Task identity unavailable: streamId=%d taskId=%" PRId64
-                     " reason=function name query failed ret=%d",
-                     record.streamId, record.taskId, result);
+    MODEL_SPEC_DLOGE("Task identity unavailable: streamId=%d taskId=%" PRId64 " reason=%s ret=%d", record.streamId,
+                     record.taskId, reason, result);
     return result;
   }
-  if (name[0] == '\0') {
-    MODEL_SPEC_DLOGE("Task identity unavailable: streamId=%d taskId=%" PRId64 " reason=empty function name ret=%d",
-                     record.streamId, record.taskId, ACL_ERROR_FAILURE);
-    return ACL_ERROR_FAILURE;
-  }
-  if (std::memchr(name.data(), '\0', name.size()) == nullptr) {
-    MODEL_SPEC_DLOGE("Task identity unavailable: streamId=%d taskId=%" PRId64
-                     " reason=unterminated function name ret=%d",
-                     record.streamId, record.taskId, ACL_ERROR_FAILURE);
-    return ACL_ERROR_FAILURE;
-  }
-
-  identity.kernelEntry = name.data();
-  identity.record.kind = ClassifyKernelEntry(identity.kernelEntry);
+  identity.record.kind = ClassifyKernelEntryTaskKind(identity.kernelEntry);
   return ACL_SUCCESS;
 }
 
@@ -474,94 +539,63 @@ aclError AclSpecOptimizer::SetTaskAdmission(std::vector<TaskIdentity> &identitie
   return ACL_SUCCESS;
 }
 
+aclError AclSpecOptimizer::CollectStreamTaskIdentitiesAndScopeMarkers(aclrtStream stream, uint32_t streamIndex,
+                                                                      std::vector<TaskIdentity> &identities,
+                                                                      std::vector<ScopeTaskRecord> &markers) const {
+  uint32_t taskCount = 0;
+  int32_t streamId = -1;
+  std::vector<aclmdlRITask> tasks;
+  aclError result = QueryStreamIdAndTaskHandles(stream, streamIndex, tasks, taskCount, streamId);
+  if (result != ACL_SUCCESS) {
+    return result;
+  }
+  for (uint32_t taskIndex = 0; taskIndex < taskCount; ++taskIndex) {
+    TaskIdentity identity;
+    identity.record.task = tasks[taskIndex];
+    identity.record.streamIndex = streamIndex;
+    identity.record.taskIndex = taskIndex;
+    identity.record.streamId = streamId;
+    if (identity.record.task != nullptr) {
+      uint32_t taskId = 0;
+      result = aclmdlRITaskGetSeqId(identity.record.task, &taskId);
+      if (result == ACL_SUCCESS) {
+        identity.record.taskId = taskId;
+      } else {
+        MODEL_SPEC_DLOGE("Failed to get task sequence ID: streamId=%d streamIndex=%u taskIndex=%u ret=%d", streamId,
+                         streamIndex, taskIndex, result);
+        return result;
+      }
+    }
+    result = ReadTaskIdentity(identity);
+    if (result != ACL_SUCCESS) {
+      return result;
+    }
+    if (identity.record.kind == ScopeTaskKind::BEGIN || identity.record.kind == ScopeTaskKind::END) {
+      markers.push_back(identity.record);
+    }
+    identities.push_back(std::move(identity));
+  }
+  return ACL_SUCCESS;
+}
+
 aclError AclSpecOptimizer::Collect(aclmdlRI model, const FeatureManager &featureManager,
                                    std::string_view outputDirectory,
                                    std::vector<std::unique_ptr<KernelSpecRequest>> &requests,
                                    std::vector<ScopeTaskRecord> &scopeMarkers) const {
   uint32_t streamCount = 0;
-  aclError result = aclmdlRIGetStreams(model, nullptr, &streamCount);
-  if (result != ACL_SUCCESS) {
-    MODEL_SPEC_DLOGE("aclmdlRISpecOptimize stream count unavailable: model=%p ret=%d", model, result);
+  std::vector<aclrtStream> streams;
+  aclError result = QueryModelStreamHandles(model, streams, streamCount);
+  if (result != ACL_SUCCESS || streams.empty()) {
     return result;
-  }
-  if (streamCount == 0) {
-    MODEL_SPEC_DLOGW("aclmdlRISpecOptimize model has no stream: model=%p", model);
-    return ACL_SUCCESS;
-  }
-  std::vector<aclrtStream> streams(streamCount);
-  result = aclmdlRIGetStreams(model, streams.data(), &streamCount);
-  if (result != ACL_SUCCESS) {
-    MODEL_SPEC_DLOGE("aclmdlRISpecOptimize streams unavailable: model=%p count=%u ret=%d", model, streamCount, result);
-    return result;
-  }
-  if (streamCount > streams.size()) {
-    MODEL_SPEC_DLOGE("Runtime returned more streams than the allocated capacity: streamCount=%u capacity=%zu",
-                     streamCount, streams.size());
-    return ACL_ERROR_FAILURE;
   }
   std::vector<TaskIdentity> identities;
   std::vector<std::unique_ptr<KernelSpecRequest>> collected;
   std::vector<ScopeTaskRecord> collectedMarkers;
   for (uint32_t streamIndex = 0; streamIndex < streamCount; ++streamIndex) {
-    if (streams[streamIndex] == nullptr) {
-      MODEL_SPEC_DLOGE("Runtime returned a null stream handle: streamIndex=%u", streamIndex);
-      return ACL_ERROR_FAILURE;
-    }
-    uint32_t taskCount = 0;
-    result = aclmdlRIGetTasksByStream(streams[streamIndex], nullptr, &taskCount);
+    result =
+        CollectStreamTaskIdentitiesAndScopeMarkers(streams[streamIndex], streamIndex, identities, collectedMarkers);
     if (result != ACL_SUCCESS) {
-      MODEL_SPEC_DLOGE("Failed to get the stream task count: streamIndex=%u ret=%d", streamIndex, result);
       return result;
-    }
-    if (taskCount == 0) {
-      continue;
-    }
-    int32_t streamId = -1;
-    result = aclrtStreamGetId(streams[streamIndex], &streamId);
-    if (result != ACL_SUCCESS) {
-      streamId = -1;
-      MODEL_SPEC_DLOGW("Failed to get stream ID: streamIndex=%u ret=%d; continuing specialization", streamIndex,
-                       result);
-    }
-    std::vector<aclmdlRITask> tasks(taskCount);
-    result = aclmdlRIGetTasksByStream(streams[streamIndex], tasks.data(), &taskCount);
-    if (result != ACL_SUCCESS) {
-      MODEL_SPEC_DLOGE("Failed to get the stream task list: streamId=%d streamIndex=%u capacity=%zu ret=%d", streamId,
-                       streamIndex, tasks.size(), result);
-      return result;
-    }
-    if (taskCount > tasks.size()) {
-      MODEL_SPEC_DLOGE(
-          "Runtime returned more tasks than the allocated capacity: streamId=%d streamIndex=%u taskCount=%u "
-          "capacity=%zu",
-          streamId, streamIndex, taskCount, tasks.size());
-      return ACL_ERROR_FAILURE;
-    }
-    for (uint32_t taskIndex = 0; taskIndex < taskCount; ++taskIndex) {
-      TaskIdentity identity;
-      identity.record.task = tasks[taskIndex];
-      identity.record.streamIndex = streamIndex;
-      identity.record.taskIndex = taskIndex;
-      identity.record.streamId = streamId;
-      if (identity.record.task != nullptr) {
-        uint32_t taskId = 0;
-        result = aclmdlRITaskGetSeqId(identity.record.task, &taskId);
-        if (result == ACL_SUCCESS) {
-          identity.record.taskId = taskId;
-        } else {
-          MODEL_SPEC_DLOGE("Failed to get task sequence ID: streamId=%d streamIndex=%u taskIndex=%u ret=%d", streamId,
-                           streamIndex, taskIndex, result);
-          return result;
-        }
-      }
-      result = ReadTaskIdentity(identity);
-      if (result != ACL_SUCCESS) {
-        return result;
-      }
-      if (identity.record.kind == ScopeTaskKind::BEGIN || identity.record.kind == ScopeTaskKind::END) {
-        collectedMarkers.push_back(identity.record);
-      }
-      identities.push_back(std::move(identity));
     }
   }
   // Validate model-wide scopes before reading resources or copying any candidate's arguments.
@@ -574,7 +608,7 @@ aclError AclSpecOptimizer::Collect(aclmdlRI model, const FeatureManager &feature
     if (record.kind != ScopeTaskKind::KERNEL || !record.allowSpecialization) {
       continue;
     }
-    auto request = MakeKernelSpecRequest(record);
+    auto request = CreateKernelSpecRequestFromTaskRecord(record);
     if (TryBuildRequest(identity.params, identity.kernelEntry, featureManager, outputDirectory, *request)) {
       collected.push_back(std::move(request));
     }

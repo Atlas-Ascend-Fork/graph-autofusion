@@ -1149,9 +1149,10 @@ TEST_P(AclSpecOptimizerScopeTest, TaskSequenceFailurePreventsCompilationOrMutati
   EXPECT_EQ(loadCalls, 0U);
   EXPECT_TRUE(commitOperations.empty());
   const auto logs = ut_log::LogBuffer::Instance().GetContent();
-  EXPECT_NE(
-      logs.find("[ERROR] [MODEL_SPEC][Collect] Failed to get task sequence ID: streamId=37 streamIndex=0 taskIndex=1"),
-      std::string::npos);
+  EXPECT_NE(logs.find("[ERROR] [MODEL_SPEC][CollectStreamTaskIdentitiesAndScopeMarkers] Failed to get task sequence "
+                      "ID: streamId=37 "
+                      "streamIndex=0 taskIndex=1"),
+            std::string::npos);
 }
 
 TEST_F(AclSpecOptimizerCollectionTest, ByFlagWithoutScopeLeavesOrdinaryTasksUntouched) {
