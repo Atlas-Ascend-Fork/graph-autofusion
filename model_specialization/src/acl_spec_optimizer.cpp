@@ -49,6 +49,16 @@ namespace fs = boost::filesystem;
 
 constexpr size_t MAX_KERNEL_ENTRY_LEN = 256;
 
+ScopeTaskKind ClassifyKernelEntry(std::string_view kernelEntry) {
+  if (kernelEntry == SPEC_SCOPE_BEGIN_DAV_2201 || kernelEntry == SPEC_SCOPE_BEGIN_DAV_3510) {
+    return ScopeTaskKind::BEGIN;
+  }
+  if (kernelEntry == SPEC_SCOPE_END_DAV_2201 || kernelEntry == SPEC_SCOPE_END_DAV_3510) {
+    return ScopeTaskKind::END;
+  }
+  return ScopeTaskKind::KERNEL;
+}
+
 void CompileWorkerLocationAnchor() {}
 
 std::string CompileWorkerPath() {
@@ -60,6 +70,16 @@ std::string CompileWorkerPath() {
   boost::system::error_code error;
   const auto libraryPath = fs::canonical(info.dli_fname, error);
   return error ? std::string{} : (libraryPath.parent_path() / "aclrtc_compile_worker").string();
+}
+
+std::unique_ptr<KernelSpecRequest> MakeKernelSpecRequest(const ScopeTaskRecord &record) {
+  auto request = std::make_unique<KernelSpecRequest>();
+  request->task = record.task;
+  request->streamIndex = record.streamIndex;
+  request->taskIndex = record.taskIndex;
+  request->streamId = record.streamId;
+  request->taskId = record.taskId;
+  return request;
 }
 
 std::vector<compile::CompileJob> BuildCompileJobs(const std::vector<std::unique_ptr<KernelSpecRequest>> &requests) {
@@ -392,13 +412,7 @@ aclError AclSpecOptimizer::ReadTaskIdentity(TaskIdentity &identity) const {
   }
 
   identity.kernelEntry = name.data();
-  if (identity.kernelEntry == SPEC_SCOPE_BEGIN_DAV_2201 || identity.kernelEntry == SPEC_SCOPE_BEGIN_DAV_3510) {
-    identity.record.kind = ScopeTaskKind::BEGIN;
-  } else if (identity.kernelEntry == SPEC_SCOPE_END_DAV_2201 || identity.kernelEntry == SPEC_SCOPE_END_DAV_3510) {
-    identity.record.kind = ScopeTaskKind::END;
-  } else {
-    identity.record.kind = ScopeTaskKind::KERNEL;
-  }
+  identity.record.kind = ClassifyKernelEntry(identity.kernelEntry);
   return ACL_SUCCESS;
 }
 
@@ -560,12 +574,7 @@ aclError AclSpecOptimizer::Collect(aclmdlRI model, const FeatureManager &feature
     if (record.kind != ScopeTaskKind::KERNEL || !record.allowSpecialization) {
       continue;
     }
-    auto request = std::make_unique<KernelSpecRequest>();
-    request->task = record.task;
-    request->streamIndex = record.streamIndex;
-    request->taskIndex = record.taskIndex;
-    request->streamId = record.streamId;
-    request->taskId = record.taskId;
+    auto request = MakeKernelSpecRequest(record);
     if (TryBuildRequest(identity.params, identity.kernelEntry, featureManager, outputDirectory, *request)) {
       collected.push_back(std::move(request));
     }

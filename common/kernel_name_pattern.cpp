@@ -73,17 +73,18 @@ bool MatchValidatedKernelNamePattern(const std::string &trimmedPattern, const st
   matchFlag[0][0] = true;
   for (std::size_t i = 0; i <= m; ++i) {
     for (std::size_t j = 1; j <= n; ++j) {
-      if (trimmedPattern[j - 1] == '*') {
-        if (j >= 2) {
-          matchFlag[i][j] |= matchFlag[i][j - 2];
-          if (matches(i, j - 1)) {
-            matchFlag[i][j] |= matchFlag[i - 1][j];
-          }
-        }
-      } else {
+      if (trimmedPattern[j - 1] != '*') {
         if (matches(i, j)) {
           matchFlag[i][j] |= matchFlag[i - 1][j - 1];
         }
+        continue;
+      }
+      if (j < 2) {
+        continue;
+      }
+      matchFlag[i][j] |= matchFlag[i][j - 2];
+      if (matches(i, j - 1)) {
+        matchFlag[i][j] |= matchFlag[i - 1][j];
       }
     }
   }
