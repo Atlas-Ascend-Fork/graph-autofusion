@@ -1045,9 +1045,9 @@ TEST_P(AclSpecOptimizerScopeTest, RejectsUnreadableTasksBeforeCompilationOrMutat
     EXPECT_TRUE(disabled.empty());
     EXPECT_EQ(updateCount, 0U);
     const auto logs = ut_log::LogBuffer::Instance().GetContent();
-    const std::string location =
+    const std::string taskContext =
         "streamId=37 taskId=" + (failure == 0 ? std::string("-1") : std::to_string(*invalid.sequenceId));
-    EXPECT_NE(logs.find("[ERROR] [MODEL_SPEC][ReadTaskIdentity] Task identity unavailable: " + location +
+    EXPECT_NE(logs.find("[ERROR] [MODEL_SPEC][ReadTaskIdentity] Task identity unavailable: " + taskContext +
                         " reason=" + std::string(reasons[failure]) + " ret=" + std::to_string(expected)),
               std::string::npos);
     EXPECT_EQ(logs.find("Kernel Specialization:"), std::string::npos);

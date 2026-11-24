@@ -58,6 +58,7 @@ namespace {
 bool MatchValidatedKernelNamePattern(const std::string &trimmedPattern, const std::string &opName) {
   std::size_t m = opName.size();
   std::size_t n = trimmedPattern.size();
+  constexpr std::size_t repeatPatternLen = 2;  // The repeated character and '*'.
 
   auto matches = [&](std::size_t i, std::size_t j) {
     if (i == 0 || j == 0) {
@@ -79,10 +80,10 @@ bool MatchValidatedKernelNamePattern(const std::string &trimmedPattern, const st
         }
         continue;
       }
-      if (j < 2) {
+      if (j < repeatPatternLen) {
         continue;
       }
-      matchFlag[i][j] |= matchFlag[i][j - 2];
+      matchFlag[i][j] |= matchFlag[i][j - repeatPatternLen];
       if (matches(i, j - 1)) {
         matchFlag[i][j] |= matchFlag[i - 1][j];
       }
