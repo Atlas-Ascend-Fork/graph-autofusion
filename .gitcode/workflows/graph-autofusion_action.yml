@@ -561,6 +561,8 @@ stages:
               export pr_id=${{ env.MERGE_ID }}
               export WORKSPACE=${{ steps.process_checkout.outputs.path }}
               export NPU_ARCH=dav-2201
+              # A2 固定运行两个组件，pre_smoke.sh 根据开关值 1/0 决定执行或跳过对应样例。
+              export PRESMOKE_RUN_SK=1 PRESMOKE_RUN_MODELSPEC=1
               bash ${{ steps.process_checkout.outputs.path }}/pre_smoke.sh
           - name: upload
             uses: obs-upload
@@ -619,17 +621,25 @@ stages:
               export pr_id=${{ env.MERGE_ID }}
               export WORKSPACE=${{ steps.process_checkout.outputs.path }}
               export NPU_ARCH=dav-3510
-              # 仅当 PR 改动了 super_kernel/ 下的文件时才执行 A5 冒烟(判定规则与 build.sh 的 super_kernel 模块一致);
-              # 变更文件清单缺失或为空时无法判断, 仍按原逻辑执行
+              # A5 按预处理生成的 PR 改动文件列表选择组件，只运行目录有改动的组件。
+              # 列表缺失或为空时，默认运行两个组件。
+              export PRESMOKE_RUN_SK=1 PRESMOKE_RUN_MODELSPEC=1
               filelist="${WORKSPACE}/pr_filelist.txt"
               if [ ! -s "${filelist}" ]; then
-                echo "[PreSmoke] WARN: ${filelist} is missing or empty, run A5 smoke test anyway"
-              elif grep -q -E '(^|[[:space:]"])super_kernel/' "${filelist}"; then
-                echo "[PreSmoke] Changes under super_kernel/ found, run A5 smoke test"
+                echo "[PreSmoke] WARN: ${filelist} is missing or empty, run both A5 smoke components"
               else
-                echo "[PreSmoke] No changes under super_kernel/, skip A5 smoke test"
-                exit 0
+                if ! grep -q -E '(^|[[:space:]"])super_kernel/' "${filelist}"; then
+                  PRESMOKE_RUN_SK=0
+                fi
+                if ! grep -q -E '(^|[[:space:]"])model_specialization/' "${filelist}"; then
+                  PRESMOKE_RUN_MODELSPEC=0
+                fi
+                if [ "${PRESMOKE_RUN_SK}${PRESMOKE_RUN_MODELSPEC}" = 00 ]; then
+                  echo "[PreSmoke] No changes under super_kernel/ or model_specialization/, skip A5 smoke test"
+                  exit 0
+                fi
               fi
+              echo "[PreSmoke] A5 selection: SuperKernel=${PRESMOKE_RUN_SK} ModelSpec=${PRESMOKE_RUN_MODELSPEC}"
               # A5 冒烟镜像(pre_mindspore_A5_conda)缺少运行期所需 python 依赖, 参照 ge/metadef 冒烟先补齐;
               # 安装失败视为环境异常正常拦截(不加 || 兜底), 以重试降低瞬时故障误杀
               pip3 install --retries 3 --timeout 60 numpy decorator sympy scipy attrs psutil
