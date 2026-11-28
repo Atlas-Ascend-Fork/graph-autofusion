@@ -1040,6 +1040,80 @@ TEST_F(TilingGroupUT, hint_graph_gencase_success) {
   ASSERT_EQ(res, 0);
 }
 
+static void ConstructHintGraphTwoPureRReduce(af::AscGraph &graph, af::AxisId z0_id) {
+  af::ascir_op::Data data_i("data_i", graph);
+  data_i.y.dtype = ge::DT_FLOAT16;
+  *data_i.y.axis = {z0_id};
+  data_i.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  data_i.attr.api.type = af::ApiType::kAPITypeBuffer;
+
+  af::ascir_op::Load load_i("load_i");
+  load_i.x = data_i.y;
+  *load_i.y.axis = {z0_id};
+  load_i.attr.api.compute_type = af::ComputeType::kComputeLoad;
+
+  af::ascir_op::Add add("add");
+  add.x1 = load_i.y;
+  add.x2 = load_i.y;
+  add.y.dtype = ge::DT_FLOAT16;
+  *add.y.axis = {z0_id};
+  add.attr.api.compute_type = af::ComputeType::kComputeElewise;
+
+  af::ascir_op::Max max1("max1");
+  max1.x = add.y;
+  max1.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  max1.y.dtype = ge::DT_FLOAT16;
+  *max1.y.axis = {z0_id};
+  *max1.y.strides = {af::ops::Zero};
+
+  af::ascir_op::Max max2("max2");
+  max2.x = max1.y;
+  max2.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  max2.y.dtype = ge::DT_FLOAT16;
+  *max2.y.axis = {z0_id};
+  *max2.y.strides = {af::ops::Zero};
+
+  af::ascir_op::Store store("store");
+  store.x = max2.y;
+  store.y.dtype = ge::DT_FLOAT16;
+  *store.y.axis = {z0_id};
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+
+  af::ascir_op::Output y("y");
+  y.x = store.y;
+  y.y.dtype = ge::DT_FLOAT16;
+  *y.y.axis = {z0_id};
+  y.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  y.attr.api.type = af::ApiType::kAPITypeBuffer;
+}
+
+TEST_F(TilingGroupUT, hint_graph_two_pure_r_reduce_gencase_success) {
+  af::AscGraph graph("test_graph");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  ConstructHintGraphTwoPureRReduce(graph, z0.id);
+
+  optimize::autoschedule::AxisGroup group;
+  int32_t res = GenAscGraphAxisGroup(graph, group);
+  ASSERT_EQ(res, 0);
+  std::vector<int64_t> golden_r{z0.id};
+  EXPECT_EQ(group.r_group, golden_r);
+  EXPECT_TRUE(group.y_group.empty());
+}
+
+TEST_F(TilingGroupUT, gen_tiling_group_two_pure_r_reduce_success) {
+  af::AscGraph graph("test_graph");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  ConstructHintGraphTwoPureRReduce(graph, z0.id);
+
+  optimize::autoschedule::AxisGroup group;
+  EXPECT_EQ(TilingGroup::GenTilingGroup(graph, group), 0);
+  std::vector<int64_t> golden_r{z0.id};
+  EXPECT_EQ(group.r_group, golden_r);
+  EXPECT_TRUE(group.y_group.empty());
+}
+
 TEST_F(TilingGroupUT, hint_graph_1axis_gencase_success) {
   af::AscGraph graph("test_graph");
   auto s0 = graph.CreateSizeVar("s0");
@@ -1048,7 +1122,6 @@ TEST_F(TilingGroupUT, hint_graph_1axis_gencase_success) {
   data_i.y.dtype = ge::DT_FLOAT16;
   *data_i.y.axis = {z0.id};
   data_i.attr.api.compute_type = af::ComputeType::kComputeInvalid;
-
   af::ascir_op::Load load_i("load_i");
   load_i.x = data_i.y;
   *load_i.y.axis = {z0.id};
@@ -1257,6 +1330,62 @@ TEST_F(TilingGroupUT, gencase_canfuse) {
   ASSERT_EQ(rhs.y_group, golden_y);
   ASSERT_EQ(rhs.r_group, golden_r);
   ASSERT_EQ(rhs.axes_order, golden_order);
+}
+
+TEST_F(TilingGroupUT, canfuse_pure_r_r) {
+  AxisGroup lhs;
+  lhs.r_group = {0, 1};
+  lhs.axes_order = {0, 1};
+  AxisGroup rhs;
+  rhs.r_group = {0, 1};
+  rhs.axes_order = {0, 1};
+  AxisGroup res;
+  ASSERT_TRUE(CanMergeAxisGroup(lhs, rhs, res));
+  std::vector<int64_t> golden_r{0, 1};
+  ASSERT_EQ(res.r_group, golden_r);
+  ASSERT_TRUE(res.y_group.empty());
+}
+
+TEST_F(TilingGroupUT, canfuse_pure_r_r_disorder) {
+  AxisGroup lhs;
+  lhs.r_group = {0, 1};
+  lhs.axes_order = {0, 1};
+  AxisGroup rhs;
+  rhs.r_group = {1, 0};
+  rhs.axes_order = {1, 0};
+  AxisGroup res;
+  ASSERT_TRUE(CanMergeAxisGroup(lhs, rhs, res));
+}
+
+TEST_F(TilingGroupUT, cannot_fuse_pure_r_r_axis_mismatch) {
+  AxisGroup lhs;
+  lhs.r_group = {0, 1};
+  lhs.axes_order = {0, 1};
+  AxisGroup rhs;
+  rhs.r_group = {0, 2};
+  rhs.axes_order = {0, 2};
+  AxisGroup res;
+  ASSERT_FALSE(CanMergeAxisGroup(lhs, rhs, res));
+}
+
+TEST_F(TilingGroupUT, merge_axes_group_pure_r_r_schedule_semantics) {
+  AxisGroup lhs;
+  lhs.r_group = {0, 1};
+  lhs.axes_order = {0, 1};
+  AxisGroup rhs;
+  rhs.r_group = {0, 1};
+  rhs.axes_order = {0, 1};
+  ASSERT_TRUE(TilingGroup::MergeAxesGroup(lhs, rhs));
+}
+
+TEST_F(TilingGroupUT, cannot_merge_pure_r_r_disorder_schedule_semantics) {
+  AxisGroup lhs;
+  lhs.r_group = {0, 1};
+  lhs.axes_order = {0, 1};
+  AxisGroup rhs;
+  rhs.r_group = {1, 0};
+  rhs.axes_order = {1, 0};
+  ASSERT_FALSE(TilingGroup::MergeAxesGroup(lhs, rhs));
 }
 
 TEST_F(TilingGroupUT, get_loop_strides_0dim) {

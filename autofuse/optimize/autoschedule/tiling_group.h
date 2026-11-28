@@ -47,6 +47,9 @@ class TilingGroup {
   /**
    * 由于MergeAxesGroup同时要对接canfuse和schedule，而canfuse时轴序还不确定，
    * 因此和前端约定，canfuse时先不考虑轴序，canfuse之后由前端保证轴序
+   * 纯R group间合并全局放开（GE canfuse与af schedule均生效），要求两侧r_group相等
+   * （canfuse集合相等/schedule全等）；af内部纯R图正常流程已被ExpandDimsForAllReducePass
+   * 补size=1的A轴转YR合并不受影响，GE融合图最终编译时同样由该pass兜底
    * @return
    */
   static bool MergeAxesGroup(AxisGroup &target, AxisGroup &src, const bool is_canfuse_call = false,
