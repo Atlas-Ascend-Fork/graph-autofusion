@@ -362,7 +362,7 @@ TEST(CodegenOrchestrationTest, ValidFixtureSucceeds) {
   EXPECT_NE(result.tiling.find("tiling->graph0_result0_g0_tiling_data.set_s0(s0);"), std::string::npos);
   EXPECT_FALSE(result.tiling_data.empty());
   EXPECT_NE(result.tiling_data.find("struct AutofuseTilingDataPerf"), std::string::npos);
-  EXPECT_NE(result.tiling_data.find("inline void set_s0(uint32_t value) { "
+  EXPECT_NE(result.tiling_data.find("inline void set_s0(int64_t value) { "
                                     "graph0_result0_g0_tiling_data.set_s0(value); }"),
             std::string::npos);
 }

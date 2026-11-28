@@ -9,6 +9,7 @@
  */
 
 #include "conversion/AFIRToAscendC/TilingSchema.h"
+#include "common/tiling_schema/tiling_field_schema.h"
 #include "conversion/AFIRToAscendC/AscendCKernelABI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
@@ -16,9 +17,15 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/Support/ErrorHandling.h"
 
 namespace mlir::ascend::kernel {
 namespace {
+
+using common::TilingFieldType;
+
+constexpr unsigned kInt32BitWidth = 32;
+constexpr unsigned kInt64BitWidth = 64;
 
 bool isValidLayout(MLIRContext *context, StringAttr name, ArrayAttr types, ArrayAttr names,
                    llvm::DenseSet<Type> &visited) {
@@ -44,6 +51,20 @@ bool isValidLayout(MLIRContext *context, StringAttr name, ArrayAttr types, Array
 }
 
 }  // namespace
+
+IntegerType getTilingFieldIntegerType(MLIRContext *context, common::TilingFieldType type) {
+  switch (type) {
+    case TilingFieldType::kUInt32:
+      return IntegerType::get(context, kInt32BitWidth, IntegerType::Unsigned);
+    case TilingFieldType::kUInt64:
+      return IntegerType::get(context, kInt64BitWidth, IntegerType::Unsigned);
+    case TilingFieldType::kInt64:
+      return IntegerType::get(context, kInt64BitWidth, IntegerType::Signed);
+    case TilingFieldType::kOpaqueStruct:
+      return {};
+  }
+  llvm_unreachable("unknown tiling field type");
+}
 
 TilingSchema TilingSchema::get(Type type) {
   auto structure = dyn_cast_or_null<emitasc::PyStructType>(type);

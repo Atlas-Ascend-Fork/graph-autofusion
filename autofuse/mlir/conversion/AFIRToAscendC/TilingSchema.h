@@ -12,11 +12,20 @@
 #define AUTOFUSE_MLIR_CONVERSION_AFIRTOASCENDC_TILINGSCHEMA_H
 
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 
+namespace mlir::common {
+enum class TilingFieldType;
+}  // namespace mlir::common
+
 namespace mlir::ascend::kernel {
+
+// Map primitive tiling field types to MLIR. Opaque structs require a separate schema
+// and return an empty type here.
+IntegerType getTilingFieldIntegerType(MLIRContext *context, common::TilingFieldType type);
 
 // Checked, read-only view of an EmitAsc tiling structure. The MLIRContext owns
 // its storage; field order and integer widths are preserved.

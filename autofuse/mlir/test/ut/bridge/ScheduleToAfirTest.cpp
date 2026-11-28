@@ -30,6 +30,7 @@
 #include "conversion/AFIRToAscendC/AFIRToAscendCPasses.h"
 #include "artifact/KernelSource/GenAggregateKernelEntry.h"
 #include "artifact/KernelSource/GenAggregateTilingData.h"
+#include "artifact/KernelSource/Emit/TilingDataHeaderEmitter.h"
 #include "artifact/TilingSource/TilingProgramSpec.h"
 #include "artifact/TilingSource/TilingFuncEmitter.h"
 #include "dialect/AFIR/IR/AFIR.h"
@@ -320,7 +321,9 @@ mlir::OwningOpRef<mlir::ModuleOp> MakeTilingContractModule(mlir::MLIRContext &co
     llvm::SmallVector<mlir::Attribute> fieldTypes;
     llvm::SmallVector<mlir::Attribute> fieldNames;
     for (llvm::StringRef field : fields) {
-      fieldTypes.push_back(mlir::TypeAttr::get(mlir::IntegerType::get(&context, 32, mlir::IntegerType::Unsigned)));
+      const bool isShape = llvm::is_contained(shapeVars, field);
+      fieldTypes.push_back(mlir::TypeAttr::get(mlir::IntegerType::get(
+          &context, isShape ? 64 : 32, isShape ? mlir::IntegerType::Signed : mlir::IntegerType::Unsigned)));
       fieldNames.push_back(builder.getStringAttr(field));
     }
     auto stageType =
@@ -778,6 +781,8 @@ constexpr llvm::StringLiteral kWorkspaceUint64Harness = R"cpp(
     uint64_t size = UINT64_MAX;
     uint32_t blocks = 0;
     if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != 0) return 1;
+    if (AutofuseTilingV2({}, &data, &size, &blocks, nullptr) != 0 || size != 0) return 16;
+    if (AutofuseTilingV2({1}, &data, &size, &blocks, nullptr) != -1) return 17;
     if (blocks != g_no_limit_res.aiv_num || data.ub_size != g_no_limit_res.ub_size - 256U) return 6;
     std::vector<AutofuseTilingData> solutions;
     std::vector<int64_t> workspaces, block_dims;
@@ -864,7 +869,7 @@ TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelpe
   std::error_code error;
   llvm::raw_fd_ostream file(input, error);
   ASSERT_FALSE(error);
-  file << "#include <cstdint>\n#include <limits>\n"
+  file << "#include <cstdint>\n#include <limits>\n#include <vector>\n"
           "struct Stage { uint32_t tiling_key = 0, s0 = 0, t = 0; };\n"
           "struct AutofuseTilingData { Stage graph0_result0_g0_tiling_data, graph0_result0_g1_tiling_data;\n"
           " uint32_t block_dim = 0, ub_size = 0; void set_block_dim(uint32_t x) { block_dim = x; }\n"
@@ -877,6 +882,68 @@ TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelpe
                                       kProcessTimeoutSeconds),
             0);
   EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, kProcessTimeoutSeconds), 0);
+}
+
+TEST(ScheduleToAfirTest, TilingV2PreservesInt64SymbolsAndOrder) {
+  mlir::MLIRContext context;
+  llvm::SmallVector<llvm::StringRef> fields = {"block_dim", "tiling_key", "ub_size", "rows", "ks0", "s0"};
+  auto module = MakeTilingContractModule(context, 0, 0, {fields}, {"rows", "ks0", "s0"});
+  llvm::SmallVector<mlir::ModuleOp> modules = {*module};
+  auto spec = mlir::bridge::buildAggregateTilingProgramSpec(modules);
+  ASSERT_TRUE(succeeded(spec));
+  mlir::bridge::TilingCodeBundle bundle;
+  bundle.tiling_functions["TilingHead"] = "// supplied by harness\n";
+  auto source = mlir::bridge::emitInductorTilingFunc(*spec, bundle);
+  ASSERT_TRUE(succeeded(source));
+  auto begin = source->find("bool CalculateWorkspaceSize(");
+  ASSERT_NE(begin, std::string::npos);
+  auto compiler = llvm::sys::findProgramByName("c++");
+  ASSERT_TRUE(static_cast<bool>(compiler));
+  llvm::SmallString<128> directory;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("tiling-v2-int64", directory));
+  auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
+  const std::string input = directory.str().str() + "/test.cpp";
+  const std::string executable = directory.str().str() + "/test";
+  std::error_code error;
+  llvm::raw_fd_ostream file(input, error);
+  ASSERT_FALSE(error);
+  auto schema = mlir::ascend::kernel::getTilingSchema(
+      module->getOperation()->getAttrOfType<mlir::TypeAttr>("ascendc.tiling_schema").getValue());
+  ASSERT_TRUE(succeeded(mlir::ascend::kernel::emitTilingDataHeader({schema}, file)));
+  file << "#include <limits>\n#include <cstddef>\nusing AutofuseTilingData = PlanTilingData;\n"
+          "namespace optiling { bool GetTiling(AutofuseTilingData &, int, void *) { return true; } }\n";
+  file << source->substr(begin);
+  file << R"cpp(
+    int main() {
+      AutofuseTilingData data{};
+      uint64_t workspace = UINT64_MAX;
+      uint32_t blocks = 0;
+      using Entry = int64_t (*)(const std::vector<int64_t> &, void *, uint64_t *, uint32_t *, ResLimit *);
+      Entry entry = &AutofuseTilingV2;
+      const std::vector<int64_t> symbols = {INT64_C(4294967296), UINT32_MAX, INT64_MAX};
+      if (entry(symbols, &data, &workspace, &blocks, nullptr) != 0 || workspace != 0) return 1;
+      auto copy = data;
+      if (copy.get_rows() != symbols[0] || *copy.get_addr_s0() != symbols[2]) return 11;
+      const auto &stage = data.graph0_result0_g0_tiling_data;
+      if (stage.rows != symbols[0] || stage.ks0 != symbols[1] || stage.s0 != symbols[2]) return 2;
+      if (entry({}, &data, &workspace, &blocks, nullptr) != -1) return 3;
+      if (entry({1, 2, 3, 4}, &data, &workspace, &blocks, nullptr) != -1) return 4;
+      if (entry(symbols, nullptr, &workspace, &blocks, nullptr) != -1) return 5;
+      if (entry(symbols, &data, nullptr, &blocks, nullptr) != -1) return 6;
+      if (entry(symbols, &data, &workspace, nullptr, nullptr) != -1) return 7;
+      auto limit = g_no_limit_res;
+      limit.aiv_num = 1;
+      if (entry(symbols, &data, &workspace, &blocks, &limit) != 0 || blocks != 1) return 8;
+      if (AutofuseTiling(symbols[2], symbols[0], symbols[1], &data, &workspace, &blocks) != 0) return 9;
+      if (stage.rows != symbols[2] || stage.ks0 != symbols[0] || stage.s0 != symbols[1]) return 10;
+      return 0;
+    }
+  )cpp";
+  file.close();
+  ASSERT_EQ(
+      llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {}, 30),
+      0);
+  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, 30), 0);
 }
 
 TEST(ScheduleToAfirTest, TilingSpecEmitsNestedWorkspaceExpression) {

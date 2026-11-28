@@ -12,6 +12,7 @@
 // workspace fields.
 module @plan3 attributes {
   afir.module_kind = "plan",
+  afir.frontend_shape_vars = ["z1_size"],
   afplan.candidate = #afplan.candidate<subgraph = 0, plan = 3>,
   afplan.stages = #afplan.stages<template_counts = [2, 1]>,
   afir.workspace_tensor_ids = array<i64: 0, 1>
@@ -65,7 +66,7 @@ module @plan3 attributes {
 // `common/tiling_schema/schedule_group_names.h`），坐标取自 `#afplan.candidate`
 // ——这里是 subgraph 0 / plan 3。`plan3TilingData` 只是载体，不会被生成 C++ 结构体。
 // CHECK-SAME: ascendc.tiling_schema = !emitasc.py_struct<"plan3TilingData",
-// CHECK-SAME: !emitasc.py_struct<"AscGraph0ScheduleResult3G0TilingData", [ui32, ui32, ui32, ui32, ui64, ui64,
+// CHECK-SAME: !emitasc.py_struct<"AscGraph0ScheduleResult3G0TilingData", [ui32, ui32, ui32, ui32, ui64, ui64, ui32, si64, ui32,
 // CHECK-SAME: !emitasc.py_struct<"Api", [ui32, ui32], ["a", "b"]>
 // CHECK-SAME: "block_dim", "corenum", "ub_size", "hbm_size"
 // CHECK-SAME: "workspace0", "workspace1"

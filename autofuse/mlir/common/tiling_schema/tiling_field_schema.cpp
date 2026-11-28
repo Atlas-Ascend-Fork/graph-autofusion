@@ -42,6 +42,7 @@ std::string ExprText(const af::Expression &expression) {
 struct SchemaSink {
   TilingFieldSchema &schema;
   std::set<std::string> &seen;
+  const std::set<std::string> &dynamic_size_var_names;
 };
 
 void AppendField(SchemaSink sink, std::string name, const std::string &path,
@@ -85,7 +86,9 @@ void AppendTemplateFields(const af::AscGraph &graph, const std::string &field_sc
     if (size_var == nullptr || size_var->expr.IsConstExpr()) {
       continue;
     }
-    AppendField(sink, ExprText(size_var->expr), field_scope);
+    const auto name = ExprText(size_var->expr);
+    AppendField(sink, name, field_scope,
+                sink.dynamic_size_var_names.count(name) != 0U ? TilingFieldType::kInt64 : TilingFieldType::kUInt32);
   }
   for (const auto &node : graph.GetAllNodes()) {
     if (node == nullptr) {
@@ -195,7 +198,9 @@ bool BuildTilingFieldSchema(const ascir::FusedScheduledResult &fused_result, Til
                        fused_result.node_idx_to_scheduled_results[0][0].schedule_groups.size() == 1U;
 
   std::set<std::string> seen;
-  SchemaSink sink{schema, seen};
+  std::set<std::string> dynamic_size_var_names;
+  ascgen_utils::CollectDynamicSizeVarNames(fused_result, dynamic_size_var_names);
+  SchemaSink sink{schema, seen, dynamic_size_var_names};
   AppendCommonFields(sink, "fusion");
 
   for (const auto &workspace : fused_result.workspace_nodes) {
@@ -230,7 +235,8 @@ bool BuildTilingFieldSchema(const ascir::ScheduledResult &scheduled_result, size
                             TilingFieldSchema &schema, std::string *diagnostic) {
   schema.fields.clear();
   std::set<std::string> seen;
-  SchemaSink sink{schema, seen};
+  const std::set<std::string> dynamic_size_var_names;
+  SchemaSink sink{schema, seen, dynamic_size_var_names};
   AppendCommonFields(sink, "fusion");
   const bool is_flat = scheduled_result.schedule_groups.size() == 1U;
   const PlanFieldNaming naming{subgraph_id, plan_id, /*use_simple_tiling_key=*/true, is_flat};
@@ -293,6 +299,9 @@ void EmitTilingField(std::ostringstream &output, const TilingField &field) {
       break;
     case TilingFieldType::kUInt64:
       output << "  TILING_DATA_FIELD_DEF_T(uint64_t, " << field.name << ");\n";
+      break;
+    case TilingFieldType::kInt64:
+      output << "  TILING_DATA_FIELD_DEF_T(int64_t, " << field.name << ");\n";
       break;
     case TilingFieldType::kOpaqueStruct:
       if (field.device_type_name.empty()) {
