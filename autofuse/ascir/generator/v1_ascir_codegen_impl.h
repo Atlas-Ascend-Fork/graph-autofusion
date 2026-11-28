@@ -1838,6 +1838,7 @@ class LogicalOrAscIrCodegenImpl : public AscIrCodegen {
   std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "utils/std/type_traits.h",
+        "basic_api/kernel_operator_vec_unary_intf.h",
         "basic_api/kernel_operator_vec_vconv_intf.h",
         "basic_api/kernel_operator_scalar_intf.h",
         "basic_api/kernel_operator_vec_binary_intf.h",
@@ -1874,6 +1875,7 @@ class LogicalAndAscIrCodegenImpl : public AscIrCodegen {
   std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "utils/std/type_traits.h",
+        "basic_api/kernel_operator_vec_unary_intf.h",
         "basic_api/kernel_operator_vec_vconv_intf.h",
         "basic_api/kernel_operator_scalar_intf.h",
         "basic_api/kernel_operator_vec_binary_intf.h",
