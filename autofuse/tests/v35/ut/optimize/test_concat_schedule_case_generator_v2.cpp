@@ -289,7 +289,8 @@ TEST_F(ConcatScheduleCaseGeneratorV2Test, OptimizeSameShapeConcat) {
   std::vector<::ascir::ImplGraph> graphs;
   optimize::ConcatFusionCaseGenerator generator;
   EXPECT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
-  EXPECT_EQ(graphs.size(), 2);
+  // DT_INT16 width 7 is smaller than one 32B block, so the split-store template is skipped.
+  EXPECT_EQ(graphs.size(), 1);
   EXPECT_TRUE(graphs[0].FindNode("load0_ub_cpy_input_0") != nullptr);
 }
 

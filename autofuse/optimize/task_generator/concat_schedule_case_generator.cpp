@@ -153,6 +153,36 @@ ConcatFusionCaseGenerator &ConcatFusionCaseGenerator::SetConvertToStoreMode() {
   return *this;
 }
 
+bool ConcatFusionCaseGenerator::ShouldSkipSplitStore(const af::AscNodePtr &concat_node, size_t concat_dim,
+                                                     bool split_concat) {
+  if ((concat_node == nullptr) || split_concat) {
+    return false;
+  }
+  const auto &repeats = concat_node->outputs[0].attr.repeats;
+  if ((concat_dim >= repeats.size()) || (concat_dim + 1UL != repeats.size())) {
+    return false;
+  }
+  const auto dtype_size = GetSizeByDataType(concat_node->inputs[0].attr.dtype);
+  if (dtype_size <= 0) {
+    return false;
+  }
+  constexpr int64_t kAlignment = 32;
+  for (size_t i = 0UL; i < concat_node->inputs.Size(); ++i) {
+    const auto &input_repeats = concat_node->inputs[i].attr.repeats;
+    af::Expression size = af::Symbol(dtype_size);
+    for (size_t j = concat_dim; j < input_repeats.size(); ++j) {
+      size = size * input_repeats[j];
+    }
+    const auto less_than_block = af::SymbolicUtils::StaticCheckLt(size, af::Symbol(kAlignment));
+    if (less_than_block == af::TriBool::kTrue) {
+      GELOGI("split-store skip: input[%zu] size=%s is smaller than one 32B block", i,
+             af::SymbolicUtils::ToString(size).c_str());
+      return true;
+    }
+  }
+  return false;
+}
+
 Status ConcatFusionCaseGenerator::AddTemplateForSplitConcat(const ascir::HintGraph &graph,
                                                             std::vector<ascir::ImplGraph> &graphs) {
   ascir::ImplGraph optimized_graph((graph.GetName() + "_group_concat").c_str());
@@ -163,6 +193,10 @@ Status ConcatFusionCaseGenerator::AddTemplateForSplitConcat(const ascir::HintGra
   GE_CHK_STATUS_RET(SplitConcats(optimized_graph, concat_node, split_concat_), "SplitConcats failed");
   GELOGI("Concat on non-first dim, split concat into groups templates generated, split = %d",
          static_cast<int32_t>(split_concat_));
+  if ((!graphs.empty()) && ShouldSkipSplitStore(concat_node, concat_dim_, split_concat_)) {
+    GELOGI("skip split-concat store template for unaligned last-dim concat, graph: %s", graph.GetName().c_str());
+    return af::SUCCESS;
+  }
   if (split_concat_) {
     if (concat_node->outputs[0].attr.repeats[concat_dim_].IsConstExpr() && (!KeepOriginGraph(concat_node))) {
       // 经过split的性能更好, 防止ATT选错, 删除非Split的

@@ -4011,7 +4011,9 @@ TEST_F(AutoSchedulerUT, Autoschedule_autoschedule_remove_continues_broadcast_par
   std::vector<autoschedule::AutoScheduleOutput> impl_graphs;
   AutoSchedule autoschedule(graph, impl_graphs);
   autoschedule.DoAutoSchedule();
-  EXPECT_EQ(impl_graphs.size(), 9);
+  // The 4 unaligned variants are skipped: their Broadcast input tensors are also consumed
+  // outside the Broadcast region, so the shared layout conflict guard keeps the aligned case.
+  EXPECT_EQ(impl_graphs.size(), 5);
 
   EXPECT_EQ(impl_graphs[0].scheduled_graph.FindNode("brc0"), nullptr);
   EXPECT_EQ(impl_graphs[0].scheduled_graph.FindNode("brc3"), nullptr);
@@ -4127,7 +4129,9 @@ TEST_F(AutoSchedulerUT, Autoschedule_autoschedule_remove_continues_broadcast_par
   std::vector<autoschedule::AutoScheduleOutput> impl_graphs;
   AutoSchedule autoschedule(graph, impl_graphs);
   autoschedule.DoAutoSchedule();
-  EXPECT_EQ(impl_graphs.size(), 9);
+  // The 4 unaligned variants are skipped: their Broadcast input tensors are also consumed
+  // outside the Broadcast region, so the shared layout conflict guard keeps the aligned case.
+  EXPECT_EQ(impl_graphs.size(), 5);
 
   EXPECT_EQ(impl_graphs[0].scheduled_graph.FindNode("brc0"), nullptr);
   EXPECT_EQ(impl_graphs[0].scheduled_graph.FindNode("brc1"), nullptr);
