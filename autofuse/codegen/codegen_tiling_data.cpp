@@ -21,6 +21,8 @@
 using namespace ascgen_utils;
 
 namespace {
+constexpr uint64_t kMatMulReluOpType = 5U;  // Matches Blaze::Gemm::OP_TYPE_RELU.
+
 bool ShouldProcessDynamicCubeResult(const ascir::FusedScheduledResult &result, bool is_inductor) {
   return is_inductor && ascgen_utils::IsCubeFusedScheduled(result) && !ascgen_utils::IsJustCubeFixpip(result);
 }
@@ -236,6 +238,33 @@ void AppendCvStageSizeAccessorForResult(const ascir::FusedScheduledResult &fused
     codegen::AppendCvStageSizeAccessor(graph, is_inductor, ss);
   }
 }
+
+std::string AppendInductorCvTilingPreamble(const ascir::FusedScheduledResult &fused_schedule_result,
+                                           const ascir::FusedScheduledResult &elemwise_schedule_result,
+                                           std::stringstream &ss) {
+  std::string axis_name;
+  if ((elemwise_schedule_result.node_idx_to_scheduled_results.size() > 0U) &&
+      (elemwise_schedule_result.node_idx_to_scheduled_results[0].size() > 0U) &&
+      (elemwise_schedule_result.node_idx_to_scheduled_results[0][0].schedule_groups.size() > 0U) &&
+      (elemwise_schedule_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs.size() > 0U)) {
+    auto graph = elemwise_schedule_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
+    for (auto axis : graph.GetAllAxis()) {
+      if (axis->type == ascir::Axis::Type::kAxisTypeTileInner) {
+        axis_name = axis->name;
+        GELOGD("gen GetCVUBFusionStageSizeName axis name:%s", axis->name.c_str());
+        break;
+      }
+    }
+  }
+
+  if (codegen::FindBmmInputView(fused_schedule_result) != nullptr) {
+    ss << "#define CV_BMM_INPUT_VIEW 1\n";
+    if (!ascgen_utils::IsFrontendStaticSchedResult(fused_schedule_result)) {
+      ss << "#define CV_DYNAMIC_BMM_INPUT_VIEW 1\n";
+    }
+  }
+  return axis_name;
+}
 }  // namespace
 
 std::string codegen::TilingData::Generate(const ascir::FusedScheduledResult &fused_schedule_result, bool is_inductor) {
@@ -312,27 +341,7 @@ std::string codegen::TilingData::Generate(const ascir::FusedScheduledResult &fus
     GE_ASSERT_SUCCESS(
         ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr),
         "Failed to get cube info from FusedScheduledResult");
-    std::string axis_name;
-    if ((elemwise_schedule_result.node_idx_to_scheduled_results.size() > 0U) &&
-        (elemwise_schedule_result.node_idx_to_scheduled_results[0].size() > 0U) &&
-        (elemwise_schedule_result.node_idx_to_scheduled_results[0][0].schedule_groups.size() > 0U) &&
-        (elemwise_schedule_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs.size() > 0U)) {
-      auto graph = elemwise_schedule_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
-      for (auto axis : graph.GetAllAxis()) {
-        if (axis->type == ascir::Axis::Type::kAxisTypeTileInner) {
-          axis_name = axis->name;
-          GELOGD("gen GetCVUBFusionStageSizeName axis name:%s", axis->name.c_str());
-          break;
-        }
-      }
-    }
-
-    if (is_inductor && FindBmmInputView(fused_schedule_result) != nullptr) {
-      ss << "#define CV_BMM_INPUT_VIEW 1\n";
-      if (!IsFrontendStaticSchedResult(fused_schedule_result)) {
-        ss << "#define CV_DYNAMIC_BMM_INPUT_VIEW 1\n";
-      }
-    }
+    const auto axis_name = AppendInductorCvTilingPreamble(fused_schedule_result, elemwise_schedule_result, ss);
     ss << "#ifndef DYNAMIC_MM_TILING_DATA\n"
        << "#define DYNAMIC_MM_TILING_DATA\n"
        << "#include \"arch35/mat_mul_tiling_data.h\"\n"
@@ -346,7 +355,7 @@ std::string codegen::TilingData::Generate(const ascir::FusedScheduledResult &fus
        << "    CV_TILING_MAX_SIZE(sizeof(BatchMatMulToMulBasicTilingData), "
           "sizeof(MatMulV3KEqZeroBasicTilingData)))))))\n"
        << "struct CVTilingData {\n"
-       << "    uint8_t fusion_mode; // 0:ub; 1:safety\n"
+       << "    uint8_t fusion_mode; // 0:ub; 1:safety; 2:relu fixpipe\n"
        << "    uint8_t ub_mode; // 0:no db; 1:db\n"
        << "    uint8_t cv_aic_num;\n"
        << "    uint8_t cv_aiv_num;\n"
@@ -406,7 +415,11 @@ std::string codegen::TilingData::Generate(const ascir::FusedScheduledResult &fus
        << "#define DTYPE_X2 " << input_type << "\n"
        << "#define DTYPE_Y " << output_type << "\n"
        << "#define DTYPE_BIAS " << output_type << "\n"
-       << "#define OP_TYPE_RELU_VALUE 0\n";
+       << "#define OP_TYPE_RELU_VALUE "
+       << ((matmul_attr.has_relu != 0 && FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr)
+               ? kMatMulReluOpType
+               : 0U)
+       << "\n";
     if (!is_conv) {
       const auto b_view = FindBmmInputView(fused_schedule_result);
       int64_t input_n = 0;

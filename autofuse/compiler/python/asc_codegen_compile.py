@@ -2076,14 +2076,14 @@ def _process_tiling_info(
 
 
 def is_matmul_relu_fixpip(tiling_info, cube_info):
-    has_relu = cube_info[4]
-    tiling_key_transpose_and_full_load_mask = (
-        0xF10F0  # transpose/全载模式/基础或者切k模板
-    )
-    cube_tiling_key_fixpip = (
-        tiling_info.tiling_key & ~tiling_key_transpose_and_full_load_mask
-    )
-    return has_relu and (cube_tiling_key_fixpip == 1)
+    key = tiling_info.tiling_key
+    # ON_THE_FLY Basic model, for-batch iteration, with no/A/B full load.
+    # Keep in sync with GenCvFixpipeReluKeyExpr in codegen_tiling_utils.cpp.
+    if not cube_info[1] and (key & ~0x50) == 1:
+        origin_inputs = cube_info[5] if len(cube_info) > 5 else ()
+        if not origin_inputs or origin_inputs[-1].get("dtype") in (None, "float32"):
+            return False
+    return cube_info[4] and (key & 0x30000) != 0x30000 and (key & ~0x30050) in (1, 2)
 
 
 def _is_fp32_large_k(a_trans, a_shape, cube_output_type_size, enable_hf32):
@@ -2130,7 +2130,9 @@ def _apply_fixpip_fusion(tiling_info, cube_block_dim):
     """fixpip融合模式: relu + fixpip场景, 走UB无db模板"""
     content = f"#define CUBE_BLOCK_DIM {cube_block_dim}\n"
     logger.info("CV fusion op, entering fixpip fusion mode.")
-    tiling_info.file_content += "\n#define CV_UB_NO_DB 1\n"  # 防止编译问题
+    tiling_info.file_content += (
+        "\n#define CV_RELU_FIXPIP_MODE 1\n#define CV_UB_NO_DB 1\n"
+    )
     return content
 
 
@@ -2469,6 +2471,9 @@ static_assert(sizeof(CVVectorTilingData) == __builtin_offsetof(CVAutofuseTilingD
 """
 
     # 写入host端文件
+    head_tiling_data += (
+        "\n#ifdef GE_CV_FIXPIPE_GRAPH\n#define GE_CV_DYNAMIC_FIXPIPE 1\n#endif\n"
+    )
     host_tiling_content = head_tiling_data
     host_tiling_content += "#endif"
     generate_file(

@@ -559,7 +559,7 @@ class Kernel {
   // 无 TILING_DATA_T，缺省 false 发射 mat_mul_v3<TILING_DATA_T> 会编译期 undeclared。
   std::string GenCubeCommonTilingSingleFuncCall(const ascir::ImplGraph &impl_graph,
                                                 const std::string &output_arg_override = "", bool is_dynamic = false,
-                                                bool launch_decouple = false) const;
+                                                bool launch_decouple = false, bool fixpipe_relu = false) const;
   static std::string KernelFuncDeclare(const std::string &graph_name,
                                        const ascir::FusedScheduledResult &fused_schedule_result,
                                        bool use_list_tensor = false, bool is_inductor = false, bool is_conv2d = false,

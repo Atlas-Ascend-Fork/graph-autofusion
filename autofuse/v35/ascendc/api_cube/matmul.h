@@ -150,8 +150,10 @@ __global__ __aicore__ void mat_mul_v3(
                                            MAT_MUL_NO_FULL_LOAD, MAT_MUL_ON_THE_FLY, AutoFusionVector>(
         aGM, bGM, biasGM, cGM, nullptr, tilingData, param);
 #else
-    MatmulV3Advanced::MatMulActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor, 0,
-                                      OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, nullptr, tilingData);
+    MatmulV3Advanced::MatMulActKernel<
+        DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor, 0,
+        MODEL == MAT_MUL_BASIC && !AscendC::Std::is_same_v<DTYPE_X1, float> ? OP_TYPE_RELU_VALUE : 0>(
+        aGM, bGM, biasGM, cGM, nullptr, tilingData);
 #endif
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_B_FULL_LOAD && MODEL == MAT_MUL_BASIC &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
@@ -233,9 +235,15 @@ __global__ __aicore__ void mat_mul_v3(
             MODEL == MAT_MUL_BASIC && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY>(aGM, bGM, biasGM, cGM, workspaceGM,
                                                                            tilingData, param);
 #else
+#ifdef CV_RELU_FIXPIP_MODE
+    constexpr uint64_t tensor_relu =
+        MODEL == MAT_MUL_BASIC && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY ? OP_TYPE_RELU_VALUE : 0;
+#else
+    constexpr uint64_t tensor_relu = 0;
+#endif
     MatmulV3Advanced::MatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
-                                               MODEL, FULL_LOAD, L0C2OUT_MODEL>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                                tilingData);
+                                               MODEL, FULL_LOAD, L0C2OUT_MODEL, tensor_relu>(aGM, bGM, biasGM, cGM,
+                                                                                             workspaceGM, tilingData);
 #endif
   }
 #endif

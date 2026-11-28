@@ -18,6 +18,23 @@
 
 namespace codegen {
 
+// Basic or Tensor API, Basic model, for-batch iteration, and on-the-fly writeback.
+// No full load, A full load, and B full load are supported.
+// Keep in sync with is_matmul_relu_fixpip in asc_codegen_compile.py.
+inline constexpr char kCvFixpipeReluKeyExpr[] =
+    "((key & 0x30000LL) != 0x30000LL && ((key & ~0x30050LL) == 1 || (key & ~0x30050LL) == 2))";
+bool CvBasicMatMulNeedsVectorRelu(const ascir::FusedScheduledResult &fused);
+std::string GenCvFixpipeReluKeyExpr(const ascir::FusedScheduledResult &fused);
+
+struct FixpipeReluCube {
+  const ascir::ImplGraph *impl{nullptr};
+  size_t graph_index{0};
+  size_t result_index{0};
+  size_t group_index{0};
+};
+FixpipeReluCube FindInductorFixpipeReluCube(const ascir::FusedScheduledResult &fused);
+FixpipeReluCube FindFixpipeReluCube(const ascir::FusedScheduledResult &fused, bool is_inductor);
+
 // Resolve the stage budget from the size expression, which may have no tiling-data field.
 __attribute__((visibility("hidden"))) std::string GenCvStageSizeExpr(const af::Expression &size,
                                                                      const std::string &tiling_data);
