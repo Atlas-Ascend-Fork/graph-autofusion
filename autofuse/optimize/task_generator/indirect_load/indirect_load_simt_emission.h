@@ -46,8 +46,11 @@ af::Status AnnotateSimtGroupFanoutBranches(const std::vector<af::AscNodePtr> &me
 af::Status PlanSimtFusedEmission(const af::AscGraph &graph, const std::vector<af::AscNodePtr> &members,
                                  ascgen_utils::indirect_load::SimtFusedMergeInfo &merge_info);
 
+// force_l3：调用方已确定最终布局为 L3（如 L2 预判降级且真实 boundary=rank-1）时置 true。
+// 此时即使 L2 结构合法且按真实位宽可行，也不得重新选择 L2 寄存器归并；demand/线程档
+// 仍按真实位宽计算，保证 plan 与最终布局同源。
 af::Status PlanSimtEmission(const ascgen_utils::indirect_load::SimtFusedMergeInfo &merge_info,
-                            const bool all_offset_uint32, SimtEmissionPlan &plan);
+                            const bool all_offset_uint32, SimtEmissionPlan &plan, const bool force_l3 = false);
 
 }  // namespace indirect_load_detail
 }  // namespace optimize

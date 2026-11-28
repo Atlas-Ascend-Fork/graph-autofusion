@@ -146,56 +146,81 @@ af::Status CollectIndirectLoadEntry(const ascir::HintGraph &graph, af::AscNodePt
 }
 
 namespace {
-// [L2 降级预判] 在候选图副本上走完整链（SetTemplateId → 归一化 →
-// FinalizeLoweringMetadata → PlanSimtEmission），预测结构性 L2 候选是否降级。
-// 契约：pre_judged 仅在 PlanSimtEmission 真正执行后置 true——任何早退分支
-// （归一化失败/元数据失败）保持 false + GELOGW，调用方据此回退正常计算，
-// 绝不将零值 plan 当真 plan 复用（SimtEmissionPlan{} 的 register_merge=false
-// 恰好是合法 L4 档位，静默复用会把 L2 主路径打到 L4）。
-af::Status PreJudgeL2Degradation(const af::AscGraph &graph, const std::vector<af::AscNodePtr> &members,
-                                 const ascgen_utils::indirect_load::SimtFusedMergeInfo &merge_info,
-                                 ascir::TemplateId template_id, SimtEmissionPlan &early_plan, bool &will_degrade,
-                                 bool &pre_judged) {
-  will_degrade = false;
-  pre_judged = false;
-  ascir::ImplGraph pre_graph(graph.GetName().c_str());
-  GE_ASSERT_TRUE(pre_graph.CopyFrom(graph), "Failed to copy graph for L2 degradation pre-judgment.");
-  std::vector<af::AscNodePtr> pre_members;
+struct SimtLayoutPreJudgeResult {
+  SimtEmissionPlan l2_plan = {};
+  bool l2_judged = false;
+  bool l2_degrade = false;
+};
+
+af::Status PrepareSimtPreJudgeGraph(const af::AscGraph &graph, const std::vector<af::AscNodePtr> &members,
+                                    ascir::TemplateId template_id, ascir::ImplGraph &pre_graph,
+                                    std::vector<af::AscNodePtr> &pre_members) {
+  GE_ASSERT_TRUE(pre_graph.CopyFrom(graph), "Failed to copy graph for SIMT layout pre-judgment.");
   for (const af::AscNodePtr &member : members) {
     const af::AscNodePtr pre_member = pre_graph.FindNode(member->GetName().c_str());
     GE_ASSERT_NOTNULL(pre_member, "Pre-judgment member[%s] not found in copy.", member->GetNamePtr());
     GE_ASSERT_SUCCESS(::ascir::SetTemplateId(pre_member, template_id));
     pre_members.emplace_back(pre_member);
   }
-  bool pre_legal = true;
-  GE_ASSERT_SUCCESS(NormalizeSimtAxesForGroupTemplate(pre_graph, pre_members, nullptr, pre_legal, 0UL));
-  if (!pre_legal) {
-    GELOGW("[IndirectLoad] Pre-judge bailed: normalization failed, falling back to normal plan.");
-    return af::SUCCESS;
-  }
-  bool pre_all_u32 = true;
-  for (const af::AscNodePtr &pre_member : pre_members) {
-    bool metadata_ok = false;
-    GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::FinalizeLoweringMetadata(pre_member, metadata_ok));
-    if (!metadata_ok) {
-      GELOGW("[IndirectLoad] Pre-judge bailed: metadata failed for node[%s], falling back to normal plan.",
-             pre_member->GetNamePtr());
+  return af::SUCCESS;
+}
+
+af::Status CollectSimtAllOffsetUint32(const std::vector<af::AscNodePtr> &members, bool &all_u32, bool &metadata_ok) {
+  all_u32 = true;
+  metadata_ok = true;
+  for (const af::AscNodePtr &member : members) {
+    bool member_metadata_ok = false;
+    GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::FinalizeLoweringMetadata(member, member_metadata_ok));
+    if (!member_metadata_ok) {
+      metadata_ok = false;
       return af::SUCCESS;
     }
     ascgen_utils::indirect_load::IndirectLoadLoweringMetadata metadata;
-    GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::GetLoweringMetadata(pre_member, metadata));
+    GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::GetLoweringMetadata(member, metadata));
     if (metadata.simt.policy.offset_width != ascgen_utils::indirect_load::SimtOffsetWidth::kUint32) {
-      pre_all_u32 = false;
+      all_u32 = false;
       break;
     }
   }
-  GE_ASSERT_SUCCESS(PlanSimtEmission(merge_info, pre_all_u32, early_plan));
-  will_degrade = !early_plan.register_merge;
-  pre_judged = true;
-  GELOGI("[IndirectLoad] L2 degradation pre-judgment: will_degrade=%s (N=%zu, demand=%llu).",
-         will_degrade ? "true" : "false", static_cast<size_t>(merge_info.member_count),
-         static_cast<unsigned long long>(early_plan.demand));
   return af::SUCCESS;
+}
+
+af::Status PreJudgeL2Plan(const af::AscGraph &graph, const std::vector<af::AscNodePtr> &members,
+                          const ascgen_utils::indirect_load::SimtFusedMergeInfo &merge_info,
+                          ascir::TemplateId template_id, SimtLayoutPreJudgeResult &result) {
+  result.l2_judged = false;
+  result.l2_degrade = false;
+  ascir::ImplGraph pre_graph(graph.GetName().c_str());
+  std::vector<af::AscNodePtr> pre_members;
+  GE_ASSERT_SUCCESS(PrepareSimtPreJudgeGraph(graph, members, template_id, pre_graph, pre_members));
+  bool pre_legal = true;
+  GE_ASSERT_SUCCESS(NormalizeSimtAxesForGroupTemplate(pre_graph, pre_members, nullptr, pre_legal, 0UL));
+  if (!pre_legal) {
+    GELOGW("[IndirectLoad] Pre-judge bailed: L2 normalization failed, falling back to normal plan.");
+    return af::SUCCESS;
+  }
+  bool all_u32 = true;
+  bool metadata_ok = true;
+  GE_ASSERT_SUCCESS(CollectSimtAllOffsetUint32(pre_members, all_u32, metadata_ok));
+  if (!metadata_ok) {
+    GELOGW("[IndirectLoad] Pre-judge bailed: L2 metadata failed, falling back to normal plan.");
+    return af::SUCCESS;
+  }
+  GE_ASSERT_SUCCESS(PlanSimtEmission(merge_info, all_u32, result.l2_plan));
+  result.l2_degrade = !result.l2_plan.register_merge;
+  result.l2_judged = true;
+  GELOGI("[IndirectLoad] L2 degradation pre-judgment: will_degrade=%s (N=%zu, demand=%llu).",
+         result.l2_degrade ? "true" : "false", static_cast<size_t>(merge_info.member_count),
+         static_cast<unsigned long long>(result.l2_plan.demand));
+  return af::SUCCESS;
+}
+
+// [L2 降级预判] 仅在结构性 L2、无共享 Reduce 的组上预测是否压力降级；L3 plan 由最终
+// 布局的 force_l3 重算，预判结果仅用于决定是否切换 layout。
+af::Status PreJudgeSimtLayout(const af::AscGraph &graph, const std::vector<af::AscNodePtr> &members,
+                              const ascgen_utils::indirect_load::SimtFusedMergeInfo &merge_info,
+                              ascir::TemplateId template_id, SimtLayoutPreJudgeResult &result) {
+  return PreJudgeL2Plan(graph, members, merge_info, template_id, result);
 }
 }  // namespace
 
@@ -350,9 +375,8 @@ af::Status ApplyGraphPassGroup(af::AscGraph &graph, const IndirectLoadGroup &gro
   // 其后仍有保留轴）时与单 gather 同口径拒绝本候选，由其余候选/回退承接。post_reduce 在
   // 下方组员计划收窄处置空，故先保存。
   af::AscNodePtr group_post_reduce = nullptr;
-  bool l2_will_degrade = false;
-  SimtEmissionPlan early_emission_plan = {};
-  bool l2_pre_judged = false;
+  SimtLayoutPreJudgeResult pre_judge;
+  bool l3_layout_applied = false;
   if (is_simt) {
     group_post_reduce = analyses.front().post_reduce;
     if (group_post_reduce != nullptr) {
@@ -499,11 +523,11 @@ af::Status ApplyGraphPassGroup(af::AscGraph &graph, const IndirectLoadGroup &gro
     // 布局导致调用被提升、输出链脱离循环。其它形态（L2 结构候选、有 Reduce 的组）不变。
     const size_t group_output_rank = members.front()->outputs()[0]->attr.axis.size();
     if (merge_info.l2_structural && group_post_reduce == nullptr) {
-      GE_ASSERT_SUCCESS(PreJudgeL2Degradation(graph, members, merge_info, template_id, early_emission_plan,
-                                              l2_will_degrade, l2_pre_judged));
+      GE_ASSERT_SUCCESS(PreJudgeSimtLayout(graph, members, merge_info, template_id, pre_judge));
     }
-    const bool use_l3_layout =
-        (group_post_reduce == nullptr) && (group_output_rank > 1UL) && (!merge_info.l2_structural || l2_will_degrade);
+    const bool use_l3_layout = (group_post_reduce == nullptr) && (group_output_rank > 1UL) &&
+                               (!merge_info.l2_structural || pre_judge.l2_degrade);
+    l3_layout_applied = use_l3_layout;
     GE_ASSERT_SUCCESS(NormalizeSimtAxesForGroupTemplate(graph, members, group_post_reduce, is_candidate_legal,
                                                         use_l3_layout ? (group_output_rank - 1UL) : 0UL));
     if (!is_candidate_legal) {
@@ -588,9 +612,19 @@ af::Status ApplyGraphPassGroup(af::AscGraph &graph, const IndirectLoadGroup &gro
       }
     }
     // [发射计划落定] 形态/压力/线程档一次性判定（单一真值源，见 PlanSimtEmission）。
+    // 预判降级且最终布局为 L3 时，一律用真实 all_offset_uint32 强制 L3 重算，避免把
+    // boundary=0 副本的 early plan 套到 L3；未降级或未采用 L3 布局（rank≤1）复用 L2
+    // 预判 plan（布局与预判副本一致）。
     SimtEmissionPlan emission_plan;
-    if (l2_pre_judged) {
-      emission_plan = early_emission_plan;
+    if (pre_judge.l2_judged) {
+      if (pre_judge.l2_degrade && l3_layout_applied) {
+        // 最终布局已是 L3（boundary=rank-1 + seed），用真实 all_offset_uint32 强制 L3
+        // 重算，避免把 boundary=0 副本的 early plan 套到 L3；不能回选 L2 寄存器归并。
+        GE_ASSERT_SUCCESS(PlanSimtEmission(merge_info, all_offset_uint32, emission_plan, true));
+      } else {
+        // 未降级，或降级但未采用 L3 布局（rank≤1）：保持 L2 预判 plan。
+        emission_plan = pre_judge.l2_plan;
+      }
     } else {
       GE_ASSERT_SUCCESS(PlanSimtEmission(merge_info, all_offset_uint32, emission_plan));
     }
