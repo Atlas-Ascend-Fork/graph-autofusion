@@ -140,7 +140,10 @@ Status PrepareReduceApiParam(const TPipe &tpipe, const Tensor &x, const Tensor &
   }
   ReduceDimACodeGen(x, api_name, api_param->api_pre_process);
   ReduceInitCodeGen(x, y, type_value, api_param->api_pre_process, tpipe, dtype_name, x_name_after_reinterpret);
-  api_param->api_pre_process.emplace_back("uint32_t tmp_reduce_shape[] = {first_actual, last};\n");
+  // AR：ReduceInit 按 dim_r=last 补中性 padding，行距取 last 与之自洽；RA：无 ReduceInit，
+  // 输入按尾块实际长度紧凑排布，取 last_actual。无尾块时两者相等。
+  api_param->api_pre_process.emplace_back(x.isAr ? "uint32_t tmp_reduce_shape[] = {first_actual, last};\n"
+                                                 : "uint32_t tmp_reduce_shape[] = {first_actual, last_actual};\n");
   api_param->api_name = api_name == "ReduceMean" ? "ReduceSumExtend" : api_name + "Extend";
   api_param->template_params.emplace_back(dtype_name);
   api_param->template_params.emplace_back(reduce_pattern);
