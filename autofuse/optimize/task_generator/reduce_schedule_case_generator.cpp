@@ -303,6 +303,51 @@ bool HasConsumerInGraph(const af::AscNodePtr &node, const std::set<const af::Nod
   return false;
 }
 
+bool IsNativeLayerNormReduce(const af::AscNodePtr &node) {
+  if (!af::ops::IsOps<af::ascir_op::Sum>(node) || node->attr.ir_attr == nullptr ||
+      !node->attr.ir_attr->HasAttr("native_layernorm_reduce")) {
+    return false;
+  }
+  bool native_layernorm_reduce = false;
+  return node->attr.ir_attr->GetAttrValue("native_layernorm_reduce", native_layernorm_reduce) == af::GRAPH_SUCCESS &&
+         native_layernorm_reduce;
+}
+
+bool IsFullTailReduce(const af::AscNodePtr &node) {
+  if (node->inputs.Size() == 0U || node->outputs().size() == 0U || node->inputs[0].attr.dtype != ge::DT_FLOAT ||
+      node->outputs[0].attr.dtype != ge::DT_FLOAT) {
+    return false;
+  }
+  const auto &input_repeats = node->inputs[0].attr.repeats;
+  const auto &output_repeats = node->outputs[0].attr.repeats;
+  const auto &input_strides = node->inputs[0].attr.strides;
+  const auto &output_strides = node->outputs[0].attr.strides;
+  if (input_repeats.empty() || input_repeats.size() != output_repeats.size() ||
+      input_strides.size() != input_repeats.size() || output_strides.size() != output_repeats.size()) {
+    return false;
+  }
+  const size_t tail = input_repeats.size() - 1U;
+  for (size_t i = 0U; i < tail; ++i) {
+    if (af::SymbolicUtils::StaticCheckEq(input_repeats[i], output_repeats[i]) != af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  int64_t reduce_size = 0L;
+  return input_repeats[tail].GetConstValue(reduce_size) && reduce_size > 0L &&
+         af::SymbolicUtils::StaticCheckEq(output_repeats[tail], af::ops::One) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(input_strides[tail], af::ops::One) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(output_strides[tail], af::ops::Zero) == af::TriBool::kTrue;
+}
+
+bool HasOrderedLayerNormReduce(const ascir::HintGraph &graph) {
+  for (const auto &node : graph.GetAllNodes()) {
+    if (IsNativeLayerNormReduce(node) && IsFullTailReduce(node)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 bool SupportsArgReduceRCore(const ScheduleTask &task);
@@ -696,6 +741,11 @@ Status ReducePartitionCaseGenerator::GeneratorTask(ascir::HintGraph &optimize_gr
     GELOGI("Graph %s has indirect load, skip reduce task generation; handled by IndirectLoad tasks.",
            optimize_graph.GetName().c_str());
     return ge::GRAPH_SUCCESS;
+  }
+  if (HasOrderedLayerNormReduce(optimize_graph) && CanFullLoadReduceFuse(optimize_graph)) {
+    GELOGI("Graph %s contains native LayerNorm reduce with a full contiguous tail, generate AllLoad task only.",
+           optimize_graph.GetName().c_str());
+    return GeneratorAllLoadTask(optimize_graph, tasks);
   }
   const bool force_all_load = ShouldForceAllLoad(optimize_graph);
   const bool norm_recompute = ShouldNormRecompute(optimize_graph);
