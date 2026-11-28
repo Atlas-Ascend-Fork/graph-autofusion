@@ -232,7 +232,9 @@ Status ConcatFusionCaseGenerator::GenerateScoreFunctions(const std::vector<ascir
                                                          std::vector<std::string> &score_functions) const {
   GE_CHK_BOOL_RET_STATUS_NOLOG((graphs.size() > 1U), af::SUCCESS);
   if (support_small_tail_) {
-    if (!has_recompute_) {
+    // Recompute may disable the ordinary template's preference score, but dynamic
+    // small-tail templates still need scoring for runtime capacity checks.
+    if (!has_recompute_ || graphs.size() == kTemplateSizeAll) {
       score_functions.resize(graphs.size());
       const auto concat_node = FindConcatNodes(graphs.front()).front();
       GE_CHK_STATUS_RET(
