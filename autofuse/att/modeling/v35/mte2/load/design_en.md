@@ -11,7 +11,7 @@ elements. Ordinary Load outside these branches keeps the original payload, strid
 | --- | --- | ---: | ---: | ---: |
 | SmallPayload | 1-2 dimensions, no GM/UB row gap, row width aligned to 32 B, 512-8192 B, 8-48 cores | 292.936412 | 20.724828 | 873.958753 |
 | SmallPayloadCompact | 2-18 rows, row width 32-256 and 32 B aligned, GM row gap 64-4096, no UB row gap, 512-8192 B, 8-48 cores | 282.480993 | 20.736478 | 779.354414 |
-| AlignedSingleRow | Single row of a 2-D descriptor, row width 512-30680 and 32 B aligned, 24-56 cores, the single row does not advance the stride | 253.290566 | 0 | 1310.182034 |
+| AlignedSingleRow | Single row of a 2-D descriptor, row width 512-30680 and 32 B aligned, at least 24 active cores, and no stride advance. An equivalent 1-D descriptor with zero strides requires a width of 2112-16384 and at least 42 active cores | 253.290566 | 0 | 1310.182034 |
 | AlignedDensePayload | 1-2 dimensions after removing static unit axes, no GM/UB row gap, row width aligned to 32 B, 1024-4096 B, 16-56 cores | 394.947854 | 41.831205 | 1134.576300 |
 | AlignedWideGap | 16 or 32 rows, row width 384-768 and 32 B aligned, GM pitch 131072, no UB row gap, 40-56 cores | 0 | 0 | 987.983765 |
 | WidePitch128B | 256-512 rows, row width 32, GM pitch a multiple of 4096 in 4096-16384, no UB row gap | 160 | 21.813945 | 6.4088 |
@@ -26,8 +26,9 @@ semantics, and device synchronization keep their existing implementations.
 A 64 B row width does not match the original cacheline-aligned branch and falls back to the stride estimate. The
 new branches use independent training and holdout coefficients and reuse the same formula and descriptor checks;
 wide-row parameters are not extrapolated to narrow rows, and the NDDMA compensation for Load is not modified.
-Other dtypes and out-of-domain descriptors keep the original path. The core-count range is the measured applicable
-domain; the model is not selected by device model or total device core count.
+Other dtypes and out-of-domain descriptors keep the original path. The branches use the candidate's active core count. The original AlignedSingleRow fit used samples up to 56
+cores. Its saturated aggregate bandwidth formula `h + B*C/b` continues above that sampled range to avoid a cost
+jump between adjacent core counts.
 
 ## Cases and Validation
 
