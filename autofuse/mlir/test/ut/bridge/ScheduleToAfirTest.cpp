@@ -838,6 +838,58 @@ constexpr llvm::StringLiteral kWorkspaceUint64Harness = R"cpp(
   }
 )cpp";
 
+constexpr llvm::StringLiteral kTilingV2Int64Harness = R"cpp(
+  int main() {
+    AutofuseTilingData data{};
+    uint64_t workspace = UINT64_MAX;
+    uint32_t blocks = 0;
+    using Entry = int64_t (*)(const std::vector<int64_t> &, void *, uint64_t *, uint32_t *, ResLimit *);
+    Entry entry = &AutofuseTilingV2;
+    static_assert(offsetof(Stage0, block_dim) == 0);
+    static_assert(offsetof(Stage0, tiling_key) == 2);
+    static_assert(offsetof(Stage0, ub_size) == 4);
+    static_assert(offsetof(Stage0, rows) == 8);
+    const std::vector<int64_t> symbols = {INT64_C(4294967296), UINT32_MAX, INT64_MAX};
+    if (entry(symbols, &data, &workspace, &blocks, nullptr) != 0 || workspace != 0) return 1;
+    auto copy = data;
+    if (copy.get_rows() != symbols[0] || *copy.get_addr_s0() != symbols[2]) return 11;
+    const auto &stage = data.graph0_result0_g0_tiling_data;
+    if (stage.rows != symbols[0] || stage.ks0 != symbols[1] || stage.s0 != symbols[2]) return 2;
+    if (entry({}, &data, &workspace, &blocks, nullptr) != -1) return 3;
+    if (entry({1, 2, 3, 4}, &data, &workspace, &blocks, nullptr) != -1) return 4;
+    if (entry(symbols, nullptr, &workspace, &blocks, nullptr) != -1) return 5;
+    if (entry(symbols, &data, nullptr, &blocks, nullptr) != -1) return 6;
+    if (entry(symbols, &data, &workspace, nullptr, nullptr) != -1) return 7;
+    auto limit = g_no_limit_res;
+    limit.aiv_num = 1;
+    if (entry(symbols, &data, &workspace, &blocks, &limit) != 0 || blocks != 1) return 8;
+    if (AutofuseTiling(symbols[2], symbols[0], symbols[1], &data, &workspace, &blocks) != 0) return 9;
+    if (stage.rows != symbols[2] || stage.ks0 != symbols[0] || stage.s0 != symbols[1]) return 10;
+    return 0;
+  }
+)cpp";
+
+void CompileAndRunTilingHarness(llvm::StringRef source) {
+  constexpr unsigned kProcessTimeoutSeconds = 30;
+  constexpr unsigned kPathInlineCapacity = 128;
+  auto compiler = llvm::sys::findProgramByName("c++");
+  ASSERT_TRUE(static_cast<bool>(compiler));
+  llvm::SmallString<kPathInlineCapacity> directory;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("tiling-harness", directory));
+  auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
+  const std::string input = directory.str().str() + "/test.cpp";
+  const std::string executable = directory.str().str() + "/test";
+  std::error_code error;
+  llvm::raw_fd_ostream file(input, error);
+  ASSERT_FALSE(error);
+  file << source;
+  file.close();
+  ASSERT_EQ(llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {},
+                                      kProcessTimeoutSeconds),
+            0);
+  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, kProcessTimeoutSeconds), 0);
+}
+
 // Compile and execute the emitted helper: text checks cannot detect truncation,
 // stale upper output bits, or overflow at the uint64_t alignment boundary.
 TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelper) {
@@ -859,18 +911,8 @@ TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelpe
   EXPECT_NE(source->find("uint64_t *workspaceSize"), std::string::npos);
   const auto begin = source->find("bool CalculateWorkspaceSize(");
   ASSERT_NE(begin, std::string::npos);
-  constexpr unsigned kProcessTimeoutSeconds = 30;
-  constexpr unsigned kPathInlineCapacity = 128;
-  auto compiler = llvm::sys::findProgramByName("c++");
-  ASSERT_TRUE(static_cast<bool>(compiler));
-  llvm::SmallString<kPathInlineCapacity> directory;
-  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("workspace-uint64", directory));
-  auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
-  const std::string input = directory.str().str() + "/test.cpp";
-  const std::string executable = directory.str().str() + "/test";
-  std::error_code error;
-  llvm::raw_fd_ostream file(input, error);
-  ASSERT_FALSE(error);
+  std::string harness;
+  llvm::raw_string_ostream file(harness);
   file << "#include <cstdint>\n#include <limits>\n#include <vector>\n"
           "struct Stage { uint32_t tiling_key = 0, s0 = 0, t = 0; };\n"
           "struct AutofuseTilingData { Stage graph0_result0_g0_tiling_data, graph0_result0_g1_tiling_data;\n"
@@ -879,11 +921,7 @@ TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelpe
           "namespace optiling { bool GetTiling(AutofuseTilingData &, int, void *) { return true; } }\n";
   file << source->substr(begin);
   file << kWorkspaceUint64Harness;
-  file.close();
-  ASSERT_EQ(llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {},
-                                      kProcessTimeoutSeconds),
-            0);
-  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, kProcessTimeoutSeconds), 0);
+  CompileAndRunTilingHarness(harness);
 }
 
 TEST(ScheduleToAfirTest, TilingV2PreservesInt64SymbolsAndOrder) {
@@ -899,57 +937,16 @@ TEST(ScheduleToAfirTest, TilingV2PreservesInt64SymbolsAndOrder) {
   ASSERT_TRUE(succeeded(source));
   auto begin = source->find("bool CalculateWorkspaceSize(");
   ASSERT_NE(begin, std::string::npos);
-  auto compiler = llvm::sys::findProgramByName("c++");
-  ASSERT_TRUE(static_cast<bool>(compiler));
-  llvm::SmallString<128> directory;
-  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("tiling-v2-int64", directory));
-  auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
-  const std::string input = directory.str().str() + "/test.cpp";
-  const std::string executable = directory.str().str() + "/test";
-  std::error_code error;
-  llvm::raw_fd_ostream file(input, error);
-  ASSERT_FALSE(error);
+  std::string harness;
+  llvm::raw_string_ostream file(harness);
   auto schema = mlir::ascend::kernel::getTilingSchema(
       module->getOperation()->getAttrOfType<mlir::TypeAttr>("ascendc.tiling_schema").getValue());
   ASSERT_TRUE(succeeded(mlir::ascend::kernel::emitTilingDataHeader({schema}, file)));
   file << "#include <limits>\n#include <cstddef>\nusing AutofuseTilingData = PlanTilingData;\n"
           "namespace optiling { bool GetTiling(AutofuseTilingData &, int, void *) { return true; } }\n";
   file << source->substr(begin);
-  file << R"cpp(
-    int main() {
-      AutofuseTilingData data{};
-      uint64_t workspace = UINT64_MAX;
-      uint32_t blocks = 0;
-      using Entry = int64_t (*)(const std::vector<int64_t> &, void *, uint64_t *, uint32_t *, ResLimit *);
-      Entry entry = &AutofuseTilingV2;
-      static_assert(offsetof(Stage0, block_dim) == 0);
-      static_assert(offsetof(Stage0, tiling_key) == 2);
-      static_assert(offsetof(Stage0, ub_size) == 4);
-      static_assert(offsetof(Stage0, rows) == 8);
-      const std::vector<int64_t> symbols = {INT64_C(4294967296), UINT32_MAX, INT64_MAX};
-      if (entry(symbols, &data, &workspace, &blocks, nullptr) != 0 || workspace != 0) return 1;
-      auto copy = data;
-      if (copy.get_rows() != symbols[0] || *copy.get_addr_s0() != symbols[2]) return 11;
-      const auto &stage = data.graph0_result0_g0_tiling_data;
-      if (stage.rows != symbols[0] || stage.ks0 != symbols[1] || stage.s0 != symbols[2]) return 2;
-      if (entry({}, &data, &workspace, &blocks, nullptr) != -1) return 3;
-      if (entry({1, 2, 3, 4}, &data, &workspace, &blocks, nullptr) != -1) return 4;
-      if (entry(symbols, nullptr, &workspace, &blocks, nullptr) != -1) return 5;
-      if (entry(symbols, &data, nullptr, &blocks, nullptr) != -1) return 6;
-      if (entry(symbols, &data, &workspace, nullptr, nullptr) != -1) return 7;
-      auto limit = g_no_limit_res;
-      limit.aiv_num = 1;
-      if (entry(symbols, &data, &workspace, &blocks, &limit) != 0 || blocks != 1) return 8;
-      if (AutofuseTiling(symbols[2], symbols[0], symbols[1], &data, &workspace, &blocks) != 0) return 9;
-      if (stage.rows != symbols[2] || stage.ks0 != symbols[0] || stage.s0 != symbols[1]) return 10;
-      return 0;
-    }
-  )cpp";
-  file.close();
-  ASSERT_EQ(
-      llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {}, 30),
-      0);
-  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, 30), 0);
+  file << kTilingV2Int64Harness;
+  CompileAndRunTilingHarness(harness);
 }
 
 TEST(ScheduleToAfirTest, TilingSpecEmitsNestedWorkspaceExpression) {
