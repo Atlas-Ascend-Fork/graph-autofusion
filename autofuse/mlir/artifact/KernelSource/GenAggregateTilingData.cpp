@@ -44,7 +44,7 @@ size_t getStageCount(const AggregatePlanInfo &info) {
 
 // 扁平形态：单子图、单 plan、单 stage。与 ATT `tiling_field_schema.cpp` 的 `is_flat`
 // 同一个判据——它决定 ATT 用裸 `tiling_key` 还是 `graph<子图>_tiling_key`，也决定根上要不要
-// 自带 `block_dim`/`corenum`/`ub_size`/`hbm_size`。判据缺了 stage 这一维，两 stage 单 plan
+// 自带 `block_dim`/`ub_size`。判据缺了 stage 这一维，两 stage 单 plan
 // 时 ATT 生成 `graph0_tiling_key` 而根上没有这个字段。
 bool isFlatLayout(ArrayRef<AggregatePlanInfo> infos) {
   return infos.size() == 1U && infos.front().candidate.getSubgraph() == 0 && getStageCount(infos.front()) == 1U;
@@ -112,7 +112,7 @@ OwningOpRef<ModuleOp> createEntryModule(MLIRContext *context) {
   return entry;
 }
 
-// 非扁平形态下 ATT 的 host tiling 在根上直接读写这四个量，再拷进各 group 的结构体
+// 非扁平形态下 ATT 的 host tiling 在根上直接读写资源字段，再拷进各 group 的结构体
 // （`graph0_result0_g0_tiling_data.set_ub_size(tiling_data.get_ub_size())`），legacy 的根
 // 结构体也自带它们。扁平形态下不能加：那时根上这几个名字是转发到唯一 stage 结构体的
 // 访问器（`TilingDataHeaderEmitter` 的 `emitRootForwardingAccessors`），根一旦自带同名
@@ -122,23 +122,12 @@ void addCommonScalarFields(OpBuilder &builder, ArrayRef<AggregatePlanInfo> infos
   if (isFlatLayout(infos)) {
     return;
   }
-  auto ui32 = IntegerType::get(builder.getContext(), 32, IntegerType::Unsigned);
-  for (llvm::StringRef field : {"block_dim", "corenum", "ub_size", "hbm_size"}) {
-    types.push_back(TypeAttr::get(ui32));
-    names.push_back(builder.getStringAttr(field));
-  }
-}
-
-void addGraphSelectorFields(OpBuilder &builder, ArrayRef<AggregatePlanInfo> infos, SmallVector<Attribute> &types,
-                            SmallVector<Attribute> &names) {
-  if (infos.empty() || isFlatLayout(infos)) {
-    return;
-  }
+  SmallVector<StringAttr> selectors;
   int64_t graphCount = infos.back().candidate.getSubgraph() + 1;
   for (int64_t graphId = 0; graphId < graphCount; ++graphId) {
-    types.push_back(TypeAttr::get(IntegerType::get(builder.getContext(), 32, IntegerType::Unsigned)));
-    names.push_back(builder.getStringAttr("graph" + std::to_string(graphId) + "_tiling_key"));
+    selectors.push_back(builder.getStringAttr("graph" + std::to_string(graphId) + "_tiling_key"));
   }
+  appendCommonTilingFields(builder.getContext(), selectors, types, names);
 }
 
 void addPlanTilingFields(ArrayRef<AggregatePlanInfo> infos, SmallVector<Attribute> &types,
@@ -178,7 +167,6 @@ mlir::ascend::kernel::TilingSchema buildAggregateTilingSchema(OpBuilder &builder
   SmallVector<Attribute> types;
   SmallVector<Attribute> names;
   addCommonScalarFields(builder, infos, types, names);
-  addGraphSelectorFields(builder, infos, types, names);
   addWorkspaceFields(builder, infos, types, names);
   addPlanTilingFields(infos, types, names);
   return mlir::ascend::kernel::TilingSchema::get(builder.getContext(), builder.getStringAttr("AutofuseTilingData"),

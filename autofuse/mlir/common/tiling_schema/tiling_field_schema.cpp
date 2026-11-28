@@ -53,11 +53,12 @@ void AppendField(SchemaSink sink, std::string name, const std::string &path,
   }
 }
 
-void AppendCommonFields(SchemaSink sink, const std::string &path) {
-  AppendField(sink, "block_dim", path);
-  AppendField(sink, "corenum", path);
+void AppendCommonFields(SchemaSink sink, const std::string &path, const std::vector<std::string> &tiling_keys) {
+  AppendField(sink, "block_dim", path, TilingFieldType::kUInt16);
+  for (const auto &key : tiling_keys) {
+    AppendField(sink, key, path, TilingFieldType::kUInt16);
+  }
   AppendField(sink, "ub_size", path);
-  AppendField(sink, "hbm_size", path);
 }
 
 // Mirrors codegen::TilingData::AddApiTilingData: nodes such as Transpose/Pad
@@ -118,11 +119,10 @@ void AppendTemplateFields(const af::AscGraph &graph, const std::string &field_sc
 // (subgraph, plan, stage) triple.  Empty string means "no nesting" (the
 // ProcessSingleGroup-equivalent flat case), matching the common fields'
 // "fusion" scope and never colliding with it.
-// 决定一个 plan 的字段怎么命名、怎么嵌套：plan 的坐标，加上两个全局形态开关。
+// 决定一个 plan 的字段怎么命名、怎么嵌套：plan 的坐标和全局扁平布局标志。
 struct PlanFieldNaming {
   size_t subgraph_id;
   size_t plan_id;
-  bool use_simple_tiling_key;
   bool is_flat;
 };
 
@@ -144,11 +144,6 @@ bool AppendPlanFields(const ascir::ScheduledResult &scheduled_result, const Plan
   }
   // 子图以 graph<sub>_tiling_key 选 plan，stage 以自身的 tiling_key 选 template。
   // 单子图、单 plan、单 stage 时共用裸 tiling_key，与 ATT/legacy 一致。
-  if (naming.use_simple_tiling_key) {
-    AppendField(sink, "tiling_key", "fusion");
-  } else {
-    AppendField(sink, "graph" + std::to_string(naming.subgraph_id) + "_tiling_key", "fusion");
-  }
   for (size_t stage_id = 0U; stage_id < groups.size(); ++stage_id) {
     if (groups[stage_id].impl_graphs.empty()) {
       SetDiagnostic(diagnostic, "schedule stage contains no implementation graph");
@@ -162,7 +157,7 @@ bool AppendPlanFields(const ascir::ScheduledResult &scheduled_result, const Plan
                                                static_cast<int64_t>(naming.plan_id), static_cast<int64_t>(stage_id))
             : field_scope;
     if (!naming.is_flat) {
-      AppendField(sink, "tiling_key", field_scope);
+      AppendCommonFields(sink, field_scope, {"tiling_key"});
     }
     for (size_t template_id = 0U; template_id < groups[stage_id].impl_graphs.size(); ++template_id) {
       AppendTemplateFields(groups[stage_id].impl_graphs[template_id], field_scope, api_tiling_scope, template_id, sink);
@@ -201,7 +196,15 @@ bool BuildTilingFieldSchema(const ascir::FusedScheduledResult &fused_result, Til
   std::set<std::string> dynamic_size_var_names;
   ascgen_utils::CollectDynamicSizeVarNames(fused_result, dynamic_size_var_names);
   SchemaSink sink{schema, seen, dynamic_size_var_names};
-  AppendCommonFields(sink, "fusion");
+  std::vector<std::string> tiling_keys;
+  if (is_flat) {
+    tiling_keys.push_back("tiling_key");
+  } else {
+    for (size_t index = 0; index < fused_result.node_idx_to_scheduled_results.size(); ++index) {
+      tiling_keys.push_back("graph" + std::to_string(index) + "_tiling_key");
+    }
+  }
+  AppendCommonFields(sink, "fusion", tiling_keys);
 
   for (const auto &workspace : fused_result.workspace_nodes) {
     if (workspace == nullptr || workspace->outputs().empty() || workspace->outputs().front() == nullptr) {
@@ -221,7 +224,7 @@ bool BuildTilingFieldSchema(const ascir::FusedScheduledResult &fused_result, Til
   for (size_t subgraph_id = 0U; subgraph_id < fused_result.node_idx_to_scheduled_results.size(); ++subgraph_id) {
     const auto &plans = fused_result.node_idx_to_scheduled_results[subgraph_id];
     for (size_t plan_id = 0U; plan_id < plans.size(); ++plan_id) {
-      const PlanFieldNaming naming{subgraph_id, plan_id, is_flat, is_flat};
+      const PlanFieldNaming naming{subgraph_id, plan_id, is_flat};
       if (!AppendPlanFields(plans[plan_id], naming, sink, diagnostic)) {
         schema.fields.clear();
         return false;
@@ -237,9 +240,9 @@ bool BuildTilingFieldSchema(const ascir::ScheduledResult &scheduled_result, size
   std::set<std::string> seen;
   const std::set<std::string> dynamic_size_var_names;
   SchemaSink sink{schema, seen, dynamic_size_var_names};
-  AppendCommonFields(sink, "fusion");
+  AppendCommonFields(sink, "fusion", {"tiling_key"});
   const bool is_flat = scheduled_result.schedule_groups.size() == 1U;
-  const PlanFieldNaming naming{subgraph_id, plan_id, /*use_simple_tiling_key=*/true, is_flat};
+  const PlanFieldNaming naming{subgraph_id, plan_id, is_flat};
   if (!AppendPlanFields(scheduled_result, naming, sink, diagnostic)) {
     schema.fields.clear();
     return false;
@@ -294,6 +297,9 @@ ScopedFields GroupFieldsByScope(const TilingFieldSchema &schema) {
 
 void EmitTilingField(std::ostringstream &output, const TilingField &field) {
   switch (field.type) {
+    case TilingFieldType::kUInt16:
+      output << "  TILING_DATA_FIELD_DEF_T(uint16_t, " << field.name << ");\n";
+      break;
     case TilingFieldType::kUInt32:
       output << "  TILING_DATA_FIELD_DEF_T(uint32_t, " << field.name << ");\n";
       break;

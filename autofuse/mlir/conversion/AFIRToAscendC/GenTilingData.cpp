@@ -8,7 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "conversion/AFIRToAscendC/AFIRToAscendCPasses.h"
-#include "common/tiling_schema/tiling_field_schema.h"
 #include "dialect/AFIR/IR/AFIRAttributes.h"
 #include "dialect/AFIR/IR/PlanMetadata.h"
 #include "conversion/AFIRToAscendC/AscendCAttributes.h"
@@ -39,7 +38,8 @@ using namespace mlir::afir;
 
 namespace {
 
-using common::TilingFieldType;
+constexpr unsigned kInt32BitWidth = 32;
+constexpr unsigned kInt64BitWidth = 64;
 
 bool isFieldIdentifier(StringRef name) {
   if (name.empty() || !std::isalpha(static_cast<unsigned char>(name.front()))) {
@@ -79,9 +79,9 @@ LogicalResult collectDynamicSizeVarNames(ModuleOp module, func::FuncOp reportOn,
 
 Type getSizeVarFieldType(StringRef name, const llvm::StringSet<> &dynamicSizeVarNames, MLIRContext *context) {
   if (dynamicSizeVarNames.contains(name)) {
-    return getTilingFieldIntegerType(context, TilingFieldType::kInt64);
+    return IntegerType::get(context, kInt64BitWidth, IntegerType::Signed);
   }
-  return getTilingFieldIntegerType(context, TilingFieldType::kUInt32);
+  return IntegerType::get(context, kInt32BitWidth, IntegerType::Unsigned);
 }
 
 // Collects size_var field names from all templates of a stage. Constant
@@ -199,17 +199,16 @@ LogicalResult collectStageFields(ArrayRef<func::FuncOp> functions, SchemaFields 
   ModuleOp module = function->getParentOfType<ModuleOp>();
   auto addField = [&](StringRef name) { fields.add(name, fields.ui32); };
 
-  addField("block_dim");
-  addField("corenum");
-  addField("ub_size");
-  addField("hbm_size");
+  appendCommonTilingFields(fields.context, {StringAttr::get(fields.context, "tiling_key")}, fields.types, fields.names);
+  for (Attribute name : fields.names) {
+    fields.seen.insert(cast<StringAttr>(name).getValue());
+  }
   addWorkspaceFields(function, module, [&](StringRef name) {
     if (fields.seen.insert(name).second) {
       fields.types.push_back(TypeAttr::get(getAscendCWorkspaceOffsetType(fields.context)));
       fields.names.push_back(StringAttr::get(fields.context, name));
     }
   });
-  addField("tiling_key");
   llvm::StringSet<> dynamicSizeVarNames;
   if (failed(collectDynamicSizeVarNames(module, function, dynamicSizeVarNames))) {
     return failure();
@@ -250,7 +249,7 @@ FailureOr<mlir::ascend::kernel::TilingSchema> buildStageSchema(ArrayRef<func::Fu
   }
   func::FuncOp function = functions.front();
   MLIRContext *context = function.getContext();
-  SchemaFields fields{context, getTilingFieldIntegerType(context, TilingFieldType::kUInt32)};
+  SchemaFields fields{context, IntegerType::get(context, kInt32BitWidth, IntegerType::Unsigned)};
   if (failed(collectStageFields(functions, fields))) {
     return failure();
   }

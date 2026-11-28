@@ -275,9 +275,9 @@ void VerifyAggregateEntry(llvm::ArrayRef<mlir::ModuleOp> modules, mlir::ModuleOp
   ASSERT_TRUE(schemaAttr);
   auto schema = mlir::dyn_cast<mlir::emitasc::PyStructType>(schemaAttr.getValue());
   ASSERT_TRUE(schema);
-  for (llvm::StringRef field : {"block_dim", "corenum", "ub_size", "hbm_size", "graph0_tiling_key", "graph1_tiling_key",
-                                "graph0_result0_g0_tiling_data", "graph0_result1_g0_tiling_data",
-                                "graph1_result0_g0_tiling_data", "graph1_result1_g0_tiling_data"}) {
+  for (llvm::StringRef field :
+       {"block_dim", "ub_size", "graph0_tiling_key", "graph1_tiling_key", "graph0_result0_g0_tiling_data",
+        "graph0_result1_g0_tiling_data", "graph1_result0_g0_tiling_data", "graph1_result1_g0_tiling_data"}) {
     EXPECT_TRUE(HasStructField(schema, field));
   }
   ASSERT_TRUE(succeeded(mlir::ascend::kernel::runGenAggregateKernelEntry(modules, entryModule)));
@@ -322,8 +322,10 @@ mlir::OwningOpRef<mlir::ModuleOp> MakeTilingContractModule(mlir::MLIRContext &co
     llvm::SmallVector<mlir::Attribute> fieldNames;
     for (llvm::StringRef field : fields) {
       const bool isShape = llvm::is_contained(shapeVars, field);
-      fieldTypes.push_back(mlir::TypeAttr::get(mlir::IntegerType::get(
-          &context, isShape ? 64 : 32, isShape ? mlir::IntegerType::Signed : mlir::IntegerType::Unsigned)));
+      const bool isCompact = field == "block_dim" || field == "tiling_key";
+      fieldTypes.push_back(mlir::TypeAttr::get(
+          mlir::IntegerType::get(&context, isShape ? 64 : (isCompact ? 16 : 32),
+                                 isShape ? mlir::IntegerType::Signed : mlir::IntegerType::Unsigned)));
       fieldNames.push_back(builder.getStringAttr(field));
     }
     auto stageType =
@@ -920,6 +922,10 @@ TEST(ScheduleToAfirTest, TilingV2PreservesInt64SymbolsAndOrder) {
       uint32_t blocks = 0;
       using Entry = int64_t (*)(const std::vector<int64_t> &, void *, uint64_t *, uint32_t *, ResLimit *);
       Entry entry = &AutofuseTilingV2;
+      static_assert(offsetof(Stage0, block_dim) == 0);
+      static_assert(offsetof(Stage0, tiling_key) == 2);
+      static_assert(offsetof(Stage0, ub_size) == 4);
+      static_assert(offsetof(Stage0, rows) == 8);
       const std::vector<int64_t> symbols = {INT64_C(4294967296), UINT32_MAX, INT64_MAX};
       if (entry(symbols, &data, &workspace, &blocks, nullptr) != 0 || workspace != 0) return 1;
       auto copy = data;

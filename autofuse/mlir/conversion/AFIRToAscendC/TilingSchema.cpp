@@ -9,7 +9,6 @@
  */
 
 #include "conversion/AFIRToAscendC/TilingSchema.h"
-#include "common/tiling_schema/tiling_field_schema.h"
 #include "conversion/AFIRToAscendC/AscendCKernelABI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
@@ -17,15 +16,12 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
-#include "llvm/Support/ErrorHandling.h"
 
 namespace mlir::ascend::kernel {
 namespace {
 
-using common::TilingFieldType;
-
+constexpr unsigned kInt16BitWidth = 16;
 constexpr unsigned kInt32BitWidth = 32;
-constexpr unsigned kInt64BitWidth = 64;
 
 bool isValidLayout(MLIRContext *context, StringAttr name, ArrayAttr types, ArrayAttr names,
                    llvm::DenseSet<Type> &visited) {
@@ -52,18 +48,17 @@ bool isValidLayout(MLIRContext *context, StringAttr name, ArrayAttr types, Array
 
 }  // namespace
 
-IntegerType getTilingFieldIntegerType(MLIRContext *context, common::TilingFieldType type) {
-  switch (type) {
-    case TilingFieldType::kUInt32:
-      return IntegerType::get(context, kInt32BitWidth, IntegerType::Unsigned);
-    case TilingFieldType::kUInt64:
-      return IntegerType::get(context, kInt64BitWidth, IntegerType::Unsigned);
-    case TilingFieldType::kInt64:
-      return IntegerType::get(context, kInt64BitWidth, IntegerType::Signed);
-    case TilingFieldType::kOpaqueStruct:
-      return {};
+void appendCommonTilingFields(MLIRContext *context, ArrayRef<StringAttr> selectors, SmallVectorImpl<Attribute> &types,
+                              SmallVectorImpl<Attribute> &names) {
+  auto ui16 = TypeAttr::get(IntegerType::get(context, kInt16BitWidth, IntegerType::Unsigned));
+  types.push_back(ui16);
+  names.push_back(StringAttr::get(context, "block_dim"));
+  for (StringAttr selector : selectors) {
+    types.push_back(ui16);
+    names.push_back(selector);
   }
-  llvm_unreachable("unknown tiling field type");
+  types.push_back(TypeAttr::get(IntegerType::get(context, kInt32BitWidth, IntegerType::Unsigned)));
+  names.push_back(StringAttr::get(context, "ub_size"));
 }
 
 TilingSchema TilingSchema::get(Type type) {

@@ -17,15 +17,11 @@
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 
-namespace mlir::common {
-enum class TilingFieldType;
-}  // namespace mlir::common
-
 namespace mlir::ascend::kernel {
 
-// Map primitive tiling field types to MLIR. Opaque structs require a separate schema
-// and return an empty type here.
-IntegerType getTilingFieldIntegerType(MLIRContext *context, common::TilingFieldType type);
+// Append the shared ATT layout: block_dim, selectors, then ub_size.
+void appendCommonTilingFields(MLIRContext *context, ArrayRef<StringAttr> selectors, SmallVectorImpl<Attribute> &types,
+                              SmallVectorImpl<Attribute> &names);
 
 // Checked, read-only view of an EmitAsc tiling structure. The MLIRContext owns
 // its storage; field order and integer widths are preserved.

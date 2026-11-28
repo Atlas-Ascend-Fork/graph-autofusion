@@ -29,7 +29,7 @@ inline constexpr char kTilingFieldSchemaVersion[] = "autofuse.tiling.schema.v2";
 // identifier character, so it cannot collide with either component.
 inline constexpr char kTilingFieldScopeKeySeparator = '\x1f';
 
-enum class TilingFieldType { kUInt32, kUInt64, kInt64, kOpaqueStruct };
+enum class TilingFieldType { kUInt16, kUInt32, kUInt64, kInt64, kOpaqueStruct };
 
 struct TilingField {
   std::string name;

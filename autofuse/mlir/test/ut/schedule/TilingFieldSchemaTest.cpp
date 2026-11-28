@@ -92,15 +92,17 @@ TEST(TilingSchemaTest, MultiStageSameSizeVarNameStaysIsolatedPerStage) {
   mlir::common::TilingFieldSchema schema;
   ASSERT_TRUE(mlir::common::BuildTilingFieldSchema(scheduled, 0U, 0U, schema));
 
-  for (const char *name : {"block_dim", "corenum", "ub_size", "hbm_size"}) {
+  for (const char *name : {"block_dim", "ub_size"}) {
     std::set<std::string> scopes;
     for (const auto &field : schema.fields) {
       if (field.name == name) {
         scopes.insert(field.path);
       }
     }
-    // Hardware resource fields belong to the fusion; stage-local size variables remain isolated below.
-    EXPECT_EQ(scopes, (std::set<std::string>{"fusion"})) << name;
+    // 每个 stage 和 fusion 都有一致的公共字段。
+    EXPECT_EQ(scopes,
+              (std::set<std::string>{"fusion", "graph0_result0_g0_tiling_data", "graph0_result0_g1_tiling_data"}))
+        << name;
   }
 
   size_t s0_count = 0U;

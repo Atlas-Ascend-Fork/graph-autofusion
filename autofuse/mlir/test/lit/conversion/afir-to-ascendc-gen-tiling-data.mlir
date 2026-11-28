@@ -66,16 +66,14 @@ module @plan3 attributes {
 // `common/tiling_schema/schedule_group_names.h`），坐标取自 `#afplan.candidate`
 // ——这里是 subgraph 0 / plan 3。`plan3TilingData` 只是载体，不会被生成 C++ 结构体。
 // CHECK-SAME: ascendc.tiling_schema = !emitasc.py_struct<"plan3TilingData",
-// CHECK-SAME: !emitasc.py_struct<"AscGraph0ScheduleResult3G0TilingData", [ui32, ui32, ui32, ui32, ui64, ui64, ui32, si64, ui32,
+// CHECK-SAME: !emitasc.py_struct<"AscGraph0ScheduleResult3G0TilingData", [ui16, ui16, ui32, ui64, ui64, si64, ui32,
 // CHECK-SAME: !emitasc.py_struct<"Api", [ui32, ui32], ["a", "b"]>
-// CHECK-SAME: "block_dim", "corenum", "ub_size", "hbm_size"
+// CHECK-SAME: "block_dim", "tiling_key", "ub_size"
 // CHECK-SAME: "workspace0", "workspace1"
-// CHECK-SAME: "tiling_key"
 // CHECK-SAME: "z1_size", "z1t_size"
 // CHECK-SAME: "q0_size", "b0_size", "b1_size"
 // CHECK-SAME: !emitasc.py_struct<"AscGraph0ScheduleResult3G1TilingData"
-// CHECK-SAME: "block_dim", "corenum", "ub_size", "hbm_size"
+// CHECK-SAME: "block_dim", "tiling_key", "ub_size"
 // CHECK-SAME: "workspace0", "workspace1"
-// CHECK-SAME: "tiling_key"
 // CHECK-SAME: "block_size"
 // CHECK-SAME: ["graph0_result3_g0_tiling_data", "graph0_result3_g1_tiling_data"]>
