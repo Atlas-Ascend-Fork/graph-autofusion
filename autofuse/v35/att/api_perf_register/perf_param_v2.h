@@ -127,6 +127,14 @@ inline constexpr Range kFoldedStoreLongLoopOuter{208, 331};
 inline constexpr Range kFoldedStoreLongLoopGmRowPitch{336, 384};
 }  // namespace dma_calibration_v2
 
+namespace softmax_calibration_v2 {
+// FP32 SoftmaxARFullLoad with a constant reduction length and complete vector repeats.
+inline constexpr int64_t kMinReductionWidth = 1024;
+inline constexpr int64_t kMaxReductionWidth = 4096;
+inline constexpr double kCallCycles = 105.57;
+inline constexpr double kCyclesPerVector = 10.54;
+}  // namespace softmax_calibration_v2
+
 class PerfParamTableV2 : public PerfParamTable {
  public:
   PerfParamTableV2();

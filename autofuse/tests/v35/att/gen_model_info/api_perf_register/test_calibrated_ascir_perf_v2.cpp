@@ -43,6 +43,44 @@ class CalibratedAscirPerfV2 : public ::testing::Test {
   ge::RuntimeStubV2 runtime_;
 };
 
+TEST_F(CalibratedAscirPerfV2, Fp32FullLoadSoftmaxModelsVectorWorkPerTile) {
+  const auto api = ApiPerfFactory::Instance().Create("SoftmaxV2");
+  ASSERT_NE(api, nullptr);
+  const auto load_api = ApiPerfFactory::Instance().Create("LoadV2");
+  ASSERT_NE(load_api, nullptr);
+  ASSERT_NE(load_api->GetTilingScheduleConfigTable(), nullptr);
+  ASSERT_EQ(api->GetTilingScheduleConfigTable(), load_api->GetTilingScheduleConfigTable());
+  const auto argmax_api = ApiPerfFactory::Instance().Create("ArgmaxV2");
+  ASSERT_NE(argmax_api, nullptr);
+  ASSERT_NE(argmax_api->GetTilingScheduleConfigTable(), nullptr);
+  EXPECT_LT(api->GetTilingScheduleConfigTable()->GetConfigPriority(),
+            argmax_api->GetTilingScheduleConfigTable()->GetConfigPriority());
+  const auto rows = CreateExpr("softmax_tile_rows");
+  const auto evaluate = [&](const Expr &width, const std::string &dtype) {
+    TensorShapeInfo shape{};
+    shape.data_type = dtype;
+    shape.dims = {rows, width};
+    PerfOutputInfo perf;
+    EXPECT_EQ(api->GetPerfFunc()({shape}, {shape}, NodeInfo{}, perf), af::SUCCESS);
+    return perf;
+  };
+
+  const auto tile_cycles = [&](int64_t outer, const Expr &width, const std::string &dtype) {
+    return EvaluatePipeCycles(evaluate(width, dtype), PipeType::AIV_VEC, {{rows, CreateExpr(outer)}});
+  };
+  // Independent holdout shapes from the FP32 full-load API probe.
+  constexpr double kHoldoutTolerance = 0.08;
+  constexpr double kTwoRowsCycles = 657.127;
+  constexpr double kThreeRowsCycles = 1351.101;
+  EXPECT_NEAR(tile_cycles(2, CreateExpr(1792), kFloat32), kTwoRowsCycles, kTwoRowsCycles * kHoldoutTolerance);
+  EXPECT_NEAR(tile_cycles(3, CreateExpr(2560), kFloat32), kThreeRowsCycles, kThreeRowsCycles * kHoldoutTolerance);
+
+  for (const auto &width : {CreateExpr(64), CreateExpr(2049), CreateExpr(8192), CreateExpr("softmax_dynamic_r")}) {
+    EXPECT_DOUBLE_EQ(tile_cycles(4, width, kFloat32), 1.0);
+  }
+  EXPECT_DOUBLE_EQ(tile_cycles(4, CreateExpr(2048), kFloat16), 1.0);
+}
+
 TEST_F(CalibratedAscirPerfV2, Fp32TransposeUnitMiddleChargesMeasuredTailRepeats) {
   const auto model = [](int32_t rows, int32_t width, const Expr &middle, const std::string &dtype) {
     return GetTransposePerfExpr(3, 3, {CreateExpr(rows), middle, CreateExpr(width)}, {},

@@ -1398,6 +1398,31 @@ af::Status IsInfApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_s
   return af::SUCCESS;
 }
 
+af::Status SoftmaxApi(const std::vector<TensorShapeInfo> &input_shapes,
+                      const std::vector<TensorShapeInfo> &output_shapes, [[maybe_unused]] const NodeInfo &node,
+                      PerfOutputInfo &perf_res) {
+  using namespace softmax_calibration_v2;
+  auto &cycles = perf_res.pipe_res[PipeType::AIV_VEC];
+  cycles = af::sym::kSymbolOne;
+  constexpr size_t kRankAr = 2U;
+  if (input_shapes.size() != 1U || output_shapes.size() != 1U || input_shapes.front().data_type != kFloat32 ||
+      output_shapes.front().data_type != kFloat32 || input_shapes.front().dims.size() != kRankAr) {
+    return af::SUCCESS;
+  }
+
+  // The last vectorized axis is R in SoftmaxARFullLoadExtend. The A dimension is the
+  // number of rows processed in this API call. The caller already counts the number of calls.
+  const auto &dims = input_shapes.front().dims;
+  constexpr int64_t kElementsPerVector = arch_param::kV2ArchHardwareConfig.vector_len_size / sizeof(float);
+  int64_t reduction = 0;
+  if (!dims.back().GetConstValue(reduction) || reduction < kMinReductionWidth || reduction > kMaxReductionWidth ||
+      reduction % kElementsPerVector != 0) {
+    return af::SUCCESS;
+  }
+  cycles = CreateExpr(kCallCycles) + dims.front() * CreateExpr(kCyclesPerVector * (reduction / kElementsPerVector));
+  return af::SUCCESS;
+}
+
 af::Status TransposeApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_shapes,
                         [[maybe_unused]] const std::vector<TensorShapeInfo> &output_shapes, const NodeInfo &node,
                         PerfOutputInfo &perf_res) {
@@ -1730,6 +1755,8 @@ ApiPerfRegister<ApiPerf> prod_api_perf_v2(ApiPerfRegisterV2(kProd, kProd + "V2",
                                                             &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> sum_api_perf_v2(ApiPerfRegisterV2(kSum, kSum + "V2", nullptr, &perf_param_table_v2,
                                                            &tiling_schedule_config_table_v2));
+ApiPerfRegister<ApiPerf> softmax_api_perf_v2(ApiPerfRegisterV2(kSoftmax, ascir_v2::SoftmaxApi, nullptr,
+                                                               &perf_param_table_v2, &tiling_schedule_config_table_v2));
 // 不需要建模的ASCIR
 ApiPerfRegister<ApiPerf> data_api_perf_v2(ApiPerfRegisterV2(kData, DefaultGetPerf, nullptr, &perf_param_table_v2,
                                                             &tiling_schedule_config_table_v2));
