@@ -769,65 +769,67 @@ af::Status VectorFuncPartitioner::InitClusterAttr(const std::unique_ptr<af::asci
   return af::SUCCESS;
 }
 
-void VectorFuncPartitioner::RefineEnableVFFlag(const af::AscNodePtr &node, bool &enable_vf) const {
-  if (!enable_vf) {
-    return;
+// Arange: 带控制边时 VF 子图无法保留控制依赖; UBFuse 上下文的 VectorFunc codegen 不支持
+// Arange。两类 Arange 均在建簇阶段关闭 VF, 保留在根图走普通 ArangeApiCall。
+bool VectorFuncPartitioner::ShouldDisableArangeVF(const af::AscNodePtr &node) const {
+  if (!af::ops::IsOps<af::ascir_op::Arange>(node)) {
+    return false;
   }
+  // 广播外轴(stride 为 0)的 Arange 融合进 VF 后, 轴合并/flatten 会把广播轴折叠为
+  // 线性索引, Reg::Arange 无法表达逐轴重复取值。此类 Arange 保留在根图, 由
+  // ArangeApiCall 按逻辑 stride 物化, 物化布局按轴尺寸展开为连续 stride,
+  // 并在调用内部对非固定广播轴展开逐帧写入以覆盖整个分配范围。
+  const bool has_broadcast_outer_axis = ArangeHasBroadcastOuterAxis(node);
+  if (has_broadcast_outer_axis && !MaterializeArangeViewContiguous(node)) {
+    return true;
+  }
+  // 沿向量化轴恒定的 Arange（取值轴与 lane 轴不一致，如 row 型 [1,M,1]）：
+  // 单节点 VF 只产出 1 个有效元素（preg_vl1 单 lane 存储），消费侧 VfNode 以
+  // LoadAlign 向量加载后 Duplicate 向量拷贝（非标量广播），lane 1+ 读到未初始化
+  // 垃圾数据。此类 Arange 保留在根图走 ArangeApiCall（按逻辑 stride 物化全序列 +
+  // 广播轴帧展开），与基线行为一致。
+  if (has_broadcast_outer_axis || disable_arange_vf_ || node->GetInControlNodesSize() != 0UL ||
+      node->GetOutControlNodesSize() != 0UL) {
+    GELOGD("Node [%s] is Arange with broadcast outer axis or control edge or in UBFuse context, disable VF support.",
+           node->GetNamePtr());
+    return true;
+  }
+  return false;
+}
 
-  // Arange: 带控制边时 VF 子图无法保留控制依赖; UBFuse 上下文的 VectorFunc codegen 不支持
-  // Arange。两类 Arange 均在建簇阶段关闭 VF, 保留在根图走普通 ArangeApiCall。
-  if (af::ops::IsOps<af::ascir_op::Arange>(node)) {
-    // 广播外轴(stride 为 0)的 Arange 融合进 VF 后, 轴合并/flatten 会把广播轴折叠为
-    // 线性索引, Reg::Arange 无法表达逐轴重复取值。此类 Arange 保留在根图, 由
-    // ArangeApiCall 按逻辑 stride 物化, 物化布局按轴尺寸展开为连续 stride,
-    // 并在调用内部对非固定广播轴展开逐帧写入以覆盖整个分配范围。
-    const bool has_broadcast_outer_axis = ArangeHasBroadcastOuterAxis(node);
-    if (has_broadcast_outer_axis) {
-      if (!MaterializeArangeViewContiguous(node)) {
-        enable_vf = false;
-        return;
-      }
-    }
-    // 沿向量化轴恒定的 Arange（取值轴与 lane 轴不一致，如 row 型 [1,M,1]）：
-    // 单节点 VF 只产出 1 个有效元素（preg_vl1 单 lane 存储），消费侧 VfNode 以
-    // LoadAlign 向量加载后 Duplicate 向量拷贝（非标量广播），lane 1+ 读到未初始化
-    // 垃圾数据。此类 Arange
-    // 保留在根图走 ArangeApiCall（按逻辑 stride 物化全序列 + 广播轴帧展开），
-    // 与基线行为一致。
-    if (has_broadcast_outer_axis || disable_arange_vf_ || node->GetInControlNodesSize() != 0UL ||
-        node->GetOutControlNodesSize() != 0UL) {
-      GELOGD("Node [%s] is Arange with broadcast outer axis or control edge or in UBFuse context, disable VF support.",
+// Compare: 带 int64 输入的比较节点（如 tril 的 row/col Arange + Add -> Le）会把整个 VF 子图的
+// loop dtype 抬到 8 字节（SIZE_OF_DTYPE=8 -> EPL=32），连带同 VF 内的 float 数据通路
+// （Load/Select/Relu/Store）也只剩一半 lane。Compare 自身的输出是 bool/uint8，
+// 其下游计算并不需要 int64，因此把这类 Compare 保留在根图（CompareV2ApiCall 物化 bool
+// 到 UB），让数据通路 VF 的 max dtype 回到 float。mask 以 bool 张量跨 VF 边界，
+// 由消费侧 Select 的 CompareScalar 转换通路（MicroWhereApiCall::!is_mask_reg）转 MaskReg。
+bool VectorFuncPartitioner::IsCompareWithInt64Input(const af::AscNodePtr &node) {
+  if (!IsCompareOp(node)) {
+    return false;
+  }
+  for (const auto &input : node->inputs()) {
+    if (input->attr.dtype == af::DT_INT64) {
+      GELOGI("Compare node [%s] has int64 input, keep it in root graph to avoid int64 VF loop dtype.",
              node->GetNamePtr());
-      enable_vf = false;
-      return;
+      return true;
     }
   }
+  return false;
+}
 
-  // 1. 如果当前图中有reduce节点，cast不参与vf融合
-  if (af::ops::IsOps<af::ascir_op::Cast>(node)) {
-    if (graph_has_reduce_node_) {
-      // 当前直接把cast移到外面使用castExtend api有性能问题，待解决后放开。enable_vf = false;
-      GELOGD("Node [%s] is Cast and graph has reduce node, disable VF support.", node->GetNamePtr());
-      // 当前直接把cast移到外面使用castExtend api有性能问题，待解决后放开。return;
+bool VectorFuncPartitioner::HasOutDataNodeSupportVF(const af::AscNodePtr &node) {
+  for (const auto &out_node : node->GetOutDataNodes()) {
+    auto out_asc_node = std::dynamic_pointer_cast<af::AscNode>(out_node);
+    auto out_impl = ascgen_utils::GetAscIrCodegenImpl(out_asc_node->GetType());
+    if (out_impl->IsVectorFunctionSupported(*out_asc_node)) {
+      return true;
     }
   }
+  return false;
+}
 
-  // 2. ScalarBrc 场景：检查输出节点是否支持 VF
-  if (IsScalarBrc(node)) {
-    bool is_out_support_vf = false;
-    for (const auto &out_node : node->GetOutDataNodes()) {
-      auto out_asc_node = std::dynamic_pointer_cast<af::AscNode>(out_node);
-      auto out_impl = ascgen_utils::GetAscIrCodegenImpl(out_asc_node->GetType());
-      if (out_impl->IsVectorFunctionSupported(*out_asc_node)) {
-        is_out_support_vf = true;
-        break;
-      }
-    }
-    enable_vf = is_out_support_vf;
-    return;
-  }
-
-  // 3. 尾轴stride!=1场景，暂不支持生成vf代码
+// 尾轴 stride != 1 场景，暂不支持生成 vf 代码。
+bool VectorFuncPartitioner::HasNonUnitTailStride(const af::AscNodePtr &node) {
   for (const auto &output : node->outputs()) {
     const auto &vectorized_strides = output->attr.vectorized_strides;
     auto it = std::find_if(vectorized_strides.rbegin(), vectorized_strides.rend(), [](const af::Expression &val) {
@@ -836,12 +838,50 @@ void VectorFuncPartitioner::RefineEnableVFFlag(const af::AscNodePtr &node, bool 
     if ((it != vectorized_strides.rend()) &&
         (af::SymbolicUtils::StaticCheckNe(*it, af::sym::kSymbolOne) == af::TriBool::kTrue)) {
       GELOGD("The stride of the node[%s]'s tail axis is not 1, which is not supported in vf.", node->GetNamePtr());
-      enable_vf = false;
-      return;
+      return true;
     }
   }
+  return false;
+}
 
-  // 4. IndirectLoad template nodes with custom emit paths should not participate in regular VF fusion.
+// 非 ScalarBrc 场景：算子输入直连 scalar 且不支持 scalar 输入时关闭 VF。
+bool VectorFuncPartitioner::HasDirectScalarInput(const af::AscNodePtr &node) {
+  for (const auto &in_node : node->GetInDataNodes()) {
+    if (ScheduleUtils::IsScalarLikeNode(in_node)) {
+      GELOGD("Node [%s] has direct Scalar input, disable VF support.", node->GetNamePtr());
+      return true;
+    }
+  }
+  return false;
+}
+
+void VectorFuncPartitioner::RefineEnableVFFlag(const af::AscNodePtr &node, bool &enable_vf) const {
+  if (!enable_vf) {
+    return;
+  }
+  if (ShouldDisableArangeVF(node)) {
+    enable_vf = false;
+    return;
+  }
+  if (IsCompareWithInt64Input(node)) {
+    enable_vf = false;
+    return;
+  }
+  // 如果当前图中有 reduce 节点，Cast 不参与 VF 融合。
+  // 当前直接把 cast 移到外面使用 castExtend api 有性能问题，待解决后放开 enable_vf = false。
+  if (af::ops::IsOps<af::ascir_op::Cast>(node) && graph_has_reduce_node_) {
+    GELOGD("Node [%s] is Cast and graph has reduce node, disable VF support.", node->GetNamePtr());
+  }
+  // ScalarBrc 场景：检查输出节点是否支持 VF。
+  if (IsScalarBrc(node)) {
+    enable_vf = HasOutDataNodeSupportVF(node);
+    return;
+  }
+  if (HasNonUnitTailStride(node)) {
+    enable_vf = false;
+    return;
+  }
+  // IndirectLoad template nodes with custom emit paths should not participate in regular VF fusion.
   // [组链无角色设计下的门禁还原] kSimtFanoutBranch 仅由单 gather 扇出路径标注（含 Store）：
   // 其既有契约为"不进 VF + 跳过 API 发射"（输出经 AddSkippedApiEmitProcessCall 注册，
   // 单 gather ST 全量验证），进 VF 反而改变基线行为。组路径的链节点不注解任何角色
@@ -851,19 +891,12 @@ void VectorFuncPartitioner::RefineEnableVFFlag(const af::AscNodePtr &node, bool 
     GELOGD("Node [%s] is IndirectLoad custom emit node, disable VF support.", node->GetNamePtr());
     return;
   }
-
-  // 5. Compare/Add/Min/Max/LogicalAnd等微指令支持scalar输入，不需要检查直连scalar
+  // Compare/Add/Min/Max/LogicalAnd 等微指令支持 scalar 输入，不需要检查直连 scalar。
   if (ScheduleUtils::IsMicroApiSupportsScalarInput(node)) {
     return;
   }
-
-  // 6. 非ScalarBrc场景：如果算子的任意输入直连scalar且不支持scalar输入，就把enable_vf标记为false
-  for (const auto &in_node : node->GetInDataNodes()) {
-    if (ScheduleUtils::IsScalarLikeNode(in_node)) {
-      enable_vf = false;
-      GELOGD("Node [%s] has direct Scalar input, disable VF support.", node->GetNamePtr());
-      break;
-    }
+  if (HasDirectScalarInput(node)) {
+    enable_vf = false;
   }
 }
 

@@ -43,6 +43,11 @@ class VectorFuncPartitioner {
   void EstablishClusterConnections(ClusterPtr &cluster, const af::AscNodePtr &node);
   void FixAllCompareClusterConnections();
   void RefineEnableVFFlag(const af::AscNodePtr &node, bool &enable_vf) const;
+  bool ShouldDisableArangeVF(const af::AscNodePtr &node) const;
+  static bool IsCompareWithInt64Input(const af::AscNodePtr &node);
+  static bool HasOutDataNodeSupportVF(const af::AscNodePtr &node);
+  static bool HasNonUnitTailStride(const af::AscNodePtr &node);
+  static bool HasDirectScalarInput(const af::AscNodePtr &node);
   static bool HasReduceNodeInGraph(const af::AscGraph &impl_graph);
   static af::Status InitClusterAttr(const std::unique_ptr<af::ascir::AscIrCodegen> &codegen_impl,
                                     const af::AscNodePtr &node, ClusterPtr &cluster);
