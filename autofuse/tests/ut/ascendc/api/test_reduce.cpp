@@ -10,6 +10,9 @@
 
 #include "gtest/gtest.h"
 
+#include <utility>
+#include <vector>
+
 #include "tikicpulib.h"
 #include "kernel_operator.h"
 using namespace AscendC;
@@ -133,6 +136,58 @@ TEST_P(TestApiReduceLast, Test_reduce_mean_ab_to_a1) {
 INSTANTIATE_TEST_SUITE_P(CalcWithDifferentShape, TestApiReduceLast,
                          ::testing::Values(std::vector<int>{32, 32, 32}, std::vector<int>{300, 32, 32},
                                            std::vector<int>{32, 128, 128}, std::vector<int>{1, 50, 64}));
+
+class TestApiReduceSumOrdered64 : public testing::Test,
+                                  public testing::WithParamInterface<std::pair<uint32_t, uint32_t>> {};
+
+TEST_P(TestApiReduceSumOrdered64, test_ab_to_a) {
+  const uint32_t first = GetParam().first;
+  const uint32_t last = GetParam().second;
+  const uint32_t src_stride =
+      (last + ONE_BLK_SIZE / sizeof(float) - 1U) / (ONE_BLK_SIZE / sizeof(float)) * (ONE_BLK_SIZE / sizeof(float));
+  const size_t input_size = static_cast<size_t>(first) * src_stride;
+  auto *x = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * input_size));
+  auto *y = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * first));
+  std::vector<float> expect(first, 0.0F);
+  for (uint32_t row = 0; row < first; ++row) {
+    for (uint32_t col = 0; col < src_stride; ++col) {
+      const float value =
+          col < last ? static_cast<float>(static_cast<int32_t>((row * 13U + col * 7U) % 19U) - 9) : 1000.0F;
+      x[row * src_stride + col] = value;
+      if (col < last) {
+        expect[row] += value;
+      }
+    }
+  }
+
+  auto kernel = [](uint32_t first, uint32_t last, uint32_t src_stride, float *x, float *y) {
+    TPipe tpipe;
+    TBuf<TPosition::VECCALC> xbuf, ybuf, tmp;
+    tpipe.InitBuffer(xbuf, sizeof(float) * first * src_stride);
+    tpipe.InitBuffer(ybuf, sizeof(float) * first);
+    tpipe.InitBuffer(tmp, 64U * sizeof(float));
+    auto l_x = xbuf.Get<float>();
+    auto l_y = ybuf.Get<float>();
+    auto l_tmp = tmp.Get<uint8_t>();
+    GmToUb(l_x, x, first * src_stride);
+    uint32_t shape[] = {first, last};
+    ReduceSumOrdered64<float, AscendC::Pattern::Reduce::AR, false>(l_y, l_x, l_tmp, shape, true);
+    UbToGm(y, l_y, first);
+  };
+
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1, first, last, src_stride, x, y);
+  for (uint32_t row = 0; row < first; ++row) {
+    EXPECT_FLOAT_EQ(y[row], expect[row]) << "row=" << row << ", last=" << last;
+  }
+  AscendC::GmFree(x);
+  AscendC::GmFree(y);
+}
+
+INSTANTIATE_TEST_SUITE_P(Ordered64Shapes, TestApiReduceSumOrdered64,
+                         testing::Values(std::make_pair(1U, 7U), std::make_pair(3U, 63U), std::make_pair(3U, 64U),
+                                         std::make_pair(2U, 65U), std::make_pair(3U, 190U),
+                                         std::make_pair(2U, 16455U)));
 
 TEST(TestApiReduceSumInt32, test_ab_to_a) {
   // 构造测试输入和预期结果

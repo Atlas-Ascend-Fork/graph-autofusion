@@ -31,6 +31,51 @@ class CalcReduceTmpSizeTest : public ::testing::Test {
   void SetUp() override {}
   void TearDown() override {}
 };
+
+af::AscNodePtr CreateArSumNode(af::AscGraph &graph) {
+  const auto rows = graph.CreateSizeVar(2);
+  const auto reduce_size = graph.CreateSizeVar(70);
+  auto &z0 = graph.CreateAxis("z0", rows);
+  auto &z1 = graph.CreateAxis("z1", reduce_size);
+
+  Data data("data", graph);
+  Load load("load");
+  graph.AddNode(load);
+  load.x = data.y;
+  load.y.dtype = ge::DT_FLOAT;
+  *load.y.axis = {z0.id, z1.id};
+  *load.y.repeats = {rows, reduce_size};
+  *load.y.strides = {reduce_size, af::Symbol(1)};
+  *load.y.vectorized_axis = {z0.id, z1.id};
+  *load.y.vectorized_strides = {reduce_size, af::Symbol(1)};
+
+  Sum sum("sum");
+  graph.AddNode(sum);
+  sum.x = load.y;
+  sum.attr.sched.loop_axis = z0.id;
+  sum.y.dtype = ge::DT_FLOAT;
+  *sum.y.axis = {z0.id, z1.id};
+  *sum.y.repeats = {rows, af::Symbol(1)};
+  *sum.y.strides = {af::Symbol(1), af::Symbol(0)};
+  *sum.y.vectorized_axis = {z0.id, z1.id};
+  *sum.y.vectorized_strides = {af::Symbol(1), af::Symbol(0)};
+  return graph.FindNode("sum");
+}
+
+void SetNativeLayerNormReduce(const af::AscNodePtr &node, bool value) {
+  ASSERT_NE(node, nullptr);
+  ASSERT_NE(node->attr.ir_attr, nullptr);
+  auto *attr = node->attr.ir_attr->DownCastTo<Sum::AscSumIrAttrDef>();
+  ASSERT_NE(attr, nullptr);
+  ASSERT_EQ(attr->SetNative_layernorm_reduce(value), af::GRAPH_SUCCESS);
+}
+
+void ExpectNativeAttr(af::AscIrAttrDefBase &attr, bool expected) {
+  ASSERT_TRUE(attr.HasAttr("native_layernorm_reduce"));
+  bool value = !expected;
+  ASSERT_EQ(attr.GetAttrValue("native_layernorm_reduce", value), af::GRAPH_SUCCESS);
+  EXPECT_EQ(value, expected);
+}
 template <af::DataType T>
 void CreateGraphReduce(af::AscGraph &graph, Expression &s1, Expression &s2) {
   af::Expression One = af::Symbol(1);
@@ -178,6 +223,43 @@ TEST_F(CalcReduceTmpSizeTest, CalcReduceTmpSize_test_1) {
   node->outputs[0].attr.vectorized_strides = {One, Zero};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcReduceTmpSize(*node);
   ASSERT_EQ(result.size(), 2);
+}
+
+TEST_F(CalcReduceTmpSizeTest, CalcReduceTmpSize_NativeLayerNormArAdds256Bytes) {
+  af::AscGraph graph("native_layernorm_ar_tmp_size");
+  auto node = CreateArSumNode(graph);
+  ASSERT_NE(node, nullptr);
+  EXPECT_FALSE(node->attr.ir_attr->HasAttr("native_layernorm_reduce"));
+
+  auto normal = CalcReduceTmpSize(*node);
+  ASSERT_EQ(normal.size(), 2U);
+  int64_t normal_size = 0;
+  ASSERT_TRUE(normal[0]->size.GetConstValue(normal_size));
+
+  SetNativeLayerNormReduce(node, true);
+  auto native = CalcReduceTmpSize(*node);
+  ASSERT_EQ(native.size(), 2U);
+  int64_t native_size = 0;
+  ASSERT_TRUE(native[0]->size.GetConstValue(native_size));
+  EXPECT_EQ(native_size, normal_size + 256);
+  EXPECT_EQ(native[1]->size, normal[1]->size);
+}
+
+TEST_F(CalcReduceTmpSizeTest, CalcReduceTmpSize_NativeLayerNormAttrCloneAndCopyFrom) {
+  af::AscGraph graph("native_layernorm_attr_copy");
+  auto node = CreateArSumNode(graph);
+  SetNativeLayerNormReduce(node, true);
+
+  auto cloned = node->attr.ir_attr->Clone();
+  ASSERT_NE(cloned, nullptr);
+  ExpectNativeAttr(*cloned, true);
+
+  af::AscGraph copied_graph("native_layernorm_attr_copied");
+  ASSERT_TRUE(copied_graph.CopyFrom(graph));
+  auto copied_node = copied_graph.FindNode("sum");
+  ASSERT_NE(copied_node, nullptr);
+  ASSERT_NE(copied_node->attr.ir_attr, nullptr);
+  ExpectNativeAttr(*copied_node->attr.ir_attr, true);
 }
 
 // 复制自 CreateGraphReduce，算子换成 Argmax（覆盖 CalcReduceTmpSize 的 Argmax 分支）

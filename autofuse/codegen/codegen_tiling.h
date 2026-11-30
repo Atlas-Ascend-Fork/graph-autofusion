@@ -208,7 +208,8 @@ class TilingLib {
                             const std::string tiling, const std::string &core_num) const;
   std::string GenTilingFuncForInductor(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                        const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                       const std::string func, const std::string tiling) const;
+                                       const std::string func, const std::string tiling,
+                                       bool launch_decouple = false) const;
   std::string GenInductorTilingV2(const std::vector<std::string> &dynamic_shape_vars, const std::string &func,
                                   const std::string &tiling) const;
   void GenInductorShapeDim(const ::ascir::FusedScheduledResult &elemwise_schedule_result,
@@ -512,7 +513,7 @@ class TilingLib {
   void AppendCvInductorTailReturnCode(std::stringstream &ss) const;
   std::string GenCubeFusionTilingBodyInductor(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                               const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                              const std::string &shape_dim_param) const;
+                                              const std::string &shape_dim_param, bool launch_decouple = false) const;
   std::string GenFp32LargeKCondition(const MatMulCubeInfo &cube_info) const;
   TilingLibCodegenFunc codegen_func_{nullptr};
   bool enable_autofuse_pgo_{false};

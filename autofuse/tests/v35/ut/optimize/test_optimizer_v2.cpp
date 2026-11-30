@@ -3568,6 +3568,11 @@ TEST_F(TestOptimizerV2, LoadCastBrcMulMinCase) {
   EXPECT_EQ(impl_graphs[2].scheduled_graph.GetName(), "nddma_alignment_B0Y1R0_load_to_nddma");
 }
 
+static bool IsLoadToNddmaBroadcastMerged(const ascir::ImplGraph &impl_graph) {
+  const auto merged_load = impl_graph.FindNode("load1");
+  return merged_load != nullptr && merged_load->GetType() == "Nddma" && impl_graph.FindNode("broadcast1") == nullptr;
+}
+
 TEST_F(TestOptimizerV2, LoadToNddmaCase) {
   af::AscGraph graph("gen_transpose_load");
 
@@ -3651,7 +3656,7 @@ TEST_F(TestOptimizerV2, LoadToNddmaCase) {
   for (long unsigned int i = 0; i < impl_graphs.size(); i++) {
     size_t pos = impl_graphs[i].scheduled_graph.GetName().find("load_to_nddma");
     if (pos != std::string::npos) {
-      ret = true;
+      ret = ret || IsLoadToNddmaBroadcastMerged(impl_graphs[i].scheduled_graph);
     }
   }
   EXPECT_EQ(ret, true);
@@ -3896,6 +3901,34 @@ TEST_F(TestOptimizerV2, SumRCoreWithoutArgmaxDisablesWorkspaceAlignment) {
       }
     }
     EXPECT_GT(r_core_results, 0UL);
+  }
+}
+
+TEST_F(TestOptimizerV2, FusedScalarSumRCoreAlignsPartialWorkspace) {
+  for (const auto rows : {1, 3}) {
+    SCOPED_TRACE(rows);
+    const auto extent = Sym(129280);
+    auto graph = AscGraphBuilder("fused_sum_workspace_alignment")
+                     .Loops({Sym(rows), extent})
+                     .Data("data", 0, af::DT_FLOAT)
+                     .Load("load", "data")
+                     .Op<af::ascir_op::Abs>("abs", {"load"}, {Sym(rows), extent}, {extent, One}, af::DT_FLOAT)
+                     .Sum("sum", "abs", {1})
+                     .Store("store", "sum")
+                     .Output("output", "store")
+                     .Build();
+    ascir::FusedScheduledResult fused_result;
+    ASSERT_EQ(optimizer.Optimize(graph, fused_result), af::SUCCESS);
+    size_t r_core_results = 0U;
+    for (const auto &node_results : fused_result.node_idx_to_scheduled_results) {
+      for (const auto &result : node_results) {
+        if (!result.var_relations.empty()) {
+          ++r_core_results;
+          EXPECT_EQ(result.enable_workspace_alignment, rows == 1);
+        }
+      }
+    }
+    EXPECT_GT(r_core_results, 0U);
   }
 }
 

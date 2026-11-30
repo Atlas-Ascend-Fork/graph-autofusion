@@ -36,6 +36,35 @@ constexpr size_t kTemplateSizeAll = 3UL;
 constexpr int32_t kConcatAlgTranspose = 0;
 constexpr int64_t kSmallDimSizeThreshold = 256;
 
+// The adjacent Store slices have a measured ATT model in this domain, so
+// both schedules can be ranked by modeled cycles.
+bool CanCompareAlignedSliceStores(const af::AscNodePtr &concat, size_t concat_dim) {
+  constexpr size_t kSliceCount = 4U;
+  constexpr int64_t kMinSliceElements = 64;
+  constexpr int64_t kMaxSliceElements = 128;
+  constexpr int64_t kBurstElements = 32;
+  if (concat->inputs.Size() != kSliceCount || concat->outputs[0].attr.dtype != af::DT_FLOAT) {
+    return false;
+  }
+  const auto &shape = concat->outputs[0].attr.repeats;
+  if (concat_dim + 1 != shape.size() ||
+      !std::all_of(shape.begin(), shape.end(), [](const auto &dim) { return dim.IsConstExpr(); })) {
+    return false;
+  }
+  int64_t width = 0;
+  const auto &first = concat->inputs[0].attr.repeats;
+  if (first.size() != shape.size() || !first.back().GetConstValue(width) || width < kMinSliceElements ||
+      width > kMaxSliceElements || width % kBurstElements != 0) {
+    return false;
+  }
+  for (size_t i = 1; i < kSliceCount; ++i) {
+    if (concat->inputs[i].attr.repeats != first) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void CollectInAndOutNodes(const af::NodePtr &node, std::set<af::Node *> &visited_nodes,
                           std::queue<af::NodePtr> &nodes) {
   for (const auto &in_node : node->GetInDataNodes()) {
@@ -153,6 +182,36 @@ ConcatFusionCaseGenerator &ConcatFusionCaseGenerator::SetConvertToStoreMode() {
   return *this;
 }
 
+bool ConcatFusionCaseGenerator::ShouldSkipSplitStore(const af::AscNodePtr &concat_node, size_t concat_dim,
+                                                     bool split_concat) {
+  if ((concat_node == nullptr) || split_concat) {
+    return false;
+  }
+  const auto &repeats = concat_node->outputs[0].attr.repeats;
+  if ((concat_dim >= repeats.size()) || (concat_dim + 1UL != repeats.size())) {
+    return false;
+  }
+  const auto dtype_size = GetSizeByDataType(concat_node->inputs[0].attr.dtype);
+  if (dtype_size <= 0) {
+    return false;
+  }
+  constexpr int64_t kAlignment = 32;
+  for (size_t i = 0UL; i < concat_node->inputs.Size(); ++i) {
+    const auto &input_repeats = concat_node->inputs[i].attr.repeats;
+    af::Expression size = af::Symbol(dtype_size);
+    for (size_t j = concat_dim; j < input_repeats.size(); ++j) {
+      size = size * input_repeats[j];
+    }
+    const auto less_than_block = af::SymbolicUtils::StaticCheckLt(size, af::Symbol(kAlignment));
+    if (less_than_block == af::TriBool::kTrue) {
+      GELOGI("split-store skip: input[%zu] size=%s is smaller than one 32B block", i,
+             af::SymbolicUtils::ToString(size).c_str());
+      return true;
+    }
+  }
+  return false;
+}
+
 Status ConcatFusionCaseGenerator::AddTemplateForSplitConcat(const ascir::HintGraph &graph,
                                                             std::vector<ascir::ImplGraph> &graphs) {
   ascir::ImplGraph optimized_graph((graph.GetName() + "_group_concat").c_str());
@@ -163,6 +222,10 @@ Status ConcatFusionCaseGenerator::AddTemplateForSplitConcat(const ascir::HintGra
   GE_CHK_STATUS_RET(SplitConcats(optimized_graph, concat_node, split_concat_), "SplitConcats failed");
   GELOGI("Concat on non-first dim, split concat into groups templates generated, split = %d",
          static_cast<int32_t>(split_concat_));
+  if ((!graphs.empty()) && ShouldSkipSplitStore(concat_node, concat_dim_, split_concat_)) {
+    GELOGI("skip split-concat store template for unaligned last-dim concat, graph: %s", graph.GetName().c_str());
+    return af::SUCCESS;
+  }
   if (split_concat_) {
     if (concat_node->outputs[0].attr.repeats[concat_dim_].IsConstExpr() && (!KeepOriginGraph(concat_node))) {
       // 经过split的性能更好, 防止ATT选错, 删除非Split的
@@ -198,7 +261,9 @@ Status ConcatFusionCaseGenerator::GenerateScoreFunctions(const std::vector<ascir
                                                          std::vector<std::string> &score_functions) const {
   GE_CHK_BOOL_RET_STATUS_NOLOG((graphs.size() > 1U), af::SUCCESS);
   if (support_small_tail_) {
-    if (!has_recompute_) {
+    // Recompute may disable the ordinary template's preference score, but dynamic
+    // small-tail templates still need scoring for runtime capacity checks.
+    if (!has_recompute_ || graphs.size() == kTemplateSizeAll) {
       score_functions.resize(graphs.size());
       const auto concat_node = FindConcatNodes(graphs.front()).front();
       GE_CHK_STATUS_RET(
@@ -216,7 +281,7 @@ Status ConcatFusionCaseGenerator::GenerateScoreFunctions(const std::vector<ascir
       const auto concat_node = FindConcatNodes(graphs.front()).front();
       constexpr uint32_t kMaxNumInputs = 16;
       if ((!has_recompute_) && (concat_node->inputs.Size() <= kMaxNumInputs) &&
-          IsSmallBlock(concat_node, concat_dim_)) {
+          IsSmallBlock(concat_node, concat_dim_) && !CanCompareAlignedSliceStores(concat_node, concat_dim_)) {
         score_functions.resize(graphs.size());
         ConcatScoreFunctionGenerator::GenerateScoreOne(score_functions.front());
       }

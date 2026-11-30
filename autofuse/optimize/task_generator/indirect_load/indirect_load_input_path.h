@@ -26,6 +26,8 @@ bool CollectSimtBackwardRegion(const NodePath &roots, const af::AscNodePtr &indi
 
 void CollectSimtOutputConsumerClosure(const af::AscNodePtr &indirect_load, NodeSet &closure);
 
+void CollectSimtOutputStoreTerminals(const af::AscNodePtr &indirect_load, NodePath &terminals);
+
 // [index 链外部 store] index 生产链尾部张量的区域外直连 store 会被 lowering 收为
 // 额外输出链（链值 = Index() 求值器结果），此处将其纳入 SIMT 融合区域（获得
 // kSimtDirectGmBoundary 角色，跳过普通调度发射）；index 链其余无法供值的外部消费者

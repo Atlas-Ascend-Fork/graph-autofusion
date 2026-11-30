@@ -14,6 +14,8 @@
 #include "ascir_node_param/ascir_node_param.h"
 #include "ascir_node_param/ascir_param_builder.h"
 #include "codegen_kernel.h"
+#include "common_utils.h"
+#include "codegen_api_param/codegen_api_param.h"
 #include "utils/api_call_factory.h"
 #include "reduce/reduce_api_call.h"
 #include "reduce/reduce_api_call_base.h"
@@ -219,6 +221,103 @@ void SetAscirNodeParamsForTest(const af::AscNodePtr &node, const ascir_param::As
   auto op_desc = node->GetOpDesc();
   ASSERT_NE(op_desc, nullptr);
   ASSERT_TRUE(op_desc->SetExtAttr("AscirNodeParams", params));
+}
+
+struct Ordered64GenerateResult {
+  std::string code;
+  std::string api_name;
+  std::string semantic_feature;
+};
+
+void BuildOrdered64TestGraph(af::AscGraph &graph, int32_t native_attr, bool contiguous_tail,
+                             bool reordered_logical_axes = false) {
+  const auto rows = graph.CreateSizeVar(2);
+  const auto last = graph.CreateSizeVar(70);
+  auto &z0 = graph.CreateAxis("z0", rows);
+  auto &z1 = graph.CreateAxis("z1", last);
+  af::ascir_op::Data data("data", graph);
+  af::ascir_op::Sum sum("sum");
+  if (native_attr >= 0) {
+    EXPECT_EQ(sum.ir_attr.SetNative_layernorm_reduce(native_attr != 0), af::GRAPH_SUCCESS);
+  }
+  graph.AddNode(sum);
+  sum.x = data.y;
+
+  auto data_node = graph.FindNode("data");
+  auto sum_node = graph.FindNode("sum");
+  ASSERT_NE(data_node, nullptr);
+  ASSERT_NE(sum_node, nullptr);
+  auto &x = data_node->outputs[0].attr;
+  auto &y = sum_node->outputs[0].attr;
+  const af::Expression tail_stride = contiguous_tail ? One : af::Symbol(2);
+  x.dtype = ge::DT_FLOAT;
+  x.axis = {z0.id, z1.id};
+  x.repeats = {rows, last};
+  x.strides = {last, tail_stride};
+  x.vectorized_axis = {z0.id, z1.id};
+  x.vectorized_strides = {last, tail_stride};
+  x.mem.tensor_id = 1;
+  x.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  x.mem.position = af::Position::kPositionVecIn;
+  x.buf.id = 2;
+  y.dtype = ge::DT_FLOAT;
+  y.axis = {z0.id, z1.id};
+  y.repeats = {rows, One};
+  y.strides = {One, Zero};
+  y.vectorized_axis = {z0.id, z1.id};
+  y.vectorized_strides = {One, Zero};
+  y.mem.tensor_id = 3;
+  y.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  y.mem.position = af::Position::kPositionVecOut;
+  y.buf.id = 4;
+  if (reordered_logical_axes) {
+    x.axis = {z1.id, z0.id};
+    x.repeats = {last, rows};
+    x.strides = {tail_stride, last};
+    y.axis = {z1.id, z0.id};
+    y.repeats = {One, rows};
+    y.strides = {Zero, One};
+  }
+}
+
+Ordered64GenerateResult GenerateOrdered64TestApi(const std::string &api_name, int32_t native_attr,
+                                                 bool contiguous_tail = true, bool reordered_logical_axes = false) {
+  af::AscGraph graph("ordered64_codegen_test");
+  BuildOrdered64TestGraph(graph, native_attr, contiguous_tail, reordered_logical_axes);
+  codegen::Tiler tiler;
+  for (const auto &size_var : graph.GetAllSizeVar()) {
+    tiler.AddSizeVar(*size_var);
+  }
+  AddAllAxesToTiler(graph, tiler);
+  codegen::TPipe tpipe("tpipe", tiler);
+  std::string dtype_name = "float";
+  Tensor x(graph.FindNode("data")->outputs[0], dtype_name);
+  Tensor y(graph.FindNode("sum")->outputs[0], dtype_name);
+  EXPECT_EQ(x.Init(), af::SUCCESS);
+  EXPECT_EQ(y.Init(), af::SUCCESS);
+
+  auto node = graph.FindNode("sum");
+  codegen::ReduceApiCall call(api_name);
+  call.node = node;
+  call.node_name = node->GetName();
+  call.tmp_buf_id[-1] = 0;
+  const auto current_axis = std::vector<ascir::AxisId>{graph.GetAllAxis()[0]->id};
+  EXPECT_EQ(call.BuildApiParam(tpipe, current_axis, {std::cref(x)}, {std::cref(y)}), af::SUCCESS);
+  Ordered64GenerateResult result;
+  EXPECT_EQ(call.GenerateApiCallString(tpipe, result.code), af::SUCCESS);
+  const auto api_param = CodegenApiParam::TryGetNodeApiParam(node);
+  if (api_param != nullptr) {
+    result.api_name = api_param->api_name;
+    result.semantic_feature = api_param->semantic_feature;
+  }
+  return result;
+}
+
+void ExpectNoOrdered64Api(const Ordered64GenerateResult &result, const std::string &expected_api) {
+  EXPECT_EQ(result.api_name, expected_api);
+  EXPECT_TRUE(result.semantic_feature.empty());
+  EXPECT_EQ(result.code.find("ReduceSumOrdered64"), std::string::npos);
+  EXPECT_NE(result.code.find("ReduceInit"), std::string::npos);
 }
 
 void SetupReduceTailAxisOneTiler(codegen::Tiler &tiler, std::vector<ascir::AxisId> &current_axis, af::Axis &z0,
@@ -1301,6 +1400,56 @@ TEST_F(ReduceApicallTest, ReduceApicallTest_ReduceMean_NoNeed_MultiReduce_Float)
   Status status = call.Generate(tpipe, current_axis, result);
   // Check the result
   EXPECT_EQ(status, af::SUCCESS);
+}
+
+TEST_F(ReduceApicallTest, ReduceOrdered64_NativeFullTailUsesOrderedApi) {
+  const auto result = GenerateOrdered64TestApi("ReduceSum", 1);
+  EXPECT_EQ(result.api_name, "ReduceSumOrdered64");
+  EXPECT_EQ(result.semantic_feature, ascgen_utils::template_semantic::kOrdered64);
+  EXPECT_NE(result.code.find("ReduceSumOrdered64<float, AscendC::Pattern::Reduce::AR, false>"), std::string::npos)
+      << result.code;
+  EXPECT_EQ(result.code.find("ReduceInit"), std::string::npos);
+}
+
+TEST_F(ReduceApicallTest, ReduceOrdered64_ReorderedLogicalAxesUseActualVectorizedTail) {
+  const auto result = GenerateOrdered64TestApi("ReduceSum", 1, true, true);
+  EXPECT_EQ(result.api_name, "ReduceSumOrdered64");
+  EXPECT_EQ(result.semantic_feature, ascgen_utils::template_semantic::kOrdered64);
+  EXPECT_NE(result.code.find("static_cast<uint32_t>(z1_actual_size)"), std::string::npos) << result.code;
+  EXPECT_NE(result.code.find("ReduceSumOrdered64<float, AscendC::Pattern::Reduce::AR, false>"), std::string::npos)
+      << result.code;
+}
+
+TEST_F(ReduceApicallTest, ReduceOrdered64_ReorderedLogicalAxesRejectNonContiguousActualTail) {
+  const auto result = GenerateOrdered64TestApi("ReduceSum", 1, false, true);
+  ExpectNoOrdered64Api(result, "ReduceSum");
+  EXPECT_NE(result.code.find("ReduceSum<float, AscendC::Pattern::Reduce::AR, false>"), std::string::npos)
+      << result.code;
+}
+
+TEST_F(ReduceApicallTest, ReduceOrdered64_MissingOrFalseAttrKeepsReduceSum) {
+  for (int32_t native_attr : {-1, 0}) {
+    SCOPED_TRACE(native_attr);
+    const auto result = GenerateOrdered64TestApi("ReduceSum", native_attr);
+    ExpectNoOrdered64Api(result, "ReduceSum");
+    EXPECT_NE(result.code.find("ReduceSum<float, AscendC::Pattern::Reduce::AR, false>"), std::string::npos)
+        << result.code;
+  }
+}
+
+TEST_F(ReduceApicallTest, ReduceOrdered64_MeanKeepsReduceSumWithPostProcess) {
+  const auto result = GenerateOrdered64TestApi("ReduceMean", 1);
+  ExpectNoOrdered64Api(result, "ReduceSum");
+  EXPECT_NE(result.code.find("ReduceSum<float, AscendC::Pattern::Reduce::AR, false>"), std::string::npos)
+      << result.code;
+  EXPECT_NE(result.code.find("Muls("), std::string::npos) << result.code;
+}
+
+TEST_F(ReduceApicallTest, ReduceOrdered64_NonContiguousTailKeepsReduceSum) {
+  const auto result = GenerateOrdered64TestApi("ReduceSum", 1, false);
+  ExpectNoOrdered64Api(result, "ReduceSum");
+  EXPECT_NE(result.code.find("ReduceSum<float, AscendC::Pattern::Reduce::AR, false>"), std::string::npos)
+      << result.code;
 }
 
 TEST_F(ReduceApicallTest, ReduceShadowCheck_DoesNotFailWhenNodeParamsMissing) {

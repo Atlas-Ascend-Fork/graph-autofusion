@@ -30,6 +30,7 @@
 #include "../../common/att/soc_perf_test_config.h"
 #include "ascgraph_info_complete.h"
 #include "asc_graph_utils.h"
+#include "optimize/pre_process/pre_process.h"
 #if defined(FALSE)
 #pragma push_macro("FALSE")
 #undef FALSE
@@ -8261,6 +8262,32 @@ void SetScheduledMatmulOffset(ascir::FusedScheduledResult &fused, int64_t offset
     }
   }
 }
+
+void SetScheduledMatmulHasRelu(const std::vector<ascir::ScheduleGroup> &groups) {
+  for (const auto &group : groups) {
+    for (const auto &impl : group.impl_graphs) {
+      for (const auto &node : impl.GetAllNodes()) {
+        if (node->GetType() == af::ascir_op::MatMul::Type) {
+          auto attr = node->attr.ir_attr->DownCastTo<af::ascir_op::MatMul::AscMatMulIrAttrDef>();
+          ASSERT_NE(attr, nullptr);
+          ASSERT_EQ(attr->SetHas_relu(1), af::SUCCESS);
+        }
+      }
+    }
+  }
+}
+
+void SetScheduledMatmulFixpipeMarker(std::vector<ascir::ScheduleGroup> &groups) {
+  for (auto &group : groups) {
+    for (auto &impl : group.impl_graphs) {
+      for (const auto &node : impl.GetAllNodes()) {
+        if (node->GetType() == af::ascir_op::MatMul::Type) {
+          ASSERT_TRUE(af::AttrUtils::SetBool(node->GetOpDesc(), af::pre_process::kInductorFixpipeReluAttr, true));
+        }
+      }
+    }
+  }
+}
 }  // namespace
 
 TEST_F(TestCodegenTiling, InductorMatmulDispatchShouldPruneOnlyUnreachableBasicStrategies) {
@@ -8296,6 +8323,62 @@ TEST_F(TestCodegenTiling, InductorMatmulDispatchShouldPruneOnlyUnreachableBasicS
       EXPECT_NE(basic_launch.find("_DISPATCH_MATMUL(1, " + strategy + ","), std::string::npos) << strategy;
     }
   }
+}
+
+TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallback) {
+  auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  ASSERT_TRUE(ascgen_utils::IsCubeCommonFusedScheduled(fused));
+  ASSERT_EQ(fused.output_nodes.size(), 1U);
+  ASSERT_EQ(fused.node_idx_to_scheduled_results.size(), 1U);
+  const codegen::Codegen codegen(codegen::CodegenOptions{});
+
+  codegen::CodegenResult unmarked;
+  ASSERT_EQ(codegen.GenerateForInductor(fused, unmarked), af::SUCCESS);
+  EXPECT_EQ(unmarked.tiling.find("is_cv_fixpipe_relu_key"), std::string::npos);
+
+  // Emulate the marker in the scheduled Common graph to test the codegen contract.
+  for (auto &result : fused.node_idx_to_scheduled_results.front()) {
+    if (result.cube_type != ascir::CubeTemplateType::kCommon) {
+      continue;
+    }
+    ASSERT_NO_FATAL_FAILURE(SetScheduledMatmulFixpipeMarker(result.schedule_groups));
+  }
+  ASSERT_NE(codegen::FindInductorFixpipeReluCube(fused).impl, nullptr);
+
+  codegen::CodegenResult marked;
+  ASSERT_EQ(codegen.GenerateForInductor(fused, marked), af::SUCCESS);
+  EXPECT_NE(marked.tiling.find("if (is_cv_fixpipe_relu_key(cube_tiling_key))"), std::string::npos);
+  EXPECT_NE(marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("if constexpr (FUSION_MODE == 2)"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("if constexpr (MIX_MODE == 2)"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("_DISPATCH_MATMUL(2, 1, 0, 0, MatMulV3BasicTilingData);"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, GeDynamicFixpipeKeepsTheSameNativeKeyOnHostAndDevice) {
+  auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  const auto &groups = fused.node_idx_to_scheduled_results.front();
+  for (const auto &result : groups) {
+    if (result.cube_type != ascir::CubeTemplateType::kCommon) {
+      continue;
+    }
+    SetScheduledMatmulHasRelu(result.schedule_groups);
+  }
+  ASSERT_NE(codegen::FindFixpipeReluCube(fused, false).impl, nullptr);
+  const std::string host = GenCubeFusionTilingBody(fused, fused, "");
+  std::string device;
+  const codegen::Codegen codegen(codegen::CodegenOptions{});
+  ASSERT_EQ(codegen.GenerateKernel(fused, device), af::SUCCESS);
+  EXPECT_NE(host.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
+  EXPECT_NE(host.find("context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));"), std::string::npos);
+  EXPECT_NE(device.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
+  EXPECT_NE(device.find("if constexpr (const int64_t key = cv_cube_tiling_key;"), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, InductorBatchMatmulDispatchShouldKeepReachableBasicFallbacks) {
@@ -8434,8 +8517,10 @@ TEST_F(TestCodegenTiling, BroadcastBatchUsesCommonPayloadAndRejectsUbDispatch) {
               std::string::npos);
     EXPECT_NE(
         launch.find(
-            "if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 1, MIX))"),
+            "if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), MODE, MIX))"),
         std::string::npos);
+    EXPECT_NE(launch.find("_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 0, 0, ITER, BMODEL, FL, LO, 1, 0)"),
+              std::string::npos);
   }
 }
 

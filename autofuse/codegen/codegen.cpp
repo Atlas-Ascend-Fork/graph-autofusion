@@ -474,6 +474,13 @@ Status Codegen::Generate(const std::map<std::string, std::string> &shape_info,
 std::string Codegen::GenerateTilingData(const ascir::FusedScheduledResult &fused_schedule_result,
                                         bool is_inductor) const {
   std::stringstream ss;
+  const auto io_num = fused_schedule_result.input_nodes.size() + fused_schedule_result.output_nodes.size();
+  if (!is_inductor && io_num < kMaxUnfoldedIoNum && FindFixpipeReluCube(fused_schedule_result, false).impl != nullptr) {
+    ss << "#define GE_CV_FIXPIPE_GRAPH 1\n";
+    if (CvBasicMatMulNeedsVectorRelu(fused_schedule_result)) {
+      ss << "#define GE_CV_BASIC_MM_VECTOR_RELU 1\n";
+    }
+  }
   ss << TilingData("Autofuse").Generate(fused_schedule_result, is_inductor);
   return ss.str();
 }

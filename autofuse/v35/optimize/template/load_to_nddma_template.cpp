@@ -12,12 +12,38 @@
 #include "graph_utils.h"
 #include "indirect_load_utils.h"
 #include "common_utils.h"
+#include "nddma_template.h"
 #include "un_alignment_strategy.h"
 #include "tensor_layout_utils.h"
 #include "platform/common/base_alignment_strategy.h"
 
 namespace optimize {
 namespace semantic = ascgen_utils::template_semantic;
+
+namespace {
+af::Status TryGenNddmaWithBroadcast(const af::AscNodePtr &node, af::AscGraph &new_case, bool &generated) {
+  generated = false;
+  if (node->GetOutAllNodes().size() != 1UL) {
+    return af::SUCCESS;
+  }
+  const auto load_out_anchor = node->GetOutDataAnchor(0);
+  GE_CHECK_NOTNULL(load_out_anchor);
+  const auto &peer_in_anchors = load_out_anchor->GetPeerInDataAnchors();
+  if (peer_in_anchors.empty()) {
+    return af::SUCCESS;
+  }
+  const auto peer_in_anchor = peer_in_anchors.at(0);
+  GE_CHECK_NOTNULL(peer_in_anchor);
+  const auto out_node = std::dynamic_pointer_cast<af::AscNode>(peer_in_anchor->GetOwnerNode());
+  if (out_node == nullptr || !af::ops::IsOps<af::ascir_op::Broadcast>(out_node)) {
+    return af::SUCCESS;
+  }
+  // 直接复用 NDDMA 合并逻辑，避免独立 Broadcast 与 NDDMA 输出布局失配。
+  GE_ASSERT_SUCCESS(NddmaTemplate::GenNddmaNode(node, out_node, new_case));
+  generated = true;
+  return af::SUCCESS;
+}
+}  // namespace
 
 std::string LoadToNddmaTemplate::GenName(const std::string &general_case_name) {
   return general_case_name + "_load_to_nddma";
@@ -43,7 +69,7 @@ af::Status LoadToNddmaTemplate::Generate(const af::AscGraph &origin_graph,
   }
   for (const auto &node : new_case.GetAllNodes()) {
     GE_CHECK_NOTNULL(node);
-    if (!af::ops::IsOps<af::ascir_op::Load>(node)) {
+    if (!af::ops::IsOps<af::ascir_op::Load>(node) && !af::ops::IsOps<af::ascir_op::Nddma>(node)) {
       continue;
     }
     if (ascgen_utils::indirect_load::GetTemplateBehavior(node).uses_direct_gm_pipeline) {
@@ -52,10 +78,15 @@ af::Status LoadToNddmaTemplate::Generate(const af::AscGraph &origin_graph,
     ascgen_utils::DiscontinuityInfo info;
     GE_ASSERT_SUCCESS(ascgen_utils::TensorLayoutUtils::AnalyzeLoadDiscontinuity(node->outputs[0].attr, info),
                       "Failed to analyze discontinuity info for node:[%s].", node->GetNamePtr());
-    bool need_align_at_repeat1 = info.has_multiple_discontinuities && info.is_tail_axis_discontinuous;
-    if (IsLoadNeedAlign(node) || need_align_at_repeat1) {
-      GE_ASSERT_SUCCESS(GenLoadToGenNddmaNode(node));
-      GE_ASSERT_SUCCESS(ascgen_utils::SetTemplateSemanticTransform(node, semantic::kLoad));
+    const bool need_align_at_repeat1 = info.has_multiple_discontinuities && info.is_tail_axis_discontinuous;
+    const bool need_align = IsLoadNeedAlign(node) || need_align_at_repeat1;
+    if (need_align) {
+      bool generated = false;
+      GE_ASSERT_SUCCESS(TryGenNddmaWithBroadcast(node, new_case, generated));
+      if (!generated) {
+        GE_ASSERT_SUCCESS(GenLoadToGenNddmaNode(node));
+        GE_ASSERT_SUCCESS(ascgen_utils::SetTemplateSemanticTransform(node, semantic::kLoad));
+      }
       is_nddma_generated = true;
     }
   }

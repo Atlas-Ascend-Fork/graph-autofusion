@@ -103,6 +103,29 @@ std::string GenBmmInputPackSemanticLog(const ascir::FusedScheduledResult &fused)
   return "";
 }
 
+// Record the actual Cube implementation selected at runtime, before returning without ATT.
+std::string GenInductorFixpipeReluSemanticLog(const FixpipeReluCube &cube) {
+  const auto name = NormalizeTemplateSemanticName(MakeTemplateSemanticName(
+      template_semantic::kMatMul, template_semantic::kFixpipe, "", {template_semantic::kRelu}));
+  std::stringstream ss;
+  ss << "    if (ShouldEmitFinalTiling()) {\n"
+     << "      try {\n"
+     << "        TemplateSemanticRecord record;\n"
+     << "        record.stage = \"cube_tiling\";\n"
+     << "        record.has_group = record.has_identity = true;\n"
+     << "        record.graph = " << cube.graph_index << "U;\n"
+     << "        record.result = " << cube.result_index << "U;\n"
+     << "        record.group = " << cube.group_index << "U;\n"
+     << "        record.tiling_key = static_cast<uint32_t>(cube_tiling_key);\n"
+     << "        record.template_name = \"" << template_semantic::kFixpipe << "\";\n"
+     << "        record.semantic_name = \"" << name << "\";\n"
+     << "        record.name_status = \"exact\";\n"
+     << "        EmitTemplateSemanticRecord(record);\n"
+     << "      } catch (...) {}\n"
+     << "    }\n";
+  return ss.str();
+}
+
 std::string GenWorkspaceCheckedHelpers() {
   std::stringstream ss;
   ss << "inline bool CheckedWorkspaceAdd(uint64_t lhs, uint64_t rhs, uint64_t &result) {\n"
@@ -362,8 +385,7 @@ std::string GetFallbackSolverMacros() {
          "#define True true\n#define False false\n#define MAX_SOLUTION 50\n";
 }
 
-std::string GetFallbackSolverFunctions() {
-  return R"(namespace optiling {
+constexpr char kFallbackSolverCode[] = R"(namespace optiling {
 template <typename T, typename U>
 inline auto Max(T a, U b) {
   return static_cast<double>(a) > static_cast<double>(b) ? a : b;
@@ -402,6 +424,41 @@ template <typename T1, typename T2>
 inline auto Mod(T1 a, T2 b) -> typename std::enable_if<std::is_floating_point<T1>::value ||
                                                        std::is_floating_point<T2>::value,
                                                    decltype(std::fmod(a, b))>::type {
+  // Classify IEEE binary32/binary64 bits before converting nonnegative integers.
+  // Negative zero, zero divisors, fractions and exceptional values retain the fmod path.
+  using Result = decltype(std::fmod(a, b));
+  const auto as_uint32 = [](Result value, uint32_t &integer) {
+    if (!((std::is_same<Result, float>::value && sizeof(Result) == 4U) ||
+          (std::is_same<Result, double>::value && sizeof(Result) == 8U))) {
+      return false;
+    }
+    using Bits = typename std::conditional<sizeof(Result) == 8U, uint64_t, uint32_t>::type;
+    constexpr uint32_t kFractionBits = sizeof(Result) == 8U ? 52U : 23U;
+    constexpr uint32_t kExponentBias = sizeof(Result) == 8U ? 1023U : 127U;
+    Bits bits = 0;
+    __builtin_memcpy(&bits, &value, sizeof(bits));
+    if (bits == 0U) {
+      integer = 0U;
+      return true;
+    }
+    const auto exponent_with_sign = bits >> kFractionBits;
+    if (exponent_with_sign < kExponentBias || exponent_with_sign >= kExponentBias + 32U) {
+      return false;
+    }
+    const auto exponent = exponent_with_sign - kExponentBias;
+    const Bits fraction_mask =
+        exponent >= kFractionBits ? Bits{0} : (Bits{1} << (kFractionBits - exponent)) - 1U;
+    if ((bits & fraction_mask) != 0U) {
+      return false;
+    }
+    integer = static_cast<uint32_t>(value);
+    return true;
+  };
+  uint32_t left = 0U;
+  uint32_t right = 0U;
+  if (as_uint32(static_cast<Result>(a), left) && as_uint32(static_cast<Result>(b), right) && right != 0U) {
+    return static_cast<Result>(left % right);
+  }
   return std::fmod(a, b);
 }
 template <typename TI, typename TO>
@@ -410,6 +467,9 @@ inline TO &RefToRef(TI &value) {
 }
 }  // namespace optiling
 )";
+
+std::string GetFallbackSolverFunctions() {
+  return kFallbackSolverCode;
 }
 
 void EnsureFallbackAtomicHeaders(std::map<std::string, std::string> &headers, const std::string &pgo_body,
@@ -1099,7 +1159,7 @@ std::string TilingLib::TilingFuncDefForInductor(const ascir::FusedScheduledResul
   }
   ss << this->GenGetWorkspaceSizeFunc(tiling_data_name, elemwise_schedule_result) << std::endl;
   ss << this->GenTilingFuncForInductor(fused_schedule_result, elemwise_schedule_result, tiling_func_name,
-                                       tiling_data_name)
+                                       tiling_data_name, launch_decouple)
      << std::endl;
   ss << kTilingHeadCceKtTestGuard << std::endl;
   ss << this->ExternFunctionDeclare(elemwise_schedule_result, tiling_data_name) << std::endl;
@@ -1447,9 +1507,26 @@ void TilingLib::AppendCvInductorTailReturnCode(std::stringstream &ss) const {
   ss << "}" << std::endl;
 }
 
+namespace {
+void AppendInductorFixpipeReluSelection(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
+                                        bool launch_decouple) {
+  const auto fixpipe_cube = launch_decouple ? FixpipeReluCube{} : FindInductorFixpipeReluCube(fused_schedule_result);
+  if (fixpipe_cube.impl != nullptr) {
+    ss << "  if (is_cv_fixpipe_relu_key(cube_tiling_key)) {\n"
+          "    tiling->cv_tiling_data = {};\n"
+          "    tiling->cv_tiling_data.fusion_mode = 2;\n"
+          "    *blockDim = cube_block_dim;\n"
+          "    *workspaceSize = static_cast<uint64_t>(ws_size);\n";
+    ss << GenInductorFixpipeReluSemanticLog(fixpipe_cube);
+    ss << "    return 0;\n"
+          "  }\n";
+  }
+}
+}  // namespace
+
 std::string TilingLib::GenCubeFusionTilingBodyInductor(const ascir::FusedScheduledResult &fused_schedule_result,
                                                        const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                                       const std::string &shape_dim_param) const {
+                                                       const std::string &shape_dim_param, bool launch_decouple) const {
   std::stringstream ss;
   MatMulCubeInfo cube_info;
   uint64_t count = 0U;
@@ -1460,6 +1537,7 @@ std::string TilingLib::GenCubeFusionTilingBodyInductor(const ascir::FusedSchedul
   if (ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
     return ss.str();
   }
+  AppendInductorFixpipeReluSelection(ss, fused_schedule_result, launch_decouple);
   ss << GenBmmInputPackSemanticLog(fused_schedule_result);
   AppendInductorCubeVectorInitialization(ss);
 
@@ -1525,6 +1603,11 @@ std::string TilingLib::GenCallCubeTilingForInductor(const ascir::FusedScheduledR
   AppendCvCoreLimitHelperDefs(ss, fused_schedule_result);
   AppendCvSafetyMixModeHelperDefs(ss, cube_info.is_batch);
   AppendCvUbSupportedKeyHelperDef(ss, (!cube_info.is_batch && cube_info.type_size == sizeof(float)) ? "true" : "false");
+
+  if (FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr) {
+    ss << "constexpr bool is_cv_fixpipe_relu_key(int64_t key) { return "
+       << GenCvFixpipeReluKeyExpr(fused_schedule_result) << "; }\n";
+  }
 
   // 在CallCubeTiling函数之前定义全局变量（用于静态shape常量生成）
   ss << "// Global variable to store tiling bytes for const generation in static shape\n";
@@ -1640,7 +1723,8 @@ std::string TilingLib::GenPlainInductorTilingTail(const ascir::FusedScheduledRes
 
 std::string TilingLib::GenTilingFuncForInductor(const ascir::FusedScheduledResult &fused_schedule_result,
                                                 const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                                const std::string func, const std::string tiling) const {
+                                                const std::string func, const std::string tiling,
+                                                bool launch_decouple) const {
   std::stringstream ss;
   codegen::PgoShapeStringStream pgo_shape_dim;
   std::vector<std::string> dynamic_shape_vars;
@@ -1679,7 +1763,7 @@ std::string TilingLib::GenTilingFuncForInductor(const ascir::FusedScheduledResul
 
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
     return ss.str() + GenCubeFusionTilingBodyInductor(fused_schedule_result, elemwise_schedule_result,
-                                                      pgo_shape_dim.shape_dim_use.str());
+                                                      pgo_shape_dim.shape_dim_use.str(), launch_decouple);
   }
   ss << GenPlainInductorTilingTail(elemwise_schedule_result, pgo_shape_dim, tiling);
   ss << GenInductorTilingV2(dynamic_shape_vars, func, tiling);
@@ -2161,6 +2245,23 @@ std::vector<bool> TilingLib::GetCvUbBufferPolicies(const ascir::FusedScheduledRe
   return non_db_cases;
 }
 
+static void AppendGeDynamicFixpipeTiling(std::stringstream &ss, const ascir::FusedScheduledResult &fused) {
+  ss << "#ifdef GE_CV_DYNAMIC_FIXPIPE\n"
+        "  if (const int64_t key = cube_tiling_key; "
+     << GenCvFixpipeReluKeyExpr(fused)
+     << ") {\n"
+        "    uint64_t total_workspace_size = 0U;\n"
+        "    if (!CheckedWorkspaceAdd(static_cast<uint64_t>(ws_size), parse->api_workspace_size, "
+        "total_workspace_size)) { return ge::GRAPH_FAILED; }\n"
+        "    context->SetBlockDim(cube_block_dim);\n"
+        "    context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));\n"
+        "    context->SetLocalMemorySize(0);\n"
+        "    *context->GetWorkspaceSizes(1) = total_workspace_size;\n"
+        "    return ge::GRAPH_SUCCESS;\n"
+        "  }\n"
+        "#endif\n";
+}
+
 std::string TilingLib::GenCubeFusionTilingBody(const ascir::FusedScheduledResult &fused_schedule_result,
                                                const ascir::FusedScheduledResult &elemwise_schedule_result,
                                                const std::string &shape_dim_param) const {
@@ -2170,6 +2271,9 @@ std::string TilingLib::GenCubeFusionTilingBody(const ascir::FusedScheduledResult
                     "[Extract][MatMulCubeInfo]Failed to extract MatMul cube info from FusedScheduledResult");
   const bool is_ub_fused = ascgen_utils::IsCubeUBFusedScheduled(fused_schedule_result);
   AppendCubeFusionInitCode(ss, shape_dim_param, is_ub_fused);
+  if (FindFixpipeReluCube(fused_schedule_result, false).impl != nullptr) {
+    AppendGeDynamicFixpipeTiling(ss, fused_schedule_result);
+  }
   if (is_ub_fused) {
     AppendCubeFusionUbModeCode(ss, elemwise_schedule_result, cube_info, GetCvUbBufferPolicies(fused_schedule_result));
   } else {

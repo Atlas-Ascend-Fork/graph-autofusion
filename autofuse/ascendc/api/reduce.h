@@ -209,4 +209,45 @@ __aicore__ inline void ReduceSumInt32(const LocalTensor<T> &dst, const LocalTens
   ResetMask();
 }
 
+template <typename T, class pattern, bool isReuseSource = false>
+__aicore__ inline void ReduceSumOrdered64(const LocalTensor<T> &dst, const LocalTensor<T> &src,
+                                          const LocalTensor<uint8_t> &tmp_buf, const uint32_t src_shape[],
+                                          bool src_inner_pad) {
+  static_assert(SupportType<T, float>(), "ReduceSumOrdered64 only supports float");
+  static_assert(SupportType<pattern, Pattern::Reduce::AR>(), "ReduceSumOrdered64 only supports AR");
+  constexpr uint32_t kOrderedLanes = 64;
+  const uint32_t first = src_shape[0];
+  const uint32_t last = src_shape[1];
+  constexpr uint32_t align_size = ONE_BLK_SIZE / sizeof(T);
+  const uint32_t src_stride = src_inner_pad ? (last + align_size - 1U) / align_size * align_size : last;
+  ASSERT(last > 0 && "ReduceSumOrdered64 requires a non-empty reduce axis.");
+  const uint32_t aligned_last = last / kOrderedLanes * kOrderedLanes;
+  const uint32_t tail = last - aligned_last;
+  const uint32_t whole_reduce_size = last < kOrderedLanes ? last : kOrderedLanes;
+  LocalTensor<T> tmp = tmp_buf.template ReinterpretCast<T>();
+  ResetMask();
+  SetMaskNorm();
+  for (uint32_t row = 0; row < first; ++row) {
+    Adds(tmp, src[row * src_stride], static_cast<T>(0), whole_reduce_size);
+    AscendC::PipeBarrier<PIPE_V>();
+    for (uint32_t offset = kOrderedLanes; offset < aligned_last;) {
+      const uint32_t remaining = (aligned_last - offset) / kOrderedLanes;
+      const uint32_t repeat_times = remaining > MAX_REPEAT_TIMES ? MAX_REPEAT_TIMES : remaining;
+      Add(tmp, src[row * src_stride + offset], tmp, kOrderedLanes, repeat_times,
+          {DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, 0, DEFAULT_REPEAT_STRIDE, 0});
+      AscendC::PipeBarrier<PIPE_V>();
+      offset += repeat_times * kOrderedLanes;
+    }
+    if (tail > 0 && aligned_last > 0) {
+      Add(tmp, src[row * src_stride + aligned_last], tmp, tail, 1,
+          {DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, 0, DEFAULT_REPEAT_STRIDE, 0});
+      AscendC::PipeBarrier<PIPE_V>();
+    }
+    WholeReduceSum<T>(dst[row], tmp, whole_reduce_size, 1, 1, DEFAULT_BLK_STRIDE,
+                      whole_reduce_size * sizeof(T) / ONE_BLK_SIZE);
+    AscendC::PipeBarrier<PIPE_V>();
+  }
+  SetMaskCount();
+}
+
 #endif  // __ASCENDC_API_REDUCE_H__

@@ -264,7 +264,9 @@ class AscIrAttrDefBase {
   graphStatus Serialize(ascendc_ir::proto::AscIrAttrDef &asc_ir_attr_def);
   graphStatus Deserialize(const ascendc_ir::proto::AscIrAttrDef &asc_ir_attr_def);
   std::unique_ptr<AscIrAttrDefBase> Clone();
-  ;
+  bool HasAttr(const std::string &name) const {
+    return attr_store_.Exists(name);
+  };
   template <typename T>
   graphStatus GetAttrValue(const std::string &attr_name, T &attr_value) {
     auto *const v = attr_store_.GetAnyValue(attr_name);

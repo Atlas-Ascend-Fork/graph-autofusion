@@ -16,6 +16,8 @@
 namespace af {
 namespace pre_process {
 
+inline constexpr char kInductorFixpipeReluAttr[] = "_inductor_fixpipe_relu";
+
 class PreProcess {
  public:
   static af::Status Run(af::AscGraph &asc_graph);

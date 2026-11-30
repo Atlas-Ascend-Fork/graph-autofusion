@@ -601,7 +601,14 @@ function build_package_inner(){
   # cache entry also disables Autofuse install rules in autofuse/CMakeLists.txt
   # and would silently produce a SuperKernel-only run package.  Packaging is
   # always a product build, so explicitly reset the guard here.
-  cmake_config "-DRUN_TEST=0"
+  #
+  # --pkg 场景下首轮 configure（见下方 main 流程）已包含 -DRUN_TEST=0，这里的
+  # 重复 configure 属于冗余步骤；且它会让 LLVM 的确定性归档开关
+  # （CMAKE_*_ARCHIVE_CREATE cache）在第二轮才生效，导致静态库重归档并触发
+  # libaihac_codegen.so 重链（MLIR 构建下约 20 分钟），因此跳过。
+  if [ "X$ENABLE_AUTOFUSE" != "Xon" ]; then
+    cmake_config "-DRUN_TEST=0"
+  fi
   build "all package"
 }
 

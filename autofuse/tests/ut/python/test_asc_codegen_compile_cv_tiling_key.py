@@ -36,11 +36,19 @@ def decide_template(
     is_conv=False,
     has_relu=False,
     cube_block_dim=28,
+    input_dtype="float16",
 ):
     monkeypatch.setattr(module, "static_shape_cv_compile", lambda **kwargs: vector_key)
     context = module.StaticCompileContext("kernel", "temp", "graph", 56, False, "", "")
     tiling_info = SimpleNamespace(tiling_key=cube_key, file_content="")
-    cube_info = [4, is_batch, cube_block_dim, [False], has_relu]
+    cube_info = [
+        4,
+        is_batch,
+        cube_block_dim,
+        [False],
+        has_relu,
+        [{"dtype": input_dtype}],
+    ]
     header = module.template_decider(context, tiling_info, cube_info, is_conv=is_conv)
     return header, tiling_info.file_content
 
@@ -70,6 +78,64 @@ def test_matmul_host_key_preserves_native_kernel_entry(
         has_relu=has_relu,
     )
     assert f"#define CUBE_TILING_KEY {cube_key}\n" in header
+
+
+@pytest.mark.parametrize(
+    "cube_key,is_batch,has_relu,expected",
+    [
+        (65, False, True, True),  # Legacy Basic, B transposed.
+        (2, False, True, True),  # Tensor Basic.
+        (82, False, True, True),  # Tensor Basic, both inputs transposed.
+        (2, True, True, True),  # Tensor Basic, for-batch iteration.
+        (2, False, False, False),  # No ReLU in the graph.
+        (4098, False, True, False),  # Tensor Stream-K.
+        (0x10001, False, True, True),  # Basic API A full load.
+        (
+            0x20051,
+            True,
+            True,
+            True,
+        ),  # Basic API B full load, BMM with both inputs transposed.
+        (0x10002, True, True, True),  # Tensor API A full load, BMM.
+        (0x20002, False, True, True),  # Tensor API B full load, MM.
+        (0x30002, False, True, False),  # AB full load has no supported dispatch.
+        (0x120002, False, True, False),  # Aligned output uses a different kernel.
+        (0x1001, False, True, False),  # Basic API Stream-K.
+        (0x102, True, True, False),  # Tensor Basic with a different batch iteration.
+    ],
+)
+def test_matmul_fixpipe_mode_reaches_device_header(
+    compile_module, monkeypatch, cube_key, is_batch, has_relu, expected
+):
+    _, device_header = decide_template(
+        compile_module, monkeypatch, cube_key, 0, is_batch=is_batch, has_relu=has_relu
+    )
+    assert ("#define CV_RELU_FIXPIP_MODE 1\n" in device_header) == expected
+
+
+@pytest.mark.parametrize(
+    "cube_key,is_batch,expected",
+    [
+        (1, False, False),
+        (0x51, False, False),
+        (1, True, True),
+        (2, False, True),
+        (0x10001, False, True),
+    ],
+)
+def test_fp32_matmul_fixpipe_avoids_implicit_basic_split_k(
+    compile_module, monkeypatch, cube_key, is_batch, expected
+):
+    _, device_header = decide_template(
+        compile_module,
+        monkeypatch,
+        cube_key,
+        0,
+        is_batch=is_batch,
+        has_relu=True,
+        input_dtype="float32",
+    )
+    assert ("#define CV_RELU_FIXPIP_MODE 1\n" in device_header) == expected
 
 
 @pytest.mark.parametrize("vector_key,mode", [(0, "CV_UB_NO_DB"), (1, "CV_UB_DB")])

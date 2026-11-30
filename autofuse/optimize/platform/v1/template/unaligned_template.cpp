@@ -12,7 +12,23 @@
 #include "graph_utils.h"
 namespace {
 constexpr uint32_t kAlignWidth = 32U;
+
+bool IsNonScalarBroadcast(const af::AscNodePtr &node) {
+  return node != nullptr && optimize::ScheduleUtils::IsBroadcast(node) &&
+         !optimize::ScheduleUtils::IsScalarBroadcastNode(node);
 }
+
+// Collect a Broadcast and all of its data ancestors. The unaligned template keeps this whole
+// region 32B aligned and only compacts nodes after the Broadcast.
+void CollectBroadcastInputRegion(const af::NodePtr &node, std::set<af::NodePtr> &region) {
+  if (node == nullptr || !region.insert(node).second) {
+    return;
+  }
+  for (const auto &in_node : node->GetInDataNodes()) {
+    CollectBroadcastInputRegion(in_node, region);
+  }
+}
+}  // namespace
 
 namespace optimize {
 
@@ -81,6 +97,41 @@ Status UnalignedTemplate::ReverseDfsUnAlignNode(af::AscGraph &impl_graph, const 
   return af::SUCCESS;
 }
 
+bool UnalignedTemplate::HasSharedUnalignConflict(const af::AscGraph &graph) {
+  // The unaligned template keeps the Broadcast input region aligned and compacts everything
+  // downstream of a Broadcast. If a node inside that region is also consumed outside it, the
+  // same buffer would have to be both aligned (for the Broadcast) and compact (for the other
+  // path). ReverseDfsUnAlignNode would compact the shared node in place through the outside
+  // path, while the Broadcast still reads it with the aligned stride, producing wrong rows.
+  std::set<af::NodePtr> broadcast_input_region;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (IsNonScalarBroadcast(node)) {
+      CollectBroadcastInputRegion(node, broadcast_input_region);
+    }
+  }
+  for (const auto &node : broadcast_input_region) {
+    const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
+    if (asc_node == nullptr || ScheduleUtils::IsIOBuffer(node) || ScheduleUtils::IsRemovePad(node)) {
+      continue;
+    }
+    // NeedRemovePad() returns true for non-scalar Broadcast and non-continuous Load: the reverse
+    // DFS inserts a RemovePad and keeps them aligned. A Broadcast with more than one output is
+    // treated as non-scalar there (IsScalarBroadcastNode requires exactly one output), so any
+    // Broadcast that can also be consumed outside the region is protected and skipped here.
+    if (NeedRemovePad(asc_node)) {
+      continue;
+    }
+    for (const auto &out_node : node->GetOutDataNodes()) {
+      if (out_node != nullptr && broadcast_input_region.count(out_node) == 0UL) {
+        GELOGI("Node %s[%s] in Broadcast input region has consumer %s[%s] outside; skip unaligned template.",
+               asc_node->GetTypePtr(), asc_node->GetNamePtr(), out_node->GetTypePtr(), out_node->GetNamePtr());
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * 在optimized graph基础上，对已经对齐到32B的vector_stride进行还原。具体逻辑如下：
  * 1. broadcast以及broadcast之前的节点尾轴正常对齐，broadcast之后的节点尾轴不做32B对齐。
@@ -91,7 +142,7 @@ Status UnalignedTemplate::ReverseDfsUnAlignNode(af::AscGraph &impl_graph, const 
  */
 af::Status UnalignedTemplate::Generate(const af::AscGraph &origin_graph,
                                        [[maybe_unused]] const af::AscGraph &based_case, af::AscGraph &new_case) {
-  if (!ScheduleUtils::NotNeedAlignVectorStride(origin_graph)) {
+  if (!ScheduleUtils::NotNeedAlignVectorStride(origin_graph) || HasSharedUnalignConflict(origin_graph)) {
     GELOGD("No need to generate unaligned template for TilingCase: %s", origin_graph.GetName().c_str());
     return af::FAILED;
   }

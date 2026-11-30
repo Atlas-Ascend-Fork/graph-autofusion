@@ -9,15 +9,87 @@
  */
 
 #include "codegen_tiling_utils.h"
+#include "ascir_ops.h"
 #include "common_utils.h"
 #include "common/platform_context.h"
+#include "optimize/pre_process/pre_process.h"
 
 #include <cstdint>
 #include <algorithm>
 #include <limits>
-#include "common_utils.h"
 
 namespace codegen {
+
+namespace {
+bool HasFixpipeRelu(const ascir::ImplGraph &graph, bool is_inductor) {
+  if (!is_inductor && !ascgen_utils::IsCubeType(graph)) {
+    return false;
+  }
+  for (const auto &node : graph.GetAllNodes()) {
+    if (!is_inductor) {
+      ascgen_utils::MatMulAttr attr;
+      const auto &type = node->GetType();
+      if ((type == af::ascir_op::MatMul::Type || type == af::ascir_op::MatMulBias::Type ||
+           type == af::ascir_op::BatchMatMul::Type || type == af::ascir_op::BatchMatMulBias::Type) &&
+          ascgen_utils::ParseMatmulAttr(node, attr) == af::SUCCESS && attr.has_relu != 0) {
+        return true;
+      }
+      continue;
+    }
+    bool enabled = false;
+    if (af::AttrUtils::GetBool(node->GetOpDesc(), af::pre_process::kInductorFixpipeReluAttr, enabled) && enabled) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
+FixpipeReluCube FindFixpipeReluCube(const ascir::FusedScheduledResult &fused, bool is_inductor) {
+  if (fused.output_nodes.size() != 1U || fused.node_idx_to_scheduled_results.size() != 1U ||
+      !ascgen_utils::IsCubeCommonFusedScheduled(fused) || FindBmmInputView(fused) != nullptr) {
+    return {};
+  }
+  const auto &results = fused.node_idx_to_scheduled_results.front();
+  for (size_t result_index = 0U; result_index < results.size(); ++result_index) {
+    if (results[result_index].cube_type != ascir::CubeTemplateType::kCommon) {
+      continue;
+    }
+    const auto &groups = results[result_index].schedule_groups;
+    for (size_t group_index = 0U; group_index < groups.size(); ++group_index) {
+      const auto &graphs = groups[group_index].impl_graphs;
+      const auto impl = std::find_if(graphs.begin(), graphs.end(), [is_inductor](const ascir::ImplGraph &graph) {
+        return HasFixpipeRelu(graph, is_inductor);
+      });
+      if (impl != graphs.end()) {
+        return {&(*impl), 0U, result_index, group_index};
+      }
+    }
+  }
+  return {};
+}
+
+FixpipeReluCube FindInductorFixpipeReluCube(const ascir::FusedScheduledResult &fused) {
+  return FindFixpipeReluCube(fused, true);
+}
+
+bool CvBasicMatMulNeedsVectorRelu(const ascir::FusedScheduledResult &fused) {
+  bool is_batch = false;
+  bool is_conv = false;
+  std::string input_type;
+  std::string output_type;
+  // FP32 Basic without full load can split K on device even when the key says BASIC.
+  return ascgen_utils::GetCubeInfo(fused, is_batch, is_conv, input_type, output_type) != af::SUCCESS ||
+         (!is_batch && !is_conv && (input_type.empty() || input_type == "float"));
+}
+
+std::string GenCvFixpipeReluKeyExpr(const ascir::FusedScheduledResult &fused) {
+  if (CvBasicMatMulNeedsVectorRelu(fused)) {
+    return std::string(kCvFixpipeReluKeyExpr) + " && (key & ~0x50LL) != 1";
+  }
+  return kCvFixpipeReluKeyExpr;
+}
+
 std::string GenCvStageSizeExpr(const af::Expression &size, const std::string &tiling_data) {
   // Match ProcessSingleGroup/ProcessMultiGroup: constants are not serialized.
   if (size.IsConstExpr()) {

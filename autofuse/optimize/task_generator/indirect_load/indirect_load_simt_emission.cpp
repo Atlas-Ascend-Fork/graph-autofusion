@@ -256,9 +256,22 @@ af::Status PlanSimtFusedEmission(const af::AscGraph &graph, const std::vector<af
 }
 
 af::Status PlanSimtEmission(const ascgen_utils::indirect_load::SimtFusedMergeInfo &merge_info,
-                            const bool all_offset_uint32, SimtEmissionPlan &plan) {
+                            const bool all_offset_uint32, SimtEmissionPlan &plan, const bool force_l3) {
   uint64_t demand = 0U;
-  if (ascgen_utils::indirect_load::kUsePeakModel) {
+  if (force_l3) {
+    // 最终布局已确定为 L3（如 L2 预判降级且真实 boundary=rank-1）：即使按真实位宽 L2
+    // 可行，也不得回选 L2 寄存器归并；demand/线程档按真实位宽走 L3 公式，保证 plan
+    // 与最终布局同源。kUsePeakModel 的 sum 回退分支沿用其原公式，仅禁止 register_merge。
+    if (ascgen_utils::indirect_load::kUsePeakModel) {
+      demand = ascgen_utils::indirect_load::SimtPeakRegisterDemandL3(all_offset_uint32, merge_info.member_count);
+      plan.use_fused = ascgen_utils::indirect_load::SimtFusedQuotaFeasible(demand);
+    } else {
+      demand = ascgen_utils::indirect_load::SimtFusedRegisterDemand(
+          all_offset_uint32, merge_info.member_count, merge_info.side_load_count, merge_info.chain_node_count);
+      plan.use_fused = demand <= ascgen_utils::indirect_load::kSimtFusedMinTierQuota;
+    }
+    plan.register_merge = false;
+  } else if (ascgen_utils::indirect_load::kUsePeakModel) {
     // 峰值模型：L2 结构合法且峰值可行 → 寄存器归并；否则 L3 峰值可行 → UB 归并
     // （L2→L3 压力降级，保住 1 次 invocation + 1 次 barrier）；否则 L4（压力兜底，
     // 真实触发仅 base+3N 超 quota 的超大组）。可行性统一走 SimtFusedQuotaFeasible
