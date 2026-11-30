@@ -129,8 +129,11 @@ __aicore__ inline __attribute__((always_inline)) void mat_mul_v3(GM_ADDR aGM, GM
                 (MODEL == MAT_MUL_BASIC || MODEL == MAT_MUL_SLICE || MODEL == MAT_MUL_BASIC_SPLIT_K) &&
                 L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
+    // FP32 BASIC may split K on device. SLICE and BASIC_SPLIT_K also leave ReLU to Vector.
+    constexpr uint64_t activation =
+        MODEL == MAT_MUL_BASIC && !AscendC::Std::is_same_v<DTYPE_X1, float> ? OP_TYPE_RELU_VALUE : 0;
     MatmulV3Advanced::MatMulActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor, 0,
-                                      OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, nullptr, tilingData);
+                                      activation>(aGM, bGM, biasGM, cGM, nullptr, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_B_FULL_LOAD && MODEL == MAT_MUL_BASIC &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
@@ -146,15 +149,13 @@ __aicore__ inline __attribute__((always_inline)) void mat_mul_v3(GM_ADDR aGM, GM
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatMulStreamKActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                           MatMulL0C2Out::ON_THE_FLY, OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                          tilingData);
+                           MatMulL0C2Out::ON_THE_FLY, 0>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        (MODEL == MAT_MUL_STREAM_K || MODEL == MAT_MUL_SK_SPLIT_K) &&
                        L0C2OUT_MODEL == MAT_MUL_1V2_ND_ALIG_FIXPIPE) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatMulStreamKActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                           MatMulL0C2Out::ND_FIXPIPE_1_2, OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                              tilingData);
+                           MatMulL0C2Out::ND_FIXPIPE_1_2, 0>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        MODEL == MAT_MUL_K_EQUAL_ZERO && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     TPipe pipe;
@@ -198,9 +199,11 @@ __aicore__ inline __attribute__((always_inline)) void mat_mul_v3(GM_ADDR aGM, GM
                                             layout::RowMajor>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_TENSOR_LEVEL) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
+    constexpr uint64_t tensor_relu =
+        MODEL == MAT_MUL_BASIC && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY ? OP_TYPE_RELU_VALUE : 0;
     MatmulV3Advanced::MatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
-                                               MODEL, FULL_LOAD, L0C2OUT_MODEL>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                                tilingData);
+                                               MODEL, FULL_LOAD, L0C2OUT_MODEL, tensor_relu>(aGM, bGM, biasGM, cGM,
+                                                                                             workspaceGM, tilingData);
   }
 #endif
 }
@@ -246,34 +249,31 @@ __aicore__ inline __attribute__((always_inline)) void mat_mul_v3_fusion(GM_ADDR 
                 L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulActKernelFusion<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                                            0, OP_TYPE_RELU_VALUE, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData,
-                                                                             param);
+                                            0, 0, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData, param);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_B_FULL_LOAD && MODEL == MAT_MUL_BASIC &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulActKernelFusion<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                                            B_FULL_LOAD_MODE, OP_TYPE_RELU_VALUE, FusionOp>(aGM, bGM, biasGM, cGM,
-                                                                                            nullptr, tilingData, param);
+                                            B_FULL_LOAD_MODE, 0, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData,
+                                                                           param);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_A_FULL_LOAD && MODEL == MAT_MUL_BASIC &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {  // A全载模板切换基础API kernel实现
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulActKernelFusion<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                                            A_FULL_LOAD_MODE, OP_TYPE_RELU_VALUE, FusionOp>(aGM, bGM, biasGM, cGM,
-                                                                                            nullptr, tilingData, param);
+                                            A_FULL_LOAD_MODE, 0, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData,
+                                                                           param);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        (MODEL == MAT_MUL_STREAM_K || MODEL == MAT_MUL_SK_SPLIT_K) &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatMulStreamKActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                           MatMulL0C2Out::ON_THE_FLY, OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                          tilingData);
+                           MatMulL0C2Out::ON_THE_FLY, 0>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        (MODEL == MAT_MUL_STREAM_K || MODEL == MAT_MUL_SK_SPLIT_K) &&
                        L0C2OUT_MODEL == MAT_MUL_1V2_ND_ALIG_FIXPIPE) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatMulStreamKActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                           MatMulL0C2Out::ND_FIXPIPE_1_2, OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                              tilingData);
+                           MatMulL0C2Out::ND_FIXPIPE_1_2, 0>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        MODEL == MAT_MUL_K_EQUAL_ZERO && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     TPipe pipe;
@@ -370,34 +370,31 @@ __aicore__ inline __attribute__((always_inline)) void mat_mul_v3_fusion_db(GM_AD
                 L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulActKernelFusion<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                                            0, OP_TYPE_RELU_VALUE, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData,
-                                                                             param);
+                                            0, 0, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData, param);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_B_FULL_LOAD && MODEL == MAT_MUL_BASIC &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulActKernelFusion<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                                            B_FULL_LOAD_MODE, OP_TYPE_RELU_VALUE, FusionOp>(aGM, bGM, biasGM, cGM,
-                                                                                            nullptr, tilingData, param);
+                                            B_FULL_LOAD_MODE, 0, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData,
+                                                                           param);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_A_FULL_LOAD && MODEL == MAT_MUL_BASIC &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {  // A全载模板切换基础API kernel实现
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulActKernelFusion<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                                            A_FULL_LOAD_MODE, OP_TYPE_RELU_VALUE, FusionOp>(aGM, bGM, biasGM, cGM,
-                                                                                            nullptr, tilingData, param);
+                                            A_FULL_LOAD_MODE, 0, FusionOp>(aGM, bGM, biasGM, cGM, nullptr, tilingData,
+                                                                           param);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        (MODEL == MAT_MUL_STREAM_K || MODEL == MAT_MUL_SK_SPLIT_K) &&
                        L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatMulStreamKActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                           MatMulL0C2Out::ON_THE_FLY, OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                          tilingData);
+                           MatMulL0C2Out::ON_THE_FLY, 0>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        (MODEL == MAT_MUL_STREAM_K || MODEL == MAT_MUL_SK_SPLIT_K) &&
                        L0C2OUT_MODEL == MAT_MUL_1V2_ND_ALIG_FIXPIPE) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     MatMulStreamKActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
-                           MatMulL0C2Out::ND_FIXPIPE_1_2, OP_TYPE_RELU_VALUE>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                              tilingData);
+                           MatMulL0C2Out::ND_FIXPIPE_1_2, 0>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (API_LEVEL == MAT_MUL_BASIC_LEVEL && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
                        MODEL == MAT_MUL_K_EQUAL_ZERO && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {
     TPipe pipe;

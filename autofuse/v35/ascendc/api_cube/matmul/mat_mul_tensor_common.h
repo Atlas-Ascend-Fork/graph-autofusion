@@ -50,7 +50,7 @@ __aicore__ inline void FillTensorCommonMmadParams(Params &params, GM_ADDR aGM, G
 }
 
 template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
-          int8_t Model, int8_t FullLoad, uint64_t NonContiguous>
+          int8_t Model, int8_t FullLoad, uint64_t NonContiguous, uint64_t FusedOpType>
 __aicore__ inline void MatMulTensorCommonScheduledKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
                                                          const MatMulV3BasicTilingData &tiling, int64_t batch) {
   using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
@@ -58,12 +58,13 @@ __aicore__ inline void MatMulTensorCommonScheduledKernel(GM_ADDR aGM, GM_ADDR bG
       Blaze::Gemm::Block::TensorCommonBlockScheduler<ProblemShape, FullLoad, AscendC::Std::is_same_v<BType, float>,
                                                      !Blaze::Gemm::IsWeightNz<LayoutB>::value>;
   using BasicPolicy =
-      Blaze::Gemm::MatmulMultiBlockBasic<FullLoad, 0, Blaze::Gemm::KernelMmadMultiBlockBasic, NonContiguous>;
+      Blaze::Gemm::MatmulMultiBlockBasic<FullLoad, FusedOpType, Blaze::Gemm::KernelMmadMultiBlockBasic, NonContiguous>;
   using SplitKPolicy =
       Blaze::Gemm::MatmulMultiBlockBasicSplitK<FullLoad, true, Blaze::Gemm::KernelMmadMultiBlockBasic, NonContiguous>;
-  using AFullPolicy = Blaze::Gemm::MatmulMultiBlockAFullLoad<FullLoad, 0, Blaze::Gemm::KernelMmadMultiBlockAFullLoad>;
-  using BFullPolicy =
-      Blaze::Gemm::MatmulMultiBlockBFullLoad<MAT_MUL_ON_THE_FLY, 0, Blaze::Gemm::KernelMmadMultiBlockBFullLoad>;
+  using AFullPolicy =
+      Blaze::Gemm::MatmulMultiBlockAFullLoad<FullLoad, FusedOpType, Blaze::Gemm::KernelMmadMultiBlockAFullLoad>;
+  using BFullPolicy = Blaze::Gemm::MatmulMultiBlockBFullLoad<MAT_MUL_ON_THE_FLY, FusedOpType,
+                                                             Blaze::Gemm::KernelMmadMultiBlockBFullLoad>;
   using BasicOrSplitKPolicy = AscendC::Std::conditional_t<Model == MAT_MUL_BASIC_SPLIT_K, SplitKPolicy, BasicPolicy>;
   using Policy = AscendC::Std::conditional_t<
       FullLoad == MAT_MUL_A_FULL_LOAD, AFullPolicy,
@@ -98,24 +99,24 @@ __aicore__ inline void MatMulTensorCommonScheduledKernel(GM_ADDR aGM, GM_ADDR bG
 }
 
 template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
-          int8_t Model, int8_t FullLoad, uint64_t NonContiguous>
+          int8_t Model, int8_t FullLoad, uint64_t NonContiguous, uint64_t FusedOpType>
 __aicore__ inline void MatMulTensorOnTheFlyCommonKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
                                                         GM_ADDR workspaceGM, const MatMulV3BasicTilingData &tiling,
                                                         int64_t batch) {
   if (AscendC::GetBlockNum() > tiling.usedCoreNum && tiling.usedCoreNum > 0) {
     MatMulTensorCommonScheduledKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, Model, FullLoad,
-                                      NonContiguous>(aGM, bGM, biasGM, cGM, tiling, batch);
+                                      NonContiguous, FusedOpType>(aGM, bGM, biasGM, cGM, tiling, batch);
   } else if constexpr (FullLoad == MAT_MUL_A_FULL_LOAD) {
-    MatMulAL1FullLoadKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad>(
+    MatMulAL1FullLoadKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad, FusedOpType>(
         aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch);
   } else if constexpr (FullLoad == MAT_MUL_B_FULL_LOAD) {
-    MatMulBL1FullLoadKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad>(
-        aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch);
+    MatMulBL1FullLoadKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad, MAT_MUL_ON_THE_FLY,
+                            FusedOpType>(aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch);
   } else if constexpr (Model == MAT_MUL_BASIC_SPLIT_K) {
     MatMulBasicSplitKKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC>(aGM, bGM, biasGM, cGM,
                                                                                       workspaceGM, tiling, batch);
   } else {
-    MatMulBasicKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, 0, 0, NonContiguous>(
+    MatMulBasicKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, 0, FusedOpType, NonContiguous>(
         aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch);
   }
 }
@@ -123,15 +124,15 @@ __aicore__ inline void MatMulTensorOnTheFlyCommonKernel(GM_ADDR aGM, GM_ADDR bGM
 // An omitted batch denotes one matrix; the native StreamK kernel uses this count directly.
 // Static and dynamic Common fusion preserve the native Tensor kernel selected by its tiling key.
 template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
-          int8_t Model, int8_t FullLoad, int8_t L0C2Out>
+          int8_t Model, int8_t FullLoad, int8_t L0C2Out, uint64_t FusedOpType = 0>
 __aicore__ inline void MatMulTensorCommonKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
                                                 GM_ADDR workspaceGM, const MatMulV3BasicTilingData &tilingData,
                                                 int64_t batch = 1) {
   if constexpr (L0C2Out == MAT_MUL_ON_THE_FLY &&
                 (Model == MAT_MUL_BASIC || Model == MAT_MUL_SLICE || Model == MAT_MUL_BASIC_SPLIT_K)) {
     MatMulTensorOnTheFlyCommonKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, Model, FullLoad,
-                                     Model == MAT_MUL_SLICE ? 1 : 0>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData,
-                                                                     batch);
+                                     Model == MAT_MUL_SLICE ? 1 : 0, FusedOpType>(aGM, bGM, biasGM, cGM, workspaceGM,
+                                                                                  tilingData, batch);
   } else if constexpr (FullLoad == MAT_MUL_NO_FULL_LOAD && Model == MAT_MUL_STREAM_K) {
     MatMulStreamKKernel<AType, BType, CType, BiasType, LayoutA, LayoutB,
                         static_cast<Blaze::Gemm::MatMulL0C2Out>(L0C2Out)>(aGM, bGM, biasGM, cGM, workspaceGM,

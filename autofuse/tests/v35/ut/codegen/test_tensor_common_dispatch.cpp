@@ -49,6 +49,7 @@ using shape = std::tuple<T...>;
 }  // namespace asc
 namespace Blaze {
 namespace Gemm {
+constexpr uint64_t OP_TYPE_RELU = 5UL;
 enum class MatMulL0C2Out : uint8_t { ON_THE_FLY = 0, ND_FIXPIPE_1_2 = 2 };
 struct KernelMmadMultiBlockBasic;
 struct KernelMmadMultiBlockAFullLoad;
@@ -84,9 +85,9 @@ struct BlockEpilogueEmpty;
 int64_t observed_batch = -1;
 GM_ADDR observed_workspace = nullptr;
 namespace MatmulV3Advanced {
-template <class, class, class, class, class, class, class, int8_t>
+template <class, class, class, class, class, class, class, int8_t, uint64_t = 0>
 void MatMulAL1FullLoadKernel(GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, const MatMulV3BasicTilingData &, int64_t);
-template <class, class, class, class, class, class, class, int8_t, int8_t = 0>
+template <class, class, class, class, class, class, class, int8_t, int8_t = 0, uint64_t = 0>
 void MatMulBL1FullLoadKernel(GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, const MatMulV3BasicTilingData &, int64_t);
 template <class, class, class, class, class, class, class, int8_t, int8_t, uint64_t>
 void MatMulBasicKernel(GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, const MatMulV3BasicTilingData &, int64_t);
@@ -165,8 +166,8 @@ TEST(TensorCommonDispatch, MatmulKeepsNativeStreamKDefaultBatch) {
   uint8_t workspace = 0;
   observed_batch = -1;
   MatmulV3Advanced::MatMulTensorCommonKernel<float, float, float, float, Layout, Layout, Layout, MAT_MUL_STREAM_K,
-                                             MAT_MUL_NO_FULL_LOAD, MAT_MUL_ON_THE_FLY>(nullptr, nullptr, nullptr,
-                                                                                       nullptr, &workspace, tiling);
+                                             MAT_MUL_NO_FULL_LOAD, MAT_MUL_ON_THE_FLY, Blaze::Gemm::OP_TYPE_RELU>(
+      nullptr, nullptr, nullptr, nullptr, &workspace, tiling);
   EXPECT_EQ(observed_batch, 1);
   EXPECT_EQ(observed_workspace, &workspace);
 }

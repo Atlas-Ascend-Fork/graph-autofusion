@@ -901,7 +901,14 @@ void AppendCommonCvVectorTilingFuncCall(const Kernel &kernel, const ascir::Fused
 void AppendInductorKernelTaskType(const ascir::FusedScheduledResult &fused_schedule_result,
                                   const std::string &kernel_task_type, std::stringstream &ss1) {
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) && !IsConv2DFusedScheduled(fused_schedule_result)) {
-    ss1 << "    if constexpr (MIX_MODE == 2) {" << std::endl;
+    if (FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr) {
+      ss1 << "    if constexpr (FUSION_MODE == 2) {\n"
+             "      KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);\n"
+             "    } else ";
+    } else {
+      ss1 << "    ";
+    }
+    ss1 << "if constexpr (MIX_MODE == 2) {" << std::endl;
     ss1 << "      KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);" << std::endl;
     if (ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
       ss1 << "    } else if constexpr (MIX_MODE == 1) {\n"
@@ -5226,6 +5233,20 @@ Status Kernel::GenCvKernelScheduledResult(CvKernelContext &ctx, size_t graph_id,
   return af::SUCCESS;
 }
 
+namespace {
+void AppendCvFixpipeReluBranch(std::stringstream &ss, const std::string &native_call, bool ge_fixpipe,
+                               const ascir::FusedScheduledResult &fused) {
+  if (ge_fixpipe) {
+    ss << "#ifdef GE_CV_DYNAMIC_FIXPIPE\n"
+          "if constexpr (const int64_t key = cv_cube_tiling_key; "
+       << GenCvFixpipeReluKeyExpr(fused) << ") {\n";
+    ss << native_call << "} else {\n#endif\n";
+  } else {
+    ss << "if constexpr (FUSION_MODE == 2) {\n" << native_call << "} else ";
+  }
+}
+}  // namespace
+
 Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fused_schedule_result,
                                            const CodegenConfig &config, std::stringstream &ss, std::stringstream &ss1,
                                            bool use_list_tensor) {
@@ -5239,6 +5260,18 @@ Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fu
   if (config.is_inductor && ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
     return GenInductorFixpipKernel(ctx, b_view != nullptr);
   }
+  const bool ge_fixpipe = ctx.specialize_ge_matmul && !use_list_tensor;
+  const bool allow_fixpipe = ge_fixpipe || (config.is_inductor && !config.launch_decouple);
+  const auto cube = allow_fixpipe ? FindFixpipeReluCube(fused_schedule_result, config.is_inductor) : FixpipeReluCube{};
+  if (cube.impl != nullptr) {
+    const auto &graph = *cube.impl;
+    GE_ASSERT_TRUE(!use_list_tensor, "Fixpipe ReLU in graph %s does not support ListTensor", graph.GetName().c_str());
+    Kernel kernel(graph.GetName());
+    GE_ASSERT_SUCCESS(Kernel::ParseGraph(graph, fused_schedule_result, kernel));
+    const auto output = GenValidName(fused_schedule_result.output_nodes.front()->GetName());
+    const auto native_call = kernel.GenCubeCommonTilingSingleFuncCall(graph, output, ge_fixpipe, false, true);
+    AppendCvFixpipeReluBranch(ss1, native_call, ge_fixpipe, fused_schedule_result);
+  }
   GE_ASSERT_SUCCESS(AppendCvKernelFusionBranch(ctx));
   for (size_t graph_id = 0; graph_id < fused_schedule_result.node_idx_to_scheduled_results.size(); ++graph_id) {
     const auto &scheduled_results = fused_schedule_result.node_idx_to_scheduled_results[graph_id];
@@ -5251,6 +5284,9 @@ Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fu
         ss1 << "}" << std::endl;
       }
       ss1 << "}" << std::endl;
+    }
+    if (ge_fixpipe && cube.impl != nullptr) {
+      ss1 << "#ifdef GE_CV_DYNAMIC_FIXPIPE\n}\n#endif\n";
     }
     if (ctx.support_parallel_compile) {
       FakeTilingIds(ss, ctx.function_id);
@@ -5509,7 +5545,7 @@ std::string Kernel::GenCubeTilingSingleFuncCall(const CubeTilingOptions &options
 
 std::string Kernel::GenCubeCommonTilingSingleFuncCall(const ascir::ImplGraph &impl_graph,
                                                       const std::string &output_arg_override, bool is_dynamic,
-                                                      bool launch_decouple) const {
+                                                      bool launch_decouple, bool fixpipe_relu) const {
   auto options = GetCubeTilingOptions(impl_graph);
   options.has_b_view = options.has_b_view && tpipe.is_inductor;
   std::stringstream ss;
@@ -5534,7 +5570,7 @@ std::string Kernel::GenCubeCommonTilingSingleFuncCall(const ascir::ImplGraph &im
   }
   ss << this->workspace_arg.Str();
   // cube workspace的位置需要计算 workspace + vector的偏移
-  ss << " + vec_wss, gm_tiling_data";
+  ss << (fixpipe_relu ? ", gm_tiling_data" : " + vec_wss, gm_tiling_data");
   if (is_dynamic && !tpipe.is_inductor) {
     ss << " + __builtin_offsetof(CVAutofuseTilingData, matmul_tiling_data)";
   }
@@ -6832,36 +6868,456 @@ static std::string GetDynamicUbSize(const ascir::FusedScheduledResult &fused_sch
   return dynamic_ub_size < 0 ? "nullptr" : std::to_string(dynamic_ub_size);
 }
 
-std::string Kernel::GenKernelFuncCallForInductor(const ascir::FusedScheduledResult &fused_schedule_result) {
-  std::string tiling_data_name;
-  bool is_cv = ascgen_utils::IsCubeFusedScheduled(fused_schedule_result);
-  if (is_cv) {
-    tiling_data_name = "CVAutofuseTilingData";
-  } else {
-    tiling_data_name = "AutofuseTilingData";
-  }
-  std::string graph_name = CamelToLowerSneak(GenValidName(fused_schedule_result.fused_graph_name.GetString()));
-  std::string extern_c = "extern \"C\"";
-  std::stringstream ss;
-  bool is_static = IsStaticSchedResult(fused_schedule_result);
+namespace {
+struct InductorCvLaunchArgs {
+  bool is_static;
+  bool is_conv;
+  const std::string &graph_name;
+  const std::string &kernel_args;
+  const std::string &ub_kernel_args;
+  const char *ub_tiling_type;
+  const char *ub_tiling_field;
+  bool relu_fixpipe;
+  const std::string &dynamic_ub_size;
+};
 
-  std::string cube_template_args;
-  std::string cube_template_call;
-  bool is_batch = false;
-  bool is_conv = false;
-  bool avoid_tensor_api = false;
-  std::string tensor_b_full_load = "false";
-  if (is_cv) {
-    std::string input_type;
-    std::string output_type;
-    ascgen_utils::MatMulAttr matmul_attr;
-    GE_ASSERT_SUCCESS(
-        ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr),
-        "Failed to get cube info from FusedScheduledResult");
-    avoid_tensor_api = is_conv || matmul_attr.offset_x == kAvoidTensorApiOffset;
-    tensor_b_full_load = is_batch ? "false" : "sizeof(" + output_type + ") == sizeof(float)";
-    if (is_batch) {
-      cube_template_args = R"(
+void AppendInductorMatMulConstLaunchMacros(std::stringstream &ss, const InductorCvLaunchArgs &args) {
+  ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
+  ss << "  #define _LAUNCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, MD, FL, LO, UB) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), 0, 0)) { "
+          "return -1; } else { \\\n";
+  }
+  ss << "      " << args.graph_name << "<CVAutofuseTilingData, API, AT, BT, 0, MD, FL, LO, 0, UB, 0><<<blockDim, "
+     << args.dynamic_ub_size << ", stream>>>(" << args.ub_kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << "  #define _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, MD, FL, LO, MODE, MIX) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), MODE, MIX)) { "
+          "return -1; } else { \\\n";
+  }
+  ss << "      " << args.graph_name << "<CVAutofuseTilingData, API, AT, BT, 0, MD, FL, LO, MODE, 0, MIX><<<blockDim, "
+     << args.dynamic_ub_size << ", stream>>>(" << args.kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << "#else" << std::endl;
+}
+
+void AppendInductorMatMulRuntimeLaunchMacros(std::stringstream &ss, const InductorCvLaunchArgs &args) {
+  ss << "  #define _LAUNCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, MD, FL, LO, UB) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), 0, "
+       << (args.relu_fixpipe && !args.is_static ? "UB" : "0") << ")) { return -1; } else { \\\n";
+  }
+  ss << "      using CvUbTilingT = " << args.ub_tiling_type << "<MATMUL_TILING>; \\" << std::endl;
+  ss << "      const auto &ub_tiling = *reinterpret_cast<const CvUbTilingT *>(&tiling_data->" << args.ub_tiling_field
+     << "); \\" << std::endl;
+  ss << "      " << args.graph_name << "<CvUbTilingT, API, AT, BT, 0, MD, FL, LO, 0, UB, 0><<<blockDim, "
+     << args.dynamic_ub_size << ", stream>>>(" << args.ub_kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << "  #define _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, MD, FL, LO, MODE, MIX) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), MODE, MIX)) { "
+          "return -1; } else { \\\n";
+  }
+  ss << "      using CvFullTilingT = CVAutofuseTilingDataT<MATMUL_TILING>; \\" << std::endl;
+  ss << "      const auto &full_tiling = *reinterpret_cast<const CvFullTilingT *>(&tiling_data->extern_tiling_data); "
+        "\\"
+     << std::endl;
+  ss << "      " << args.graph_name << "<CvFullTilingT, API, AT, BT, 0, MD, FL, LO, MODE, 0, MIX><<<blockDim, "
+     << args.dynamic_ub_size << ", stream>>>(" << args.kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+}
+
+void AppendInductorBatchMatMulConstLaunchMacros(std::stringstream &ss, const InductorCvLaunchArgs &args) {
+  ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
+  ss << "  #define _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, UB) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 0, "
+          "0)) { return -1; } else { \\\n";
+  }
+  ss << "      " << args.graph_name
+     << "<CVAutofuseTilingData, API, AT, BT, ITER, BMODEL, FL, LO, 0, UB, 0><<<blockDim, " << args.dynamic_ub_size
+     << ", stream>>>(" << args.ub_kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << "  #define _LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, MODE, MIX) \\"
+     << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), MODE, "
+          "MIX)) { "
+          "return -1; } else { \\\n";
+  }
+  ss << "      " << args.graph_name
+     << "<CVAutofuseTilingData, API, AT, BT, ITER, BMODEL, FL, LO, MODE, 0, MIX><<<blockDim, " << args.dynamic_ub_size
+     << ", stream>>>(" << args.kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << "#else" << std::endl;
+}
+
+void AppendInductorBatchMatMulRuntimeLaunchMacros(std::stringstream &ss, const InductorCvLaunchArgs &args) {
+  ss << "  #define _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, UB) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 0, "
+       << (args.relu_fixpipe && !args.is_static ? "UB" : "0") << ")) { return -1; } else { \\\n";
+  }
+  ss << "      using CvUbTilingT = " << args.ub_tiling_type << "<MATMUL_TILING>; \\" << std::endl;
+  ss << "      const auto &ub_tiling = *reinterpret_cast<const CvUbTilingT *>(&tiling_data->" << args.ub_tiling_field
+     << "); \\" << std::endl;
+  ss << "      " << args.graph_name << "<CvUbTilingT, API, AT, BT, ITER, BMODEL, FL, LO, 0, UB, 0><<<blockDim, "
+     << args.dynamic_ub_size << ", stream>>>(" << args.ub_kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << "  #define _LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, MODE, MIX) \\"
+     << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), MODE, "
+          "MIX)) { "
+          "return -1; } else { \\\n";
+  }
+  ss << "      using CvFullTilingT = CVAutofuseTilingDataT<MATMUL_TILING>; \\" << std::endl;
+  ss << "      const auto &full_tiling = *reinterpret_cast<const CvFullTilingT *>(&tiling_data->extern_tiling_data); "
+        "\\"
+     << std::endl;
+  ss << "      " << args.graph_name << "<CvFullTilingT, API, AT, BT, ITER, BMODEL, FL, LO, MODE, 0, MIX><<<blockDim, "
+     << args.dynamic_ub_size << ", stream>>>(" << args.kernel_args << "; \\" << std::endl;
+  if (!args.is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+}
+
+void AppendInductorTransposeLaunches(std::stringstream &ss, bool is_batch, const InductorCvLaunchArgs &args) {
+  const char *prefix = is_batch ? "BATCH_" : "";
+  const char *kernel_name = is_batch ? "BATCH_MATMUL" : "MATMUL";
+  const char *kernel_suffix = is_batch ? ", ITER, BMODEL, FL, LO, " : ", MD, FL, LO, ";
+  for (const int a_trans : {0, 1}) {
+    for (const int b_trans : {0, 1}) {
+      ss << (a_trans == 0 && b_trans == 0 ? "      " : "      } else ") << "CV_DISPATCH_IF (" << prefix
+         << "A_TRANS == " << a_trans << " && " << prefix << "B_TRANS == " << b_trans << ") { \\\n";
+      const std::string params =
+          "(MATMUL_TILING, API, " + std::to_string(a_trans) + ", " + std::to_string(b_trans) + kernel_suffix;
+      const std::string ub_launch = std::string("_LAUNCH_") + kernel_name + "_UB" + params;
+      const std::string safety_launch = std::string("_LAUNCH_") + kernel_name + "_SAFETY" + params;
+      ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { " << ub_launch << "0); } \\\n";
+      ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { " << ub_launch << "1); } \\\n";
+      if (args.relu_fixpipe) {
+        ss << "        else CV_DISPATCH_IF (FUSION_MODE == 2 && MIX_MODE == 0) { " << safety_launch << "2, 0); } \\\n";
+      }
+      ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { " << safety_launch << "1, 0); } \\\n";
+      ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { " << safety_launch << "1, 1); } \\\n";
+      ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { " << safety_launch << "1, 2); } \\\n";
+    }
+  }
+}
+
+void AppendInductorMatMulLaunchMacros(std::stringstream &ss, const InductorCvLaunchArgs &args) {
+  const bool is_conv = args.is_conv;
+  // 定义宏简化分发逻辑：
+  // - API, BMODEL, FL, LO, ITER 是具体常量（由 if-else 分支决定）
+  // - A_TRANS, B_TRANS 是运行时值（需要嵌套 if 判断）
+  // - FUSION_MODE, UB_MODE 是运行时值（需要嵌套 if 判断）
+  ss << std::endl;
+  ss << "  // Helper macro: A_TRANS/B_TRANS are runtime values, must use compile-time constants" << std::endl;
+  if (args.is_static) {
+    AppendInductorMatMulConstLaunchMacros(ss, args);
+  }
+  AppendInductorMatMulRuntimeLaunchMacros(ss, args);
+  if (args.is_static) {
+    ss << "#endif" << std::endl;
+  }
+  ss << "  #define _DISPATCH_MATMUL(API, MD, FL, LO, MATMUL_TILING) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!is_conv) {
+    ss << "      if constexpr (!CV_MM_DISPATCH_SUPPORTED(API, MD, FL, LO)) { return -1; } else { \\\n";
+  }
+  AppendInductorTransposeLaunches(ss, false, args);
+  ss << "      } \\" << std::endl;
+  if (!is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << std::endl;
+}
+
+void AppendInductorBatchMatMulLaunchMacros(std::stringstream &ss, const InductorCvLaunchArgs &args) {
+  const bool is_conv = args.is_conv;
+  // Batch matmul 宏：需要额外处理 BATCH_ITER_MODEL 和 BMODEL
+  ss << "  // Batch matmul: additional parameters ITER and BMODEL" << std::endl;
+  if (args.is_static) {
+    AppendInductorBatchMatMulConstLaunchMacros(ss, args);
+  }
+  AppendInductorBatchMatMulRuntimeLaunchMacros(ss, args);
+  if (args.is_static) {
+    ss << "#endif" << std::endl;
+  }
+  ss << "  #define _DISPATCH_BATCH_MATMUL(API, BMODEL, FL, LO, ITER, MATMUL_TILING) \\" << std::endl;
+  ss << "    do { \\" << std::endl;
+  if (!is_conv) {
+    ss << "      if constexpr (!CV_BMM_DISPATCH_SUPPORTED(API, BMODEL, FL, LO, ITER)) { return -1; } else { \\\n";
+  }
+  AppendInductorTransposeLaunches(ss, true, args);
+  ss << "      } \\" << std::endl;
+  if (!is_conv) {
+    ss << "      } \\\n";
+  }
+  ss << "    } while(0)" << std::endl;
+  ss << std::endl;
+}
+
+void AppendInductorBatchMatMulBasicDispatch(std::stringstream &ss, int api_level) {
+  // 分支2: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
+  ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+     << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
+        "BATCH_ITER_MODEL == 0) {"
+     << std::endl;
+  ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 0, BatchMatMulV3BasicTilingData);" << std::endl;
+  // 分支3: BASIC_LEVEL, BASIC, A_FULL_LOAD, ON_THE_FLY, FOR_BATCH
+  ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+     << " && BMODEL == 0 && BATCH_FULL_LOAD == 1 && BATCH_L0C2OUT_MODEL == 0 && "
+        "BATCH_ITER_MODEL == 0) {"
+     << std::endl;
+  ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 1, 0, 0, BatchMatMulV3BasicTilingData);" << std::endl;
+  // 分支4: BASIC_LEVEL, BASIC, B_FULL_LOAD, ON_THE_FLY, FOR_BATCH
+  ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+     << " && BMODEL == 0 && BATCH_FULL_LOAD == 2 && BATCH_L0C2OUT_MODEL == 0 && "
+        "BATCH_ITER_MODEL == 0) {"
+     << std::endl;
+  ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 2, 0, 0, BatchMatMulV3BasicTilingData);" << std::endl;
+  // 分支5: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, ITER_BATCH_SINGLE_BIAS
+  ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+     << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
+        "BATCH_ITER_MODEL == 1) {"
+     << std::endl;
+  ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 1, BatchMatMulV3IterBatchBasicTilingData);"
+     << std::endl;
+}
+
+void AppendInductorBatchMatMulStreamDispatch(std::stringstream &ss, int api_level, bool avoid_tensor_api) {
+  // Native BMM Stream-K is registered only on Tensor-capable platforms.
+  if (api_level == kTensorApiLevel || avoid_tensor_api) {
+    // 分支6: STREAM_K, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
+    ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+       << " && BMODEL == 1 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
+          "BATCH_ITER_MODEL == 0) {"
+       << std::endl;
+    ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 1, 0, 0, 0, BatchMatMulV3BasicTilingData);" << std::endl;
+    // 分支7: STREAM_K, NO_FULL_LOAD, 1V2_ND_ALIG_FIXPIPE, FOR_BATCH
+    ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+       << " && BMODEL == 1 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 2 && "
+          "BATCH_ITER_MODEL == 0) {"
+       << std::endl;
+    ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 1, 0, 2, 0, BatchMatMulV3BasicTilingData);" << std::endl;
+  }
+  if (api_level == 1) {
+    // 分支8: HIGH_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, ITER_BATCH_SINGLE_BIAS
+    ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == 0 && BMODEL == 0 && BATCH_FULL_LOAD == 0 && "
+          "BATCH_L0C2OUT_MODEL == 0 "
+          "&& "
+          "BATCH_ITER_MODEL == 1) {"
+       << std::endl;
+    ss << "    _DISPATCH_BATCH_MATMUL(0, 0, 0, 0, 1, BatchMatMulV3TilingData);" << std::endl;
+  }
+}
+
+void AppendInductorBatchMatMulSpecialDispatch(std::stringstream &ss, int api_level) {
+  // 分支9: BASIC_LEVEL, BASIC, NO_FULL_LOAD, 1V2_ND_ALIG_FIXPIPE, ITER_BATCH_SINGLE_BIAS
+  ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+     << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 2 && "
+        "BATCH_ITER_MODEL == 1) {"
+     << std::endl;
+  ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 2, 1, BatchMatMulV3IterBatchBasicTilingData);"
+     << std::endl;
+  if (api_level == 1) {
+    // 分支10: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, MERGE_BATCH
+    ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+       << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
+          "BATCH_ITER_MODEL == 3) {"
+       << std::endl;
+    ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 3, BatchMatMulV3MergeBatchBasicTilingData);"
+       << std::endl;
+  }
+  if (api_level == 1) {
+    // 分支11: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, BATCH_MATMUL_TO_MUL
+    ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+       << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
+          "BATCH_ITER_MODEL == 2) {"
+       << std::endl;
+    ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 2, BatchMatMulToMulBasicTilingData);" << std::endl;
+  }
+  if (api_level == 1) {
+    // 分支12: BASIC_LEVEL, K_EQUAL_ZERO, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
+    ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
+       << " && BMODEL == 2 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
+          "BATCH_ITER_MODEL == 0) {"
+       << std::endl;
+    ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 2, 0, 0, 0, MatMulV3KEqZeroBasicTilingData);" << std::endl;
+  }
+}
+
+void AppendInductorBatchMatMulDispatch(std::stringstream &ss, bool avoid_tensor_api) {
+  // Batch matmul: 参考 batch_matmul_dynamic.h 的 if constexpr 分支结构
+  ss << "  // Batch matmul template dispatch (matching batch_matmul_dynamic.h if constexpr branches)" << std::endl;
+  ss << std::endl;
+
+  // 分支1: HIGH_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
+  ss << "  CV_DISPATCH_IF (BATCH_API_LEVEL == 0 && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 "
+        "&& "
+        "BATCH_ITER_MODEL == 0) {"
+     << std::endl;
+  ss << "    _DISPATCH_BATCH_MATMUL(0, 0, 0, 0, 0, BatchMatMulV3TilingData);" << std::endl;
+  // BroadcastBatch has a native Common implementation, but no CV UB epilogue.
+  ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << kTensorApiLevel
+     << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
+        "BATCH_ITER_MODEL == "
+     << kBroadcastBatchModel << ") {" << std::endl;
+  ss << "    _DISPATCH_BATCH_MATMUL(" << kTensorApiLevel << ", 0, 0, 0, " << kBroadcastBatchModel
+     << ", BatchMatMulV3TilingData);" << std::endl;
+  for (const int api_level : {1, 2}) {
+    AppendInductorBatchMatMulBasicDispatch(ss, api_level);
+    AppendInductorBatchMatMulStreamDispatch(ss, api_level, avoid_tensor_api);
+    AppendInductorBatchMatMulSpecialDispatch(ss, api_level);
+  }
+  ss << "  } else {" << std::endl;
+  ss << "    return -1;" << std::endl;
+  ss << "  }" << std::endl;
+}
+
+void AppendInductorMatMulBasicDispatch(std::stringstream &ss, int api_level, bool avoid_tensor_api) {
+  // 分支1: BASIC_LEVEL, NO_FULL_LOAD, BASIC, ON_THE_FLY
+  ss << (api_level == 1 ? "  CV_DISPATCH_IF (API_LEVEL" : "  } else CV_DISPATCH_IF (API_LEVEL") << " == " << api_level
+     << " && FULL_LOAD == 0 && MODEL == 0 && L0C2OUT_MODEL == 0) {" << std::endl;
+  ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 0, 0, MatMulV3BasicTilingData);" << std::endl;
+  // ASWT selects Tensor for Slice/Split-K; Basic-only platforms reset MODEL to BASIC.
+  if (api_level == kTensorApiLevel || avoid_tensor_api) {
+    // 分支2: NO_FULL_LOAD, SLICE, ON_THE_FLY
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 5 && L0C2OUT_MODEL == 0) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 5, 0, 0, MatMulV3BasicTilingData);" << std::endl;
+    // 分支3: NO_FULL_LOAD, BASIC_SPLIT_K, ON_THE_FLY
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 6 && L0C2OUT_MODEL == 0) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 6, 0, 0, MatMulV3BasicTilingData);" << std::endl;
+  }
+  // 分支4: BASIC_LEVEL, B_FULL_LOAD, BASIC, ON_THE_FLY
+  ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+     << " && FULL_LOAD == 2 && MODEL == 0 && L0C2OUT_MODEL == 0) {" << std::endl;
+  ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 2, 0, MatMulV3BasicTilingData);" << std::endl;
+  // 分支5: BASIC_LEVEL, A_FULL_LOAD, BASIC, ON_THE_FLY
+  ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+     << " && FULL_LOAD == 1 && MODEL == 0 && L0C2OUT_MODEL == 0) {" << std::endl;
+  ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 1, 0, MatMulV3BasicTilingData);" << std::endl;
+}
+
+void AppendInductorMatMulStreamDispatch(std::stringstream &ss, int api_level, bool avoid_tensor_api) {
+  // Native MM Stream-K/SK-Split-K uses Tensor unless explicitly avoided.
+  if (api_level == kTensorApiLevel || avoid_tensor_api) {
+    // 分支6: BASIC_LEVEL, NO_FULL_LOAD, STREAM_K, ON_THE_FLY
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 1 && L0C2OUT_MODEL == 0) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 1, 0, 0, MatMulV3BasicTilingData);" << std::endl;
+    // 分支7: BASIC_LEVEL, NO_FULL_LOAD, STREAM_K, 1V2_ND_ALIG_FIXPIPE
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 1 && L0C2OUT_MODEL == 2) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 1, 0, 2, MatMulV3BasicTilingData);" << std::endl;
+    // 分支8: BASIC_LEVEL, NO_FULL_LOAD, SK_SPLIT_K, ON_THE_FLY
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 7 && L0C2OUT_MODEL == 0) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 7, 0, 0, MatMulV3BasicTilingData);" << std::endl;
+    // 分支9: BASIC_LEVEL, NO_FULL_LOAD, SK_SPLIT_K, 1V2_ND_ALIG_FIXPIPE
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 7 && L0C2OUT_MODEL == 2) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 7, 0, 2, MatMulV3BasicTilingData);" << std::endl;
+  }
+  if (api_level == 1) {
+    // 分支10: BASIC_LEVEL, NO_FULL_LOAD, K_EQUAL_ZERO, ON_THE_FLY
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 2 && L0C2OUT_MODEL == 0) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 2, 0, 0, MatMulV3KEqZeroBasicTilingData);" << std::endl;
+  }
+  // B-full-load always checks the API level; Basic-only platforms use ON_THE_FLY.
+}
+
+void AppendInductorMatMulSpecialDispatch(std::stringstream &ss, int api_level, bool avoid_tensor_api) {
+  if (api_level == kTensorApiLevel || avoid_tensor_api) {
+    // 分支11: B_FULL_LOAD, BASIC, 1V1_ND_ALIG_FIXPIPE
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 2 && MODEL == 0 && L0C2OUT_MODEL == 1) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 2, 1, MatMulV3BasicTilingData);" << std::endl;
+  }
+  // 分支12: BASIC_LEVEL, NO_FULL_LOAD, BASIC, 1V1_ND_ALIG_FIXPIPE
+  ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+     << " && FULL_LOAD == 0 && MODEL == 0 && L0C2OUT_MODEL == 1) {" << std::endl;
+  ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 0, 1, MatMulV3BasicTilingData);" << std::endl;
+  // 分支13: BASIC_LEVEL, NO_FULL_LOAD, BASIC, 1V2_ND_ALIG_FIXPIPE
+  ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+     << " && FULL_LOAD == 0 && MODEL == 0 && L0C2OUT_MODEL == 2) {" << std::endl;
+  ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 0, 2, MatMulV3BasicTilingData);" << std::endl;
+  if (api_level == kTensorApiLevel || avoid_tensor_api) {
+    // 分支14: B_FULL_LOAD, BASIC, 1V2_ND_ALIG_FIXPIPE
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 2 && MODEL == 0 && L0C2OUT_MODEL == 2) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 2, 2, MatMulV3BasicTilingData);" << std::endl;
+  }
+  if (api_level == 1) {
+    // 分支15: BASIC_LEVEL, NO_FULL_LOAD, TO_MUL, ON_THE_FLY
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 3 && L0C2OUT_MODEL == 0) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 3, 0, 0, MatMulToMulBasicTilingData);" << std::endl;
+  }
+  if (api_level == 1) {
+    // 分支16: BASIC_LEVEL, NO_FULL_LOAD, TO_FMA_MUL, ON_THE_FLY
+    ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
+       << " && FULL_LOAD == 0 && MODEL == 4 && L0C2OUT_MODEL == 0) {" << std::endl;
+    ss << "    _DISPATCH_MATMUL(" << api_level << ", 4, 0, 0, MatMulFmaTilingData);" << std::endl;
+  }
+}
+
+void AppendInductorMatMulDispatch(std::stringstream &ss, bool avoid_tensor_api) {
+  // Matmul: 参考 mat_mul_v3.h 的 if constexpr 分支结构
+  // 只检查 API_LEVEL, FULL_LOAD, MODEL, L0C2OUT_MODEL
+  // BATCH_MODEL 固定为 0（matmul 不使用此参数）
+  ss << "  // Matmul template dispatch (matching mat_mul_v3.h if constexpr branches)" << std::endl;
+  ss << "  // BATCH_MODEL is fixed to 0 (not used in matmul)" << std::endl;
+  ss << std::endl;
+
+  for (const int api_level : {1, 2}) {
+    AppendInductorMatMulBasicDispatch(ss, api_level, avoid_tensor_api);
+    AppendInductorMatMulStreamDispatch(ss, api_level, avoid_tensor_api);
+    AppendInductorMatMulSpecialDispatch(ss, api_level, avoid_tensor_api);
+  }
+  ss << "  } else {" << std::endl;
+  ss << "    return -1;" << std::endl;
+  ss << "  }" << std::endl;
+}
+
+constexpr const char *kInductorBatchMatMulTemplateArgs = R"(
 #ifdef INDUCTOR_CONST_TILING_DATA
   constexpr int64_t tiling_key = kConstTilingData.extern_tiling_data.cube_tiling_key;
   constexpr int8_t BATCH_API_LEVEL = static_cast<int8_t>((tiling_key >> 0) & 0xF);
@@ -6889,8 +7345,8 @@ std::string Kernel::GenKernelFuncCallForInductor(const ascir::FusedScheduledResu
   int8_t MIX_MODE = tiling_data->cv_tiling_data.mix_mode;
 #endif
 )";
-    } else {
-      cube_template_args = R"(
+
+constexpr const char *kInductorMatMulTemplateArgs = R"(
 #ifdef INDUCTOR_CONST_TILING_DATA
   constexpr int64_t tiling_key = kConstTilingData.extern_tiling_data.cube_tiling_key;
   constexpr int8_t API_LEVEL = static_cast<int8_t>((tiling_key >> 0) & 0xF);
@@ -6918,18 +7374,129 @@ std::string Kernel::GenKernelFuncCallForInductor(const ascir::FusedScheduledResu
   int8_t MIX_MODE = tiling_data->cv_tiling_data.mix_mode;
 #endif
 )";
-    }
+
+void AppendInductorCvDispatchChecks(std::stringstream &ss, bool is_batch, const std::string &tensor_b_full_load,
+                                    bool relu_fixpipe, bool is_static, const ascir::FusedScheduledResult &fused) {
+  // Reuse host selection rules: a runtime branch must not instantiate an unreachable kernel mode.
+  AppendCvSafetyMixModeHelperDefs(ss, is_batch);
+  AppendCvUbSupportedKeyHelperDef(ss, tensor_b_full_load);
+  ss << "static inline constexpr bool is_cv_dispatch_supported(int64_t key, int fusion, int mix_or_ub) {\n";
+  if (relu_fixpipe) {
+    ss << "  const bool fixpipe_key = " << GenCvFixpipeReluKeyExpr(fused) << ";\n";
   }
-  if (is_cv && !is_conv) {
-    // Reuse host selection rules: a runtime branch must not instantiate an unreachable kernel mode.
-    AppendCvSafetyMixModeHelperDefs(ss, is_batch);
-    AppendCvUbSupportedKeyHelperDef(ss, tensor_b_full_load);
-    ss << "static inline constexpr bool is_cv_dispatch_supported(int64_t key, int fusion, int mix) {\n"
-          "  return CV_TRANSPOSE_SUPPORTED((key >> 4) & 0x3, (key >> 6) & 0x3) &&\n"
-          "         (fusion == 0 ? is_cv_ub_supported_key(key) : mix == is_cv_safety_fusion_mode(key));\n"
-          "}\n"
-          "#define CV_DISPATCH_KEY(API, AT, BT, ITER, MD, FL, LO) \\\n"
-          "  ((API) | ((AT) << 4) | ((BT) << 6) | ((ITER) << 8) | ((MD) << 12) | ((FL) << 16) | ((LO) << 20))\n";
+  ss << "  return CV_TRANSPOSE_SUPPORTED((key >> 4) & 0x3, (key >> 6) & 0x3) &&\n"
+        "         (";
+  if (relu_fixpipe) {
+    ss << "fusion == 2 ? fixpipe_key :\n          ";
+  }
+  ss << "fusion == 0 ? is_cv_ub_supported_key(key)";
+  if (relu_fixpipe && !is_static) {
+    ss << " && (mix_or_ub != 0 || !fixpipe_key)";
+  }
+  ss << " : mix_or_ub == is_cv_safety_fusion_mode(key));\n"
+        "}\n"
+        "#define CV_DISPATCH_KEY(API, AT, BT, ITER, MD, FL, LO) \\\n"
+        "  ((API) | ((AT) << 4) | ((BT) << 6) | ((ITER) << 8) | ((MD) << 12) | ((FL) << 16) | ((LO) << 20))\n";
+}
+
+void AppendInductorCvLaunchDispatch(std::stringstream &ss, const InductorCvLaunchArgs &launch_args, bool is_batch,
+                                    bool avoid_tensor_api) {
+  const bool is_conv = launch_args.is_conv;
+  const bool is_static = launch_args.is_static;
+  if (is_batch) {
+    AppendInductorBatchMatMulLaunchMacros(ss, launch_args);
+    AppendInductorBatchMatMulDispatch(ss, avoid_tensor_api);
+    ss << "  #undef _LAUNCH_BATCH_MATMUL_UB\n"
+          "  #undef _LAUNCH_BATCH_MATMUL_SAFETY\n"
+          "  #undef _DISPATCH_BATCH_MATMUL\n";
+  } else {
+    AppendInductorMatMulLaunchMacros(ss, launch_args);
+    AppendInductorMatMulDispatch(ss, avoid_tensor_api);
+    ss << "  #undef _LAUNCH_MATMUL_UB\n"
+          "  #undef _LAUNCH_MATMUL_SAFETY\n"
+          "  #undef _DISPATCH_MATMUL\n";
+  }
+  ss << "  #undef CV_DISPATCH_IF" << std::endl;
+  if (!is_conv) {
+    ss << "  #undef CV_DISPATCH_KEY" << std::endl;
+  }
+  if (is_static) {
+    ss << "  #undef _KERNEL_ARGS" << std::endl;
+    ss << "  #undef _UB_KERNEL_ARGS" << std::endl;
+  }
+}
+
+void AppendInductorCvLaunch(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
+                            const std::string &graph_name, bool is_static, bool is_conv, bool is_batch,
+                            bool avoid_tensor_api, bool relu_fixpipe) {
+  ss << (is_batch ? kInductorBatchMatMulTemplateArgs : kInductorMatMulTemplateArgs);
+  if (!is_conv) {
+    ss << "#ifdef INDUCTOR_CONST_TILING_DATA\n#define CV_DISPATCH_IF if constexpr\n"
+          "#else\n#define CV_DISPATCH_IF if\n#endif\n";
+  } else {
+    ss << "#define CV_DISPATCH_IF if\n";
+  }
+  std::string dynamic_kernel_args =
+      GetScheduledResultInputOutput(fused_schedule_result, true) + "(uint8_t*)workspace, full_tiling";
+  const std::string input_plan_arg =
+      !IsFrontendStaticSchedResult(fused_schedule_result) && FindBmmInputView(fused_schedule_result) != nullptr
+          ? ", tiling_data->cv_tiling_data"
+          : "";
+  dynamic_kernel_args += input_plan_arg;
+  std::string static_kernel_args = GetScheduledResultInputOutput(fused_schedule_result, true) + "(uint8_t*)workspace";
+  std::string kernel_args = dynamic_kernel_args + ")";
+  std::string ub_dynamic_kernel_args =
+      GetScheduledResultInputOutput(fused_schedule_result, true) + "(uint8_t*)workspace, ub_tiling" + input_plan_arg;
+  std::string ub_kernel_args = ub_dynamic_kernel_args + ")";
+  // Broadcast callbacks read the selected vector case and its dimensions.
+  // Use the full typed view for them, including in a static graph's non-const build.
+  const bool ub_needs_vector_tiling = ascir::HasCvBroadcast(fused_schedule_result);
+  const char *ub_tiling_type = ub_needs_vector_tiling ? "CVAutofuseTilingDataT" : "CVAutofuseUbTilingDataT";
+  const char *ub_tiling_field = ub_needs_vector_tiling ? "extern_tiling_data" : "stage_size_name";
+  if (is_static) {
+    ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
+    ss << "  #define _KERNEL_ARGS " << static_kernel_args << std::endl;
+    ss << "  #define _UB_KERNEL_ARGS " << static_kernel_args << std::endl;
+    ss << "#else" << std::endl;
+    ss << "  #define _KERNEL_ARGS " << dynamic_kernel_args << std::endl;
+    ss << "  #define _UB_KERNEL_ARGS " << ub_dynamic_kernel_args << std::endl;
+    ss << "#endif" << std::endl;
+    kernel_args = "_KERNEL_ARGS)";
+    ub_kernel_args = "_UB_KERNEL_ARGS)";
+  }
+
+  const auto dynamic_ub_size = GetDynamicUbSize(fused_schedule_result);
+  const InductorCvLaunchArgs launch_args{is_static,      is_conv,         graph_name,   kernel_args,    ub_kernel_args,
+                                         ub_tiling_type, ub_tiling_field, relu_fixpipe, dynamic_ub_size};
+  AppendInductorCvLaunchDispatch(ss, launch_args, is_batch, avoid_tensor_api);
+}
+
+}  // namespace
+
+std::string Kernel::GenKernelFuncCallForInductor(const ascir::FusedScheduledResult &fused_schedule_result) {
+  const bool is_cv = ascgen_utils::IsCubeFusedScheduled(fused_schedule_result);
+  const char *tiling_data_name = is_cv ? "CVAutofuseTilingData" : "AutofuseTilingData";
+  std::string graph_name = CamelToLowerSneak(GenValidName(fused_schedule_result.fused_graph_name.GetString()));
+  std::string extern_c = "extern \"C\"";
+  std::stringstream ss;
+  bool is_static = IsStaticSchedResult(fused_schedule_result);
+  const bool relu_fixpipe = FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr;
+  bool is_batch = false;
+  bool is_conv = false;
+  bool avoid_tensor_api = false;
+  std::string tensor_b_full_load = "false";
+  if (is_cv) {
+    std::string input_type;
+    std::string output_type;
+    ascgen_utils::MatMulAttr matmul_attr;
+    GE_ASSERT_SUCCESS(
+        ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr),
+        "Failed to get cube info from FusedScheduledResult");
+    avoid_tensor_api = is_conv || matmul_attr.offset_x == kAvoidTensorApiOffset;
+    tensor_b_full_load = is_batch ? "false" : "sizeof(" + output_type + ") == sizeof(float)";
+    if (!is_conv) {
+      AppendInductorCvDispatchChecks(ss, is_batch, tensor_b_full_load, relu_fixpipe, is_static, fused_schedule_result);
+    }
   }
   // 适配AscendC新的单算子编译工程
   ss << "void init_" << graph_name << "(void) {}" << std::endl;
@@ -6941,586 +7508,8 @@ std::string Kernel::GenKernelFuncCallForInductor(const ascir::FusedScheduledResu
 
   // CV 场景下根据 tiling_key 分发到不同模板
   if (is_cv) {
-    ss << cube_template_args;
-    if (!is_conv) {
-      ss << "#ifdef INDUCTOR_CONST_TILING_DATA\n#define CV_DISPATCH_IF if constexpr\n"
-            "#else\n#define CV_DISPATCH_IF if\n#endif\n";
-    } else {
-      ss << "#define CV_DISPATCH_IF if\n";
-    }
-    std::string dynamic_kernel_args =
-        GetScheduledResultInputOutput(fused_schedule_result, true) + "(uint8_t*)workspace, full_tiling";
-    const std::string input_plan_arg =
-        !IsFrontendStaticSchedResult(fused_schedule_result) && FindBmmInputView(fused_schedule_result) != nullptr
-            ? ", tiling_data->cv_tiling_data"
-            : "";
-    dynamic_kernel_args += input_plan_arg;
-    std::string static_kernel_args = GetScheduledResultInputOutput(fused_schedule_result, true) + "(uint8_t*)workspace";
-    std::string kernel_args = dynamic_kernel_args + ")";
-    std::string ub_dynamic_kernel_args =
-        GetScheduledResultInputOutput(fused_schedule_result, true) + "(uint8_t*)workspace, ub_tiling" + input_plan_arg;
-    std::string ub_kernel_args = ub_dynamic_kernel_args + ")";
-    // Broadcast callbacks read the selected vector case and its dimensions.
-    // Use the full typed view for them, including in a static graph's non-const build.
-    const bool ub_needs_vector_tiling = ascir::HasCvBroadcast(fused_schedule_result);
-    const char *ub_tiling_type = ub_needs_vector_tiling ? "CVAutofuseTilingDataT" : "CVAutofuseUbTilingDataT";
-    const char *ub_tiling_field = ub_needs_vector_tiling ? "extern_tiling_data" : "stage_size_name";
-    if (is_static) {
-      ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
-      ss << "  #define _KERNEL_ARGS " << static_kernel_args << std::endl;
-      ss << "  #define _UB_KERNEL_ARGS " << static_kernel_args << std::endl;
-      ss << "#else" << std::endl;
-      ss << "  #define _KERNEL_ARGS " << dynamic_kernel_args << std::endl;
-      ss << "  #define _UB_KERNEL_ARGS " << ub_dynamic_kernel_args << std::endl;
-      ss << "#endif" << std::endl;
-      kernel_args = "_KERNEL_ARGS)";
-      ub_kernel_args = "_UB_KERNEL_ARGS)";
-    }
-
-    // 定义宏简化分发逻辑：
-    // - API, BMODEL, FL, LO, ITER 是具体常量（由 if-else 分支决定）
-    // - A_TRANS, B_TRANS 是运行时值（需要嵌套 if 判断）
-    // - FUSION_MODE, UB_MODE 是运行时值（需要嵌套 if 判断）
-    ss << std::endl;
-    ss << "  // Helper macro: A_TRANS/B_TRANS are runtime values, must use compile-time constants" << std::endl;
-    if (is_static) {
-      ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
-      ss << "  #define _LAUNCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, MD, FL, LO, UB) \\" << std::endl;
-      ss << "    do { \\" << std::endl;
-      if (!is_conv) {
-        ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), 0, 0)) { "
-              "return -1; } else { \\\n";
-      }
-      ss << "      " << graph_name << "<CVAutofuseTilingData, API, AT, BT, 0, MD, FL, LO, 0, UB, 0><<<blockDim, "
-         << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << ub_kernel_args << "; \\" << std::endl;
-      if (!is_conv) {
-        ss << "      } \\\n";
-      }
-      ss << "    } while(0)" << std::endl;
-      ss << "  #define _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, MD, FL, LO, MIX) \\" << std::endl;
-      ss << "    do { \\" << std::endl;
-      if (!is_conv) {
-        ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), 1, MIX)) { "
-              "return -1; } else { \\\n";
-      }
-      ss << "      " << graph_name << "<CVAutofuseTilingData, API, AT, BT, 0, MD, FL, LO, 1, 0, MIX><<<blockDim, "
-         << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << kernel_args << "; \\" << std::endl;
-      if (!is_conv) {
-        ss << "      } \\\n";
-      }
-      ss << "    } while(0)" << std::endl;
-      ss << "#else" << std::endl;
-    }
-    ss << "  #define _LAUNCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, MD, FL, LO, UB) \\" << std::endl;
-    ss << "    do { \\" << std::endl;
-    if (!is_conv) {
-      ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), 0, 0)) { "
-            "return -1; } else { \\\n";
-    }
-    ss << "      using CvUbTilingT = " << ub_tiling_type << "<MATMUL_TILING>; \\" << std::endl;
-    ss << "      const auto &ub_tiling = *reinterpret_cast<const CvUbTilingT *>(&tiling_data->" << ub_tiling_field
-       << "); \\" << std::endl;
-    ss << "      " << graph_name << "<CvUbTilingT, API, AT, BT, 0, MD, FL, LO, 0, UB, 0><<<blockDim, "
-       << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << ub_kernel_args << "; \\" << std::endl;
-    if (!is_conv) {
-      ss << "      } \\\n";
-    }
-    ss << "    } while(0)" << std::endl;
-    ss << "  #define _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, MD, FL, LO, MIX) \\" << std::endl;
-    ss << "    do { \\" << std::endl;
-    if (!is_conv) {
-      ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, 0, MD, FL, LO), 1, MIX)) { "
-            "return -1; } else { \\\n";
-    }
-    ss << "      using CvFullTilingT = CVAutofuseTilingDataT<MATMUL_TILING>; \\" << std::endl;
-    ss << "      const auto &full_tiling = *reinterpret_cast<const CvFullTilingT *>(&tiling_data->extern_tiling_data); "
-          "\\"
-       << std::endl;
-    ss << "      " << graph_name << "<CvFullTilingT, API, AT, BT, 0, MD, FL, LO, 1, 0, MIX><<<blockDim, "
-       << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << kernel_args << "; \\" << std::endl;
-    if (!is_conv) {
-      ss << "      } \\\n";
-    }
-    ss << "    } while(0)" << std::endl;
-    if (is_static) {
-      ss << "#endif" << std::endl;
-    }
-    ss << "  #define _DISPATCH_MATMUL(API, MD, FL, LO, MATMUL_TILING) \\" << std::endl;
-    ss << "    do { \\" << std::endl;
-    if (!is_conv) {
-      ss << "      if constexpr (!CV_MM_DISPATCH_SUPPORTED(API, MD, FL, LO)) { return -1; } else { \\\n";
-    }
-    ss << "      CV_DISPATCH_IF (A_TRANS == 0 && B_TRANS == 0) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 0, 0, MD, "
-          "FL, LO, 0); "
-          "} \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 0, "
-          "0, MD, FL, "
-          "LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "0, 0, MD, "
-          "FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "0, 0, MD, "
-          "FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "0, 0, MD, "
-          "FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } else CV_DISPATCH_IF (A_TRANS == 0 && B_TRANS == 1) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 0, 1, MD, "
-          "FL, LO, 0); "
-          "} \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 0, "
-          "1, MD, FL, "
-          "LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "0, 1, MD, "
-          "FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "0, 1, MD, "
-          "FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "0, 1, MD, "
-          "FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } else CV_DISPATCH_IF (A_TRANS == 1 && B_TRANS == 0) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 1, 0, MD, "
-          "FL, LO, 0); "
-          "} \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 1, "
-          "0, MD, FL, "
-          "LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "1, 0, MD, "
-          "FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "1, 0, MD, "
-          "FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "1, 0, MD, "
-          "FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } else CV_DISPATCH_IF (A_TRANS == 1 && B_TRANS == 1) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 1, 1, MD, "
-          "FL, LO, 0); "
-          "} \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_MATMUL_UB(MATMUL_TILING, API, 1, "
-          "1, MD, FL, "
-          "LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "1, 1, MD, "
-          "FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "1, 1, MD, "
-          "FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { _LAUNCH_MATMUL_SAFETY(MATMUL_TILING, API, "
-          "1, 1, MD, "
-          "FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } \\" << std::endl;
-    if (!is_conv) {
-      ss << "      } \\\n";
-    }
-    ss << "    } while(0)" << std::endl;
-    ss << std::endl;
-
-    // Batch matmul 宏：需要额外处理 BATCH_ITER_MODEL 和 BMODEL
-    ss << "  // Batch matmul: additional parameters ITER and BMODEL" << std::endl;
-    if (is_static) {
-      ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
-      ss << "  #define _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, UB) \\" << std::endl;
-      ss << "    do { \\" << std::endl;
-      if (!is_conv) {
-        ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 0, "
-              "0)) { return -1; } else { \\\n";
-      }
-      ss << "      " << graph_name << "<CVAutofuseTilingData, API, AT, BT, ITER, BMODEL, FL, LO, 0, UB, 0><<<blockDim, "
-         << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << ub_kernel_args << "; \\" << std::endl;
-      if (!is_conv) {
-        ss << "      } \\\n";
-      }
-      ss << "    } while(0)" << std::endl;
-      ss << "  #define _LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, MIX) \\"
-         << std::endl;
-      ss << "    do { \\" << std::endl;
-      if (!is_conv) {
-        ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 1, "
-              "MIX)) { return -1; } else { \\\n";
-      }
-      ss << "      " << graph_name
-         << "<CVAutofuseTilingData, API, AT, BT, ITER, BMODEL, FL, LO, 1, 0, MIX><<<blockDim, "
-         << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << kernel_args << "; \\" << std::endl;
-      if (!is_conv) {
-        ss << "      } \\\n";
-      }
-      ss << "    } while(0)" << std::endl;
-      ss << "#else" << std::endl;
-    }
-    ss << "  #define _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, UB) \\" << std::endl;
-    ss << "    do { \\" << std::endl;
-    if (!is_conv) {
-      ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 0, 0)) "
-            "{ return -1; } else { \\\n";
-    }
-    ss << "      using CvUbTilingT = " << ub_tiling_type << "<MATMUL_TILING>; \\" << std::endl;
-    ss << "      const auto &ub_tiling = *reinterpret_cast<const CvUbTilingT *>(&tiling_data->" << ub_tiling_field
-       << "); \\" << std::endl;
-    ss << "      " << graph_name << "<CvUbTilingT, API, AT, BT, ITER, BMODEL, FL, LO, 0, UB, 0><<<blockDim, "
-       << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << ub_kernel_args << "; \\" << std::endl;
-    if (!is_conv) {
-      ss << "      } \\\n";
-    }
-    ss << "    } while(0)" << std::endl;
-    ss << "  #define _LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, AT, BT, ITER, BMODEL, FL, LO, MIX) \\"
-       << std::endl;
-    ss << "    do { \\" << std::endl;
-    if (!is_conv) {
-      ss << "      if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 1, "
-            "MIX)) { return -1; } else { \\\n";
-    }
-    ss << "      using CvFullTilingT = CVAutofuseTilingDataT<MATMUL_TILING>; \\" << std::endl;
-    ss << "      const auto &full_tiling = *reinterpret_cast<const CvFullTilingT *>(&tiling_data->extern_tiling_data); "
-          "\\"
-       << std::endl;
-    ss << "      " << graph_name << "<CvFullTilingT, API, AT, BT, ITER, BMODEL, FL, LO, 1, 0, MIX><<<blockDim, "
-       << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(" << kernel_args << "; \\" << std::endl;
-    if (!is_conv) {
-      ss << "      } \\\n";
-    }
-    ss << "    } while(0)" << std::endl;
-    if (is_static) {
-      ss << "#endif" << std::endl;
-    }
-    ss << "  #define _DISPATCH_BATCH_MATMUL(API, BMODEL, FL, LO, ITER, MATMUL_TILING) \\" << std::endl;
-    ss << "    do { \\" << std::endl;
-    if (!is_conv) {
-      ss << "      if constexpr (!CV_BMM_DISPATCH_SUPPORTED(API, BMODEL, FL, LO, ITER)) { return -1; } else { \\\n";
-    }
-    ss << "      CV_DISPATCH_IF (BATCH_A_TRANS == 0 && BATCH_B_TRANS == 0) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, 0, "
-          "0, ITER, "
-          "BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, "
-          "API, 0, 0, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 0, 0, "
-          "ITER, BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 0, 0, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 0, 0, "
-          "ITER, BMODEL, FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } else CV_DISPATCH_IF (BATCH_A_TRANS == 0 && BATCH_B_TRANS == 1) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, 0, "
-          "1, ITER, "
-          "BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, "
-          "API, 0, 1, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 0, 1, "
-          "ITER, BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 0, 1, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 0, 1, "
-          "ITER, BMODEL, FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } else CV_DISPATCH_IF (BATCH_A_TRANS == 1 && BATCH_B_TRANS == 0) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, 1, "
-          "0, ITER, "
-          "BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, "
-          "API, 1, 0, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 1, 0, "
-          "ITER, BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 1, 0, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 1, 0, "
-          "ITER, BMODEL, FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } else CV_DISPATCH_IF (BATCH_A_TRANS == 1 && BATCH_B_TRANS == 1) { \\" << std::endl;
-    ss << "        CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 0) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, API, 1, "
-          "1, ITER, "
-          "BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 0 && UB_MODE == 1) { _LAUNCH_BATCH_MATMUL_UB(MATMUL_TILING, "
-          "API, 1, 1, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 0) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 1, 1, "
-          "ITER, BMODEL, FL, LO, 0); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 1) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 1, 1, "
-          "ITER, BMODEL, FL, LO, 1); } \\"
-       << std::endl;
-    ss << "        else CV_DISPATCH_IF (FUSION_MODE == 1 && MIX_MODE == 2) { "
-          "_LAUNCH_BATCH_MATMUL_SAFETY(MATMUL_TILING, API, 1, 1, "
-          "ITER, BMODEL, FL, LO, 2); } \\"
-       << std::endl;
-    ss << "      } \\" << std::endl;
-    if (!is_conv) {
-      ss << "      } \\\n";
-    }
-    ss << "    } while(0)" << std::endl;
-    ss << std::endl;
-
-    if (is_batch) {
-      // Batch matmul: 参考 batch_matmul_dynamic.h 的 if constexpr 分支结构
-      ss << "  // Batch matmul template dispatch (matching batch_matmul_dynamic.h if constexpr branches)" << std::endl;
-      ss << std::endl;
-
-      // 分支1: HIGH_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
-      ss << "  CV_DISPATCH_IF (BATCH_API_LEVEL == 0 && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 "
-            "&& "
-            "BATCH_ITER_MODEL == 0) {"
-         << std::endl;
-      ss << "    _DISPATCH_BATCH_MATMUL(0, 0, 0, 0, 0, BatchMatMulV3TilingData);" << std::endl;
-      // BroadcastBatch has a native Common implementation, but no CV UB epilogue.
-      ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << kTensorApiLevel
-         << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
-            "BATCH_ITER_MODEL == "
-         << kBroadcastBatchModel << ") {" << std::endl;
-      ss << "    _DISPATCH_BATCH_MATMUL(" << kTensorApiLevel << ", 0, 0, 0, " << kBroadcastBatchModel
-         << ", BatchMatMulV3TilingData);" << std::endl;
-      for (const int api_level : {1, 2}) {
-        // 分支2: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
-        ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-           << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
-              "BATCH_ITER_MODEL == 0) {"
-           << std::endl;
-        ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 0, BatchMatMulV3BasicTilingData);" << std::endl;
-        // 分支3: BASIC_LEVEL, BASIC, A_FULL_LOAD, ON_THE_FLY, FOR_BATCH
-        ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-           << " && BMODEL == 0 && BATCH_FULL_LOAD == 1 && BATCH_L0C2OUT_MODEL == 0 && "
-              "BATCH_ITER_MODEL == 0) {"
-           << std::endl;
-        ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 1, 0, 0, BatchMatMulV3BasicTilingData);" << std::endl;
-        // 分支4: BASIC_LEVEL, BASIC, B_FULL_LOAD, ON_THE_FLY, FOR_BATCH
-        ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-           << " && BMODEL == 0 && BATCH_FULL_LOAD == 2 && BATCH_L0C2OUT_MODEL == 0 && "
-              "BATCH_ITER_MODEL == 0) {"
-           << std::endl;
-        ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 2, 0, 0, BatchMatMulV3BasicTilingData);" << std::endl;
-        // 分支5: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, ITER_BATCH_SINGLE_BIAS
-        ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-           << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
-              "BATCH_ITER_MODEL == 1) {"
-           << std::endl;
-        ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 1, BatchMatMulV3IterBatchBasicTilingData);"
-           << std::endl;
-        // Native BMM Stream-K is registered only on Tensor-capable platforms.
-        if (api_level == kTensorApiLevel || avoid_tensor_api) {
-          // 分支6: STREAM_K, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
-          ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-             << " && BMODEL == 1 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
-                "BATCH_ITER_MODEL == 0) {"
-             << std::endl;
-          ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 1, 0, 0, 0, BatchMatMulV3BasicTilingData);"
-             << std::endl;
-          // 分支7: STREAM_K, NO_FULL_LOAD, 1V2_ND_ALIG_FIXPIPE, FOR_BATCH
-          ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-             << " && BMODEL == 1 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 2 && "
-                "BATCH_ITER_MODEL == 0) {"
-             << std::endl;
-          ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 1, 0, 2, 0, BatchMatMulV3BasicTilingData);"
-             << std::endl;
-        }
-        if (api_level == 1) {
-          // 分支8: HIGH_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, ITER_BATCH_SINGLE_BIAS
-          ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == 0 && BMODEL == 0 && BATCH_FULL_LOAD == 0 && "
-                "BATCH_L0C2OUT_MODEL == 0 "
-                "&& "
-                "BATCH_ITER_MODEL == 1) {"
-             << std::endl;
-          ss << "    _DISPATCH_BATCH_MATMUL(0, 0, 0, 0, 1, BatchMatMulV3TilingData);" << std::endl;
-        }
-        // 分支9: BASIC_LEVEL, BASIC, NO_FULL_LOAD, 1V2_ND_ALIG_FIXPIPE, ITER_BATCH_SINGLE_BIAS
-        ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-           << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 2 && "
-              "BATCH_ITER_MODEL == 1) {"
-           << std::endl;
-        ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 2, 1, BatchMatMulV3IterBatchBasicTilingData);"
-           << std::endl;
-        if (api_level == 1) {
-          // 分支10: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, MERGE_BATCH
-          ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-             << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
-                "BATCH_ITER_MODEL == 3) {"
-             << std::endl;
-          ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 3, BatchMatMulV3MergeBatchBasicTilingData);"
-             << std::endl;
-        }
-        if (api_level == 1) {
-          // 分支11: BASIC_LEVEL, BASIC, NO_FULL_LOAD, ON_THE_FLY, BATCH_MATMUL_TO_MUL
-          ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-             << " && BMODEL == 0 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
-                "BATCH_ITER_MODEL == 2) {"
-             << std::endl;
-          ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 0, 0, 0, 2, BatchMatMulToMulBasicTilingData);"
-             << std::endl;
-        }
-        if (api_level == 1) {
-          // 分支12: BASIC_LEVEL, K_EQUAL_ZERO, NO_FULL_LOAD, ON_THE_FLY, FOR_BATCH
-          ss << "  } else CV_DISPATCH_IF (BATCH_API_LEVEL == " << api_level
-             << " && BMODEL == 2 && BATCH_FULL_LOAD == 0 && BATCH_L0C2OUT_MODEL == 0 && "
-                "BATCH_ITER_MODEL == 0) {"
-             << std::endl;
-          ss << "    _DISPATCH_BATCH_MATMUL(" << api_level << ", 2, 0, 0, 0, MatMulV3KEqZeroBasicTilingData);"
-             << std::endl;
-        }
-      }
-      ss << "  } else {" << std::endl;
-      ss << "    return -1;" << std::endl;
-      ss << "  }" << std::endl;
-    } else {
-      // Matmul: 参考 mat_mul_v3.h 的 if constexpr 分支结构
-      // 只检查 API_LEVEL, FULL_LOAD, MODEL, L0C2OUT_MODEL
-      // BATCH_MODEL 固定为 0（matmul 不使用此参数）
-      ss << "  // Matmul template dispatch (matching mat_mul_v3.h if constexpr branches)" << std::endl;
-      ss << "  // BATCH_MODEL is fixed to 0 (not used in matmul)" << std::endl;
-      ss << std::endl;
-
-      for (const int api_level : {1, 2}) {
-        // 分支1: BASIC_LEVEL, NO_FULL_LOAD, BASIC, ON_THE_FLY
-        ss << (api_level == 1 ? "  CV_DISPATCH_IF (API_LEVEL" : "  } else CV_DISPATCH_IF (API_LEVEL")
-           << " == " << api_level << " && FULL_LOAD == 0 && MODEL == 0 && L0C2OUT_MODEL == 0) {" << std::endl;
-        ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 0, 0, MatMulV3BasicTilingData);" << std::endl;
-        // ASWT selects Tensor for Slice/Split-K; Basic-only platforms reset MODEL to BASIC.
-        if (api_level == kTensorApiLevel || avoid_tensor_api) {
-          // 分支2: NO_FULL_LOAD, SLICE, ON_THE_FLY
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 5 && L0C2OUT_MODEL == 0) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 5, 0, 0, MatMulV3BasicTilingData);" << std::endl;
-          // 分支3: NO_FULL_LOAD, BASIC_SPLIT_K, ON_THE_FLY
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 6 && L0C2OUT_MODEL == 0) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 6, 0, 0, MatMulV3BasicTilingData);" << std::endl;
-        }
-        // 分支4: BASIC_LEVEL, B_FULL_LOAD, BASIC, ON_THE_FLY
-        ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-           << " && FULL_LOAD == 2 && MODEL == 0 && L0C2OUT_MODEL == 0) {" << std::endl;
-        ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 2, 0, MatMulV3BasicTilingData);" << std::endl;
-        // 分支5: BASIC_LEVEL, A_FULL_LOAD, BASIC, ON_THE_FLY
-        ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-           << " && FULL_LOAD == 1 && MODEL == 0 && L0C2OUT_MODEL == 0) {" << std::endl;
-        ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 1, 0, MatMulV3BasicTilingData);" << std::endl;
-        // Native MM Stream-K/SK-Split-K uses Tensor unless explicitly avoided.
-        if (api_level == kTensorApiLevel || avoid_tensor_api) {
-          // 分支6: BASIC_LEVEL, NO_FULL_LOAD, STREAM_K, ON_THE_FLY
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 1 && L0C2OUT_MODEL == 0) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 1, 0, 0, MatMulV3BasicTilingData);" << std::endl;
-          // 分支7: BASIC_LEVEL, NO_FULL_LOAD, STREAM_K, 1V2_ND_ALIG_FIXPIPE
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 1 && L0C2OUT_MODEL == 2) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 1, 0, 2, MatMulV3BasicTilingData);" << std::endl;
-          // 分支8: BASIC_LEVEL, NO_FULL_LOAD, SK_SPLIT_K, ON_THE_FLY
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 7 && L0C2OUT_MODEL == 0) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 7, 0, 0, MatMulV3BasicTilingData);" << std::endl;
-          // 分支9: BASIC_LEVEL, NO_FULL_LOAD, SK_SPLIT_K, 1V2_ND_ALIG_FIXPIPE
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 7 && L0C2OUT_MODEL == 2) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 7, 0, 2, MatMulV3BasicTilingData);" << std::endl;
-        }
-        if (api_level == 1) {
-          // 分支10: BASIC_LEVEL, NO_FULL_LOAD, K_EQUAL_ZERO, ON_THE_FLY
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 2 && L0C2OUT_MODEL == 0) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 2, 0, 0, MatMulV3KEqZeroBasicTilingData);" << std::endl;
-        }
-        // B-full-load always checks the API level; Basic-only platforms use ON_THE_FLY.
-        if (api_level == kTensorApiLevel || avoid_tensor_api) {
-          // 分支11: B_FULL_LOAD, BASIC, 1V1_ND_ALIG_FIXPIPE
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 2 && MODEL == 0 && L0C2OUT_MODEL == 1) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 2, 1, MatMulV3BasicTilingData);" << std::endl;
-        }
-        // 分支12: BASIC_LEVEL, NO_FULL_LOAD, BASIC, 1V1_ND_ALIG_FIXPIPE
-        ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-           << " && FULL_LOAD == 0 && MODEL == 0 && L0C2OUT_MODEL == 1) {" << std::endl;
-        ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 0, 1, MatMulV3BasicTilingData);" << std::endl;
-        // 分支13: BASIC_LEVEL, NO_FULL_LOAD, BASIC, 1V2_ND_ALIG_FIXPIPE
-        ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-           << " && FULL_LOAD == 0 && MODEL == 0 && L0C2OUT_MODEL == 2) {" << std::endl;
-        ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 0, 2, MatMulV3BasicTilingData);" << std::endl;
-        if (api_level == kTensorApiLevel || avoid_tensor_api) {
-          // 分支14: B_FULL_LOAD, BASIC, 1V2_ND_ALIG_FIXPIPE
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 2 && MODEL == 0 && L0C2OUT_MODEL == 2) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 0, 2, 2, MatMulV3BasicTilingData);" << std::endl;
-        }
-        if (api_level == 1) {
-          // 分支15: BASIC_LEVEL, NO_FULL_LOAD, TO_MUL, ON_THE_FLY
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 3 && L0C2OUT_MODEL == 0) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 3, 0, 0, MatMulToMulBasicTilingData);" << std::endl;
-        }
-        if (api_level == 1) {
-          // 分支16: BASIC_LEVEL, NO_FULL_LOAD, TO_FMA_MUL, ON_THE_FLY
-          ss << "  } else CV_DISPATCH_IF (API_LEVEL == " << api_level
-             << " && FULL_LOAD == 0 && MODEL == 4 && L0C2OUT_MODEL == 0) {" << std::endl;
-          ss << "    _DISPATCH_MATMUL(" << api_level << ", 4, 0, 0, MatMulFmaTilingData);" << std::endl;
-        }
-      }
-      ss << "  } else {" << std::endl;
-      ss << "    return -1;" << std::endl;
-      ss << "  }" << std::endl;
-    }
-    ss << "  #undef _LAUNCH_MATMUL_UB" << std::endl;
-    ss << "  #undef _LAUNCH_MATMUL_SAFETY" << std::endl;
-    ss << "  #undef _LAUNCH_BATCH_MATMUL_UB" << std::endl;
-    ss << "  #undef _LAUNCH_BATCH_MATMUL_SAFETY" << std::endl;
-    ss << "  #undef _DISPATCH_MATMUL" << std::endl;
-    ss << "  #undef _DISPATCH_BATCH_MATMUL" << std::endl;
-    ss << "  #undef CV_DISPATCH_IF" << std::endl;
-    if (!is_conv) {
-      ss << "  #undef CV_DISPATCH_KEY" << std::endl;
-    }
-    if (is_static) {
-      ss << "  #undef _KERNEL_ARGS" << std::endl;
-      ss << "  #undef _UB_KERNEL_ARGS" << std::endl;
-    }
+    AppendInductorCvLaunch(ss, fused_schedule_result, graph_name, is_static, is_conv, is_batch, avoid_tensor_api,
+                           relu_fixpipe);
   } else {
     ss << "  " << graph_name;
     ss << "<<<blockDim, " << GetDynamicUbSize(fused_schedule_result) << ", stream>>>(";
