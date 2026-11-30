@@ -8,7 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "ascendc_ir.h"
-#include "default_reg_func.h"
 
 namespace af {
 namespace ascir {
@@ -31,11 +30,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcAxpyTmpSize(const AscNode &node) {
     TmpBufDesc desc = {total_size, -1};
     tmpBufDescs.emplace_back(std::make_unique<TmpBufDesc>(desc));
   } else {
-    const auto data_type_size = static_cast<uint32_t>(GetSizeByDataType(node_inputs[0].attr.dtype));
-    const Expression input_size = GetInputSize(node_inputs);
-    Expression TmpSize = sym::Align(input_size * Symbol(data_type_size), 32);
-    GELOGD("Axpy non-half tmp: element size is: %u, input_size is: %s, tmp size is: %s", data_type_size,
-           input_size.Str().get(), TmpSize.Str().get());
+    Expression TmpSize = Symbol(8192);
     TmpBufDesc desc = {TmpSize, -1};
     tmpBufDescs.emplace_back(std::make_unique<TmpBufDesc>(desc));
   }

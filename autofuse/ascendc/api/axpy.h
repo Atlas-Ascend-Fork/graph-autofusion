@@ -33,9 +33,8 @@ inline __aicore__ void AxpyExtend(const AscendC::LocalTensor<T> &dst, const Asce
 
     AscendC::Cast(dst, cast_float_src_0, RoundMode::CAST_RINT, count);
   } else {
-    AscendC::LocalTensor<T> scaled = tmp_buf[0].template ReinterpretCast<T>();
-    AscendC::Muls(scaled, src_1, alpha, count);
-    AscendC::Add(dst, src_0, scaled, count);
+    AscendC::Muls(dst, src_1, alpha, count);
+    AscendC::Add(dst, src_0, dst, count);
   }
 }
 #endif  // __ASCENDC_API_AXPY_H__

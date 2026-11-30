@@ -101,8 +101,13 @@ std::vector<ascir_param::ParamExprLeaf> GetBroadcastShape(const TPipe &tpipe, co
       shape.push_back({af::Symbol(1U), ascir_param::ParamExprRole::kSemantic});
       continue;
     }
+    const auto axis_id = output.vectorized_axis[pos];
+    auto role = tpipe.tiler.GetAxis(axis_id).type != ascir::Axis::Type::kAxisTypeTileInner ||
+                        output.vectorized_axis[0] == axis_id
+                    ? ascir_param::ParamExprRole::kActualSize
+                    : ascir_param::ParamExprRole::kSize;
     if (pos != axis_count - 1UL) {
-      shape.push_back({output.axis_size[output.vectorized_axis_pos[pos]], ascir_param::ParamExprRole::kActualSize});
+      shape.push_back({output.axis_size[output.vectorized_axis_pos[pos]], role});
       continue;
     }
     size_t pre_pos = std::numeric_limits<size_t>::max();
@@ -111,14 +116,12 @@ std::vector<ascir_param::ParamExprLeaf> GetBroadcastShape(const TPipe &tpipe, co
         pre_pos = i;
       }
     }
-    const auto axis_id = output.vectorized_axis[pos];
-    const auto last_role = tpipe.tiler.GetAxis(axis_id).type != ascir::Axis::Type::kAxisTypeTileInner ||
-                                   output.vectorized_axis[0] == axis_id || is_compact_padding
-                               ? ascir_param::ParamExprRole::kActualSize
-                               : ascir_param::ParamExprRole::kSize;
     const auto expr = pre_pos == std::numeric_limits<size_t>::max() ? output.axis_size[output.vectorized_axis_pos[pos]]
                                                                     : output.vectorized_strides[pre_pos];
-    shape.push_back({expr, last_role});
+    if (pre_pos != std::numeric_limits<size_t>::max() && is_compact_padding) {
+      role = ascir_param::ParamExprRole::kActualSize;
+    }
+    shape.push_back({expr, role});
   }
   return shape;
 }
@@ -162,10 +165,6 @@ af::Status GetBroadcastScalarDuplicateCount(const TPipe &tpipe, const Tensor &ou
   return af::SUCCESS;
 }
 
-void GenOneAxisSizeActual(const TPipe &tpipe, const Tensor &tensor, const uint32_t idx, std::stringstream &ss) {
-  ss << tpipe.tiler.ActualSize(tensor.axis_size[tensor.vectorized_axis_pos[idx]]);
-}
-
 }  // namespace
 
 static void GenParams(const TPipe &tpipe, const Tensor &input, const Tensor &output, std::stringstream &ss, bool is_src,
@@ -190,7 +189,7 @@ static void GenParams(const TPipe &tpipe, const Tensor &input, const Tensor &out
       }
     }
     if (pos != vectorized_axis_size - 1UL) {
-      GenOneAxisSizeActual(tpipe, output, pos, ss);
+      GetOneAxisSize(tpipe, output, pos, ss);
       ss << ")";
       continue;
     }
@@ -202,7 +201,7 @@ static void GenParams(const TPipe &tpipe, const Tensor &input, const Tensor &out
       }
     }
     if (pre_pos == std::numeric_limits<size_t>::max()) {
-      GenOneAxisSizeActual(tpipe, output, pos, ss);
+      GetOneAxisSize(tpipe, output, pos, ss);
       ss << ")";
       continue;
     }
