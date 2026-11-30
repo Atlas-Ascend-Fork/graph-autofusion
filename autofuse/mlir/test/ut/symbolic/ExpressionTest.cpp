@@ -12,6 +12,7 @@
 #include "dialect/AFIR/Support/SymbolicExpressionDetail.h"
 
 #include <array>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -119,6 +120,53 @@ TEST(ExpressionTest, EnforcesSerializedByteLimit) {
   Result<Expression> parsed = Expression::Parse(std::string(64U * 1024U + 1U, 's'));
   ASSERT_FALSE(parsed);
   EXPECT_EQ(parsed.error().code, ErrorCode::ResourceExhausted);
+}
+
+TEST(ExpressionTest, RejectsNestedPowerSerializationBeforeCanonicalComparison) {
+  Result<Expression> parsed = Expression::Parse("Pow(Pow(Pow(x + 1, 256) + 1, 256) + 1, 256)");
+  ASSERT_FALSE(parsed);
+  EXPECT_EQ(parsed.error().code, ErrorCode::ResourceExhausted);
+  EXPECT_EQ(parsed.error().message, "expression exceeds maximum serialized size");
+}
+
+TEST(ExpressionTest, RelaxedSerializationAndNormalizationEnforceOutputLimit) {
+  Result<Expression> parsed = Expression::ParseRelaxed("Pow(Pow(x + 1, 256) + 1, 256)");
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  EXPECT_THROW(parsed.value().Serialize(), std::runtime_error);
+  Result<detail::NormalizedExpression> normalized = detail::ExpressionAccess::NormalizeFreeSymbols(parsed.value());
+  ASSERT_FALSE(normalized);
+  EXPECT_EQ(normalized.error().code, ErrorCode::ResourceExhausted);
+}
+
+TEST(ExpressionTest, SerializationIncludesFunctionSyntaxInByteLimit) {
+  // The repeated symbol, multiplication syntax and Floor wrapper total exactly 64 KiB.
+  const std::string symbol(32762, 's');
+  Result<Expression> parsed = Expression::ParseRelaxed("Floor(Pow(" + symbol + ", 2))");
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  const std::string expected = "Floor((" + symbol + " * " + symbol + "))";
+  ASSERT_EQ(expected.size(), 64U * 1024U);
+  EXPECT_EQ(parsed.value().Serialize(), expected);
+  EXPECT_TRUE(Expression::Parse(expected));
+
+  Result<Expression> oversized = Expression::Parse("Floor(Pow(" + symbol + "s, 2))");
+  ASSERT_FALSE(oversized);
+  EXPECT_EQ(oversized.error().code, ErrorCode::ResourceExhausted);
+}
+
+TEST(ExpressionTest, SerializationLimitsCombinedArguments) {
+  // Each power fits individually; their sum does not. Distinct symbols prevent merging.
+  const std::string lhs(140, 'a');
+  const std::string rhs(140, 'b');
+  Result<Expression> parsed = Expression::Parse("Pow(" + lhs + ", 256) + Pow(" + rhs + ", 256)");
+  ASSERT_FALSE(parsed);
+  EXPECT_EQ(parsed.error().code, ErrorCode::ResourceExhausted);
+}
+
+TEST(ExpressionTest, ExpandedPowerPreservesCanonicalFormat) {
+  Result<Expression> parsed = Expression::ParseRelaxed("Pow(x + 1, 3)");
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  EXPECT_EQ(parsed.value().Serialize(), "((1 + x) * (1 + x) * (1 + x))");
+  EXPECT_TRUE(Expression::Parse(parsed.value().Serialize()));
 }
 
 TEST(ExpressionTest, EnforcesAstDepthLimit) {
