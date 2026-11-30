@@ -1213,6 +1213,105 @@ af::AscGraph BuildPostReduceGraph(const std::string &suffix, bool reduce_outer =
   }
   return graph;
 }
+
+// 前端 aten.max.dim 会合成为单个 ArgmaxWithValue 节点（value+index 双输出）。
+// 该图模拟 gather → max(dim=尾轴, keepdim=True).values 的 AF 侧形态：value 经
+// Broadcast 恢复归约轴后 Store，index 悬空（无消费者）；index_consumed=true 时
+// index 另接 Store，覆盖 index 被外部消费的保守拒绝路径。
+// Arg(With)Value UT 图的公共视图参数组：output_* 为融合图满秩视图，
+// reduce_* 为 value/index 输出的尾轴归约视图。
+// 节点全部由调用方声明：AscOpOutput 按值返回会携带指向栈对象的悬空 op_ 指针
+// （成员为裸指针、随析构失效），连接必须通过存活对象完成。
+struct ArgWithValueGraphViews {
+  std::vector<af::AxisId> axes;
+  std::vector<af::Expression> output_repeats;
+  std::vector<af::Expression> output_strides;
+  std::vector<af::Expression> reduce_repeats;
+  std::vector<af::Expression> reduce_strides;
+};
+
+void BuildArgWithValueIndirectLoad(af::ascir_op::Data &x, af::ascir_op::Load &input_load, af::ascir_op::Data &index,
+                                   af::ascir_op::Load &index_load, af::ascir_op::IndirectLoad &indirect_load,
+                                   const ArgWithValueGraphViews &views) {
+  x.ir_attr.SetIndex(0);
+  SetNodeView(x, af::DT_FLOAT16, views.axes, views.output_repeats, views.output_strides);
+  input_load.x = x.y;
+  SetNodeView(input_load, af::DT_FLOAT16, views.axes, views.output_repeats, views.output_strides);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, views.axes, views.output_repeats, views.output_strides);
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, views.axes, views.output_repeats, views.output_strides);
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_load.y;
+  indirect_load.ir_attr.SetAxis(1);
+  SetNodeView(indirect_load, af::DT_FLOAT16, views.axes, views.output_repeats, views.output_strides);
+}
+
+void AddArgWithValueReduce(af::ascir_op::ArgmaxWithValue &argmax_with_value, const af::AscOpOutput &input,
+                           const ArgWithValueGraphViews &views) {
+  argmax_with_value.attr.sched.axis = views.axes;
+  argmax_with_value.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  argmax_with_value.x = input;
+  *argmax_with_value.value.axis = views.axes;
+  argmax_with_value.value.dtype = af::DT_FLOAT16;
+  *argmax_with_value.value.repeats = views.reduce_repeats;
+  *argmax_with_value.value.strides = views.reduce_strides;
+  *argmax_with_value.index.axis = views.axes;
+  argmax_with_value.index.dtype = af::DT_INT64;
+  *argmax_with_value.index.repeats = views.reduce_repeats;
+  *argmax_with_value.index.strides = views.reduce_strides;
+}
+
+void BuildArgWithValueValueChain(const af::AscOpOutput &value, const ArgWithValueGraphViews &views) {
+  af::ascir_op::Broadcast broadcast("post_reduce_broadcast");
+  broadcast.x = value;
+  SetNodeView(broadcast, af::DT_FLOAT16, views.axes, views.output_repeats, views.output_strides);
+  af::ascir_op::Store store("store");
+  store.x = broadcast.y;
+  SetNodeView(store, af::DT_FLOAT16, views.axes, views.output_repeats, views.output_strides);
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT16, views.axes, views.output_repeats, views.output_strides);
+}
+
+void BuildArgWithValueIndexChain(const af::AscOpOutput &index, const ArgWithValueGraphViews &views) {
+  af::ascir_op::Store index_store("index_store");
+  index_store.x = index;
+  SetNodeView(index_store, af::DT_INT64, views.axes, views.reduce_repeats, views.reduce_strides);
+  af::ascir_op::Output index_output("index_output");
+  index_output.x = index_store.y;
+  index_output.ir_attr.SetIndex(1);
+  SetNodeView(index_output, af::DT_INT64, views.axes, views.reduce_repeats, views.reduce_strides);
+}
+
+af::AscGraph BuildArgWithValuePostReduceGraph(bool index_consumed) {
+  af::AscGraph graph("indirect_load_arg_with_value_ut_graph");
+  const af::Expression s0 = graph.CreateSizeVar(2);
+  const af::Expression s1 = graph.CreateSizeVar(4);
+  const auto y0 = graph.CreateAxis("y0", s0);
+  const auto y1 = graph.CreateAxis("y1", s1);
+  ArgWithValueGraphViews views;
+  views.axes = {y0.id, y1.id};
+  views.output_repeats = {s0, s1};
+  views.output_strides = {s1, af::sym::kSymbolOne};
+  views.reduce_repeats = {s0, af::sym::kSymbolOne};
+  views.reduce_strides = {af::sym::kSymbolOne, af::sym::kSymbolZero};
+  af::ascir_op::Data x("x", graph);
+  af::ascir_op::Load input_load("input_load");
+  af::ascir_op::Data index("index", graph);
+  af::ascir_op::Load index_load("index_load");
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  BuildArgWithValueIndirectLoad(x, input_load, index, index_load, indirect_load, views);
+  af::ascir_op::ArgmaxWithValue argmax_with_value("argmax_with_value");
+  AddArgWithValueReduce(argmax_with_value, indirect_load.y, views);
+  BuildArgWithValueValueChain(argmax_with_value.value, views);
+  if (index_consumed) {
+    BuildArgWithValueIndexChain(argmax_with_value.index, views);
+  }
+  return graph;
+}
+
 // 动态归一化链的除数侧：IndexExpr(归约轴长度)→Broadcast(int64)→Cast(f32) 接入 TrueDiv
 // 第二输入。IndexExpr 无输入，值由 ir_attr.expr 在标量求值器内运行期求值。
 void BuildDynamicIndexExprDivisorChain(af::AscGraph &graph, const af::Expression &divisor,
@@ -2672,6 +2771,29 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, DirectPostReduceKeepsParallelSimtOut
             ascgen_utils::indirect_load::TemplateRole::kSimtFanoutBranch);
   EXPECT_EQ(ascgen_utils::indirect_load::GetTemplateRole(candidate->FindNode("sum")),
             ascgen_utils::indirect_load::TemplateRole::kNone);
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, PostReduceArgWithValueDanglingIndexGeneratesCandidates) {
+  auto graph = BuildArgWithValuePostReduceGraph(false);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  ASSERT_FALSE(graphs.empty());
+  // index 悬空的 ArgmaxWithValue 只依据 value 布局推导，SIMT/SIMD 模板候选至少命中一个。
+  const auto simd_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimd);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  EXPECT_TRUE(simd_iter != graphs.end() || simt_iter != graphs.end());
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, PostReduceArgWithValueConsumedIndexRejected) {
+  auto graph = BuildArgWithValuePostReduceGraph(true);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  // index 输出被外部消费时模板不支持该形态，生成失败（具体错误码随失败路径而变）
+  // 而不是产出错误候选。
+  EXPECT_NE(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, PostReduceMetadataCoversReduceAxisLayouts) {
