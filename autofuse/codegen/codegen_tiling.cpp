@@ -790,10 +790,11 @@ void TilingLib::GenPgoMixTilingTable(const ascir::FusedScheduledResult &fused_sc
     for (size_t result_id = 0U; result_id < scheduled_results.size(); result_id++) {
       const auto &schedule_groups = scheduled_results[result_id].schedule_groups;
       bool has_workspace_node = false;
-      for (size_t group_id = 0U; group_id < schedule_groups.size() - 1U; group_id++) {
+      for (size_t group_id = 0U; group_id + 1U < schedule_groups.size(); group_id++) {
         const auto &impl_graphs = schedule_groups[group_id].impl_graphs;
-        has_workspace_node = std::any_of(impl_graphs.begin(), impl_graphs.end(),
-                                         [](const auto &graph) { return HasWorkSpaceNode(graph); });
+        has_workspace_node =
+            has_workspace_node || std::any_of(impl_graphs.begin(), impl_graphs.end(),
+                                              [](const auto &graph) { return HasWorkSpaceNode(graph); });
       }
       if (has_workspace_node) {
         ss << "    " << result_id << "," << std::endl;
@@ -1952,7 +1953,7 @@ static void FillShapeDimInfo(const ascir::FusedScheduledResult &fused_schedule_r
 
 static bool HasWorkspaceInNonLastGroup(const ascir::ScheduledResult &schedule_result) {
   const auto &schedule_groups = schedule_result.schedule_groups;
-  for (size_t j = 0; j < schedule_groups.size() - 1; j++) {
+  for (size_t j = 0; j + 1 < schedule_groups.size(); j++) {
     for (const auto &impl_graph : schedule_groups[j].impl_graphs) {
       for (const auto &node : impl_graph.GetAllNodes()) {
         if (IsOps<Workspace>(node)) {
@@ -2629,7 +2630,9 @@ std::string TilingLib::GenFindBestTilingKeyFunc(const ascir::FusedScheduledResul
       ss << (i == 0U ? "  if (" : "  } else if (") << ("t.tiling_key == " + tiling_key + ") {") << std::endl;
       ss << "    return " + tiling_key + ";" << std::endl;
     }
-    ss << "  }" << std::endl;
+    if (!schedule_graphs.empty()) {
+      ss << "  }" << std::endl;
+    }
   } else {
     uint64_t tiling_key_count = 0U;
     if (TryCalcTilingKeyCount(fused_schedule_result, kInt64TilingKeyCapacity, tiling_key_count)) {
