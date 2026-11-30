@@ -144,26 +144,29 @@ class FunctionLoopGenerator {
  private:
   LogicalResult collectHoistableSetup(Operation *operation, Operation *firstAfir, llvm::DenseSet<Operation *> &visiting,
                                       llvm::DenseSet<Operation *> &toHoist) {
-    if (operation == nullptr || operation->getBlock() != firstAfir->getBlock() ||
-        isBeforeInBlock(operation, firstAfir)) {
-      return success();
-    }
-    if (scheduledOperations.count(operation)) {
-      return operation->emitError(
-          "loop-invariant setup depends on a scheduled AFIR result; values a scheduled op reads from outside the "
-          "loop must be loop-invariant");
-    }
-    if (!visiting.insert(operation).second) {
-      return success();
-    }
-    for (Value operand : operation->getOperands()) {
-      if (Operation *definingOp = operand.getDefiningOp()) {
-        if (failed(collectHoistableSetup(definingOp, firstAfir, visiting, toHoist))) {
-          return failure();
+    SmallVector<Operation *> worklist{operation};
+    while (!worklist.empty()) {
+      Operation *current = worklist.pop_back_val();
+      if (current == nullptr || current->getBlock() != firstAfir->getBlock() || isBeforeInBlock(current, firstAfir)) {
+        continue;
+      }
+      if (scheduledOperations.count(current)) {
+        return current->emitError(
+            "loop-invariant setup depends on a scheduled AFIR result; values a scheduled op reads from outside the "
+            "loop must be loop-invariant");
+      }
+      if (!visiting.insert(current).second) {
+        continue;
+      }
+      // Movement uses block order below, not traversal order. Reverse the operands
+      // to retain the recursive traversal's diagnostic order with a LIFO worklist.
+      toHoist.insert(current);
+      for (Value operand : llvm::reverse(current->getOperands())) {
+        if (Operation *definingOp = operand.getDefiningOp()) {
+          worklist.push_back(definingOp);
         }
       }
     }
-    toHoist.insert(operation);
     return success();
   }
 
