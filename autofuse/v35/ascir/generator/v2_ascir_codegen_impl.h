@@ -134,11 +134,35 @@ class SimtFloatUnaryAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] ge::graphStatus GenerateSimtScalarExpr([[maybe_unused]] const AscNode &node,
                                                        const std::vector<std::string> &inputs,
                                                        std::string &expr) const override {
-    return GenerateSimtFloatUnaryExpr(GetSimtScalarApiName(), inputs, expr);
+    std::string unary_expr;
+    // [C 数学库接口切换] GetSimtScalarCFuncName 非空时调用 SIMT C 数学库接口
+    // （simt_api/math_functions.h，精度提升版，NaN 语义正确——如 erff/erfcf：nan in →
+    // nan out），裸函数名直接调用；为空时走 AscendC::Simt C++ 接口。两者均在表达式层
+    // 统一前置 NaN 守卫。
+    const auto c_func_name = GetSimtScalarCFuncName();
+    if (!c_func_name.empty()) {
+      unary_expr = c_func_name + "(static_cast<float>(" + inputs[0] + "))";
+    } else {
+      GE_ASSERT_SUCCESS(GenerateSimtFloatUnaryExpr(GetSimtScalarApiName(), inputs, unary_expr));
+    }
+    // [SIMT 标量求值器 NaN 语义] AscendC::Simt 数学函数自研实现对 NaN 输入普遍不可透传：
+    // 分支特值路由（NaN 参与比较恒 false，如 ErfImpl 的 absX >= 1.00296f）、三角范围归约
+    // （TrigRadianReduction）、位级符号重组（signBit | bits）都会把 NaN 洗成有限常量
+    // （rand_fuzz_0491 实测 erf_erfc 链 NaN 位置输出合法 erf/erfc 值），与原生/VF 的 NaN
+    // 传播语义不一致。参照 PR #3219（Max/Min NaN guard）模式在表达式层统一前置守卫：
+    // NaN 输入直通返回（torch 语义下本族全部为 NaN-in-NaN-out），有限值走原实现。
+    // 判定类（IsNan/IsFinite/IsInf）直接继承 AscIrCodegenV2，不经本基类，布尔输出不受影响。
+    expr = "(" + inputs[0] + " != " + inputs[0] + ") ? " + inputs[0] + " : (" + unary_expr + ")";
+    return ge::GRAPH_SUCCESS;
   }
 
  protected:
   [[nodiscard]] virtual std::string GetSimtScalarApiName() const = 0;
+  // SIMT C 数学库接口名（simt_api/math_functions.h，精度提升版）；默认空 = 走
+  // AscendC::Simt C++ 接口。已切换：Erf→erff、Erfc→erfcf（950 系列支持）。
+  [[nodiscard]] virtual std::string GetSimtScalarCFuncName() const {
+    return "";
+  }
 };
 
 /*********************************************************************************/
@@ -2035,6 +2059,21 @@ class Expm1AscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   }
 };
 
+// [expm1f 平台分流] 950 系列（3510）专属：SIMT 标量表达式调用 C 数学库接口 expm1f
+// （精度提升版）。按 SoC 注册分流，类内 override 自含 vtable，无跨 so 符号依赖（同
+// ErfCFunc 模式，见其注释）。
+class Expm1CFuncAscIrCodegenImplV2 : public Expm1AscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "expm1f";
+  }
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = Expm1AscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
+  }
+};
+
 class Log2AscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
  public:
   [[nodiscard]] std::vector<std::unique_ptr<TmpBufDesc>> CalcTmpBufSize(const AscNode &node) override {
@@ -2279,6 +2318,21 @@ class RsqrtAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   // adv_api）快速路径，跳过 regbase Extend 高精度实现；类型字符串与 REG_ASC_IR(Rsqrt) 注册名一致
   static bool IsRsqrtInBlacklist() {
     return af::pre_process::PreProcessConfig::Instance().IsInImprovePrecisionBlacklist("Rsqrt");
+  }
+};
+
+// [rsqrtf 平台分流] 950 系列（3510）专属：SIMT 标量表达式调用 C 数学库接口 rsqrtf
+// （精度提升版）。按 SoC 注册分流，类内 override 自含 vtable，无跨 so 符号依赖（同
+// ErfCFunc 模式，见其注释）。
+class RsqrtCFuncAscIrCodegenImplV2 : public RsqrtAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "rsqrtf";
+  }
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = RsqrtAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
   }
 };
 
@@ -4174,6 +4228,9 @@ class ErfAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Erf";
   }
+  // [erff 平台分流] 原版（C++ 接口 AscendC::Simt::Erf）：注册于非 950 平台
+  // （5102/9201/9202）。950 系列（3510）由按 SoC 注册的 ErfCFuncAscIrCodegenImplV2
+  // （erff，精度提升版 C 数学库接口）承载——见该类注释。
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
     return {"erf_reg_base.h"};
   }
@@ -4234,6 +4291,21 @@ class CeilAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     GE_ASSERT_SUCCESS(ValidateShapeConsistencyWithSingleOutput(node), "Node %s[%s] check shape consistency failed",
                       node.GetTypePtr(), node.GetNamePtr());
     return true;
+  }
+};
+
+// [ceilf 平台分流] 950 系列（3510）专属：SIMT 标量表达式调用 C 数学库接口 ceilf
+// （精度提升版）。按 SoC 注册分流，类内 override 自含 vtable，无跨 so 符号依赖（同
+// ErfCFunc 模式，见其注释）。
+class CeilCFuncAscIrCodegenImplV2 : public CeilAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "ceilf";
+  }
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = CeilAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
   }
 };
 
@@ -4364,6 +4436,21 @@ class AcoshAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     GE_ASSERT_SUCCESS(ValidateShapeConsistencyWithSingleOutput(node), "Node %s[%s] check shape consistency failed",
                       node.GetTypePtr(), node.GetNamePtr());
     return true;
+  }
+};
+
+// [acoshf 平台分流] 950 系列（3510）专属：SIMT 标量表达式调用 C 数学库接口 acoshf
+// （精度提升版）。按 SoC 注册分流，类内 override 自含 vtable，无跨 so 符号依赖（同
+// ErfCFunc 模式，见其注释）。
+class AcoshCFuncAscIrCodegenImplV2 : public AcoshAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "acoshf";
+  }
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = AcoshAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
   }
 };
 
@@ -4524,6 +4611,21 @@ class AtanAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   }
 };
 
+// [atanf 平台分流] 950 系列（3510）专属：SIMT 标量表达式调用 C 数学库接口 atanf
+// （精度提升版）。按 SoC 注册分流，类内 override 自含 vtable，无跨 so 符号依赖（同
+// ErfCFunc 模式，见其注释）。
+class AtanCFuncAscIrCodegenImplV2 : public AtanAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "atanf";
+  }
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = AtanAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
+  }
+};
+
 class AtanhAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
  public:
   [[nodiscard]] int64_t GetSimtDcacheSize([[maybe_unused]] const AscNode &node) const override {
@@ -4612,6 +4714,8 @@ class ErfcAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Erfc";
   }
+  // [erfcf 平台分流] 原版（C++ 接口）：注册于非 950 平台；950 由
+  // ErfcCFuncAscIrCodegenImplV2（erfcf）承载。
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
       const AscNode &node) override {
     std::map<ge::DataType, ge::DataType> dtype_conversion_map = {{DT_BF16, DT_FLOAT}};
@@ -4628,6 +4732,40 @@ class ErfcAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     GE_ASSERT_SUCCESS(ValidateShapeConsistencyWithSingleOutput(node), "Node %s[%s] check shape consistency failed",
                       node.GetTypePtr(), node.GetNamePtr());
     return true;
+  }
+};
+
+// [erff/erfcf 平台分流] 950 系列（NpuArch 3510）专属：SIMT 标量表达式调用 C 数学库
+// 接口 erff/erfcf（simt_api/math_functions.h，Simt 领域精度提升版，NaN 语义正确：
+// nan in → nan out——原 AscendC::Simt::Erf/Erfc 自研多项式与 VF/aclnn 存在 ulp 级差异，
+// 经 Ceil 边界与 Erfc 深尾区放大，见 rand_fuzz_0491 与论证报告）。
+// 平台门控以按 SoC 注册分流实现（ascir_builtin_ops_v2.cpp：{"3510"} 注册本类，
+// {"5102","9201","9202"} 注册原版）——类内 override 自含 vtable，无跨 so 符号依赖。
+class ErfCFuncAscIrCodegenImplV2 : public ErfAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "erff";
+  }
+  // [include 下沉] simt_api/math_functions.h（erff 声明）只随 C 接口变体引入：原版
+  // （非 950 注册）不携带该头，避免非 950 目标 kernel 拉入 950 语义 SIMT 数学头与
+  // 编译器内建数学函数的重声明/解析歧义风险。
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = ErfAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
+  }
+};
+
+class ErfcCFuncAscIrCodegenImplV2 : public ErfcAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "erfcf";
+  }
+  // [include 下沉] 同 ErfCFunc：仅 C 接口变体携带 simt_api/math_functions.h。
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = ErfcAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
   }
 };
 
@@ -5562,6 +5700,21 @@ class SinAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     GE_ASSERT_SUCCESS(ValidateShapeConsistencyWithSingleOutput(node), "Node %s[%s] check shape consistency failed",
                       node.GetTypePtr(), node.GetNamePtr());
     return true;
+  }
+};
+
+// [sinf 平台分流] 950 系列（3510）专属：SIMT 标量表达式调用 C 数学库接口 sinf
+// （精度提升版）。按 SoC 注册分流，类内 override 自含 vtable，无跨 so 符号依赖（同
+// ErfCFunc 模式，见其注释）。
+class SinCFuncAscIrCodegenImplV2 : public SinAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "sinf";
+  }
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = SinAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
   }
 };
 

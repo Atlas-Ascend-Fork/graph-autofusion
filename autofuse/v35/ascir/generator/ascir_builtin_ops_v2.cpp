@@ -51,6 +51,10 @@ class AscIrAttStubV2 : public af::ascir::AscIrAtt {
 };
 
 const std::vector<std::string> v2_soc_versions{"3510", "5102", "9201", "9202"};
+// [erff/erfcf 平台分流] 非 C 数学库接口目标（v2_soc_versions 去掉 3510/950 系列）。
+// 派生保持一致（见 reduce_schedule_case_generator.cpp 的"避免散弹修改"约定）：追加
+// 新 SoC 时本列表同步维护，防止 Erf/Erfc 在新平台静默未注册。
+const std::vector<std::string> v2_soc_non_cmath_versions{"5102", "9201", "9202"};
 
 REG_ASC_IR(Square)
     .Input("x", "T")
@@ -682,9 +686,12 @@ REG_ASC_IR(Expm1)
     .Input("x", "T")
     .Output("y", "T")
     .ComputeType(ComputeType::kComputeElewise)
-    .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::Expm1AscIrAttImplV2>(),
-                            af::ascir::AscIrImplCreator<af::ascir::Expm1AscIrCodegenImplV2>(),
-                            {{"T", TensorType{DT_FLOAT, DT_BF16, DT_FLOAT16}}}});
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::Expm1AscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::Expm1CFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT, DT_BF16, DT_FLOAT16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::Expm1AscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::Expm1AscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT, DT_BF16, DT_FLOAT16}}}});
 
 REG_ASC_IR(Log2)
     .Input("x", "T")
@@ -720,18 +727,28 @@ REG_ASC_IR(Sqrt).Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::S
                                         af::ascir::AscIrImplCreator<af::ascir::SqrtAscIrCodegenImplV2>(),
                                         {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
-REG_ASC_IR(Rsqrt).Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::RsqrtAscIrAttImplV2>(),
-                                         af::ascir::AscIrImplCreator<af::ascir::RsqrtAscIrCodegenImplV2>(),
-                                         {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
+REG_ASC_IR(Rsqrt)
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::RsqrtAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::RsqrtCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::RsqrtAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::RsqrtAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
 REG_ASC_IR(Reciprocal)
     .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::ReciprocalAscIrAttImplV2>(),
                             af::ascir::AscIrImplCreator<af::ascir::ReciprocalAscIrCodegenImplV2>(),
                             {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
-REG_ASC_IR(Erf).Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::ErfAscIrAttImplV2>(),
-                                       af::ascir::AscIrImplCreator<af::ascir::ErfAscIrCodegenImplV2>(),
-                                       {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
+// [erff 平台分流] 950 系列（3510）用 C 数学库接口版（精度提升 + NaN 语义正确），
+// 其余平台用 AscendC::Simt C++ 接口版（erff 仅 950 支持，非 950 目标 kernel 编译回归防护）。
+REG_ASC_IR(Erf)
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::ErfAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::ErfCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::ErfAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::ErfAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
 REG_ASC_IR(Sign).Impl(v2_soc_versions,
                       {af::ascir::AscIrImplCreator<af::ascir::SignAscIrAttImplV2>(),
@@ -1118,9 +1135,12 @@ REG_ASC_IR(Ceil)
     .Input("x", "T")
     .Output("y", "T")
     .ComputeType(ComputeType::kComputeElewise)
-    .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::CeilAscIrAttImplV2>(),
-                            af::ascir::AscIrImplCreator<af::ascir::CeilAscIrCodegenImplV2>(),
-                            {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::CeilAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::CeilCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::CeilAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::CeilAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
 REG_ASC_IR(Cos)
     .Input("x", "T")
@@ -1154,13 +1174,17 @@ REG_ASC_IR(Digamma)
                             af::ascir::AscIrImplCreator<af::ascir::DigammaAscIrCodegenImplV2>(),
                             {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}});
 
+// [erfcf 平台分流] 同 Erf：950 系列（3510）用 C 数学库接口版，其余平台用 C++ 接口版。
 REG_ASC_IR(Erfc)
     .Input("x", "T")
     .Output("y", "T")
     .ComputeType(ComputeType::kComputeElewise)
-    .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::ErfcAscIrAttImplV2>(),
-                            af::ascir::AscIrImplCreator<af::ascir::ErfcAscIrCodegenImplV2>(),
-                            {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}});
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::ErfcAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::ErfcCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::ErfcAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::ErfcAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}});
 
 REG_ASC_IR(Erfcx)
     .Input("x", "T")
@@ -1531,17 +1555,23 @@ REG_ASC_IR(Sin)
     .Input("x", "T")
     .Output("y", "T")
     .ComputeType(ComputeType::kComputeElewise)
-    .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::SinAscIrAttImplV2>(),
-                            af::ascir::AscIrImplCreator<af::ascir::SinAscIrCodegenImplV2>(),
-                            {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::SinAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::SinCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::SinAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::SinAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
 REG_ASC_IR(Acosh)
     .Input("x", "T")
     .Output("y", "T")
     .ComputeType(ComputeType::kComputeElewise)
-    .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::AcoshAscIrAttImplV2>(),
-                            af::ascir::AscIrImplCreator<af::ascir::AcoshAscIrCodegenImplV2>(),
-                            {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}});
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::AcoshAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::AcoshCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::AcoshAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::AcoshAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}});
 
 REG_ASC_IR(Asin)
     .Input("x", "T")
@@ -1563,9 +1593,12 @@ REG_ASC_IR(Atan)
     .Input("x", "T")
     .Output("y", "T")
     .ComputeType(ComputeType::kComputeElewise)
-    .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::AtanAscIrAttImplV2>(),
-                            af::ascir::AscIrImplCreator<af::ascir::AtanAscIrCodegenImplV2>(),
-                            {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}});
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::AtanAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::AtanCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::AtanAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::AtanAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_FLOAT, DT_FLOAT16, DT_BF16}}}});
 
 REG_ASC_IR(Atanh)
     .Input("x", "T")
