@@ -295,7 +295,7 @@ MLIR 先生成，避免 legacy 的参数补全影响其输入；符号名/SSA �
 
 ## 安全检查
 
-已按 [编码红线.md](../../../../docs/guidelines/编码红线.md) 检查：不新增敏感信息、
+已按 [编码红线](../../../../docs/guidelines/codeing_redline.md) 检查：不新增敏感信息、
 外部 API/ABI、全局资源或图重写。owner 匹配使用 schema 的稳定字段身份，不按容器
 偶然顺序选择；有歧义时明确失败。测试索引仅用于固定注册形状，GM 缓冲由 RAII 或
 既有 fixture 释放。Ge 复用现有谓词/Select 数据流，覆盖相等及两侧分支。

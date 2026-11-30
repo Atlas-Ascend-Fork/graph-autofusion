@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round5 三维特化模型
 
-[English](round5_3d_specialized_model_en.md)
-
 Round5 使用 Round3 的相同多维公式，但只用三维测量数据重新拟合修正参数。
 Round2 中的 `base` 参数完整复制且不参与优化；不增加或拟合 `d_0`，不使用二维 `N_G2`。
 Round3、Round4 的模型及既有预测工具继续使用各自原有参数。

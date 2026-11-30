@@ -209,7 +209,7 @@ preserved as snapshots, not validation of the current implementation. Recollect
 and refit before using them as calibrated parameters for this repository.
 Record the graph-autofusion/GE revision, selected header path and hash, CANN
 version, device, collection command and fitting inputs with each result, following
-[the modeling archive convention](../../../../att/modeling/README.md).
+[the modeling archive convention](../../../../att/modeling/README_en.md).
 Generated measurements, profiling logs and binaries are not source artifacts.
 
 Run the portable model tests from this directory:

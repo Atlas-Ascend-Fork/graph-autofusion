@@ -43,7 +43,7 @@ If your compilation environment cannot access the network, download the source c
 2. Download the `makeself` and `cann-cmake` third-party open-source software. Extract the source code on the networked machine first, then read the version required by that source checkout:
 
    | Open-Source Software | Version | Download Link |
-   |---|---|---|
+   | --- | --- | --- |
    | makeself | 2.5.0 | [makeself-release-2.5.0-patch1.tar.gz](https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz) |
    | cann-cmake | Read `CANN_CMAKE_TAG` from the source checkout | Use the command below |
 
@@ -153,7 +153,7 @@ bash scripts/check_env.sh
 Check result descriptions:
 
 | Status | Meaning | Recommendation |
-|---|---|---|
+| --- | --- | --- |
 | **[PASS]** | Check passed | No action required |
 | **[WARNING]** | Non-critical dependency missing or version deviation | Fix recommended, does not affect core compilation |
 | **[ERROR]** | Critical dependency missing or version incompatible | Must fix, otherwise compilation cannot proceed |
@@ -190,6 +190,7 @@ bash build.sh --pkg
 ```
 
 > [!NOTE] Note
+>
 > - `build.sh` automatically detects and inherits `http_proxy` and `https_proxy` environment variables in the current shell. No additional configuration required.
 > - If you use git proxy (configured through `git config --global http.proxy`), confirm that the shell environment also sets corresponding environment variables. Verify through `echo $http_proxy`.
 
@@ -207,17 +208,17 @@ In environments without any external network access, pre-download third-party so
    ```
 
    | Third-Party Package | Version | Download Link |
-   |---------|------|---------|
+   | --------- | ------ | --------- |
    | cann-cmake | Read `CANN_CMAKE_TAG` from the source checkout | Use the command below |
-   | abseil-cpp | 20230802.1 | https://gitcode.com/cann-src-third-party/abseil-cpp/releases/download/20230802.1/abseil-cpp-20230802.1.tar.gz |
-   | json | 3.11.3 | https://gitcode.com/cann-src-third-party/json/releases/download/v3.11.3/json-3.11.3.tar.gz |
-   | boost | 1.87.0 | https://gitcode.com/cann-src-third-party/boost/releases/download/v1.87.0/boost_1_87_0.tar.gz |
-   | protobuf | 25.1 | https://gitcode.com/cann-src-third-party/protobuf/releases/download/v25.1/protobuf-25.1.tar.gz |
-   | symengine | 0.12.0 | https://gitcode.com/cann-src-third-party/symengine/releases/download/v0.12.0/symengine-0.12.0.tar.gz |
-   | googletest | 1.14.0 | https://gitcode.com/cann-src-third-party/googletest/releases/download/v1.14.0/googletest-1.14.0.tar.gz |
-   | mockcpp | 2.7 | https://cann-3rd.obs.cn-north-4.myhuaweicloud.com/mockcpp/mockcpp-2.7.tar.gz |
-   | mockcpp patch | 2.7-h5 | https://gitcode.com/cann-src-third-party/mockcpp/releases/download/v2.7-h5/mockcpp-2.7-h5.patch |
-   | makeself | 2.5.0 | https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz |
+   | abseil-cpp | 20230802.1 | <https://gitcode.com/cann-src-third-party/abseil-cpp/releases/download/20230802.1/abseil-cpp-20230802.1.tar.gz> |
+   | json | 3.11.3 | <https://gitcode.com/cann-src-third-party/json/releases/download/v3.11.3/json-3.11.3.tar.gz> |
+   | boost | 1.87.0 | <https://gitcode.com/cann-src-third-party/boost/releases/download/v1.87.0/boost_1_87_0.tar.gz> |
+   | protobuf | 25.1 | <https://gitcode.com/cann-src-third-party/protobuf/releases/download/v25.1/protobuf-25.1.tar.gz> |
+   | symengine | 0.12.0 | <https://gitcode.com/cann-src-third-party/symengine/releases/download/v0.12.0/symengine-0.12.0.tar.gz> |
+   | googletest | 1.14.0 | <https://gitcode.com/cann-src-third-party/googletest/releases/download/v1.14.0/googletest-1.14.0.tar.gz> |
+   | mockcpp | 2.7 | <https://cann-3rd.obs.cn-north-4.myhuaweicloud.com/mockcpp/mockcpp-2.7.tar.gz> |
+   | mockcpp patch | 2.7-h5 | <https://gitcode.com/cann-src-third-party/mockcpp/releases/download/v2.7-h5/mockcpp-2.7-h5.patch> |
+   | makeself | 2.5.0 | <https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz> |
 
 2. Copy the downloaded packages to the corresponding subdirectories under `output/third_party/` in the compilation environment (create if not exist):
 
@@ -270,8 +271,8 @@ In environments without any external network access, pre-download third-party so
      git apply ${GRAPH_AUTOFUSION_HOME}/output/third_party/mockcpp-2.7-h5.patch
    )
    ```
-   The check runs in a subshell, so the calling shell remains at the repository root for the subsequent build command.
 
+   The check runs in a subshell, so the calling shell remains at the repository root for the subsequent build command.
 
    If the patch is placed in the fallback path, replace the patch path above with `${GRAPH_AUTOFUSION_HOME}/output/third_party/pkg/mockcpp-2.7-h5.patch`.
 
@@ -290,6 +291,7 @@ In environments without any external network access, pre-download third-party so
    ```
 
 > [!NOTE] Note
+>
 > - If you do not specify `--cann_3rd_lib_path`, the default search path is `./output/third_party`. Therefore, you can omit this parameter when packages exist in the default path.
 > - CMake build scripts prioritize checking whether corresponding tarballs already exist in the local path. If they exist, the download skips.
 
@@ -308,6 +310,7 @@ After local verification completes, execute the following command to install the
 ```
 
 > [!NOTE] Note
+>
 > - The installation path (default or specified) must match the path where you installed the cann-toolkit package.
 > - --full indicates full installation mode.
 > - --install-path specifies the installation path. If not specified, the default installation path is `/usr/local/Ascend` (root user) or `${HOME}/Ascend` (non-root user).

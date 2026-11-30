@@ -49,7 +49,7 @@ Apply existing NDDMA cost first. Add a concurrency residual only when graph, que
 
 ### Requirement 2: index Store dtype
 
-1. Introduction: GenTwoInnerDimTransposeIndex stores RangeType<T>, not uint8.
+1. Introduction: GenTwoInnerDimTransposeIndex stores RangeType\<T>, not uint8.
 2. Input: original element byte size.
 3. Processing: size≤2 uses int16; otherwise int32. Query existing kStore parameters for initialization and tail loops.
 4. Output: corrected VEC cost for this index generator; existing semantic template classification is retained.

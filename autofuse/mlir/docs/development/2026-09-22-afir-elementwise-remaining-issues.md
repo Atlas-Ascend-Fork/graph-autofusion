@@ -354,7 +354,7 @@
   一个 `Scalar` 节点的图它不管，图原样到 MLIR，ODS 当场拒收
   （`operand #0 must be Tensor or MemRef of ... but got 'f32'`）。
 - **计划里有两处是错的，记下来**：
-  1. **`is_scalar_latter` 不在这一条的范围内。** [binary_api_call.cpp:76](../../../../codegen/api_call/elewise/binary_api_call.cpp#L76)
+  1. **`is_scalar_latter` 不在这一条的范围内。** [binary_api_call.cpp:76](../../../codegen/api_call/elewise/binary_api_call.cpp#L76)
      只对 `Div` / `Sub` / `DivExtend` / `SubExtend` 发它，其余走 `else` 分支、发的是
      **不带模板实参**的 `Adds(y, x1, (T)scalar, count)`。8 个 swap op 全在 `else` 里。
   2. **8 个 swap op 全是可交换的**（add / mul / maximum / minimum / eq / ne /
@@ -409,7 +409,7 @@
    [TilingStub.cpp](../../test/e2e/cpu/support/TilingStub.cpp)，它的 `CodegenTiling`
    **无条件 `return false`**。所以任何回落到 legacy tiling 的图都会报
    `codegen_tiling.cpp:872`——那是 harness 的属性，与 `Scalar`、与 ATT 都无关。
-2. **时序反了。** [codegen.cpp:399](../../../../codegen/codegen.cpp#L399)：`GenerateForInductor`
+2. **时序反了。** [codegen.cpp:399](../../../codegen/codegen.cpp#L399)：`GenerateForInductor`
    第一件事就是 `RunMlirCodegen`，只有它返回 `kNotSupported` 才走到 tiling。所以真实链条
    是「MLIR 路径先谢绝，才落到那个桩上」，不是「tiling 比 bridge 早」。
 3. **原先给的复现命令自带这个故障**：手工跑 generator，既没有 `AF_ENABLE_MLIR_CODEGEN=1`

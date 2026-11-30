@@ -38,6 +38,7 @@ bash autofuse/mlir/docker/prepare_cann_volume.sh --toolkit-url <cann-toolkit-run
 # 默认创建的 Docker Volume 名称为 cann-volume
 docker volume inspect cann-volume
 ```
+
 `enter_dev_container.sh` 会把 volume 挂进容器、自动 source `set_env.sh`，并设好
 `LLVM_BUILD_DIR`/`LLVM_DIR`/`MLIR_DIR`/`ASCEND_HOME_PATH` 等变量，不需要手动导出。
 
@@ -64,11 +65,13 @@ bash autofuse/mlir/scripts/enter_dev_container.sh -- bash scripts/test/run_autof
 ```
 
 ### Step4: 在 CLion 中配置 Docker
+
 [CLion Docker Toolchain 配置指南](docs/guides/clion_docker_toolchain.md)。
 
 ## 方案二：本地编译（Linux 本机/远端）
 
 ### Step1: 编译 LLVM/MLIR
+>
 > 建议使用一下脚本克隆并编译 LLVM/MLIR（可自行修改脚本中的具体编译选项、参数等），否则会有接口形式不兼容问题
 
 默认下载编译 `LLVM/MLIR 21.1.8 版本` 并安装到 `/opt/llvm`。
@@ -86,7 +89,7 @@ AF_LLVM_INSTALL_PREFIX=/opt/llvm
 bash autofuse/mlir/scripts/build_llvm.sh "${LLVM_SOURCE_DIR}"
 ```
 
-### Step2: 安装 CANN Toolkit包（下载路径见方案一的Step2）：
+### Step2: 安装 CANN Toolkit包（下载路径见方案一的Step2）
 
 ```bash
 chmod +x Ascend-cann-toolkit_<version>_linux-<arch>.run
@@ -120,16 +123,19 @@ bash scripts/test/run_autofuse_test.sh -s -m mlir -j 8
 ```
 
 ### Step4：执行 Autofuse E2E NPU 用例
+>
 > 通常使用 CANNLab 提供的真实 NPU 环境
 
 1. 先安装 TensorFlow 或 PyTorch/Inductor 环境
-```shell
-# 当前 E2E NPU 用例仅支持 Inductor，环境安装命令如下
-# 安装目录：/mnt/workspace/env/venv/torch210_daily/bin/activate
-bash scripts/env_install/pytorch/setup_torch_npu_daily.sh
-```
+
+    ```shell
+    # 当前 E2E NPU 用例仅支持 Inductor，环境安装命令如下
+    # 安装目录：/mnt/workspace/env/venv/torch210_daily/bin/activate
+    bash scripts/env_install/pytorch/setup_torch_npu_daily.sh
+    ```
 
 2. 执行用例
+
 ```shell
 source /mnt/workspace/env/venv/torch210_daily/bin/activate
 python autofuse/mlir/test/e2e/npu/load_add_store.py

@@ -56,11 +56,13 @@ super_kernel/
 
 - `pyproject.toml` 是依赖信息的单一来源：`[project.dependencies]` 用于运行时依赖，`[project.optional-dependencies.dev]` 列出开发/测试工具。
 - `requirements-dev.txt` 为锁定结果，由 `pip-compile` 根据 `pyproject.toml` 生成，供需要完全可复现环境的场景（例如 CI）使用。更新方法：
+
   ```bash
   cd super_kernel
   pip install pip-tools         # 安装 pip-tools 工具
   pip-compile --extra dev pyproject.toml --output-file requirements-dev.txt
   ```
+
   运行后同名文件会被覆盖，请将最新结果提交版本库。
 
 ## 运行与调试
@@ -69,19 +71,25 @@ super_kernel/
 
 1. 按照项目根目录的《README》完成 Ascend 工具链与 Python 环境初始化。
 2. 在虚拟环境中以可编辑模式安装项目，并附带 `dev` extra 以获取测试工具：
+
    ```bash
    cd super_kernel
    pip install -e .[dev]
    ```
+
    在同一终端会话中继续执行后续命令即可。
 3. 运行单元测试（UT）：
+
    ```bash
    pytest tests/ut -m ut
    ```
+
 4. 运行 System Test 套件：
+
    ```bash
    pytest tests/st -m st
    ```
+
 5. 运行完成后，如需保留 `tests/generated/` 中的产物，请在执行 pytest 时添加 `--keep-generated` 参数。
 
 ### 启用覆盖率
@@ -89,6 +97,7 @@ super_kernel/
 支持对 UT、ST 或组合测试进行覆盖率统计。命令示例：
 
 - **仅 UT 覆盖率**：
+
   ```bash
   pytest tests/ut -m ut \
     --cov=superkernel \
@@ -96,7 +105,9 @@ super_kernel/
     --cov-report=html \
     --cov-report=xml
   ```
+
 - **仅 ST 覆盖率**：
+
   ```bash
   pytest tests/st -m st \
     --cov=superkernel \
@@ -104,7 +115,9 @@ super_kernel/
     --cov-report=html \
     --cov-report=xml
   ```
+
 - **UT + ST 综合覆盖率**：
+
   ```bash
   pytest \
     --cov=superkernel \
@@ -114,6 +127,7 @@ super_kernel/
   ```
 
 运行后会生成以下覆盖率文件：
+
 - **终端报告**：命令行打印覆盖率统计以及缺失覆盖的行号。
 - **HTML 报告**：`super_kernel/coverage/html/index.html`。
 - **XML 报告**：`super_kernel/coverage/coverage.xml`。
@@ -133,6 +147,7 @@ super_kernel/
 - 覆盖率报告文件存放在项目根目录的`coverage`目录
 
 ## 贡献建议
+
 - 阅读项目根目录的[《CONTRIBUTING.md》](../../CONTRIBUTING.md)，该文档包含了项目的贡献指南，同时在该贡献指南内部可以跳转到参与CANN所有开源项目的基础准备动作，包括但不限于代码下载、提交、流水线触发、代码检视等流程，确保在参与贡献前已经完成了所有必要的准备工作。
 - 提交前请运行 `pytest` 确认所有测试用例通过。
 - 建议在提交前运行覆盖率测试，确保新增代码有适当的测试覆盖。

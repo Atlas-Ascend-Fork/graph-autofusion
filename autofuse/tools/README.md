@@ -28,7 +28,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 - 效果：输出 cycles 预测、公式分项、拟合参数及测量分析结果。历史快照的 metrics 已标记无效；实际采集需要 CANN/Ascend 环境。
 
-
 ## ATT-ANALYZE：模板、tiling 和 profiling 分析
 
 工具目录：[`att_analyze/`](att_analyze/)，统一入口：

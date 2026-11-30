@@ -1,7 +1,5 @@
 # pre-commit Usage Guide
 
-English | [简体中文](../zh/precommit_guide.md)
-
 [TOC]
 --
 
@@ -68,29 +66,29 @@ Subsequently, code formatting processing and OAT checks will be automatically pe
 
 #### 3.2.2 Core Features
 
--  **Incremental Check** - Only checks files to be committed, fast (< 5 seconds)
--  **Automatic Trigger** - Runs automatically on every `git commit`
--  **Detailed Reports** - Automatically generates `result.txt` summary and full report
--  **Zero Configuration** - Java and Maven are automatically installed (Linux/macOS)
--  **Cross-Platform** - Full support for Windows/Linux/macOS
+- **Incremental Check** - Only checks files to be committed, fast (< 5 seconds)
+- **Automatic Trigger** - Runs automatically on every `git commit`
+- **Detailed Reports** - Automatically generates `result.txt` summary and full report
+- **Zero Configuration** - Java and Maven are automatically installed (Linux/macOS)
+- **Cross-Platform** - Full support for Windows/Linux/macOS
 
 #### 3.2.3 Required Software
 
 | Software | Version Requirement | Purpose | Installation Method |
-|------|---------|------|----------|
-| **Java** | JRE 8+ | Run OAT |  **Auto-install** (Linux/macOS)<br> Manual install (Windows)|
-| **Maven** | 3.5+ | Package OAT |  **Auto-install** (Linux/macOS)<br> Manual install (Windows)|
+| ------ | --------- | ------ | ---------- |
+| **Java** | JRE 8+ | Run OAT | **Auto-install** (Linux/macOS)<br> Manual install (Windows) |
+| **Maven** | 3.5+ | Package OAT | **Auto-install** (Linux/macOS)<br> Manual install (Windows) |
 | **Git** | 2.0+ | Version Control | Usually already installed |
 | **pre-commit** | 2.0+ | Hook Framework | `pip install pre-commit` |
 
 #### 3.2.4 Auto-Installation Support
 
 | Platform | Java | Maven | Package Manager | First Install Time |
-|------|------|-------|---------|-------------|
-| **Linux (Ubuntu/Debian)** | Auto |  Auto | apt | 5-8 minutes |
-| **Linux (CentOS/RHEL)** |  Auto |  Auto | yum | 5-8 minutes |
-| **macOS** |  Auto |  Auto | Homebrew | 8-10 minutes |
-| **Windows** |  Manual |  Manual | - | Requires manual install |
+| ------ | ------ | ------- | --------- | ------------- |
+| **Linux (Ubuntu/Debian)** | Auto | Auto | apt | 5-8 minutes |
+| **Linux (CentOS/RHEL)** | Auto | Auto | yum | 5-8 minutes |
+| **macOS** | Auto | Auto | Homebrew | 8-10 minutes |
+| **Windows** | Manual | Manual | - | Requires manual install |
 
 #### 3.2.5 Important Note: Auto-Skip on Environment Issues
 
@@ -99,17 +97,17 @@ Subsequently, code formatting processing and OAT checks will be automatically pe
 **Scenarios That Will Auto-Skip**
 
 | Scenario | Behavior | Prompt |
-|------|------|------|
-| Java/Maven not installed (Windows) |  Skip check, allow commit | Provides manual installation guide |
-| Java/Maven auto-install fails |  Skip check, allow commit | Prompts manual installation method |
-| Maven packaging fails |  Skip check, allow commit | Provides solution |
-| OAT scan execution fails |  Skip check, allow commit | Prompts to repackage |
+| ------ | ------ | ------ |
+| Java/Maven not installed (Windows) | Skip check, allow commit | Provides manual installation guide |
+| Java/Maven auto-install fails | Skip check, allow commit | Prompts manual installation method |
+| Maven packaging fails | Skip check, allow commit | Provides solution |
+| OAT scan execution fails | Skip check, allow commit | Prompts to repackage |
 
 **Scenarios That Will Still Block Commits**
 
 | Scenario | Behavior | Reason |
-|------|------|------|
-| **Binary files found** |  Block commit | Real compliance issue |
+| ------ | ------ | ------ |
+| **Binary files found** | Block commit | Real compliance issue |
 | **License header missing/incorrect** | Block commit | Real compliance issue |
 
 **Skip Check Prompt Example**
@@ -144,6 +142,7 @@ bash scripts/oat_check.sh
 **Scenario**: Attempting to commit binary files (.so, .dll, .exe, etc.).
 
 **Output**:
+
 ```
 ====================================================================
   Compliance Issues Found
@@ -166,11 +165,13 @@ To skip this check temporarily:
 **Behavior:** **Blocks commit, must fix**
 
 **View Details**:
+
 ```bash
 cat oat_reports/single/result.txt
 ```
 
 **Report Content Example**:
+
 ```
 ===================================
 OAT Scan Result Summary
@@ -192,6 +193,7 @@ Full report: oat_reports/single/PlainReport_CANN.txt
 ```
 
 **Solution**:
+
 ```bash
 # Method 1: Remove binary file
 git reset HEAD lib/libtest.so
@@ -211,6 +213,7 @@ git commit -m "update: add binary files to gitignore"
 **Scenario**: Source code file is missing or has incorrect license header format.
 
 **Output**:
+
 ```
 ====================================================================
   Compliance Issues Found
@@ -226,11 +229,13 @@ git commit -m "update: add binary files to gitignore"
 **Behavior**: **Blocks commit, must fix**
 
 **View Details**:
+
 ```bash
 cat oat_reports/single/result.txt
 ```
 
 **Report Content Example**:
+
 ```
 ===================================
 OAT Scan Result Summary
@@ -264,6 +269,7 @@ Add license header at the top of the file, for example CANN-2.0:
 ```
 
 **Re-commit**:
+
 ```bash
 git add src/main.cpp src/utils.cpp
 git commit -m "fix: add license headers"
@@ -318,6 +324,7 @@ Full report: oat_reports/single/PlainReport_CANN.txt
 **Scenario**: First commit, Java not installed on system.
 
 **Output**:
+
 ```
 ====================================================================
   Java Not Installed - Attempting Auto-Install
@@ -337,6 +344,7 @@ Full report: oat_reports/single/PlainReport_CANN.txt
 **Scenario**: Windows system cannot auto-install Java.
 
 **Output**:
+
 ```
 [OAT] Windows cannot auto-install Java
 [OAT] Please manually download and install:
@@ -353,6 +361,7 @@ Full report: oat_reports/single/PlainReport_CANN.txt
 **Behavior**: **Skip check, allow commit**
 
 **Follow-up Actions**:
+
 1. Install Java manually as prompted
 2. Restart terminal
 3. Run `pre-commit run oat-check` to verify environment
@@ -364,6 +373,7 @@ Full report: oat_reports/single/PlainReport_CANN.txt
 **Scenario**: Java auto-install fails on Linux/macOS.
 
 **Output**:
+
 ```
 [OAT] [ERROR] Auto-install failed
 
@@ -381,12 +391,14 @@ Manual installation method:
 **Behavior**: **Skip check, allow commit**
 
 **Possible Reasons**:
+
 - Network connection issues
 - Package manager not configured
 - Insufficient permissions
 - Homebrew not installed on macOS
 
 **Solution**:
+
 ```bash
 # Linux
 sudo apt update
@@ -410,6 +422,7 @@ pre-commit run oat-check
 **Scenario**: First commit, Maven not installed on system.
 
 **Output**:
+
 ```
 ====================================================================
   Maven Not Installed - Attempting Auto-Install
@@ -428,6 +441,7 @@ pre-commit run oat-check
 **Scenario**: Windows system cannot auto-install Maven.
 
 **Output**:
+
 ```
 [OAT] Windows cannot auto-install Maven
 [OAT] Please manually download and install:
@@ -454,6 +468,7 @@ pre-commit run oat-check
 **Scenario**: Maven fails to package OAT JAR.
 
 **Output**:
+
 ```
 ====================================================================
   Maven Packaging Failed
@@ -483,6 +498,7 @@ Suggested solutions:
 **Solution**:
 
 **Method 1: Manual Packaging**
+
 ```bash
 cd ../tools_oat
 mvn clean package -DskipTests
@@ -491,6 +507,7 @@ mvn clean package -DskipTests
 ```
 
 **Method 2: Configure Aliyun Mirror (China Network)**
+
 ```bash
 mkdir -p ~/.m2
 cat > ~/.m2/settings.xml <<'EOF'
@@ -512,12 +529,14 @@ mvn clean package -DskipTests
 ```
 
 **Method 3: Get JAR from Team**
+
 ```bash
 # If team already has compiled JAR, copy directly
 # Copy JAR file to ../tools_oat/target/ directory
 ```
 
 **Verify Fix**:
+
 ```bash
 pre-commit run oat-check
 ```
@@ -527,6 +546,7 @@ pre-commit run oat-check
 **7) tools_oat Clone Fails**
 
 **Output**:
+
 ```
 [OAT] tools_oat not found. Cloning...
 [OAT] [ERROR] Failed to clone tools_oat.
@@ -536,6 +556,7 @@ pre-commit run oat-check
 **Reason**: Network connection issues.
 
 **Solution**:
+
 ```bash
 # Method 1: Check network
 ping gitcode.com
@@ -558,6 +579,7 @@ git config --global http.proxy http://proxy.example.com:8080
 **Scenario**: OAT JAR fails to run.
 
 **Output**:
+
 ```
 ====================================================================
   OAT Scan Execution Failed
@@ -585,6 +607,7 @@ Suggested solutions:
 **Behavior**: **Skip check, allow commit**
 
 **Solution**:
+
 ```bash
 # Step 1: Delete old JAR
 rm ../tools_oat/target/ohos_ossaudittool-*.jar

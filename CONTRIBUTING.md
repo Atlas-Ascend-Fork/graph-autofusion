@@ -3,6 +3,7 @@
 简体中文 | [English](./CONTRIBUTING_en.md)
 
 本项目欢迎广大开发者体验并参与贡献，在参与社区贡献之前，请参见[cann-community](https://gitcode.com/cann/community)了解行为准则，进行CLA协议签署，了解源码仓的贡献流程，该仓详细介绍了如何参与CANN开源项目的贡献的前置条件，包括但不限于：
+
 1. 如何提交PR
 2. gitcode工作流
 3. 流水线触发命令
@@ -24,7 +25,7 @@
    - 配置参数命名规范
    - 代码流程规范
 4. 流水线会执行 code check，未经过 pre-commit 中 clang-format 格式化的代码将被拦截。建议安装 pre-commit，并在仓库根目录执行 `pre-commit install`，以便本地 commit 时自动检查并格式化代码。
-5. 提交PR时，如果存在多个无效commit，建议您在提交PR前先进行rebase操作，合并多个commit为一个，以保持代码的简洁性和可读性，具体参考[git rebase](https://git-scm.com/docs/git-rebase)，同时，commit message也需要符合项目的代码规范，能够清晰地描述本次变更的意图和内容，格式为：<类型>: <简短描述>。 例如:
+5. 提交PR时，如果存在多个无效commit，建议您在提交pr前先进行rebase操作，合并多个commit为一个，以保持代码的简洁性和可读性，具体参考[git rebase](https://git-scm.com/docs/git-rebase)，同时，commit message也需要符合项目的代码规范，能够清晰地描述本次变更的意图和内容，格式为：<类型>: <简短描述>。 例如:
 
 |类型|说明|示例|
 |--|--|--|
@@ -46,14 +47,12 @@
 
   您可以按照[提交Issue/处理Issue任务](https://gitcode.com/cann/community#提交Issue处理Issue任务)指引新建 `Bug-Report|缺陷反馈` 类Issue对Bug进行描述，然后在评论框中输入“/assign”或“/assign @yourself”，将该Issue分配给您进行处理。
 
-
 - 贡献新功能
 
   如果您在本项目中发现了某些功能缺失，希望对其进行新增，欢迎您新建Issue进行反馈和跟踪处理。
 
   您可以按照[提交Issue/处理Issue任务](https://gitcode.com/cann/community#提交Issue处理Issue任务)指引新建 `Requirement|需求建议` 类Issue对新增功能进行说明，并提供您的设计方案，
   然后在评论框中输入“/assign”或“/assign @yourself”，将该Issue分配给您进行跟踪实现。
-
 
 - 文档纠错
 

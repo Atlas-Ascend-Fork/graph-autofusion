@@ -66,7 +66,7 @@ flowchart TD
 
 ### 功能需求 2：索引 Store 类型
 
-1. 介绍：GenTwoInnerDimTransposeIndex 的 DataCopy 写入 RangeType<T>，不是 uint8。
+1. 介绍：GenTwoInnerDimTransposeIndex 的 DataCopy 写入 RangeType\<T>，不是 uint8。
 2. 输入：原始 data dtype size。
 3. 处理：size≤2 用 int16，其他用 int32，查询已有 kStore 指令表；初始化与尾部循环同时修正。
 4. 输出：仅影响使用该索引生成函数的 VEC 成本，保持既有语义模板分类。

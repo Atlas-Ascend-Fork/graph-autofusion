@@ -1085,7 +1085,7 @@ add_mlir_doc(AFIROps AFIR Dialects/ -gen-dialect-doc -dialect afir)
 
 ## A.2 编码红线
 
-依据 [编码红线.md](../../../../docs/guidelines/编码红线.md)。仅列涉及项。
+依据 [编码红线](../../../../docs/guidelines/codeing_redline.md)。仅列涉及项。
 
 | 红线 | 结论 |
 |---|---|

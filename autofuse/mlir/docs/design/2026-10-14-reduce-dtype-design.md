@@ -104,7 +104,7 @@ lit 覆盖 dtype 下降、类型相关行距拒绝和发射；CPU gtest 验证 p
 
 ### 新增/修改接口描述
 
-新增内部 ascendc.reduce_sum_int32，操作数与二维 reduce 族相同；输入输出为 LocalTensor<i32>，scratch 为既有工作区，shape 必须为两项。通过 ApiExtension 声明头依赖。
+新增内部 ascendc.reduce_sum_int32，操作数与二维 reduce 族相同；输入输出为 LocalTensor\<i32>，scratch 为既有工作区，shape 必须为两项。通过 ApiExtension 声明头依赖。
 
 ### 接口检查项
 

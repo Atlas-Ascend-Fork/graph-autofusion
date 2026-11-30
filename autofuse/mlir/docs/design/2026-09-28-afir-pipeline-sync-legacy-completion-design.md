@@ -394,7 +394,7 @@ pass 失败走既有 `signalPassFailure`；资源物化失败走既有回滚清�
 
 ## 安全检查
 
-按 [编码红线.md](../../../../docs/guidelines/编码红线.md) 逐条核对：无敏感信息硬编码；资源尺寸与偏移沿用既有溢出、非负检查（`CanonicalResources.cpp` 的 `cf.assert` 系列），新路径复用不绕开；`TQueBindFreeTensorOp` 释放覆盖异常分支（既有机制）；无对外 ABI/API 变化；仅新增同步边、数据边不变，插入位置由程序序决定（图改写等价性与确定性）；不涉及运行时调用；不新增日志。结论：无红线触碰。
+按 [编码红线.md](../../../../docs/guidelines/codeing_redline.md) 逐条核对：无敏感信息硬编码；资源尺寸与偏移沿用既有溢出、非负检查（`CanonicalResources.cpp` 的 `cf.assert` 系列），新路径复用不绕开；`TQueBindFreeTensorOp` 释放覆盖异常分支（既有机制）；无对外 ABI/API 变化；仅新增同步边、数据边不变，插入位置由程序序决定（图改写等价性与确定性）；不涉及运行时调用；不新增日志。结论：无红线触碰。
 
 ## 兼容性检查
 

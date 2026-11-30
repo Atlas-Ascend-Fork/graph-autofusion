@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round4 二维 UB 连续 N_G2 特化：对齐 HW Round5
 
-[English](round4_2d_transpose_multicore_model_en.md)
-
 ## 训练集
 
 不再仅使用 G 组；对齐 HW Round5 端到端拟合实际使用的 D/F/G 单核二维数据：

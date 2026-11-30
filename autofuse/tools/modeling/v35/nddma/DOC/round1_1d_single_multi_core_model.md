@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # NDDMA2 Round1 一维多核连续建模
 
-[English](round1_1d_single_multi_core_model_en.md)
-
 ## 1. 目标
 
 Round1 复用 `HW_GE_ATT` round2 的 A+C 数据集，建立一维连续 NDDMA 的

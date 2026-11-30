@@ -23,7 +23,7 @@ opencode startup
 ### Layer 1: Local Custom Skills
 
 | Attribute | Description |
-|-----------|-------------|
+| ----------- | ------------- |
 | Path | `.claude/skills/<name>/SKILL.md` |
 | Management | Committed with the project git, shared by the team |
 | Use case | Project-specific custom capabilities |
@@ -31,7 +31,7 @@ opencode startup
 Currently includes:
 
 | Skill | Function |
-|-------|----------|
+| ------- | ---------- |
 | `cann-toolkit-installer` | Automatically downloads and installs CANN Toolkit |
 | `default-skills` | Default Skills installation entry (triggers the remote install script) |
 | `af-build-runner` | Build assistance (build.sh, CMake configuration, compile error analysis) |
@@ -41,7 +41,7 @@ Currently includes:
 ### Layer 2: Remote Auto-installed Skills
 
 | Attribute | Description |
-|-----------|-------------|
+| ----------- | ------------- |
 | Path | `.claude/skills/_remote/<name>/SKILL.md` (symlinked to first-level directory) |
 | Management | Automatically pulled from the remote repository at startup, ignored by `.gitignore` |
 | Remote repo | `https://gitcode.com/cann-agent/skills.git` |
@@ -50,7 +50,7 @@ Currently includes:
 Currently includes:
 
 | Skill | Function |
-|-------|----------|
+| ------- | ---------- |
 | `gitcode-pr` | Create PRs, fetch comments, view discussions |
 | `gitcode-issue` | Read Issue details and comments |
 | `gitcode-pipeline` | Trigger pipelines and monitor status |
@@ -87,7 +87,7 @@ Currently includes:
 ### Layer 3: Third-party Plugin Skills
 
 | Attribute | Description |
-|-----------|-------------|
+| ----------- | ------------- |
 | Path | `~/.cache/opencode/node_modules/superpowers/skills/` |
 | Management | Configure the git repository in `.opencode/opencode.json`; opencode auto-installs to the cache directory |
 | Use case | General development methodology, community-maintained, introduced on demand |
@@ -103,7 +103,7 @@ Configuration (`.opencode/opencode.json`):
 Currently includes 14 general workflow Skills:
 
 | Category | Skills |
-|----------|--------|
+| ---------- | -------- |
 | Flow control | `brainstorming`, `writing-plans`, `executing-plans` |
 | Development methodology | `test-driven-development`, `systematic-debugging` |
 | Code review | `requesting-code-review`, `receiving-code-review` |
@@ -166,7 +166,7 @@ Ignore rules are placed in `.claude/skills/.gitignore` (rather than the project 
 **Effect:**
 
 | Content | Status | Description |
-|---------|--------|-------------|
+| --------- | -------- | ------------- |
 | 5 whitelisted local Skills | Tracked | Git managed, shared by the team |
 | Remote Skills (`_remote/` + symlinks) | Ignored | Auto-installed at startup, not committed |
 | Developer self-created Skills | Ignored | Must be explicitly whitelisted to commit |
@@ -224,17 +224,17 @@ Describe the core function and usage of the Skill.
 mkdir -p .claude/skills/my-skill
 ```
 
-2. Write `SKILL.md` following the standard format (see the "Modular Skill Package Structure" section above)
+1. Write `SKILL.md` following the standard format (see the "Modular Skill Package Structure" section above)
 
-3. Write `README.md` describing the Skill's purpose, trigger scenarios, and usage examples
+2. Write `README.md` describing the Skill's purpose, trigger scenarios, and usage examples
 
-4. Add a whitelist entry to `.claude/skills/.gitignore`:
+3. Add a whitelist entry to `.claude/skills/.gitignore`:
 
 ```gitignore
 !my-skill/
 ```
 
-5. Commit to git to share with the team
+1. Commit to git to share with the team
 
 ### Adding a Remote Skill
 
@@ -276,7 +276,7 @@ External contributor creates Skill
 ### Contribution Rules
 
 | Rule | Description |
-|------|-------------|
+| ------ | ------------- |
 | **Naming** | Lowercase letters + hyphens; project-specific Skills use the `af-` prefix (e.g., `af-build-runner`); general Skills use no prefix |
 | **Scope** | Must be related to the graph-autofusion project |
 | **No side effects** | Skills should not modify the user's file system (except for explicitly disclosed operations) |
@@ -297,7 +297,7 @@ If a local Skill is widely used and suitable for cross-project sharing, maintain
 ## Layer Comparison
 
 | | Local Skills | Remote Skills | Plugin Skills |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | **Location** | `.claude/skills/` | `.claude/skills/_remote/` | `~/.cache/opencode/` |
 | **Version control** | Project git | Independent remote repo git | Independent plugin repo git |
 | **Update method** | Manual git pull | Auto-pull at startup | Auto-installed by opencode |

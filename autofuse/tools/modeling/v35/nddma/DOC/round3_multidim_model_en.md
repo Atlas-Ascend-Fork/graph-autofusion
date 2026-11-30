@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round3: unified multidimensional model without d_0
 
-[简体中文](round3_multidim_model.md)
-
 Inherit Round2 base, N_G, N_GU and rho without fitting new multidimensional parameters.
 Match unscaled HW Round7 predictions and the unified predictor; do not fit or apply d_0.
 HW Round7 results after d_0 fitting are not the parity target.

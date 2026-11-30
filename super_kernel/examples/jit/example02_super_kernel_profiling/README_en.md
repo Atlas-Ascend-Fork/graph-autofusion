@@ -9,9 +9,11 @@ Compile models using super_kernel and not using super_kernel, output performance
 ## Operator Fusion
 
 Use the following with statement block (super_kernel). Operators within the statement block are all fused into one super kernel for computation:
+
 ```python
 with torchair.scope.super_kernel("sk1"):
 ```
+
 For detailed function introduction, see [Mark SuperKernel Scope in Graph](https://www.hiascend.com/document/redirect/PytorchTorchairSuperKernel).
 
 ## Environment Requirements
@@ -41,11 +43,13 @@ python3 superkernel_compare.py
 ## Expected Result
 
 On success, the sample prints the following key log:
+
 ```text
 execute sample success
 ```
 
 A prof_result folder is generated in execution directory with the following structure. After obtaining data, compare time consumption:
+
 ```text
 prof_result
 ├── sk_model                             # with superkernel result
@@ -63,22 +67,22 @@ prof_result
 Extract the following data from both op_statistic.csv files respectively:
 
 | OP_Type | Core Type | Total Time(us) |
-|--|--|--|
+| -- | -- | -- |
 | GroupedMatmul | MIX_AIC | 126.26 |
 | Transpose | AI_VECTOR_CORE | 90.02 |
-| MoeGatingTopK | AI_VECTOR_CORE |  68.32|
-|Tile  |  AI_VECTOR_CORE| 24.96 |
-| DequantSwigluQuant |AI_VECTOR_CORE  | 24.18 |
-| ReduceMeanD |  MIX_AIV| 16.36 |
-| ConcatV2D|  AI_VECTOR_CORE| 14.9 |
+| MoeGatingTopK | AI_VECTOR_CORE | 68.32 |
+| Tile | AI_VECTOR_CORE | 24.96 |
+| DequantSwigluQuant | AI_VECTOR_CORE | 24.18 |
+| ReduceMeanD | MIX_AIV | 16.36 |
+| ConcatV2D | AI_VECTOR_CORE | 14.9 |
 | ReduceMeanD | AI_VECTOR_CORE | 14.14 |
-| SplitVD |AI_VECTOR_CORE  | 10.04 |
-| MatMul |AI_CORE  | 6.26 |
-| Cast |  AI_VECTOR_CORE|3.96 |
-| Data |  AI_VECTOR_CORE| 3.3 |
-| StridedSliceD | AI_VECTOR_CORE |3.18  |
-| AutomaticBufferFusionOp |AI_VECTOR_CORE  |1.66  |
-|no_sk_model|Total Time|407.54|
+| SplitVD | AI_VECTOR_CORE | 10.04 |
+| MatMul | AI_CORE | 6.26 |
+| Cast | AI_VECTOR_CORE | 3.96 |
+| Data | AI_VECTOR_CORE | 3.3 |
+| StridedSliceD | AI_VECTOR_CORE | 3.18 |
+| AutomaticBufferFusionOp | AI_VECTOR_CORE | 1.66 |
+| no_sk_model | Total Time | 407.54 |
 
 | OP_Type | Core Type | Total Time(us) |
 |--|--|--|

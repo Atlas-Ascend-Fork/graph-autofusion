@@ -297,7 +297,7 @@ legacy.
 
 ## Security Review
 
-Per [编码红线.md](../../../../docs/guidelines/编码红线.md):
+Per [Coding Redlines](../../../../docs/guidelines/codeing_redline_en.md):
 
 - Secrets: not applicable.
 - External input as index or length: vectorized axis indices come from descriptors and their lengths are

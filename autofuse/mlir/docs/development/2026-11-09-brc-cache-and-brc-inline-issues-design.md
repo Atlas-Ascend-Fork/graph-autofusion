@@ -347,7 +347,7 @@
 
 ## 安全检查
 
-按 [编码红线.md](../../../../docs/guidelines/编码红线.md) 逐项：
+按 [编码红线](../../../../docs/guidelines/codeing_redline.md) 逐项：
 
 - 敏感信息与公网地址：不涉及。
 - 外部输入作索引/长度/偏移：`slot_count`、轴 id 均来自图属性，使用前判断 `-1` 与范围；`from` 链上溯以

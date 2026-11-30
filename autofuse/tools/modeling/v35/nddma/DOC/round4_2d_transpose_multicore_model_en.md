@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round4: 2D UB-contiguous N_G2 specialization aligned with HW Round5
 
-[简体中文](round4_2d_transpose_multicore_model.md)
-
 ## Training set
 
 Use the single-core 2D D/F/G data used by HW Round5 fitting, rather than G alone.

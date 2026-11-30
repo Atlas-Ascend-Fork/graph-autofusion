@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # NDDMA2 Round1: contiguous 1D multicore modeling
 
-[简体中文](round1_1d_single_multi_core_model.md)
-
 ## 1. Goal
 
 Round1 reuses the A+C dataset from HW_GE_ATT Round2 to build a piecewise multicore baseline for contiguous 1D NDDMA.

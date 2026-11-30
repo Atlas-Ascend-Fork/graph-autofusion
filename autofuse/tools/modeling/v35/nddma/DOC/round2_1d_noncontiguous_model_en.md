@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round2: non-contiguous 1D modeling aligned with HW_GE_ATT Round4
 
-[简体中文](round2_1d_noncontiguous_model.md)
-
 Round2 inherits the Round1 contiguous baseline and fits only N_G, N_GU, and multicore rho.
 It matches the final HW_GE_ATT Round4 1D model, excluding historical candidate-model and feature-search diagnostics.
 Python and NumPy are required for least-squares fitting.

@@ -1,7 +1,7 @@
 # Broadcast Cache (brc_cache) and Inline Broadcast (brc_inline): Issue List and Fix Design
 
 > 2026-11-09 · Code baseline `d28990bd6` (develop, clean tree)
-> Upstream material: BR-1 in [elementwise remaining issues](2026-09-22-afir-elementwise-remaining-issues.md),
+> Upstream material: BR-1 in [elementwise remaining issues](2026-09-22-afir-elementwise-remaining-issues_en.md),
 > and the "T4 lacks a cache guard" entry for `LegacyGraphGuardRegSt.ContinuesBrc` in
 > [test adjustments and re-enable conditions](2026-11-08-test-adjustments-and-reenable_en.md).
 
@@ -405,7 +405,7 @@ legacy. No new error codes and no change to user-visible messages.
 
 ## Security Review
 
-Per [编码红线.md](../../../../docs/guidelines/编码红线.md):
+Per [Coding Redlines](../../../../docs/guidelines/codeing_redline_en.md):
 
 - Hardcoded secrets or public addresses: not applicable.
 - External input used as index/length/offset: `slot_count` and axis ids come from graph attributes and are

@@ -6,7 +6,7 @@
 
 请根据以下步骤完成前置准备：
 
-1. CANN 包版本要求为 `9.0.0` 及以上，通过 [CANN 快速安装](https://www.hiascend.com/cann/download?versionId=745&ids=d802%2Ch0501%2Ch0602%2Ch0701) 正确安装 toolkit 和 ops 包，可以参考[ 安装指导 ](../../../docs/zh/quick_install.md)。
+1. CANN 包版本要求为 `9.0.0` 及以上，通过 [CANN 快速安装](https://www.hiascend.com/cann/download?versionId=745&ids=d802%2Ch0501%2Ch0602%2Ch0701) 正确安装 toolkit 和 ops 包，可以参考[安装指导](../../../docs/zh/quick_install.md)。
 
 2. 通过下方步骤搭建 PyTorch 环境。
 
@@ -15,7 +15,6 @@
 ---
 
 ## 一、创建虚拟环境
-
 
 ### 1. 安装 Python 编译依赖
 
@@ -260,7 +259,7 @@ EOF
 
 ## 五、一键配置脚本
 
-也可使用[ 一键配置脚本 ](../../../scripts/env_install/pytorch/setup_torch_npu_daily.sh)自动完成虚拟环境创建和 PyTorch 环境依赖安装。
+也可使用[一键配置脚本](../../../scripts/env_install/pytorch/setup_torch_npu_daily.sh)自动完成虚拟环境创建和 PyTorch 环境依赖安装。
 在 Graph-AutoFusion 仓库根目录执行：
 
 ```bash

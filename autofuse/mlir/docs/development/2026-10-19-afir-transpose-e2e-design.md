@@ -846,7 +846,7 @@ struct 值）→ 包装 op。
 
 # 安全检查
 
-已读取并检查 [编码红线.md](../../../../docs/guidelines/编码红线.md)：
+已读取并检查 [编码红线](../../../../docs/guidelines/codeing_redline_en.md)：
 
 - **硬编码敏感信息/公网地址**：无。新增字面量：轴数上限 3/4（API 模板特化面）、21 种
   perm 表（legacy `kPermutationTable` 逐字搬移，属算法数据非敏感值）、官方头名。
