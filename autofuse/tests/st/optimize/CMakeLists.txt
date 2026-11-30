@@ -17,9 +17,6 @@ add_executable(optimize_st
         ${CODE_ROOT_DIR}/tests/v35/ut/optimize/test_concat_inputs_unification_pass.cpp
         # L2 cache hint 豁免用例由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖 L2 hint 管理路径。
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_l2_cache_hint_manager.cpp
-        # 纯 R group 融合（MergeRAndR）用例由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖
-        # 该分支（真实调用方为 GE canfuse，af 内部主流程补轴后不走此分支）。
-        ${CODE_ROOT_DIR}/tests/ut/optimize/autoschedule/test_tiling_group.cpp
 )
 
 if (ENABLE_ASAN)

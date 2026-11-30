@@ -7496,9 +7496,7 @@ TEST_F(TestOptimizer, MergeGroupYAndR) {
   optimize::autoschedule::AxisGroup cur_r_group;
   cur_r_group.r_group = {z0.id, z1.id};
   EXPECT_TRUE(optimize::autoschedule::TilingGroup::MergeAxesGroup(cur_y_group, cur_r_group, true));
-  // Y+R canfuse 融合成功后 cur_y_group 被 MergeYAndR 原地改写为纯 R group，此处实际为
-  // R+R（归约轴集合相等）；纯 R group 间合并已全局放开（GE canfuse 与 af schedule 均生效）
-  EXPECT_TRUE(optimize::autoschedule::TilingGroup::MergeAxesGroup(cur_r_group, cur_y_group, true));
+  EXPECT_FALSE(optimize::autoschedule::TilingGroup::MergeAxesGroup(cur_r_group, cur_y_group, true));
 }
 
 TEST_F(TestOptimizer, ConcatTailDimStatic) {

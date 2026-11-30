@@ -324,21 +324,6 @@ static bool MergeRAndY(AxisGroup &lhs_group, AxisGroup &rhs_group, const bool is
   return CheckYAndR(rhs_group.y_group, lhs_group.r_group, is_canfuse_call);
 }
 
-static bool MergeRAndR(AxisGroup &lhs_group, AxisGroup &rhs_group, const bool is_canfuse_call, const bool is_ge_call) {
-  (void)is_ge_call;
-  // [纯R融合放开] GE canfuse 无 ExpandDimsForAllReducePass 前置补 A 轴处理，纯 R group
-  // 间合并全局放开；af 内部 schedule 正常流程下纯 R 图已被 GraphPass 补 size=1 轴转 YR
-  // 走 YR 合并不进此分支，未补轴的纯 R 图放行后在 GenTilingCase 处报错（失败点后移）。
-  // 语义与 MergeYRAndYR 对齐：canfuse 时轴序未定仅要求 r 轴集合相等，schedule 时全等；
-  // 归约轴不同的纯 R 子图融合后中间 shape 不一致，保持拒绝
-  if (is_canfuse_call) {
-    std::set<int64_t> l_r(lhs_group.r_group.begin(), lhs_group.r_group.end());
-    std::set<int64_t> r_r(rhs_group.r_group.begin(), rhs_group.r_group.end());
-    return l_r == r_r;
-  }
-  return lhs_group == rhs_group;
-}
-
 static bool MergeYAndXY(AxisGroup &lhs_group, AxisGroup &rhs_group, const bool is_canfuse_call, const bool is_ge_call) {
   (void)is_canfuse_call;
   (void)is_ge_call;
@@ -471,8 +456,6 @@ static void MergeNGroup(AxisGroup &lhs_group, AxisGroup &rhs_group) {
 // 14. (x0, y0, r0) merge (1, y1, r1) ==> (x0, y0, r0)
 // 15. (x0, y0, r0) merge (x1, y1, 1) ==> (x0, y0, r0)
 // 16. (x0, y0, r0) merge (x1, y1, r1) ==> (x0, y0, r0)
-// 17. (1, 1, r0) merge (1, 1, r1) ==> (1, 1, r0), 要求 r0 == r1; 全局放开（GE canfuse 与
-//     af schedule 均生效），af 内部纯 R 图正常已被 ExpandDimsForAllReducePass 补轴转 YR
 bool TilingGroup::MergeAxesGroup(AxisGroup &target, AxisGroup &src, const bool is_canfuse_call, const bool is_ge_call) {
   // 先单独处理Ngroup 再做其他group的合并, 否则当前多套轴下无法做merge
   MergeNGroup(target, src);
@@ -490,7 +473,6 @@ bool TilingGroup::MergeAxesGroup(AxisGroup &target, AxisGroup &src, const bool i
       {{GroupType::GROUP_XY, GroupType::GROUP_Y}, MergeXYAndY},
       {{GroupType::GROUP_Y, GroupType::GROUP_R}, MergeYAndR},
       {{GroupType::GROUP_R, GroupType::GROUP_Y}, MergeRAndY},
-      {{GroupType::GROUP_R, GroupType::GROUP_R}, MergeRAndR},
   };
 
   auto merge_type = std::make_pair(GetGroupType(target), GetGroupType(src));
