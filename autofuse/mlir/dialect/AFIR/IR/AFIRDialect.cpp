@@ -14,6 +14,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <limits>
+
 #include "common/tiling_schema/resource_budget.h"
 #include "dialect/AFIR/IR/AFIR.h"
 #include "common/tiling_schema/canonical_resource_names.h"
@@ -932,6 +934,11 @@ mlir::LogicalResult mlir::afir::LayoutAttr::verify(llvm::function_ref<mlir::InFl
                                                    int64_t rank) {
   if (rank < 0) {
     return emitError() << "afir.layout rank must be non-negative";
+  }
+  // Affine dimensions use unsigned; tiled layouts add two results to the input rank.
+  constexpr int64_t kMaxLayoutRank = std::numeric_limits<unsigned>::max() - 2U;
+  if (rank > kMaxLayoutRank) {
+    return emitError() << "afir.layout rank must not exceed " << kMaxLayoutRank << ", got " << rank;
   }
   // 只有分块布局才有基块；两者必须同时在或同时不在，否则「不分块却带基块尺寸」这种
   // 自相矛盾的属性也能构造出来。
