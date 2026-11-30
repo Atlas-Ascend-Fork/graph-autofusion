@@ -181,7 +181,7 @@ TEST_F(CalcAxpyTmpSizeTest, CalcAxpyTmpSizeWhenInputsIsFloat) {
   node->inputs[1].attr.vectorized_strides = {s1 * s2, s2, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcAxpyTmpSize(*node);
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, af::Symbol(8192));
+  ASSERT_EQ(result[0]->size, Symbol(32) * af::sym::Ceiling((af::sym::Rational(1, 8) * s0 * s1 * s2)));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 }  // namespace ascir
