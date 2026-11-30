@@ -15490,7 +15490,8 @@ static void CreateRandIntStoreAscGraph(af::AscGraph &graph, size_t dims_size) {
   ConstructVVAscGraphAxisInfo(graph, dims_size);
 
   // seed 为广播标量输入（对齐前端 load_seed 标量形态）：全 1 repeat + 全 0 stride，
-  // 走 ub_scalar 标量取值路径（GetValue(0) → kSeedIsScalar=true 设备重载）。
+  // 走 ub_scalar 标量取值路径（GetValue(0) → kSeedIsScalar=true 设备重载）；
+  // low/high 保持张量（对齐前端 Scalar+Broadcast 实际落图形态），命中张量 low/high 复用路径。
   // 必须在 ConstructVVAscGraphAxisInfo 之后设置，否则统一轴信息会将其覆盖为 {s0, s1}
   std::vector<af::Expression> seed_repeats(dims_size, af::sym::kSymbolOne);
   std::vector<af::Expression> seed_strides(dims_size, af::sym::kSymbolZero);
