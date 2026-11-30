@@ -1402,33 +1402,10 @@ LogicalResult buildVectorFuncRegion(OpBuilder &builder, Location loc, const Node
   return success();
 }
 
-LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeInfo &node, TemplateBuildState &state) {
+LogicalResult buildVectorFuncDestinations(OpBuilder &builder, Location loc, const NodeInfo &node, ArrayRef<Value> srcs,
+                                          SmallVectorImpl<Value> &dsts, SmallVectorImpl<Type> &resultTypes) {
   MLIRContext *ctx = builder.getContext();
-  if (!node.vector_func_body) {
-    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' carries no subgraph", failure();
-  }
-  const VectorFuncBodyDTO &bodyDto = *node.vector_func_body;
-
-  SmallVector<Value> srcs;
-  srcs.reserve(node.input_names.size());
-  for (const auto &inputName : node.input_names) {
-    auto input = state.valueMap.find(inputName);
-    if (input == state.valueMap.end()) {
-      return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' references undefined value '"
-                            << inputName << "'",
-             failure();
-    }
-    srcs.push_back(input->second);
-  }
-  if (srcs.size() != bodyDto.boundary_input_names.size()) {
-    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' has " << srcs.size()
-                          << " srcs but the subgraph names " << bodyDto.boundary_input_names.size() << " boundaries",
-           failure();
-  }
-
   // 每个输出一块 destination，与普通 buffer 形态节点同一条路（`memref.alloc` + buffer desc）。
-  SmallVector<Value> dsts;
-  SmallVector<Type> resultTypes;
   dsts.reserve(node.outputs.size());
   resultTypes.reserve(node.outputs.size());
   for (const TensorValueDTO &output : node.outputs) {
@@ -1454,10 +1431,68 @@ LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeIn
     dsts.push_back(*destination);
     resultTypes.push_back(destinationType);
   }
-  if (dsts.size() != bodyDto.boundary_output_names.size()) {
+  if (dsts.size() != node.vector_func_body->boundary_output_names.size()) {
     return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' has " << dsts.size()
-                          << " dsts but the subgraph names " << bodyDto.boundary_output_names.size() << " boundaries",
+                          << " dsts but the subgraph names " << node.vector_func_body->boundary_output_names.size()
+                          << " boundaries",
            failure();
+  }
+
+  return success();
+}
+
+LogicalResult setVectorFuncAttrs(OpBuilder &builder, Location loc, const NodeInfo &node, ArrayRef<Value> srcs,
+                                 afir::VectorFuncOp vectorFunc) {
+  // 使用点的 descriptor 与调度属性，与普通 buffer 形态节点走同一条路
+  // （`appendBufferNodeAttrs`）。这不是装饰：流水同步那一步按「有没有 destination
+  // descs」认一个算子是不是 buffer 形态的（`AFIRPipelineSync.cpp` 的
+  // `isBufferizedOperation`），认不出来就不会给这一段插 enque / deque——产物在 CPU
+  // 模拟器上照样算对，到真机上才是偶发错数据。
+  SmallVector<NamedAttribute> attrs;
+  // 调度属性那一份按第一个输出取（同一个 VF 的各输出共用一套调度），而 descriptor 要
+  // 逐输出各一份，所以 destination 列表显式传 `node.outputs`。
+  NodeBuildContext attrCtx{builder, loc, node, srcs, node.outputs.front(), Value()};
+  if (failed(appendBufferNodeAttrs(attrCtx, attrs, node.outputs))) {
+    return failure();
+  }
+  for (const NamedAttribute &attr : attrs) {
+    vectorFunc->setAttr(attr.getName(), attr.getValue());
+  }
+
+  return success();
+}
+
+LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeInfo &node, TemplateBuildState &state) {
+  if (!node.vector_func_body) {
+    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' carries no subgraph", failure();
+  }
+  if (node.outputs.empty()) {
+    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' must have at least one output",
+           failure();
+  }
+  const VectorFuncBodyDTO &bodyDto = *node.vector_func_body;
+
+  SmallVector<Value> srcs;
+  srcs.reserve(node.input_names.size());
+  for (const auto &inputName : node.input_names) {
+    auto input = state.valueMap.find(inputName);
+    if (input == state.valueMap.end()) {
+      return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' references undefined value '"
+                            << inputName << "'",
+             failure();
+    }
+    srcs.push_back(input->second);
+  }
+  if (srcs.size() != bodyDto.boundary_input_names.size()) {
+    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' has " << srcs.size()
+                          << " srcs but the subgraph names " << bodyDto.boundary_input_names.size() << " boundaries",
+           failure();
+  }
+
+  SmallVector<Value> dsts;
+  SmallVector<Type> resultTypes;
+  if (failed(buildVectorFuncDestinations(builder, loc, node, srcs, dsts, resultTypes))) {
+    return failure();
   }
 
   // 四个可选属性（`AFIR_CommonAttrs` 的 descriptor 三件套加 indexing_maps）在 ODS 生成的
@@ -1465,22 +1500,8 @@ LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeIn
   auto vectorFunc = builder.create<afir::VectorFuncOp>(loc, resultTypes, srcs, dsts, ArrayAttr{}, ArrayAttr{},
                                                        ArrayAttr{}, ArrayAttr{});
 
-  // 使用点的 descriptor 与调度属性，与普通 buffer 形态节点走同一条路
-  // （`appendBufferNodeAttrs`）。这不是装饰：流水同步那一步按「有没有 destination
-  // descs」认一个算子是不是 buffer 形态的（`AFIRPipelineSync.cpp` 的
-  // `isBufferizedOperation`），认不出来就不会给这一段插 enque / deque——产物在 CPU
-  // 模拟器上照样算对，到真机上才是偶发错数据。
-  {
-    SmallVector<NamedAttribute> attrs;
-    // 调度属性那一份按第一个输出取（同一个 VF 的各输出共用一套调度），而 descriptor 要
-    // 逐输出各一份，所以 destination 列表显式传 `node.outputs`。
-    NodeBuildContext attrCtx{builder, loc, node, srcs, node.outputs.front(), Value()};
-    if (failed(appendBufferNodeAttrs(attrCtx, attrs, node.outputs))) {
-      return failure();
-    }
-    for (const NamedAttribute &attr : attrs) {
-      vectorFunc->setAttr(attr.getName(), attr.getValue());
-    }
+  if (failed(setVectorFuncAttrs(builder, loc, node, srcs, vectorFunc))) {
+    return failure();
   }
 
   if (failed(buildVectorFuncRegion(builder, loc, node, state, vectorFunc, srcs))) {

@@ -12,6 +12,7 @@
 #include "test/Support/ReduceGraphBuilder.h"
 #include "dialect/AFIR/Transforms/AFIRPasses.h"
 #include <algorithm>
+#include <memory>
 #include <tuple>
 #include <utility>
 
@@ -513,6 +514,53 @@ TEST(ScheduleToAfirTest, KeepsBufferFormAllowlistExplicit) {
   EXPECT_FALSE(mlir::afir::bridge::isAFIRBufferFormOperationSupported("NoSuchScheduleNode"));
 }
 
+TEST(ScheduleToAfirTest, RejectsVectorFuncWithoutOutputs) {
+  mlir::MLIRContext context;
+  mlir::afir::bridge::PlanInfo plan;
+  plan.name = "empty_vector_func";
+  mlir::afir::bridge::TemplateInfo tmpl;
+  tmpl.name = "kernel";
+  tmpl.buffer_form = true;
+  mlir::afir::bridge::NodeInfo node;
+  node.name = "vf";
+  node.type = "VectorFunc";
+  node.vector_func_body = std::make_shared<mlir::afir::bridge::VectorFuncBodyDTO>();
+  tmpl.nodes.push_back(node);
+  plan.templates.push_back(tmpl);
+  std::string message;
+  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
+    llvm::raw_string_ostream os(message);
+    diagnostic.print(os);
+    return mlir::success();
+  });
+  EXPECT_FALSE(mlir::afir::bridge::BuildAfirModule(context, plan));
+  EXPECT_NE(message.find("VectorFunc node 'vf' must have at least one output"), std::string::npos) << message;
+}
+
+TEST(ScheduleToAfirTest, DumpModuleKeepsNamesWithinDumpDirectory) {
+  mlir::MLIRContext context;
+  for (const std::string &name : {"normal_graph", "x/../../outside", "x\\..\\..\\outside"}) {
+    llvm::SmallString<128> directory;
+    ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("afir-dump", directory));
+    auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
+    const std::string prefix = directory.str().str() + "/";
+    mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(mlir::UnknownLoc::get(&context), name);
+    mlir::afir::bridge::MaybeDumpAfirModule("RunMlirCodegen", *module, prefix);
+    std::error_code error;
+    llvm::sys::fs::directory_iterator entry(directory, error), end;
+    ASSERT_FALSE(error);
+    ASSERT_NE(entry, end);
+    const std::string filename = entry->path().substr(prefix.size());
+    EXPECT_TRUE(llvm::StringRef(filename).starts_with("afir_"));
+    EXPECT_TRUE(llvm::StringRef(filename).ends_with(name == "normal_graph" ? "_RunMlirCodegen_normal_graph.mlir"
+                                                                           : "_RunMlirCodegen_x_.._.._outside.mlir"));
+    EXPECT_EQ(module->getSymName().value(), name);
+    entry.increment(error);
+    EXPECT_FALSE(error);
+    EXPECT_EQ(entry, end);
+  }
+}
+
 TEST(ScheduleToAfirTest, CanonicalizesGeneratedBufferSizeExpression) {
   mlir::MLIRContext context;
   mlir::afir::bridge::PlanInfo plan;
@@ -724,6 +772,65 @@ TEST(ScheduleToAfirTest, TilingSpecEmitsWorkspaceFromTypedExpressionTree) {
             std::string::npos);
 }
 
+constexpr llvm::StringLiteral kWorkspaceUint64Harness = R"cpp(
+  int main() {
+    AutofuseTilingData data{};
+    uint64_t size = UINT64_MAX;
+    uint32_t blocks = 0;
+    if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != 0) return 1;
+    if (blocks != g_no_limit_res.aiv_num || data.ub_size != g_no_limit_res.ub_size - 256U) return 6;
+    std::vector<AutofuseTilingData> solutions;
+    std::vector<int64_t> workspaces, block_dims;
+    auto limit = g_no_limit_res;
+    limit.aiv_num = 2;
+    if (GenerateTopnSolutions({}, 10, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
+        workspaces.size() != 1 || block_dims.size() != 1 || workspaces[0] != 0 || block_dims[0] != 2 ||
+        solutions[0].get_block_dim() != 2)
+      return 10;
+    if (GenerateTopnSolutions({}, 0, solutions, workspaces, block_dims) == 0 || !solutions.empty() ||
+        !workspaces.empty() || !block_dims.empty())
+      return 11;
+    if (GenerateTopnSolutions({{{"unsupported", "1"}}}, 1, solutions, workspaces, block_dims) == 0) return 12;
+    limit.ub_size = 0;
+    // ResLimit 非零字段覆盖默认值后,ub_size=0 归一化为 g_no_limit_res 默认值,
+    // 与仅填 aiv_num=2 的上一用例等价,应正常产出唯一解而非被拒为空。
+    if (GenerateTopnSolutions({}, 1, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
+        workspaces.size() != 1 || block_dims.size() != 1 || block_dims[0] != 2)
+      return 13;
+    limit = g_no_limit_res;
+    limit.aiv_num = 1;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != 1 ||
+        data.ub_size != g_no_limit_res.ub_size - 256U)
+      return 7;
+    limit.aiv_num = 0;
+    limit.ub_size = 4096;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != g_no_limit_res.aiv_num ||
+        data.ub_size != 4096U - 256U)
+      return 8;
+    limit.ub_size = 256;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 9;
+    limit.ub_size = g_no_limit_res.ub_size + 1;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 14;
+    limit.ub_size = 0;
+    limit.aiv_num = g_no_limit_res.aiv_num + 1;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 15;
+    auto &a = data.graph0_result0_g0_tiling_data;
+    auto &b = data.graph0_result0_g1_tiling_data;
+    a.s0 = 65536;
+    a.t = 65537;
+    if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != UINT64_C(4295032832)) return 2;
+    a.s0 = UINT32_MAX;
+    a.t = UINT32_MAX;
+    if (!GetWorkspaceSize(data, size) || size != UINT64_C(0xfffffffe00000200)) return 3;
+    b.s0 = 2;
+    b.t = UINT32_MAX;
+    if (GetWorkspaceSize(data, size)) return 4;  // total == UINT64_MAX: alignment overflow
+    b.s0 = 3;
+    if (GetWorkspaceSize(data, size)) return 5;  // total exceeds UINT64_MAX
+    return 0;
+  }
+)cpp";
+
 // Compile and execute the emitted helper: text checks cannot detect truncation,
 // stale upper output bits, or overflow at the uint64_t alignment boundary.
 TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelper) {
@@ -745,9 +852,11 @@ TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelpe
   EXPECT_NE(source->find("uint64_t *workspaceSize"), std::string::npos);
   const auto begin = source->find("bool CalculateWorkspaceSize(");
   ASSERT_NE(begin, std::string::npos);
+  constexpr unsigned kProcessTimeoutSeconds = 30;
+  constexpr unsigned kPathInlineCapacity = 128;
   auto compiler = llvm::sys::findProgramByName("c++");
   ASSERT_TRUE(static_cast<bool>(compiler));
-  llvm::SmallString<128> directory;
+  llvm::SmallString<kPathInlineCapacity> directory;
   ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("workspace-uint64", directory));
   auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
   const std::string input = directory.str().str() + "/test.cpp";
@@ -762,69 +871,12 @@ TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelpe
           " uint32_t get_block_dim() const { return block_dim; } void set_ub_size(uint32_t x) { ub_size = x; } };\n"
           "namespace optiling { bool GetTiling(AutofuseTilingData &, int, void *) { return true; } }\n";
   file << source->substr(begin);
-  file << R"cpp(
-    int main() {
-      AutofuseTilingData data{};
-      uint64_t size = UINT64_MAX;
-      uint32_t blocks = 0;
-      if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != 0) return 1;
-      if (blocks != g_no_limit_res.aiv_num || data.ub_size != g_no_limit_res.ub_size - 256U) return 6;
-      std::vector<AutofuseTilingData> solutions;
-      std::vector<int64_t> workspaces, block_dims;
-      auto limit = g_no_limit_res;
-      limit.aiv_num = 2;
-      if (GenerateTopnSolutions({}, 10, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
-          workspaces.size() != 1 || block_dims.size() != 1 || workspaces[0] != 0 || block_dims[0] != 2 ||
-          solutions[0].get_block_dim() != 2)
-        return 10;
-      if (GenerateTopnSolutions({}, 0, solutions, workspaces, block_dims) == 0 || !solutions.empty() ||
-          !workspaces.empty() || !block_dims.empty())
-        return 11;
-      if (GenerateTopnSolutions({{{"unsupported", "1"}}}, 1, solutions, workspaces, block_dims) == 0) return 12;
-      limit.ub_size = 0;
-      // ResLimit 非零字段覆盖默认值后,ub_size=0 归一化为 g_no_limit_res 默认值,
-      // 与仅填 aiv_num=2 的上一用例等价,应正常产出唯一解而非被拒为空。
-      if (GenerateTopnSolutions({}, 1, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
-          workspaces.size() != 1 || block_dims.size() != 1 || block_dims[0] != 2)
-        return 13;
-      limit = g_no_limit_res;
-      limit.aiv_num = 1;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != 1 ||
-          data.ub_size != g_no_limit_res.ub_size - 256U)
-        return 7;
-      limit.aiv_num = 0;
-      limit.ub_size = 4096;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != g_no_limit_res.aiv_num ||
-          data.ub_size != 4096U - 256U)
-        return 8;
-      limit.ub_size = 256;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 9;
-      limit.ub_size = g_no_limit_res.ub_size + 1;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 14;
-      limit.ub_size = 0;
-      limit.aiv_num = g_no_limit_res.aiv_num + 1;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 15;
-      auto &a = data.graph0_result0_g0_tiling_data;
-      auto &b = data.graph0_result0_g1_tiling_data;
-      a.s0 = 65536;
-      a.t = 65537;
-      if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != UINT64_C(4295032832)) return 2;
-      a.s0 = UINT32_MAX;
-      a.t = UINT32_MAX;
-      if (!GetWorkspaceSize(data, size) || size != UINT64_C(0xfffffffe00000200)) return 3;
-      b.s0 = 2;
-      b.t = UINT32_MAX;
-      if (GetWorkspaceSize(data, size)) return 4;  // total == UINT64_MAX: alignment overflow
-      b.s0 = 3;
-      if (GetWorkspaceSize(data, size)) return 5;  // total exceeds UINT64_MAX
-      return 0;
-    }
-  )cpp";
+  file << kWorkspaceUint64Harness;
   file.close();
-  ASSERT_EQ(
-      llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {}, 30),
-      0);
-  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, 30), 0);
+  ASSERT_EQ(llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {},
+                                      kProcessTimeoutSeconds),
+            0);
+  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, kProcessTimeoutSeconds), 0);
 }
 
 TEST(ScheduleToAfirTest, TilingSpecEmitsNestedWorkspaceExpression) {
