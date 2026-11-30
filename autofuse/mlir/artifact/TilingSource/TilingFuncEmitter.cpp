@@ -360,6 +360,27 @@ void AppendShapeAssignments(const TilingProgramSpec &spec, const std::string &va
   }
 }
 
+std::string GenInductorTilingV2(const std::vector<std::string> &dynamic_shape_vars, const std::string &func,
+                                const std::string &tiling) {
+  std::stringstream ss;
+  ss << "extern \"C\" int64_t " << func << "V2(const std::vector<int64_t>& symbols," << std::endl;
+  ss << "    void* tiling_data, uint64_t* workspaceSize, uint32_t *blockDim," << std::endl;
+  ss << "    ResLimit *res_limit = nullptr)" << std::endl;
+  ss << "{" << std::endl;
+  ss << "    constexpr size_t k_symbol_count = " << dynamic_shape_vars.size() << ";" << std::endl;
+  ss << "    if (symbols.size() != k_symbol_count) {" << std::endl;
+  ss << "        return -1;" << std::endl;
+  ss << "    }" << std::endl;
+  ss << "    return " << func << "(";
+  for (size_t i = 0; i < dynamic_shape_vars.size(); ++i) {
+    ss << "symbols[" << i << "], ";
+  }
+  ss << "static_cast<" << tiling << "*>(tiling_data), workspaceSize, blockDim, res_limit);" << std::endl;
+  ss << "}" << std::endl;
+  ss << std::endl;
+  return ss.str();
+}
+
 FailureOr<std::string> EmitAbi(const TilingProgramSpec &spec) {
   std::stringstream out;
   // Const-tiling source emission is not implemented by the MLIR path yet.
@@ -385,7 +406,7 @@ FailureOr<std::string> EmitAbi(const TilingProgramSpec &spec) {
       out << ", ";
     }
     first = false;
-    out << "uint32_t " << var;
+    out << "int64_t " << var;
   }
   if (!first) {
     out << ", ";
@@ -410,12 +431,13 @@ FailureOr<std::string> EmitAbi(const TilingProgramSpec &spec) {
       << "  *blockDim = tiling->get_block_dim();\n"
       << "  if (!CalculateWorkspaceSize(*tiling, *workspaceSize)) { return -1; }\n"
       << "  return 0;\n}\n";
+  out << GenInductorTilingV2(spec.shape_params, "AutofuseTiling", "AutofuseTilingData");
   return out.str();
 }
 
 void AppendTilingFunctionIncludes(const TilingCodeBundle &bundle, std::string &result) {
   result +=
-      "// AUTOFUSE_SPLIT_FILE_BEGIN: MlirTilingFunc\n#include <cstddef>\n#include <limits>\n"
+      "// AUTOFUSE_SPLIT_FILE_BEGIN: MlirTilingFunc\n#include <cstddef>\n#include <limits>\n#include <vector>\n"
       "#include \"autofuse_tiling_data.h\"\n";
   if (HasNewHeaders(bundle.tiling_functions)) {
     result +=

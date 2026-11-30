@@ -191,19 +191,23 @@ TEST(IsolatedPlanEntryTest, AggregatesSchemasAndEmitsOuterMain) {
   ASSERT_TRUE(schema);
   auto aggregateSchema = mlir::dyn_cast<mlir::emitasc::PyStructType>(schema.getValue());
   ASSERT_TRUE(aggregateSchema);
-  // 两个子图各一个 plan，不是扁平形态：根上自带 ATT 要读写的四个公共标量，再是每个子图的
-  // plan 选择子，最后每个 schedule group 的结构体平铺在根上（没有 plan 那一层）。
-  ASSERT_EQ(aggregateSchema.getNamesAttr().size(), 8U);
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[0]).getValue(), "block_dim");
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[1]).getValue(), "corenum");
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[2]).getValue(), "ub_size");
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[3]).getValue(), "hbm_size");
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[4]).getValue(), "graph0_tiling_key");
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[5]).getValue(), "graph1_tiling_key");
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[6]).getValue(),
-            "graph0_result0_g0_tiling_data");
-  EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[7]).getValue(),
-            "graph1_result0_g0_tiling_data");
+  // 根上的 block_dim 与各子图选择子相邻，其后是 ub_size 和各 group。
+  ASSERT_EQ(aggregateSchema.getNamesAttr().size(), 6U);
+  const char *expectedNames[] = {"block_dim",
+                                 "graph0_tiling_key",
+                                 "graph1_tiling_key",
+                                 "ub_size",
+                                 "graph0_result0_g0_tiling_data",
+                                 "graph1_result0_g0_tiling_data"};
+  for (size_t index = 0; index < 6; ++index) {
+    EXPECT_EQ(mlir::cast<mlir::StringAttr>(aggregateSchema.getNamesAttr()[index]).getValue(), expectedNames[index]);
+    if (index < 4) {
+      auto type =
+          mlir::cast<mlir::IntegerType>(mlir::cast<mlir::TypeAttr>(aggregateSchema.getTypesAttr()[index]).getValue());
+      EXPECT_TRUE(type.isUnsigned());
+      EXPECT_EQ(type.getWidth(), index < 3 ? 16U : 32U);
+    }
+  }
   auto contracts = entryModule->getAttrOfType<mlir::ArrayAttr>("ascendc.plan_entries");
   ASSERT_TRUE(contracts);
   EXPECT_EQ(contracts.size(), 2U);
@@ -780,8 +784,8 @@ TEST(IsolatedPlanEntryTest, DoesNotForwardRootAccessorsForMultiplePlans) {
       mlir::ascend::kernel::getTilingSchema(aggregateSchema)};
   ASSERT_TRUE(llvm::succeeded(mlir::ascend::kernel::emitTilingDataHeader(schemas, output)));
   EXPECT_EQ(header.find("graph0_result0_g0_tiling_data.set_tiling_key(value)"), std::string::npos);
-  // 非扁平形态下根自带这四个量（ATT 在根上读写它们，再拷进各 group 的结构体）。
-  EXPECT_NE(header.find("uint32_t block_dim;"), std::string::npos);
+  // 非扁平形态下根自带资源字段（ATT 在根上读写它们，再拷进各 group 的结构体）。
+  EXPECT_NE(header.find("uint16_t block_dim;"), std::string::npos);
   EXPECT_NE(header.find("uint32_t ub_size;"), std::string::npos);
 }
 
@@ -831,17 +835,17 @@ TEST(IsolatedPlanEntryTest, FlattensTwoStagePlanIntoAggregateRoot) {
   ASSERT_TRUE(schemaAttr);
   auto aggregate = mlir::dyn_cast<mlir::emitasc::PyStructType>(schemaAttr.getValue());
   ASSERT_TRUE(aggregate);
-  // 单 plan 但两个 stage，不是扁平形态：根自带四个公共标量与 `graph0_tiling_key`，
+  // 单 plan 但两个 stage，不是扁平形态：根自带资源字段与 `graph0_tiling_key`，
   // 再是 workspace 偏移，最后两个 group 的结构体。
   llvm::SmallVector<llvm::StringRef> names;
   for (mlir::Attribute name : aggregate.getNamesAttr()) {
     names.push_back(mlir::cast<mlir::StringAttr>(name).getValue());
   }
-  EXPECT_EQ(names, llvm::SmallVector<llvm::StringRef>(
-                       {"block_dim", "corenum", "ub_size", "hbm_size", "graph0_tiling_key", "workspace2",
-                        "graph0_result0_g0_tiling_data", "graph0_result0_g1_tiling_data"}));
+  EXPECT_EQ(names,
+            llvm::SmallVector<llvm::StringRef>({"block_dim", "graph0_tiling_key", "ub_size", "workspace2",
+                                                "graph0_result0_g0_tiling_data", "graph0_result0_g1_tiling_data"}));
 
-  EXPECT_EQ(mlir::cast<mlir::TypeAttr>(aggregate.getTypesAttr()[5]).getValue(),
+  EXPECT_EQ(mlir::cast<mlir::TypeAttr>(aggregate.getTypesAttr()[3]).getValue(),
             mlir::IntegerType::get(&context, 64, mlir::IntegerType::Unsigned));
 
   // 契约里的 tiling 字段是一 stage 一个，按 stage 次序。

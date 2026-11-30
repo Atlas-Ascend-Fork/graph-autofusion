@@ -26,10 +26,9 @@ using namespace mlir;
 using namespace mlir::afir;
 
 namespace {
-// ATT 侧的 TilingData 标量字段一律是无符号定宽整数，三处生成（字段声明、字段访问器、
-// root 转发访问器）必须写出同一个拼法。
+// 字段声明、字段访问器和 root 转发访问器必须保留 schema 的位宽与符号性。
 std::string scalarTypeName(mlir::IntegerType integer) {
-  return ("uint" + llvm::Twine(integer.getWidth()) + "_t").str();
+  return ((integer.isSigned() ? "int" : "uint") + llvm::Twine(integer.getWidth()) + "_t").str();
 }
 
 struct NestedScalarOwner {

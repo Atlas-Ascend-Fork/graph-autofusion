@@ -20,6 +20,9 @@
 namespace mlir::ascend::kernel {
 namespace {
 
+constexpr unsigned kInt16BitWidth = 16;
+constexpr unsigned kInt32BitWidth = 32;
+
 bool isValidLayout(MLIRContext *context, StringAttr name, ArrayAttr types, ArrayAttr names,
                    llvm::DenseSet<Type> &visited) {
   if (!context || !name || name.getValue().empty() || !types || !names || types.size() != names.size() ||
@@ -44,6 +47,19 @@ bool isValidLayout(MLIRContext *context, StringAttr name, ArrayAttr types, Array
 }
 
 }  // namespace
+
+void appendCommonTilingFields(MLIRContext *context, ArrayRef<StringAttr> selectors, SmallVectorImpl<Attribute> &types,
+                              SmallVectorImpl<Attribute> &names) {
+  auto ui16 = TypeAttr::get(IntegerType::get(context, kInt16BitWidth, IntegerType::Unsigned));
+  types.push_back(ui16);
+  names.push_back(StringAttr::get(context, "block_dim"));
+  for (StringAttr selector : selectors) {
+    types.push_back(ui16);
+    names.push_back(selector);
+  }
+  types.push_back(TypeAttr::get(IntegerType::get(context, kInt32BitWidth, IntegerType::Unsigned)));
+  names.push_back(StringAttr::get(context, "ub_size"));
+}
 
 TilingSchema TilingSchema::get(Type type) {
   auto structure = dyn_cast_or_null<emitasc::PyStructType>(type);

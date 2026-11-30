@@ -45,6 +45,26 @@ TEST(TilingSchemaTest, CollectsCommonAndGraphFields) {
   EXPECT_NE(emitted.find("END_TILING_DATA_DEF_T;"), std::string::npos);
 }
 
+TEST(TilingSchemaTest, UsesFrontendMembershipForSignedShapeFields) {
+  auto result = mlir::test::MakeFusedResult(1U, 1U, false, true);
+  auto &graph = result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
+  graph.CreateSizeVar("ks0");
+  graph.CreateSizeVar("rows");
+  graph.CreateSizeVar("s_derived");
+  result.frontend_shape_vars_collected = true;
+  result.frontend_shape_vars = {af::Symbol("s0"), af::Symbol("ks0"), af::Symbol("rows")};
+  mlir::common::TilingFieldSchema schema;
+  ASSERT_TRUE(mlir::common::BuildTilingFieldSchema(result, schema));
+  const auto emitted = mlir::common::EmitTilingDataStructCpp(schema);
+  for (const char *name : {"s0", "ks0", "rows"}) {
+    EXPECT_NE(emitted.find(std::string("TILING_DATA_FIELD_DEF_T(int64_t, ") + name + ");"), std::string::npos);
+  }
+  EXPECT_NE(emitted.find("TILING_DATA_FIELD_DEF_T(uint32_t, s_derived);"), std::string::npos);
+  result.frontend_shape_vars.clear();
+  ASSERT_TRUE(mlir::common::BuildTilingFieldSchema(result, schema));
+  EXPECT_EQ(mlir::common::EmitTilingDataStructCpp(schema).find("TILING_DATA_FIELD_DEF_T(int64_t,"), std::string::npos);
+}
+
 TEST(TilingSchemaTest, RejectsEmptyStage) {
   const auto result = mlir::test::MakeFusedResult(1U, 1U, true);
   mlir::common::TilingFieldSchema schema;
@@ -72,15 +92,17 @@ TEST(TilingSchemaTest, MultiStageSameSizeVarNameStaysIsolatedPerStage) {
   mlir::common::TilingFieldSchema schema;
   ASSERT_TRUE(mlir::common::BuildTilingFieldSchema(scheduled, 0U, 0U, schema));
 
-  for (const char *name : {"block_dim", "corenum", "ub_size", "hbm_size"}) {
+  for (const char *name : {"block_dim", "ub_size"}) {
     std::set<std::string> scopes;
     for (const auto &field : schema.fields) {
       if (field.name == name) {
         scopes.insert(field.path);
       }
     }
-    // Hardware resource fields belong to the fusion; stage-local size variables remain isolated below.
-    EXPECT_EQ(scopes, (std::set<std::string>{"fusion"})) << name;
+    // 每个 stage 和 fusion 都有一致的公共字段。
+    EXPECT_EQ(scopes,
+              (std::set<std::string>{"fusion", "graph0_result0_g0_tiling_data", "graph0_result0_g1_tiling_data"}))
+        << name;
   }
 
   size_t s0_count = 0U;
