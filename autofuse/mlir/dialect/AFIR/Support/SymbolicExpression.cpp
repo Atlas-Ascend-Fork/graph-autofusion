@@ -575,10 +575,11 @@ std::string PrintPow(const BasicPtr &expression) {
         throw ParseFailure(ErrorCode::ResourceExhausted, "positive power exceeds serialization limit");
       }
       // Serialize the shared base once; reject the expanded size before copying it.
+      constexpr char kMultiplySeparator[] = " * ";
       const std::string factor = Print(base);
       size_t size = 2;
       for (uint32_t index = 0; index < count; ++index) {
-        size = AddSerializedSize(size, index == 0 ? 0 : 3);
+        size = AddSerializedSize(size, index == 0 ? 0 : sizeof(kMultiplySeparator) - 1);
         size = AddSerializedSize(size, factor.size());
       }
       std::string result;
@@ -586,7 +587,7 @@ std::string PrintPow(const BasicPtr &expression) {
       result += "(";
       for (uint32_t index = 0; index < count; ++index) {
         if (index != 0) {
-          result += " * ";
+          result += kMultiplySeparator;
         }
         result += factor;
       }
