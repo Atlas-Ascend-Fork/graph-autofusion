@@ -1556,9 +1556,39 @@ TEST_F(TransferPlanTest, VectorSegmentsKeepAnInnerTailBoundary) {
   ASSERT_TRUE(succeeded(actual));
   auto func = load->getParentOfType<func::FuncOp>();
   EXPECT_EQ(*actual, FindBoundValue(func, 7, AxisValueRole::ActualSize));
+  auto withFallback = materializeActualSegmentExtent(load, builder, segments->segments[1], {7});
+  ASSERT_TRUE(succeeded(withFallback));
+  EXPECT_EQ(*withFallback, *actual);
+}
+
+TEST_F(TransferPlanTest, BroadcastAxisCanUseNominalExtentOutsideSplitLoop) {
+  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(2));
+  ASSERT_TRUE(module);
+  Operation *load = FindLoad(*module);
+  ASSERT_NE(load, nullptr);
+  auto segments = collapseVectorizedAxes(load);
+  ASSERT_TRUE(succeeded(segments));
+  ASSERT_EQ(segments->segments.size(), 2U);
+  const auto &segment = segments->segments[1];
+  EXPECT_EQ(segment.axes, SmallVector<int64_t>{7});
+
+  auto func = load->getParentOfType<func::FuncOp>();
+  Operation *outside = func.front().getTerminator();
+  OpBuilder builder(outside);
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(outside, builder, segment)));
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(outside, builder, segment, {2})));
+
+  auto extent = materializeActualSegmentExtent(outside, builder, segment, {7});
+  ASSERT_TRUE(succeeded(extent));
+  auto nominal = extent->getDefiningOp<TilingParamOp>();
+  ASSERT_TRUE(nominal);
+  EXPECT_EQ(nominal.getSymbol(), "y1t_size");
 }
 
 TEST_F(TransferPlanTest, VectorSegmentRejectsMissingInnerActualSize) {
+  // 夹具 OuterLoopShape(2) 里：轴 6 是切分循环轴，轴 7 是循环内的广播轴。
+  constexpr int64_t kSplitLoopAxis = 6;
+  constexpr int64_t kBroadcastAxis = 7;
   OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(2));
   ASSERT_TRUE(module);
   Operation *load = FindLoad(*module);
@@ -1567,11 +1597,16 @@ TEST_F(TransferPlanTest, VectorSegmentRejectsMissingInnerActualSize) {
   ASSERT_TRUE(succeeded(segments));
   ASSERT_EQ(segments->segments.size(), 2U);
   auto func = load->getParentOfType<func::FuncOp>();
-  Value actual = FindBoundValue(func, 7, AxisValueRole::ActualSize);
+  Value actual = FindBoundValue(func, kBroadcastAxis, AxisValueRole::ActualSize);
   ASSERT_TRUE(actual);
   actual.getDefiningOp()->removeAttr(kAxisBindingAttrName);
   OpBuilder builder(load);
   EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[1])));
+
+  auto loop = load->getParentOfType<scf::ForOp>();
+  ASSERT_TRUE(loop);
+  addAxisBinding(loop, AxisBindingAttr::get(load->getContext(), kSplitLoopAxis, AxisValueRole::Loop));
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[1], {kBroadcastAxis})));
 }
 
 }  // namespace

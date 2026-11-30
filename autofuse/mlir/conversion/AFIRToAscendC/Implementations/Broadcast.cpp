@@ -1165,9 +1165,19 @@ class BroadcastSegmentedConversionPattern final : public OpConversionPattern<afi
     // 窗口从最外那个广播段起：它之内的段本档要自己安排层次（循环与两趟的嵌套关系
     // 不是「所有循环建完再生成一条调用」），它之外的段是普通的外层循环。
     const auto windowSize = static_cast<unsigned>(vectorPlan.segments.size() - shape->windowStart);
+    // A cached broadcast can be scheduled outside the loop on its broadcast axis.
+    // It fills a full destination tile for consumers in that loop, including the tail.
+    SmallVector<int64_t> nominalFallbackAxes;
+    auto sched = op->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
+    if (sched && sched.getExecCondition() != afir::ExecCondition::NoCache) {
+      for (size_t segment : shape->broadcastSegments) {
+        llvm::append_range(nominalFallbackAxes, vectorPlan.segments[segment].axes);
+      }
+    }
     FailureOr<VectorizedWindow> window = materializeVectorizedSegments(
         op, rewriter, vectorPlan,
-        plan->kind == TransferPlanKind::Scheduled ? ExtentSource::Actual : ExtentSource::Nominal, *ordered, windowSize);
+        plan->kind == TransferPlanKind::Scheduled ? ExtentSource::Actual : ExtentSource::Nominal, *ordered, windowSize,
+        /*physicalSpan=*/false, nominalFallbackAxes);
     if (failed(window) || window->tiles.size() != vectorPlan.tensors.size() || window->extents.size() != windowSize) {
       return rewriter.notifyMatchFailure(op, "cannot materialize the outer vectorized segments");
     }
