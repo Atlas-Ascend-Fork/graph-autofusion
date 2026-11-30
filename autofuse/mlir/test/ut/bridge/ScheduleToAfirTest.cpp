@@ -537,6 +537,30 @@ TEST(ScheduleToAfirTest, RejectsVectorFuncWithoutOutputs) {
   EXPECT_NE(message.find("VectorFunc node 'vf' must have at least one output"), std::string::npos) << message;
 }
 
+TEST(ScheduleToAfirTest, DumpModuleKeepsNamesWithinDumpDirectory) {
+  mlir::MLIRContext context;
+  for (const std::string &name : {"normal_graph", "x/../../outside", "x\\..\\..\\outside"}) {
+    llvm::SmallString<128> directory;
+    ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("afir-dump", directory));
+    auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
+    const std::string prefix = directory.str().str() + "/";
+    mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(mlir::UnknownLoc::get(&context), name);
+    mlir::afir::bridge::MaybeDumpAfirModule("RunMlirCodegen", *module, prefix);
+    std::error_code error;
+    llvm::sys::fs::directory_iterator entry(directory, error), end;
+    ASSERT_FALSE(error);
+    ASSERT_NE(entry, end);
+    const std::string filename = entry->path().substr(prefix.size());
+    EXPECT_TRUE(llvm::StringRef(filename).starts_with("afir_"));
+    EXPECT_TRUE(llvm::StringRef(filename).ends_with(name == "normal_graph" ? "_RunMlirCodegen_normal_graph.mlir"
+                                                                           : "_RunMlirCodegen_x_.._.._outside.mlir"));
+    EXPECT_EQ(module->getSymName().value(), name);
+    entry.increment(error);
+    EXPECT_FALSE(error);
+    EXPECT_EQ(entry, end);
+  }
+}
+
 TEST(ScheduleToAfirTest, CanonicalizesGeneratedBufferSizeExpression) {
   mlir::MLIRContext context;
   mlir::afir::bridge::PlanInfo plan;

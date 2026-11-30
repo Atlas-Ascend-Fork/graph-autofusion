@@ -1858,7 +1858,9 @@ void MaybeDumpAfirModule(const std::string &stage, mlir::ModuleOp module, const 
     // 模块名就是 `ModuleName(result, subgraphId, planId)`：`BuildAfirModule` 建模块时
     // 已经把它写成了符号名，这里直接读，不必再把那三项传进来重算一遍。
     llvm::StringRef name = module.getSymName().value_or("unnamed");
-    std::string path = dumpRoot + "afir_" + std::to_string(idx.fetch_add(1)) + "_" + stage + "_" + name.str() + ".mlir";
+    std::string filename = "afir_" + std::to_string(idx.fetch_add(1)) + "_" + stage + "_" + name.str() + ".mlir";
+    std::replace_if(filename.begin(), filename.end(), [](char c) { return c == '/' || c == '\\'; }, '_');
+    std::string path = dumpRoot + filename;
     std::ofstream out(path);
     if (!out.is_open()) {
       return;
