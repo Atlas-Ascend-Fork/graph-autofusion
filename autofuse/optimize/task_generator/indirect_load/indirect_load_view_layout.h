@@ -71,6 +71,13 @@ af::Status CreateFixedTileSplit(af::AscGraph &graph, af::AxisId axis_id, af::Axi
 af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::AxisId> &axes, size_t boundary,
                                    af::AxisId &outer_axis, af::AxisId &inner_axis);
 
+// IndirectLoad 输出视图沿全部轴行主序连续（stride[i] == repeats[i+1] * strides[i+1]，与调度期
+// 张量合轴的连续性判定同口径）：只有连续视图才能合并到模板 outer 轴上。
+bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load);
+
+// SK 模板的 boundary：候选生成与分区后恢复共用，两处取值必须一致。
+size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_index);
+
 bool CanEmitSimtScalar(const af::AscNodePtr &node);
 
 // [边界化判定] 求值器消费集中首个不可标量发射的节点（nullptr = 全部可发射）。

@@ -578,6 +578,34 @@ af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::Ax
   return af::SUCCESS;
 }
 
+bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load) {
+  const auto &output = indirect_load->outputs()[0]->attr;
+  const size_t rank = output.axis.size();
+  if (output.repeats.size() != rank || output.strides.size() != rank) {
+    return false;
+  }
+  for (size_t i = 0U; i + 1U < rank; ++i) {
+    if (af::SymbolicUtils::StaticCheckEq(output.strides[i], output.repeats[i + 1U] * output.strides[i + 1U]) !=
+        af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_index) {
+  // axis=0 时轴前缀为空，boundary=0 会让 BuildAxisViewByBoundary 生成合成单轴（size=1），
+  // IL 的输入/输出整体落入 inner 全量视图，静态全量驻留估算超平台 UB，SK 被
+  // StaticUbTemplateFilter 淘汰；输出视图连续时改用输出 rank，outer 为完整输出视图。
+  // 不连续视图（如尺寸为 1 的首轴 stride 为 0）在调度期无法合并到模板 outer 轴，输出张量
+  // 停留在原轴空间：actual_size 恒为整行宽，而 outer 逐元素枚举输出，单次调用的驻留与写入
+  // 都会越出 tile，此时保持 boundary=axis_index。
+  if (axis_index == 0UL && IsOutputViewContinuous(indirect_load)) {
+    return indirect_load->outputs()[0]->attr.axis.size();
+  }
+  return axis_index;
+}
+
 bool CanEmitSimtScalar(const af::AscNodePtr &node) {
   const auto impl = ascgen_utils::GetAscIrCodegenImpl(node->GetType());
   const auto *v2_impl = impl == nullptr ? nullptr : dynamic_cast<af::ascir::AscIrCodegenV2 *>(impl.get());
