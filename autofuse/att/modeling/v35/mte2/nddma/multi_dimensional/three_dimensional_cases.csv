@@ -1,0 +1,5 @@
+case_id,purpose,descriptor,scan,controls,role,model_target
+gm_noncontiguous,验证逐轴GM非连续修正,"dims=[M,N,K];is=[N*K*is0,K*is0,is0];os=[N*K,K,1]",M;N;K;is0=1|8|16|32|64|128|256|512|1024|2048|4096,block_dim=1;冻结当前一维系数;span与guard过滤,validation,N_D_GM_correction
+continuous,验证连续布局组合,"dims=[M,N,K];is=[N*K,K,1];os=[N*K,K,1]",M;N;K,紧凑连续描述;冻结当前一维系数,validation,N_D_continuous
+transpose_dim2,验证第二轴转置,"dims=[M,N,K];is=[K,M*K,1];os=[N*K,K,1]",M;N;K,block_dim=1;冻结当前一维系数,validation,N_D_transpose
+transpose_dim1_dim3,验证首尾轴转置,"dims=[M,N,K];is=[1,M,N*M];os=[N*K,K,1]",M;N;K,block_dim=1;冻结当前一维系数,validation,N_D_transpose

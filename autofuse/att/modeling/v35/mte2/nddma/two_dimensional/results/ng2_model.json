@@ -1,0 +1,108 @@
+{
+  "model": "NDDMA_ND_MULTICORE_NG2",
+  "parameter_source": "../../../../../../../v35/att/api_perf_register/nddma_model.cpp",
+  "source_repository": "cann/graph-autofusion",
+  "source_revision": "122c42d749813721b34fc6527dab3f37660270c0",
+  "platform_directory": "v35",
+  "parameter_snapshot": "ATT implementation coefficients at source_revision; replaces the earlier offline fit snapshot, whose error metrics do not apply.",
+  "coefficient_function": "GetNddmaNg2Params",
+  "one_dimensional_parameters": "../../one_dimensional/parameters.json",
+  "parameter_key": "element_size_bytes",
+  "descriptor": "dims=[M,N]; input_stride=[is2,is1]; output_stride=[N,1]",
+  "applicability": {
+    "axes": "Exactly two axes after excluding statically unit axes; static M>1 and N>1.",
+    "gm_stride_order": "is2<is1 must be provable; standard contiguous input [N,1] is excluded.",
+    "ub_layout": "Contiguous output [N,1]. ATT also retains a candidate when symbolic outer pitch equality to N is unknown; this is not measured noncontiguous-UB accuracy.",
+    "positive_multiplier": "Statically nonpositive N_G2 selects per-axis composition; symbolic N_G2 uses a runtime positivity guard."
+  },
+  "formula": {
+    "B": "M*N*w",
+    "B1": "N*w",
+    "N_G2": "(g10+g11*M)*is2+g00+g01*M",
+    "N2": "N_base(B,k)+N_1_correction(B1,is1,1,k)*N_G2"
+  },
+  "parameter_groups": {
+    "B8": {
+      "element_size_bytes": 1,
+      "g10": -0.117205844044,
+      "g11": 0.00527570594895,
+      "g00": 2.43399203072,
+      "g01": 0.0358600644964
+    },
+    "B16": {
+      "element_size_bytes": 2,
+      "g10": -0.0808448415704,
+      "g11": 0.00809434315612,
+      "g00": 2.09290858265,
+      "g01": 0.0538904957722
+    },
+    "B32": {
+      "element_size_bytes": 4,
+      "g10": -0.148267095023,
+      "g11": 0.0350078015331,
+      "g00": 2.65419909697,
+      "g01": 0.0320943041806
+    },
+    "B64": {
+      "element_size_bytes": 8,
+      "g10": 0.183728548508,
+      "g11": 0.0297912599903,
+      "g00": 0.138100895716,
+      "g01": 0.364174713053
+    }
+  },
+  "validation": {
+    "status": "coefficients_match_current_att",
+    "measured_accuracy": null
+  },
+  "scope": "Top-level groups: retained NG2 formula; calibrated_high_core replaces qualifying high-core costs.",
+  "calibrated_high_core": {
+    "model": "NDDMA_ND_MULTICORE_NG2_V2",
+    "coefficient_function": "GetCalibratedNg2Params",
+    "selection": "NG2 layout, w=1/2/4, is2 provably 1, is1<M not statically true, k>2 branch; packed UB or runtime pitch==N guard.",
+    "low_core": "Retain original low-core estimate.",
+    "formula": {
+      "B": "M*N*w",
+      "shared": "max(k-32,0)/24",
+      "gap": "min(1,max(is1-M,0))",
+      "small": "p0+p1*B/16384+p2*max(B-16384,0)/16384+p3*shared*B/16384",
+      "large": "q0+q1*B/65536+q2*shared*B/65536+q3*shared*B/65536*gap",
+      "high_cycles": "small if N*w<128 else large; whole API cost without additional Base or residual."
+    },
+    "parameter_groups": {
+      "B8": {
+        "element_size_bytes": 1,
+        "p0": 454.6298574436018,
+        "p1": 2883.0433674319024,
+        "p2": 2539.524082615095,
+        "p3": 0.0,
+        "q0": 155.86615533000824,
+        "q1": 16992.537142363326,
+        "q2": 502.18408077094404,
+        "q3": 1567.2702352776323
+      },
+      "B16": {
+        "element_size_bytes": 2,
+        "p0": 454.5738990691942,
+        "p1": 1139.3068621999473,
+        "p2": 1324.1407381801332,
+        "p3": 208.02520354552965,
+        "q0": 171.48824711051748,
+        "q1": 8983.834583763813,
+        "q2": 28.05986539136543,
+        "q3": 35.19461889609715
+      },
+      "B32": {
+        "element_size_bytes": 4,
+        "p0": 477.67750975920245,
+        "p1": 415.4518046419279,
+        "p2": 567.5793330266469,
+        "p3": 258.11080050891985,
+        "q0": 194.04230121257388,
+        "q1": 4640.015067891275,
+        "q2": 189.36469434493978,
+        "q3": 359.0057391880389
+      }
+    }
+  }
+}

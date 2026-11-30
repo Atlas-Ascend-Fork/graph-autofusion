@@ -1,0 +1,7 @@
+case_id,purpose,descriptor,scan,controls,role,model_target
+contiguous_anchor,连续基准,连续对齐访问,bytes;dtype;block_dim,与目标组保持同数据量及核数,diagnostic,N_base
+gm_stride,GM非连续增量,仅改变input_stride,物理stride;bytes;block_dim,UB连续;固定当前参数,diagnostic,N_G
+ub_stride,UB单侧影响,仅改变output_stride,output_stride;bytes;block_dim,GM访问固定;不重新拟合,diagnostic,UB_only_effect
+joint_stride,联合非连续增量,GM与UB都非连续,input_stride;output_stride;bytes;block_dim,固定当前参数;对照单侧实验,diagnostic,N_GU_and_rho
+same_addresses,同地址集描述等价性,相同实际地址集合,descriptor结构,数据量及核数相同,diagnostic,model_variable_sufficiency
+transpose_anchor,二维继承诊断,二维转置与匹配一维锚点,M;N;stride;block_dim,固定当前一维参数与N_G2,diagnostic,N_G2_inheritance

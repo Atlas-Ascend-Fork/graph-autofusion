@@ -1,0 +1,7 @@
+case_id,purpose,descriptor,scan,controls,role,model_target
+4d_continuous,四维连续baseline,"dims=[L3,L2,L1,L0];layout=continuous",L3;L2;L1;L0;dtype,单核;连续UB;冻结一维参数,diagnostic,N_D_continuous
+4d_dim1_dim4,四维首尾轴交换,"dims=[L3,L2,L1,L0];layout=transpose_dim1_dim4",L3;L2;L1;L0;dtype,单核;连续UB;完整span安全过滤,diagnostic,N_D_transpose
+4d_dim3_dim4,四维外轴交换,"dims=[L3,L2,L1,L0];layout=transpose_dim3_dim4",L3;L2;L1;L0;dtype,单核;轴顺序由loop决定,diagnostic,N_D_transpose
+5d_continuous,五维连续baseline,"dims=[L4,L3,L2,L1,L0];layout=continuous",L4;L3;L2;L1;L0;dtype,单核;连续UB;冻结一维参数,diagnostic,N_D_continuous
+5d_dim1_dim5,五维首尾轴交换,"dims=[L4,L3,L2,L1,L0];layout=transpose_dim1_dim5",L4;L3;L2;L1;L0;dtype,单核;连续UB;完整span安全过滤,diagnostic,N_D_transpose
+5d_dim1_dim2,五维内侧轴交换,"dims=[L4,L3,L2,L1,L0];layout=transpose_dim1_dim2",L4;L3;L2;L1;L0;dtype,单核;不按stride=1判断内轴,diagnostic,N_D_transpose
