@@ -9,6 +9,8 @@
  */
 
 #include "gtest/gtest.h"
+#include "ascir_ops.h"
+#include "parser/tuning_space.h"
 #include "utils/node_expr_id.h"
 
 namespace att {
@@ -158,6 +160,62 @@ TEST_F(TestNodeExprId, TestSameNameDifferentType) {
 
   // 验证节点类型不同导致前缀不同
   EXPECT_NE(prefix1, prefix2);
+}
+
+TEST_F(TestNodeExprId, SanitizeNodeNameReplacesIllegalCharsAndLeadingDigits) {
+  EXPECT_EQ(SanitizeNodeName("add.1/out"), "add_1_out");
+  EXPECT_EQ(SanitizeNodeName("load_ok"), "load_ok");
+  EXPECT_EQ(SanitizeNodeName("1st_node"), "_1st_node");
+  EXPECT_EQ(SanitizeNodeName(""), "");
+}
+
+TEST_F(TestNodeExprId, BuildNodeExprIdUsesNodeTypeAndTensorShapes) {
+  af::AscGraph graph("issue347_node_expr");
+  af::ascir_op::Add op("mul_node");
+  graph.AddNode(op);
+  auto node = graph.FindNode("mul_node");
+  ASSERT_NE(node, nullptr);
+
+  NodeInfo info;
+  info.node_ptr = node;
+  info.node_type = "Mul";
+  auto input = std::make_shared<Tensor>();
+  input->repeat = {CreateExpr(32), CreateExpr(64)};
+  auto output = std::make_shared<Tensor>();
+  output->repeat = {CreateExpr(32), CreateExpr(64)};
+  info.inputs = {input};
+  info.outputs = {output};
+
+  const auto id = BuildNodeExprId(info);
+  EXPECT_EQ(id.node_name, "mul_node");
+  EXPECT_EQ(id.node_type, "Mul");
+  ASSERT_EQ(id.input_shapes.size(), 1U);
+  ASSERT_EQ(id.output_shapes.size(), 1U);
+  EXPECT_EQ(id.input_shapes[0], "[32,64]");
+  EXPECT_EQ(id.output_shapes[0], "[32,64]");
+  EXPECT_EQ(id.GetExprVarPrefix(), "mul_node_Mul");
+}
+
+TEST_F(TestNodeExprId, BuildNodeExprIdFallsBackToNodeTypeAndEmptyTensorAsScalar) {
+  af::AscGraph graph("issue347_node_expr_fallback");
+  af::ascir_op::Add op("scalar_op");
+  graph.AddNode(op);
+  auto node = graph.FindNode("scalar_op");
+  ASSERT_NE(node, nullptr);
+
+  NodeInfo info;
+  info.node_ptr = node;
+  info.node_type.clear();
+  auto empty_tensor = std::make_shared<Tensor>();
+  info.inputs = {empty_tensor};
+  info.outputs = {nullptr};
+
+  const auto id = BuildNodeExprId(info);
+  EXPECT_EQ(id.node_type, node->GetType());
+  ASSERT_EQ(id.input_shapes.size(), 1U);
+  ASSERT_EQ(id.output_shapes.size(), 1U);
+  EXPECT_EQ(id.input_shapes[0], "scalar");
+  EXPECT_EQ(id.output_shapes[0], "[]");
 }
 
 }  // namespace test
