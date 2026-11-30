@@ -14,6 +14,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::afir {
@@ -92,13 +93,48 @@ static bool axisCanHaveTail(AxisAttr axis) {
   return isSplitInner && axis.getSplitPairOtherId() >= 0;
 }
 
+// 调度前缀里的派生轴也激活其来源轴（如 BlockInner -> TileOuter）。
+// 前缀之外的配对循环尚未进入或已经退出，读取的是整块，而不是某次迭代的尾块。
+static FailureOr<llvm::SmallDenseSet<int64_t>> collectActiveAxes(Operation *op, AscGraphAttrGroupsAttr graph) {
+  auto sched = op->getAttrOfType<ScheduleAttr>(kSchedAttrName);
+  if (!sched) {
+    return failure();
+  }
+  llvm::SmallDenseSet<int64_t> active;
+  SmallVector<int64_t> pending;
+  if (sched.getLoopAxis() >= 0) {
+    auto end = llvm::find(sched.getAxis(), sched.getLoopAxis());
+    if (end == sched.getAxis().end()) {
+      return failure();
+    }
+    pending.append(sched.getAxis().begin(), std::next(end));
+  }
+  llvm::DenseMap<int64_t, AxisAttr> axes;
+  for (AxisAttr axis : graph.getAxes()) {
+    axes.try_emplace(axis.getId(), axis);
+  }
+  while (!pending.empty()) {
+    int64_t id = pending.pop_back_val();
+    if (!active.insert(id).second) {
+      continue;
+    }
+    auto found = axes.find(id);
+    if (found == axes.end()) {
+      return failure();
+    }
+    pending.append(found->second.getFrom().begin(), found->second.getFrom().end());
+  }
+  return active;
+}
+
 // 将 extent 中的轴尺寸符号替换为 ActualSize，等价于 legacy ActualSize(expr)。
-// 可能有尾块的轴缺少绑定时必须失败，不得用标称范围代替。
+// 活跃切分轴缺少尾块绑定时必须失败；配对循环之外使用显式 AxisSize 绑定。
 FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *op, AscGraphAttrGroupsAttr graph,
                                                   ArrayRef<ExprAttr> extents, ArrayRef<int64_t> nominalFallbackAxes) {
   SymbolBindingMap bindings = collectTilingParamBindings(func);
   llvm::SetVector<StringRef> boundToActual;
   llvm::SetVector<StringRef> needsActual;
+  auto activeAxes = collectActiveAxes(op, graph);
   for (AxisAttr axis : graph.getAxes()) {
     // 仅替换裸尺寸符号；无尾块的派生 outer 表达式不参与替换。
     if (!axis.getSize()) {
@@ -120,7 +156,12 @@ FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *
         needsActual.insert(symbol);
       }
     }
-    if (Value actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::ActualSize)) {
+    Value actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::ActualSize);
+    if (!actual && axisCanHaveTail(axis) && succeeded(activeAxes) &&
+        !activeAxes->contains(axis.getSplitPairOtherId())) {
+      actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::AxisSize);
+    }
+    if (actual) {
       bindings[axis.getSize()] = actual;
       boundToActual.insert(symbol);
     }

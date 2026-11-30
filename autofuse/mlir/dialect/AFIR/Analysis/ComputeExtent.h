@@ -37,7 +37,8 @@ FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *
                                                   ArrayRef<int64_t> nominalFallbackAxes = {});
 FailureOr<Value> materializeExpression(OpBuilder &builder, Location location, ExprAttr expression,
                                        const SymbolBindingMap &bindings);
-// ActualSize bindings must dominate the computation. Missing tail bindings fail.
+// In-scope split axes require dominating ActualSize bindings; outside the paired
+// loop, a dominating AxisSize binding describes the whole tile.
 FailureOr<Value> materializeActualSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,
                                                 ArrayRef<int64_t> nominalFallbackAxes = {});
 FailureOr<Value> materializeSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,

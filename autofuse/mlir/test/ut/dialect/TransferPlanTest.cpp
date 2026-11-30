@@ -1609,4 +1609,49 @@ TEST_F(TransferPlanTest, VectorSegmentRejectsMissingInnerActualSize) {
   EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[1], {kBroadcastAxis})));
 }
 
+// A cached broadcast may run before or after the loop that clips its expanded
+// axis. That sibling loop's tail must not define the whole-tile extent.
+TEST_F(TransferPlanTest, VectorSegmentOutsidePairedLoopUsesWholeTile) {
+  for (bool beforeLoop : {true, false}) {
+    OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(2));
+    ASSERT_TRUE(module);
+    Operation *load = FindLoad(*module);
+    auto func = load->getParentOfType<func::FuncOp>();
+    auto segments = collapseVectorizedAxes(load);
+    ASSERT_TRUE(succeeded(segments));
+    Value actual = FindBoundValue(func, 7, AxisValueRole::ActualSize);
+    ASSERT_TRUE(actual);
+    Value nominal = actual.getDefiningOp()->getOperand(0);
+    addAxisBinding(nominal.getDefiningOp(), AxisBindingAttr::get(&context, 7, AxisValueRole::AxisSize));
+    OpBuilder builder(load);
+    Value zero = builder.create<arith::ConstantIndexOp>(load->getLoc(), 0);
+    Value one = builder.create<arith::ConstantIndexOp>(load->getLoc(), 1);
+    auto loop = builder.create<scf::ForOp>(load->getLoc(), zero, one, one);
+    actual.getDefiningOp()->moveBefore(loop.getBody()->getTerminator());
+    if (beforeLoop) {
+      load->moveBefore(loop);
+    }
+    builder.setInsertionPoint(load);
+    auto extent = materializeActualSegmentExtent(load, builder, segments->segments[1]);
+    ASSERT_TRUE(succeeded(extent));
+    EXPECT_EQ(*extent, nominal);
+  }
+}
+
+TEST_F(TransferPlanTest, VectorSegmentInsideDerivedLoopStillRequiresTailBinding) {
+  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(2));
+  ASSERT_TRUE(module);
+  Operation *load = FindLoad(*module);
+  auto func = load->getParentOfType<func::FuncOp>();
+  auto segments = collapseVectorizedAxes(load);
+  ASSERT_TRUE(succeeded(segments));
+  Value actual = FindBoundValue(func, 2, AxisValueRole::ActualSize);
+  ASSERT_TRUE(actual);
+  Value nominal = actual.getDefiningOp()->getOperand(0);
+  addAxisBinding(nominal.getDefiningOp(), AxisBindingAttr::get(&context, 2, AxisValueRole::AxisSize));
+  actual.getDefiningOp()->removeAttr(kAxisBindingAttrName);
+  OpBuilder builder(load);
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[0])));
+}
+
 }  // namespace
