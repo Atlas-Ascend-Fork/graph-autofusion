@@ -698,22 +698,6 @@ bool CanBackwardSimplified(const NodePtr &next_node) {
   return true;
 }
 
-bool IsScalarInput(const NodePtr &input_node) {
-  NodePtr temp_node = input_node;
-  while (temp_node != nullptr) {
-    if (temp_node->GetType() == kScalarType) {
-      return true;
-    }
-    if (temp_node->GetType() != kBroadcastType) {
-      break;
-    }
-    NodePtr pre_node;
-    GE_ASSERT_SUCCESS(GetPeerOutNodeSafe(temp_node, pre_node, 0));
-    temp_node = pre_node;
-  }
-  return false;
-}
-
 Status CheckNodeSupportsScalarInput(const NodePtr &compute_node, int32_t input_idx,
                                     const std::vector<int64_t> &brc_axes, bool &is_support) {
   is_support = false;
@@ -759,7 +743,7 @@ bool CheckScalarInputSupport(const NodePtr &next_node, const std::vector<NodePtr
     NodePtr input_node;
     GE_ASSERT_SUCCESS(GetPeerOutNodeSafe(next_node, input_node, i));
 
-    if (IsScalarInput(input_node)) {
+    if (broadcast_backward_shared_split::IsScalarLikeSource(input_node)) {
       // Only the broadcasts selected by this transaction are detached from the input.
       // A retained broadcast can still supply a tensor even when its source is a scalar.
       const auto keeps_tensor = [&input_node](const std::vector<NodePtr> &broadcasts) {
@@ -1732,6 +1716,71 @@ bool MultiOutViewCoversCommonAxes(const NodePtr &node, const std::set<int64_t> &
 
 Status JudgePartBackward(std::set<NodePtr> &mul_input_nodes, bool &is_changed, AscGraph &graph);
 
+// 分支链提交时是否会被整链删除：链上每个广播节点的扩维轴都非空且全部属于本轮公共轴
+// （与 RemoveBroadcasts 的整删判据一致）。成立时该分支在 compute 输入前的广播会全部消失。
+bool IsBranchFullyRemoved(const std::vector<NodePtr> &branch, const std::set<int64_t> &common_axises) {
+  if (branch.empty()) {
+    return false;
+  }
+  for (const auto &node : branch) {
+    std::set<int64_t> expansion_axes;
+    if (GetAllBrcAxisesFromNode(node, expansion_axes) != SUCCESS || expansion_axes.empty()) {
+      return false;
+    }
+    if (!std::all_of(expansion_axes.begin(), expansion_axes.end(),
+                     [&common_axises](int64_t axis) { return common_axises.count(axis) != 0; })) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// partial backward 标量输入守卫：某分支链提交时会被整链删除且其生产者是标量时，
+// 删除后标量会直连多输入 compute 节点。此时必须确认该节点对应输入位支持标量输入，
+// 否则 fail-closed（不改写、不置 is_changed），避免生成非法图并让外层迭代空转。
+// 经 retained Cast 的分支提交后仍是 Cast(Scalar)，不在本守卫范围（与主链路一致）。
+bool PartialBackwardScalarInputSupported(const NodePtr &mul_input_node,
+                                         const std::vector<std::vector<NodePtr>> &brc_nodes_list,
+                                         const std::set<int64_t> &common_axises) {
+  const auto in_size = mul_input_node->GetAllInDataAnchorsSize();
+  for (uint32_t i = 0U; i < in_size; ++i) {
+    NodePtr input_node;
+    if (GetPeerOutNodeSafe(mul_input_node, input_node, static_cast<int32_t>(i)) != SUCCESS || input_node == nullptr) {
+      continue;
+    }
+    if (!broadcast_backward_shared_split::IsScalarLikeSource(input_node)) {
+      continue;
+    }
+    const std::vector<NodePtr> *branch = nullptr;
+    for (const auto &chain : brc_nodes_list) {
+      if (!chain.empty() && chain.back() == input_node) {
+        branch = &chain;
+        break;
+      }
+    }
+    // 分支仍保留非公共轴广播时，提交后输入仍是张量，不涉及标量直连。
+    if (branch == nullptr || !IsBranchFullyRemoved(*branch, common_axises)) {
+      continue;
+    }
+    std::vector<int64_t> brc_axes;
+    if (GetBrcAxises(*branch, brc_axes) != SUCCESS) {
+      return false;
+    }
+    bool is_support = false;
+    if (CheckNodeSupportsScalarInput(mul_input_node, static_cast<int32_t>(i), brc_axes, is_support) != SUCCESS) {
+      return false;
+    }
+    if (!is_support) {
+      GELOGI(
+          "Skip partial broadcast backward at node[%s]: input[%u] becomes scalar after branch broadcast "
+          "removal but node does not support scalar input.",
+          mul_input_node->GetName().c_str(), i);
+      return false;
+    }
+  }
+  return true;
+}
+
 // partial backward 收集与提交阶段：门控全部通过后，单输出形态先沿输出收集计算链并登记
 // 链内待删的同轴兄弟广播（收集不改写图，失败时直接返回、图保持原状）；随后统一执行图改
 // 写——先删登记的链内同轴兄弟广播与分支链公共轴广播，再按多输出/单输出形态重建广播，
@@ -1753,7 +1802,6 @@ Status CollectAndCommitPartBackward(const NodePtr &mul_input_node, std::vector<s
   GELOGD("Move partial broadcast at node[%s]: common_axes=%zu, compute_nodes=%zu, broadcasts=%zu, multi_out=%d.",
          mul_input_node->GetName().c_str(), common_axises.size(), compute_nodes.size(), origin_brc_nodes.size(),
          is_multi_out_mul_input ? 1 : 0);
-  is_changed = true;
   // 部分后移的分支链删除与链内同轴兄弟删除操作的是不相交节点集，先应用 pending 与原"探测期删除"
   // 行为终态等价，同时保证失败路径上图未被改写。
   for (std::vector<NodePtr> &remove_nodes : pending_remove_brcs) {
@@ -1774,6 +1822,9 @@ Status CollectAndCommitPartBackward(const NodePtr &mul_input_node, std::vector<s
   merged_nodes.insert(merged_nodes.end(), compute_nodes.begin(), compute_nodes.end());
   RemoveDuplicates(merged_nodes);
   GE_ASSERT_SUCCESS(UpdateOutputTensor(merged_nodes, common_axises));
+  // 删广播 → 链尾重建 → 塌缩视图全部成功后才算真正发生后移，is_changed 仅在此时置真；
+  // 守卫拒绝时不进入本函数、空转时上述改写必然改变了图，故不会误标改写触发外层死循环。
+  is_changed = true;
   if (has_remaining_common_axes) {
     // 本轮仅迁移一个公共轴：就地递归完成本节点剩余公共轴的逐轮迁移，再继续处
     // 理其他节点。链收集登记的下游多输入节点（next_mul_input_nodes）与同帧后
@@ -1824,6 +1875,12 @@ Status JudgePartBackward(std::set<NodePtr> &mul_input_nodes, bool &is_changed, A
       if (!MultiOutViewCoversCommonAxes(mul_input_node, common_axises)) {
         continue;
       }
+    }
+    // 标量输入守卫必须在提交（CollectAndCommitPartBackward）之前：被整链删除的标量广播
+    // 分支会让标量直连 compute 节点，不支持标量输入时 fail-closed，且不进入改写、不置
+    // is_changed，避免外层迭代空转。
+    if (!PartialBackwardScalarInputSupported(mul_input_node, brc_nodes_list, common_axises)) {
+      continue;
     }
     TensorInfo expanded_tensor_info;
     GE_ASSERT_SUCCESS(GetTensorInfo(origin_brc_nodes.back(), expanded_tensor_info));

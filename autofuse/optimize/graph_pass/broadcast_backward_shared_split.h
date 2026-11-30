@@ -24,6 +24,9 @@ Status SplitSharedBroadcastConsumers(af::AscGraph &graph);
 // 后移收益"的重复广播/重复 Cast 与命名漂移。
 Status MergeSharedBroadcastConsumers(af::AscGraph &graph);
 
+// 判断节点是否源于 scalar-like 生产者（Scalar/ScalarData/IndexExpr）：沿 Broadcast 链向上追溯。
+bool IsScalarLikeSource(const af::AscNodePtr &node);
+
 }  // namespace broadcast_backward_shared_split
 }  // namespace optimize
 

@@ -156,3 +156,73 @@ TEST(BroadcastBackwardPassSt, MovesSplitMultiLevelChainWithSiblingBroadcasts) {
   EXPECT_FALSE(HasNode(graph, "y1"));
   EXPECT_FALSE(HasNode(graph, "y2"));
 }
+
+TEST(BroadcastBackwardPassSt, SkipsPartialBackwardWhenScalarBranchFullyRemovedButUnsupported) {
+  // 标量位于 Add 的 in-0（仅 in-1 支持标量）。B0 扩维轴 {s0} 全落在公共轴 s0 内，
+  // 提交时会被整链删除并使标量直连 Add；守卫按 CheckNodeSupportsScalarInput 判定
+  // 不支持后 fail-closed：不改写图、不置 is_changed，A0/B0 保持原状。
+  auto graph = BuildPartialScalarBranchGraph("broadcast_backward_partial_scalar_unsupported_st", true);
+  CompleteApiInfo(graph);
+  ClearScalarView(graph, "scalar0");
+
+  optimize::BroadcastBackwardPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  EXPECT_TRUE(HasNode(graph, "A0"));
+  EXPECT_TRUE(HasNode(graph, "B0"));
+  EXPECT_TRUE(IsConnected(graph, "scalar0", "B0"));
+  EXPECT_TRUE(IsConnected(graph, "B0", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "A1", "merge"));
+  EXPECT_FALSE(HasNode(graph, "backward_broadcast_merge_0"));
+}
+
+TEST(BroadcastBackwardPassSt, MovesPartialBackwardWhenScalarBranchFullyRemovedAndSupported) {
+  // 标量位于 Add 的 in-1（支持标量）。守卫放行后 partial backward 正常提交：公共轴
+  // s0 的分支广播 A0/B0 被删除，A1 的非公共轴 s1 扩维保留，merge 之后重建 s0 广播。
+  auto graph = BuildPartialScalarBranchGraph("broadcast_backward_partial_scalar_supported_st", false);
+  CompleteApiInfo(graph);
+  ClearScalarView(graph, "scalar0");
+
+  optimize::BroadcastBackwardPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  EXPECT_FALSE(HasNode(graph, "A0"));
+  EXPECT_FALSE(HasNode(graph, "B0"));
+  EXPECT_TRUE(IsConnected(graph, "loadA", "A1"));
+  EXPECT_TRUE(IsConnected(graph, "A1", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "scalar0", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "merge", "backward_broadcast_merge_0"));
+  EXPECT_TRUE(IsConnected(graph, "backward_broadcast_merge_0", "store"));
+}
+
+TEST(BroadcastBackwardPassSt, MovesFullBackwardWhenScalarBranchKeepsResidualAxis) {
+  // 标量分支 B0 除公共轴 s0 外还扩了非公共轴 s1，不满足 partial backward 的整链删除；
+  // 守卫在 IsBranchFullyRemoved 判定失败后跳过 partial 路径，广播改由完整后移沉到
+  // merge 之后，scalar0 直连 merge（Add in-1 支持标量）。
+  const auto s0 = Sym("s0");
+  const auto s1 = Sym("s1");
+  const auto s2 = Sym("s2");
+  auto graph = AscGraphBuilder("broadcast_backward_partial_scalar_residual_axis_st")
+                   .Loops({s0, s1, s2})
+                   .Data("dataA", 0)
+                   .Load("loadA", "dataA", {af::sym::kSymbolOne, af::sym::kSymbolOne, s2},
+                         {af::sym::kSymbolZero, af::sym::kSymbolZero, af::sym::kSymbolOne})
+                   .Broadcast("A0", "loadA", {0})
+                   .Broadcast("A1", "A0", {1})
+                   .Scalar("scalar0", "1.0")
+                   .Broadcast("B0", "scalar0", {s0, s1, af::sym::kSymbolOne})
+                   .Add("merge", "A1", "B0")
+                   .Store("store", "merge")
+                   .Output("output", "store")
+                   .Build();
+  CompleteApiInfo(graph);
+  ClearScalarView(graph, "scalar0");
+
+  optimize::BroadcastBackwardPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  EXPECT_FALSE(HasNode(graph, "A0"));
+  EXPECT_FALSE(HasNode(graph, "B0"));
+  EXPECT_TRUE(IsConnected(graph, "loadA", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "scalar0", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "merge", "A1"));
+  EXPECT_TRUE(IsConnected(graph, "A1", "backward_broadcast_merge_0"));
+  EXPECT_TRUE(IsConnected(graph, "backward_broadcast_merge_0", "store"));
+}
