@@ -12,6 +12,7 @@
 #include "test/Support/ReduceGraphBuilder.h"
 #include "dialect/AFIR/Transforms/AFIRPasses.h"
 #include <algorithm>
+#include <memory>
 #include <tuple>
 #include <utility>
 
@@ -511,6 +512,29 @@ TEST(ScheduleToAfirTest, KeepsBufferFormAllowlistExplicit) {
   // 「多输出」这根轴。
   EXPECT_FALSE(mlir::afir::bridge::isAFIRBufferFormOperationSupported("Frexp"));
   EXPECT_FALSE(mlir::afir::bridge::isAFIRBufferFormOperationSupported("NoSuchScheduleNode"));
+}
+
+TEST(ScheduleToAfirTest, RejectsVectorFuncWithoutOutputs) {
+  mlir::MLIRContext context;
+  mlir::afir::bridge::PlanInfo plan;
+  plan.name = "empty_vector_func";
+  mlir::afir::bridge::TemplateInfo tmpl;
+  tmpl.name = "kernel";
+  tmpl.buffer_form = true;
+  mlir::afir::bridge::NodeInfo node;
+  node.name = "vf";
+  node.type = "VectorFunc";
+  node.vector_func_body = std::make_shared<mlir::afir::bridge::VectorFuncBodyDTO>();
+  tmpl.nodes.push_back(node);
+  plan.templates.push_back(tmpl);
+  std::string message;
+  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
+    llvm::raw_string_ostream os(message);
+    diagnostic.print(os);
+    return mlir::success();
+  });
+  EXPECT_FALSE(mlir::afir::bridge::BuildAfirModule(context, plan));
+  EXPECT_NE(message.find("VectorFunc node 'vf' must have at least one output"), std::string::npos) << message;
 }
 
 TEST(ScheduleToAfirTest, CanonicalizesGeneratedBufferSizeExpression) {
