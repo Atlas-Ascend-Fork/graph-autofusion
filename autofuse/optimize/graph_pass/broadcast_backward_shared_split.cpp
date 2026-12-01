@@ -687,11 +687,32 @@ Status CanonicalizeSplitCloneNames(AscGraph &graph, bool &changed) {
 
 }  // namespace
 
+// scalar-like 生产者（Scalar/ScalarData/IndexExpr）输出视图为空：分支拆分需排除这类源，
+// broadcast backward 的标量输入守卫也复用该判定。
+bool IsScalarLikeSource(const af::AscNodePtr &node) {
+  auto current = node;
+  while (current != nullptr) {
+    if (ScheduleUtils::IsScalarLikeNode(current)) {
+      return true;
+    }
+    if (current->GetType() != kBroadcastType || GetPeerOutNodeSafe(current, current, 0) != SUCCESS) {
+      break;
+    }
+  }
+  return false;
+}
+
 Status SplitSharedBroadcastBranches(AscGraph &graph) {
   std::vector<NodePtr> candidates;
   GE_ASSERT_SUCCESS(CollectCandidates(graph, candidates));
   bool changed = false;
   for (const auto &candidate : candidates) {
+    // 分支拆分沿用旧行为排除标量源；CollectCandidates 已为消费者拆分放开该限制，
+    // 需在此处单独把关，避免 scalar-like 源（Scalar/ScalarData/IndexExpr，输出视图为空）
+    // 的广播链被分支拆分克隆，导致空视图生产者 + 扩维广播的轴推断失败。
+    if (IsScalarLikeSource(candidate)) {
+      continue;
+    }
     bool candidate_changed = false;
     GE_ASSERT_SUCCESS(SplitOneBranch(graph, candidate, candidate_changed));
     changed = changed || candidate_changed;
