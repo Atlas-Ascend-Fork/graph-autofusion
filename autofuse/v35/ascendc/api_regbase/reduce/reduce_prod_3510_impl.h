@@ -408,44 +408,6 @@ __aicore__ inline void ReduceProdARImpl(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr
   }
 }
 
-template <class T, const Reg::RegTrait &Trait, auto Binaryfunc, auto Reducefunc>
-__simd_vf__ inline void ReduceProdAROverVLReuseSourceUnAlignedB64VF(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr,
-                                                                    uint32_t dimA, uint32_t dimR) {
-  constexpr uint16_t vecElemNum = GetVecLen() / sizeof(T);
-  Reg::UnalignReg uDst;
-
-  Reg::RegTensor<T, Trait> vreg0;
-  Reg::RegTensor<T, Trait> vreg1;
-  Reg::RegTensor<T, Trait> accumulator;
-  Reg::RegTensor<T, Trait> tempOne;
-  Reg::UnalignReg unalignedSrc;
-
-  Reg::Duplicate(accumulator, 1);
-  Reg::Duplicate(tempOne, 1);
-  for (uint16_t loopA = 0; loopA < static_cast<uint16_t>(dimA); loopA++) {
-    Reg::Duplicate(accumulator, 1);
-    __ubuf__ T *src = srcAddr + loopA * dimR;
-    for (uint32_t offset = 0; offset < dimR; offset += vecElemNum) {
-      uint32_t count = dimR - offset < vecElemNum ? dimR - offset : vecElemNum;
-      Reg::MaskReg mask = Reg::UpdateMask<T, Trait>(count);
-      __ubuf__ T *loadAddr = src + offset;
-      Reg::LoadUnAlignPre(unalignedSrc, loadAddr);
-      Reg::LoadUnAlign(vreg0, unalignedSrc, loadAddr, count);
-      Reg::Select(vreg0, vreg0, tempOne, mask);
-      Reg::MaskReg allMask = Reg::CreateMask<T, Reg::MaskPattern::ALL, Trait>();
-      Reducefunc(vreg1, vreg0, allMask);
-      Binaryfunc(accumulator, accumulator, vreg1, allMask);
-    }
-    StoreUnAlign((__ubuf__ T *&)dstAddr, accumulator, uDst, 1);
-  }
-  Reg::StoreUnAlignPost((__ubuf__ T *&)dstAddr, uDst, 0);
-}
-template <class T, const Reg::RegTrait &Trait, auto Binaryfunc, auto Reducefunc>
-__aicore__ inline void ReduceProdAROverVLReuseSourceUnAlignedB64(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr,
-                                                                 uint32_t dimA, uint32_t dimR) {
-  ReduceProdAROverVLReuseSourceUnAlignedB64VF<T, Trait, Binaryfunc, Reducefunc>(dstAddr, srcAddr, dimA, dimR);
-}
-
 template <class T, bool isReuseSource = false>
 __aicore__ inline void ReduceProdARB64ReuseSourceCompute(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, __ubuf__ T *tmpAddr,
                                                          const uint32_t srcShape[]) {
@@ -464,7 +426,7 @@ __aicore__ inline void ReduceProdARB64ReuseSourceCompute(__ubuf__ T *dstAddr, __
                                  Reg::Mul<T, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<T, Reg::RegTraitNumTwo>>,
                                  ReduceProd<T, Reg::RegTraitNumTwo>>(dstAddr, srcAddr, srcShape[0], srcShape[1]);
   } else {
-    ReduceProdAROverVLReuseSourceUnAlignedB64<
+    ReduceAROverVLReuseSourceUnAlignedB64<
         T, Reg::RegTraitNumTwo, Reg::Mul<T, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<T, Reg::RegTraitNumTwo>>,
         ReduceProd<T, Reg::RegTraitNumTwo>>(dstAddr, srcAddr, srcShape[0], srcShape[1]);
   }
