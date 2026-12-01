@@ -59,11 +59,15 @@ CANN 环境须提供 ASC 算子包构建和 Kernel Spec 编译能力。两个样
 2. 构建共用自定义算子包：
 
    ```bash
-   cmake -S ../custom_op -B ../build/operator -DASCEND_COMPUTE_UNIT=Ascendxxx
+   cmake -S ../custom_op -B ../build/operator -DASCEND_SOC_SERIES=Ascendxxx
    cmake --build ../build/operator --target binary package -j8
    ```
 
-   将 `Ascendxxx` 替换为实际运行的 AI 处理器系列。工程已通过 `KERNEL_SPEC_MODE Normal` 开启 Kernel Spec，算子包包含 Kernel 二进制、编译资源和源码。算子工程的编译配置方法请参见 asc-devkit 算子开发文档。
+   将 `Ascendxxx` 替换为实际运行的 AI 处理器系列，取值请参见[产品型号说明](https://www.hiascend.com/document/detail/zh/AscendFAQ/ProduTech/productform/hardwaredesc_0001.html)中的 `soc_series` 列。`ASCEND_SOC_SERIES` 不区分大小写。
+
+   更换目标系列或遇到 CMake 缓存冲突时，先执行 `rm -rf ../build/operator` 清理样例构建目录，再执行上述构建命令。
+
+   工程已通过 `KERNEL_SPEC_MODE Normal` 开启 Kernel Spec，算子包包含 Kernel 二进制、编译资源和源码。算子工程的编译配置方法请参见[asc-devkit 算子开发文档](https://gitcode.com/cann/asc-devkit/blob/master/docs/zh/guide/programming_guide/advanced_programming/aclnn_operator_development/compilation_and_deployment/basic_process.md#compile-configuration)。
 
 3. 将算子包安装到样例构建目录：
 
@@ -83,7 +87,7 @@ CANN 环境须提供 ASC 算子包构建和 Kernel Spec 编译能力。两个样
    cmake --build build/host -j8
    ```
 
-   模型库不在默认查找目录时，在配置命令中追加 `-DMODEL_SPECIALIZATION_LIBRARY=/path/to/libmodel_specialization.so`；算子安装到其他位置时，追加 `-DOPP_VENDOR_PATH=/path/to/vendors/customize`。
+   模型库不在默认查找目录时，在配置命令中追加 `-DMODEL_SPECIALIZATION_LIBRARY=/path/to/libmodel_specialization.so`，填入已安装的模型库路径，并确保库的实际所在目录包含可执行的 `aclrtc_compile_worker`。算子安装到其他位置时，追加 `-DOPP_VENDOR_PATH=/path/to/vendors/customize`。
 
 5. 在 NPU 上运行：
 
