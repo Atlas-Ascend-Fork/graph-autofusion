@@ -52,7 +52,8 @@ struct VectorizedWindow {
 FailureOr<VectorizedWindow> materializeVectorizedSegments(Operation *op, OpBuilder &rewriter,
                                                           const afir::VectorPlan &plan, afir::ExtentSource extentSource,
                                                           ArrayRef<Value> tiles, unsigned apiWindowSize,
-                                                          bool physicalSpan = false);
+                                                          bool physicalSpan = false,
+                                                          ArrayRef<int64_t> nominalFallbackAxes = {});
 
 // 按 `VectorTensor` 的出处把 tile 值排成 `plan.tensors` 的顺序。
 //

@@ -95,7 +95,7 @@ static bool axisCanHaveTail(AxisAttr axis) {
 // 将 extent 中的轴尺寸符号替换为 ActualSize，等价于 legacy ActualSize(expr)。
 // 可能有尾块的轴缺少绑定时必须失败，不得用标称范围代替。
 FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *op, AscGraphAttrGroupsAttr graph,
-                                                  ArrayRef<ExprAttr> extents) {
+                                                  ArrayRef<ExprAttr> extents, ArrayRef<int64_t> nominalFallbackAxes) {
   SymbolBindingMap bindings = collectTilingParamBindings(func);
   llvm::SetVector<StringRef> boundToActual;
   llvm::SetVector<StringRef> needsActual;
@@ -106,7 +106,19 @@ FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *
     }
     const StringRef symbol = axis.getSize().getValue().getValue();
     if (axisCanHaveTail(axis)) {
-      needsActual.insert(symbol);
+      // A caller may cover the full tile on a broadcast axis outside its split loop.
+      // Inside the loop a missing tail binding is still an error.
+      bool requiresActual = true;
+      if (llvm::is_contained(nominalFallbackAxes, axis.getId())) {
+        requiresActual = findAxisValue(func, op, axis.getSplitPairOtherId(), AxisValueRole::AxisIndex) != nullptr;
+        for (Operation *parent = op->getParentOp(); !requiresActual && parent != func.getOperation();
+             parent = parent->getParentOp()) {
+          requiresActual = hasAxisBinding(parent, axis.getSplitPairOtherId(), AxisValueRole::Loop);
+        }
+      }
+      if (requiresActual) {
+        needsActual.insert(symbol);
+      }
     }
     if (Value actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::ActualSize)) {
       bindings[axis.getSize()] = actual;
@@ -183,13 +195,14 @@ FailureOr<Value> materializeSegmentExtent(Operation *op, OpBuilder &builder, con
   return extent;
 }
 
-FailureOr<Value> materializeActualSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment) {
+FailureOr<Value> materializeActualSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,
+                                                ArrayRef<int64_t> nominalFallbackAxes) {
   auto func = op->getParentOfType<func::FuncOp>();
   auto graph = func ? func->getAttrOfType<AscGraphAttrGroupsAttr>(kAscGraphAttrName) : AscGraphAttrGroupsAttr();
   if (!graph || segment.axisExtents.empty()) {
     return failure();
   }
-  auto bindings = collectExtentBindings(func, op, graph, segment.axisExtents);
+  auto bindings = collectExtentBindings(func, op, graph, segment.axisExtents, nominalFallbackAxes);
   if (failed(bindings)) {
     return failure();
   }

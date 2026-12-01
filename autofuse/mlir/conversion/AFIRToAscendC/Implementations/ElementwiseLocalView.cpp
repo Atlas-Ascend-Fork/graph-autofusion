@@ -467,7 +467,12 @@ LocalViewCompatibility checkLocalDescriptorCompatibility(TensorDescAttr desc, Te
 bool hasSameLocalLayout(Operation *op, unsigned inputIndex) {
   auto input = getOperandDescriptor(op, inputIndex);
   auto destination = getDestinationDescriptor(op);
-  return succeeded(input) && succeeded(destination) && sameStrides(*input, *destination);
+  if (failed(input) || failed(destination) || !sameStrides(*input, *destination)) {
+    return false;
+  }
+  // An input reused across outer schedule iterations cannot be overwritten.
+  return input->getAxis() == destination->getAxis() &&
+         llvm::equal(input->getRepeats(), destination->getRepeats(), provablyEqual);
 }
 
 LocalViewCompatibility checkLocalViewCompatibility(Operation *op, ArrayRef<TensorDescAttr> descriptors,
@@ -581,6 +586,9 @@ LocalViewCompatibility checkWholeTensorShapes(Operation *op, const OperandPartit
   return LocalViewCompatibility::Compatible;
 }
 
+LocalViewCompatibility checkLocalTensorAliasing(Value value, Value destinationValue, TensorDescAttr desc,
+                                                TensorDescAttr destination, bool requireDistinctStorage = false);
+
 LocalViewCompatibility collectCompatibleLocalTensors(Operation *op, const OperandPartition &partition,
                                                      const ElementwiseLocalView &view,
                                                      SmallVectorImpl<TensorDescAttr> &descriptors,
@@ -617,11 +625,20 @@ LocalViewCompatibility collectCompatibleLocalTensors(Operation *op, const Operan
           equal || (succeeded(a) && *a < desc.getStrides().size() && provablyOne(desc.getRepeats()[*a]) &&
                     isProvenEqualToLiteral(desc.getStrides()[*a], "0"));
     }
-    if (!sameDomain && (tensor.side == VectorTensor::Side::Destination ||
-                        !(broadcastInline ? broadcastDomain
-                                          : afir::elementwise::sourceBroadcastsToDestination(
-                                                op, value, partition.destinations(op)[0])))) {
-      return LocalViewCompatibility::UnsupportedShape;
+    if (!sameDomain) {
+      Value destination = partition.destinations(op)[0];
+      // In a scheduled view, the loads realize the logical strides. An outer
+      // broadcast with identical local vector lanes can reuse the loaded tile.
+      const bool scheduledOuterBroadcast =
+          !broadcastInline && op->hasAttr(kSchedAttrName) && broadcastDomain && sameStrides(desc, destinationDesc) &&
+          checkLocalTensorAliasing(value, destination, desc, destinationDesc, /*requireDistinctStorage=*/true) ==
+              LocalViewCompatibility::Compatible;
+      if (tensor.side == VectorTensor::Side::Destination ||
+          !(broadcastInline ? broadcastDomain
+                            : scheduledOuterBroadcast ||
+                                  afir::elementwise::sourceBroadcastsToDestination(op, value, destination))) {
+        return LocalViewCompatibility::UnsupportedShape;
+      }
     }
     descriptors.push_back(desc);
     values.push_back(value);
@@ -744,7 +761,7 @@ LocalViewCompatibility checkLocalTensorAlignment(const ElementwiseLocalView &vie
 }
 
 LocalViewCompatibility checkLocalTensorAliasing(Value value, Value destinationValue, TensorDescAttr desc,
-                                                TensorDescAttr destination) {
+                                                TensorDescAttr destination, bool requireDistinctStorage) {
   const auto sourceRoot = localStorageRoot(value);
   const auto destinationRoot = localStorageRoot(destinationValue);
   const auto sourceBuffer = getBufferDescAttr(value);
@@ -755,7 +772,7 @@ LocalViewCompatibility checkLocalTensorAliasing(Value value, Value destinationVa
                               sourceBuffer.getBufferId() == destinationBuffer.getBufferId() &&
                               isCanonicalQueueResource(sourceBuffer) == isCanonicalQueueResource(destinationBuffer) &&
                               sourceBuffer.getSpace() == destinationBuffer.getSpace());
-  if (sharedStorage && !sameStrides(desc, destination)) {
+  if (sharedStorage && (requireDistinctStorage || !sameStrides(desc, destination))) {
     return LocalViewCompatibility::UnsupportedShape;
   }
   return LocalViewCompatibility::Compatible;

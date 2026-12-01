@@ -25,11 +25,11 @@ namespace {
 
 // 分段范围沿用搬运的 ActualSize 绑定，支持切分轴位于 tile 内任意位置。
 FailureOr<Value> materializeWindowExtent(Operation *op, OpBuilder &rewriter, const afir::VectorSegment &segment,
-                                         afir::ExtentSource extentSource) {
+                                         afir::ExtentSource extentSource, ArrayRef<int64_t> nominalFallbackAxes = {}) {
   if (extentSource == afir::ExtentSource::Nominal) {
     return afir::materializeSegmentExtent(op, rewriter, segment, -1, {});
   }
-  return afir::materializeActualSegmentExtent(op, rewriter, segment);
+  return afir::materializeActualSegmentExtent(op, rewriter, segment, nominalFallbackAxes);
 }
 
 FailureOr<VectorizedWindow> materializePhysicalSpanWindow(Operation *op, OpBuilder &rewriter,
@@ -59,14 +59,16 @@ FailureOr<VectorizedWindow> materializePhysicalSpanWindow(Operation *op, OpBuild
 }
 
 FailureOr<SmallVector<Value>> materializeSegmentLoops(Operation *op, OpBuilder &rewriter, const afir::VectorPlan &plan,
-                                                      afir::ExtentSource extentSource, size_t loopCount) {
+                                                      afir::ExtentSource extentSource, size_t loopCount,
+                                                      ArrayRef<int64_t> nominalFallbackAxes) {
   const Location loc = op->getLoc();
   // 外层各段：一段一层循环。循环上界要在建循环之前算好，否则它会落进循环体里，
   // 既支配不了循环头，也白算一遍。
   SmallVector<Value> inductionVars;
   inductionVars.reserve(loopCount);
   for (size_t index = 0; index < loopCount; ++index) {
-    FailureOr<Value> upperBound = materializeWindowExtent(op, rewriter, plan.segments[index], extentSource);
+    FailureOr<Value> upperBound =
+        materializeWindowExtent(op, rewriter, plan.segments[index], extentSource, nominalFallbackAxes);
     if (failed(upperBound)) {
       return failure();
     }
@@ -115,7 +117,7 @@ LogicalResult materializeWindowTiles(Operation *op, OpBuilder &rewriter, const a
 
 LogicalResult materializeWindowExtents(Operation *op, OpBuilder &rewriter, const afir::VectorPlan &plan,
                                        afir::ExtentSource extentSource, unsigned apiWindowSize, size_t loopCount,
-                                       VectorizedWindow &window) {
+                                       VectorizedWindow &window, ArrayRef<int64_t> nominalFallbackAxes) {
   const Location loc = op->getLoc();
   const bool singleElementWindow = plan.segments.empty() || apiWindowSize == 0;
   // 最内 `apiWindowSize` 段的元素数。单元素窗口没有段，长度是常量 1。
@@ -125,7 +127,8 @@ LogicalResult materializeWindowExtents(Operation *op, OpBuilder &rewriter, const
     return success();
   }
   for (size_t index = loopCount; index < plan.segments.size(); ++index) {
-    FailureOr<Value> extent = materializeWindowExtent(op, rewriter, plan.segments[index], extentSource);
+    FailureOr<Value> extent =
+        materializeWindowExtent(op, rewriter, plan.segments[index], extentSource, nominalFallbackAxes);
     if (failed(extent)) {
       return failure();
     }
@@ -139,7 +142,7 @@ LogicalResult materializeWindowExtents(Operation *op, OpBuilder &rewriter, const
 FailureOr<VectorizedWindow> materializeVectorizedSegments(Operation *op, OpBuilder &rewriter,
                                                           const afir::VectorPlan &plan, afir::ExtentSource extentSource,
                                                           ArrayRef<Value> tiles, unsigned apiWindowSize,
-                                                          bool physicalSpan) {
+                                                          bool physicalSpan, ArrayRef<int64_t> nominalFallbackAxes) {
   // 空 segments 表示所有向量化轴 extent 均为 1。apiWindowSize 为 1 时返回
   // 单元素窗口：不建循环，局部偏移为 0，长度为 1，与搬运侧 materializeScheduledTileIndices 一致。
   // 这会出现在广播轴切分并与外轴合为块轴的模板中：elementwise 位于 broadcast 之前，
@@ -159,13 +162,14 @@ FailureOr<VectorizedWindow> materializeVectorizedSegments(Operation *op, OpBuild
     return materializePhysicalSpanWindow(op, rewriter, plan, extentSource, tiles);
   }
   const size_t loopCount = plan.segments.empty() ? 0 : plan.segments.size() - apiWindowSize;
-  auto inductionVars = materializeSegmentLoops(op, rewriter, plan, extentSource, loopCount);
+  auto inductionVars = materializeSegmentLoops(op, rewriter, plan, extentSource, loopCount, nominalFallbackAxes);
   if (failed(inductionVars)) {
     return failure();
   }
   VectorizedWindow window;
   if (failed(materializeWindowTiles(op, rewriter, plan, tiles, *inductionVars, window)) ||
-      failed(materializeWindowExtents(op, rewriter, plan, extentSource, apiWindowSize, loopCount, window))) {
+      failed(materializeWindowExtents(op, rewriter, plan, extentSource, apiWindowSize, loopCount, window,
+                                      nominalFallbackAxes))) {
     return failure();
   }
   return window;
