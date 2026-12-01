@@ -368,11 +368,14 @@ Status BuildDataCopyApiParamInNormal(const TPipe &tpipe, CodegenApiParam &api_pa
   size_t total_len = data_copy_param.repeats.size();
   const Tensor &ub_tensor = copy_in ? dst : src;
   std::string padding_mode = GetPaddingMode(ub_tensor, data_copy_param, has_transpose);
-  if (!copy_in && padding_mode == kCompactPddingMode) {
+  if (padding_mode == kCompactPddingMode) {
     const auto &row = data_copy_param.repeats.back();
     const auto dtype_size = ge::GetSizeByDataType(src.dtype);
     // A tile-dependent row can have a tail with a shorter block length but the same UB pitch.
     // Aligned rows can use Normal Store to advance over the resulting UB gap.
+    // 该守卫对 Load 同样必须：Compact 在尾块(块长<行距)下按紧凑布局落盘，与按整块
+    // stride 读取的消费方错位（tile 级行距判据 GetPaddingMode/hasCompactRows 对运行期
+    // 尾块不可见），尾块输出语义错误。行距为常量(无尾块)时保留 Compact。
     if (!row.IsConstExpr() && dtype_size > 0 &&
         af::SymbolicUtils::StaticCheckEq(af::sym::Mod(row * af::Symbol(dtype_size), af::Symbol(kDmaBlockBytes)),
                                          af::sym::kSymbolZero) == af::TriBool::kTrue) {
