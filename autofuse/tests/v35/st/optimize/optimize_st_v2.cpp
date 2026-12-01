@@ -965,12 +965,19 @@ TEST_F(OptimizerStV2, LoadToNddmaCase) {
   ::ascir::FusedScheduledResult fused_scheduled_result;
   EXPECT_EQ(optimizer.Optimize(graph, fused_scheduled_result), 0);
 
-  for (const auto &node :
-       fused_scheduled_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[3].GetAllNodes()) {
-    if (node->GetOpDesc()->GetId() == 4) {
-      EXPECT_EQ(node->GetOpDesc()->GetType(), "Load");
+  bool found_merged_graph = false;
+  for (const auto &impl_graph :
+       fused_scheduled_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs) {
+    if (impl_graph.GetName().find("load_to_nddma") == std::string::npos) {
+      continue;
     }
+    const auto load_node = impl_graph.FindNode("load1");
+    if (load_node == nullptr || load_node->GetType() != "Nddma" || impl_graph.FindNode("broadcast1") != nullptr) {
+      continue;
+    }
+    found_merged_graph = true;
   }
+  EXPECT_TRUE(found_merged_graph);
 }
 
 /**

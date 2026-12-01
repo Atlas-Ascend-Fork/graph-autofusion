@@ -445,8 +445,7 @@ template <typename InT, typename OutT, AscendC::RoundMode roundMode>
 inline __simd_vf__ void CastExtendB64(__ubuf__ OutT *dstUb, __ubuf__ InT *srcUb, const int64_t count,
                                       uint32_t repeatTimes, uint32_t innerLoopStride) {
   static constexpr AscendC::Reg::CastTrait cast_trait_b64 = {
-      AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
-      AscendC::RoundMode::CAST_TRUNC};
+      AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING, roundMode};
 
   uint32_t b64_sreg = GetVecLen() / sizeof(int64_t);
   uint32_t b32_sreg = GetVecLen() / sizeof(int64_t);

@@ -456,3 +456,10 @@ TEST_F(TestApiCast, Cast_Test_Float_Uint64_ExtremeValues) {
                                0};
   CastTestWithExpected<float, uint64_t, 2>(values, expected, 9U, {1, 9}, {0, 1}, {0, 1});
 }
+
+// int64 -> float 应使用 CAST_RINT，与单算子及主机侧 static_cast<float> 的舍入结果保持一致。
+TEST_F(TestApiCast, Cast_Test_Int64_Float_RoundToNearest) {
+  const int64_t inputs[] = {
+      0, 1, -1, 16777219, -16777219, 2056980606567505081LL, -2056980606567505081LL, 9007199254740993LL};
+  CastTestWithValues<int64_t, float, 2>(inputs, 8U, {1, 8}, {0, 1}, {0, 1});
+}

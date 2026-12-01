@@ -3568,6 +3568,11 @@ TEST_F(TestOptimizerV2, LoadCastBrcMulMinCase) {
   EXPECT_EQ(impl_graphs[2].scheduled_graph.GetName(), "nddma_alignment_B0Y1R0_load_to_nddma");
 }
 
+static bool IsLoadToNddmaBroadcastMerged(const ascir::ImplGraph &impl_graph) {
+  const auto merged_load = impl_graph.FindNode("load1");
+  return merged_load != nullptr && merged_load->GetType() == "Nddma" && impl_graph.FindNode("broadcast1") == nullptr;
+}
+
 TEST_F(TestOptimizerV2, LoadToNddmaCase) {
   af::AscGraph graph("gen_transpose_load");
 
@@ -3651,7 +3656,7 @@ TEST_F(TestOptimizerV2, LoadToNddmaCase) {
   for (long unsigned int i = 0; i < impl_graphs.size(); i++) {
     size_t pos = impl_graphs[i].scheduled_graph.GetName().find("load_to_nddma");
     if (pos != std::string::npos) {
-      ret = true;
+      ret = ret || IsLoadToNddmaBroadcastMerged(impl_graphs[i].scheduled_graph);
     }
   }
   EXPECT_EQ(ret, true);
