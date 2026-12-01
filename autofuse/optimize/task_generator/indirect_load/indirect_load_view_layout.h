@@ -82,6 +82,43 @@ af::Status SplitBoundaryFusionColumnTile(af::AscGraph &graph, const af::AscNodeP
                                          const af::AscNodePtr &output_store,
                                          const std::vector<af::AscNodePtr> &index_region);
 
+// [边界化列分块] 收集多分支数据汇点与链集合：以 IL 输出前向闭包内全部数据汇点
+// （Store/Workspace/Output）为根收集 backward 并集并校验覆盖；chain 返回完整列分块同步
+// 集合（Output/Workspace 汇点擦除，Store 保持原版拆轴语义），ub_resident 返回预算口径
+// 的"脊"快照（不含 Output/Workspace），store_count 返回真·Store 计数（多分支门禁：
+// ≥2 条 Store 输出链才进预算收缩，单链图保持原块宽）。任一校验不满足返回 false。
+bool CollectBoundaryFusionChain(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                const af::AscNodePtr &output_store, const std::vector<af::AscNodePtr> &index_region,
+                                NodePath &sink_roots, NodeSet &chain, NodeSet &ub_resident, size_t &store_count);
+
+// [多分支 UB 预算模型] 收集预算口径输入：dtype_bytes 取脊上 tensor dtype 的最大字节
+// （取不到回退 4B）；tmp_orig_bytes 为链上每块 tmp 的图改写期固定值（非常量按 0 记）。
+void CollectUbBudgetModel(const NodeSet &ub_resident, const NodeSet &chain, int64_t &dtype_bytes,
+                          std::vector<int64_t> &tmp_orig_bytes);
+
+// [P1-2 分母口径] 把 chain 里会物化驻留 UB 的 vectorized 侧链节点并入预算分母（脊之外）：
+// gm_direct_excluded（IL 直接 producer，GM 直读不驻留）排除；输出视图带 vectorized_axis
+// 的节点按 MTE2 物化驻留计入；非 vectorized 侧链不计。使预筛分母与静态 UB 过滤的模板
+// 真实用量同口径。
+void IncludeVectorizedSideTenants(const NodeSet &chain, const NodeSet &gm_direct_excluded, NodeSet &ub_resident);
+
+// [多分支 UB 预算收缩] 按平台 UB 预算求收缩后的列块宽（分母 = 脊 + vectorized 侧链租
+// 户，含 GM 直读排除与 tmp/dtype 口径）。返回收缩后的块宽；无解（预算容不下任何 ≥8
+// 的整除因子）返回 0，由 caller 放弃列分块走 fail-safe 回退。
+int64_t ShrinkTileByUbBudget(const NodeSet &chain, NodeSet &ub_resident, const af::AscNodePtr &indirect_load,
+                             int64_t col_size, int64_t col_tile);
+
+// [多分支 UB 预算求解] 在 usable 预算内求最大 8 对齐整除列块（需求 = 驻留集合逐份 ×
+// dtype_bytes + 每块 tmp 占 max(固定值, w×4B)）；8 对齐死路时 step-1 降级；无解
+// （预算容不下任何 ≥8 的整除因子）返回 0，由 caller 放弃列分块走回退。
+int64_t SolveUbBudgetColumnTile(int64_t col_size, int64_t col_tile, int64_t usable, int64_t ub_tensors,
+                                int64_t dtype_bytes, const std::vector<int64_t> &tmp_orig_bytes);
+
+// [列分块应用] 按生效块宽建轴并应用到链上全部节点（拆列轴 / tmp 扩容 / 输入角色与
+// tile 内跨度标记）。
+af::Status ApplyBoundaryFusionColumnTile(af::AscGraph &graph, const NodeSet &chain, const af::AscNodePtr &indirect_load,
+                                         const ascir::AxisId col_axis_id, int64_t applied_col_tile);
+
 }  // namespace indirect_load_detail
 }  // namespace optimize
 

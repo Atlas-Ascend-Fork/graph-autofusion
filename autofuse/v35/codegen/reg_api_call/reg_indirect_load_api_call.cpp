@@ -772,8 +772,8 @@ af::Status BuildSimtPerLoadIndexOffsetExpressions(const ascgen_utils::indirect_l
                      af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[dim], af::ops::One) ==
                          af::TriBool::kTrue) {
             const std::string inner_total = runtime_sizes.InlineOrContext(view.sizes[dim], tpipe, offset_type);
-            ss << "    const " << offset_type << " " << name << " = " << output_index_expr << " - axis_prefix"
-               << " * " << inner_total << ";" << std::endl;
+            ss << "    const " << offset_type << " " << name << " = " << output_index_expr << " - axis_prefix" << " * "
+               << inner_total << ";" << std::endl;
             shared_coord = true;
           }
         }
@@ -1233,6 +1233,77 @@ bool UseRuntimeOutputInnerSize(bool has_post_reduce,
                                const ascgen_utils::indirect_load::TemplateLogicalView &logical_view) {
   return has_post_reduce && !logical_view.output.sizes.empty() && !logical_view.output.sizes.back().IsConstExpr();
 }
+
+// 解析 target 视图的行 stride（inner 必为最后一个轴）。vectorized 视图优先：PR3219
+// 垫整 / Reduce 对齐推断改写后的真实行距落在 vectorized_strides；轴集不完整或末轴不是
+// inner 时退回完整视图。单轴（inner 即首轴）行距退化为 inner。
+bool ResolveSimtLocalRowStride(const Tensor &target, const af::Expression &inner_size, af::Expression &row_stride) {
+  if (!target.vectorized_axis.empty() && target.vectorized_axis.size() == target.vectorized_strides.size() &&
+      target.vectorized_axis_pos.size() == target.vectorized_axis.size()) {
+    const size_t last = target.vectorized_axis.size() - 1UL;
+    const size_t pos = target.vectorized_axis_pos[last];
+    if (pos < target.axis_size.size() &&
+        af::SymbolicUtils::StaticCheckEq(target.axis_size[pos], inner_size) == af::TriBool::kTrue &&
+        af::SymbolicUtils::StaticCheckEq(target.vectorized_strides[last], af::ops::One) == af::TriBool::kTrue) {
+      if (last > 0UL) {
+        row_stride = target.vectorized_strides[last - 1UL];
+      }
+      return true;
+    }
+  }
+  if (target.axis.size() == target.axis_size.size() && target.axis.size() == target.axis_strides.size() &&
+      !target.axis.empty()) {
+    const size_t last = target.axis.size() - 1UL;
+    if (af::SymbolicUtils::StaticCheckEq(target.axis_size[last], inner_size) == af::TriBool::kTrue &&
+        af::SymbolicUtils::StaticCheckEq(target.axis_strides[last], af::ops::One) == af::TriBool::kTrue) {
+      if (last > 0UL) {
+        row_stride = target.axis_strides[last - 1UL];
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// [局部目标行写回索引] 视图明确为对齐行（行 stride != inner）→ 按视图真实行距；视图紧凑
+// 或无法解析但本 IL 是 post-Reduce 输入或有下游 Reduce（组员共享 AR Reduce、index
+// prepass 表）→ 回退 SizeAlign(inner, 32B/dtype)；其余形态 packed（local_index）。
+// 视图紧凑不能说明消费侧紧凑（MaskedEmbeddingSum 形态的 Reduce 按 SizeAlign 行读），
+// 故 post-Reduce 必须以回退公式覆盖 compact 视图；CanUseSimtIndexPrepass 仅在
+// has_post_reduce_ 为真时生效，回退同时保证 prepass 表与 Store 行距一致。
+af::Status BuildSimtLocalRowWriteIndex(const Tensor *target, const af::Expression &inner_size, const std::string &dtype,
+                                       const TPipe &tpipe, const std::string &offset_type, bool prefer_aligned_fallback,
+                                       SimtRuntimeSizeRegistry &runtime_sizes, std::string &write_index) {
+  write_index = "local_index";
+  af::Expression row_stride = inner_size;
+  const bool resolved = target != nullptr && ResolveSimtLocalRowStride(*target, inner_size, row_stride);
+  const bool packed = resolved && af::SymbolicUtils::StaticCheckEq(row_stride, inner_size) == af::TriBool::kTrue;
+  if (resolved && !packed) {
+    const std::string inner_expr = runtime_sizes.InlineOrContext(inner_size, tpipe, offset_type);
+    const std::string stride_expr = runtime_sizes.InlineOrContext(row_stride, tpipe, offset_type);
+    if (inner_size.IsConstExpr()) {
+      write_index = "(local_index / (" + inner_expr + ")) * (" + stride_expr + ") + local_index % (" + inner_expr + ")";
+      return af::SUCCESS;
+    }
+    // [动态行宽乘移除法] AIV 无硬件除法器，运行期行宽直译软件除/模是逐元素固定开销；复
+    // 用注册表 MakeRuntimeDiv/MakeRuntimeMod（Context 初始化处预算 magic/shift，热循环
+    // UintDiv 乘移序列）；静态行宽保持字面量除模（aicc 折叠），与既有静态产物一致。
+    const std::string quotient = runtime_sizes.MakeRuntimeDiv("local_index", inner_size, tpipe, offset_type);
+    const std::string remainder = runtime_sizes.MakeRuntimeMod("local_index", inner_size, tpipe, offset_type);
+    write_index = "(" + quotient + ") * (" + stride_expr + ") + " + remainder;
+    return af::SUCCESS;
+  }
+  if (!prefer_aligned_fallback) {
+    return af::SUCCESS;
+  }
+  if (!resolved) {
+    GELOGD("[IndirectLoad] SIMT local target row layout is unresolved; fall back to 32B aligned row writeback.");
+  }
+  const std::string inner_expr = runtime_sizes.InlineOrContext(inner_size, tpipe, offset_type);
+  const std::string aligned_stride = "KernelUtils::SizeAlign(" + inner_expr + ", 32/sizeof(" + dtype + "))";
+  write_index = "(local_index / (" + inner_expr + ")) * (" + aligned_stride + ") + local_index % (" + inner_expr + ")";
+  return af::SUCCESS;
+}
 }  // namespace
 
 // [非连续 Store 目标寻址] 尾部 Store 目标视图与逻辑输出视图同 rank 同 sizes 且 strides 不同
@@ -1313,7 +1384,7 @@ af::Status GenerateSimtOutputsEvaluator(const std::string &input_dtype, const st
                                         const std::vector<af::AscNodePtr> &nodes,
                                         const SimtLoadMetadataMap &load_metadata,
                                         const ascgen_utils::indirect_load::TemplateLogicalView &logical_view,
-                                        const TPipe &tpipe, bool has_post_reduce,
+                                        const TPipe &tpipe, bool has_post_reduce, bool prefer_aligned_fallback,
                                         SimtRuntimeSizeRegistry &runtime_sizes, std::stringstream &ss) {
   GE_ASSERT_TRUE(!chains.empty(), "IndirectLoad SIMT output chains are empty.");
   std::string primary_output_dtype;
@@ -1404,22 +1475,26 @@ af::Status GenerateSimtOutputsEvaluator(const std::string &input_dtype, const st
       continue;
     }
     if (!UseRuntimeOutputInnerSize(has_post_reduce, logical_view)) {
-      // 编译期常量直接内联；仅运行期符号（如 t->ksN）经 Context 传入，避免在静态 Store
-      // 中引用 t->。组员形态（post-Reduce 置空、value 直写 UB 局部目标——多 gather L4
-      // 逐成员发射）的动态 shape 行宽经注册表的 rt_size_N 字段寻址（空跑收集已含本
-      // 发射，登记自动完成）。
-      const std::string inner_size =
-          runtime_sizes.InlineOrContext(logical_view.output.sizes.back(), tpipe, offset_type);
-      const auto row_stride = "KernelUtils::SizeAlign(" + inner_size + ", 32/sizeof(" + dtype + "))";
-      const std::string const_offset =
-          "(local_index / (" + inner_size + ")) * (" + row_stride + ") + local_index % (" + inner_size + ")";
-      ss << "    targets.output" << i << "[" << const_offset << "] = outputs.output" << i << ";" << std::endl;
+      // [局部目标行写回] 行距按调度后 target tensor 的实际视图生成（密集视图退化为
+      // local_index；对齐视图按行 stride）。不能用 has_post_reduce 推测：组员与边界化
+      // 形态的 metadata has_post_reduce 恒为 false，但其消费链可能是对齐行（共享 AR
+      // Reduce 组员、边界化+下游 Reduce 的 producer 链）。
+      // 常量直接内联；运行期符号（如 t->ksN）经 Context 传入，避免静态 Store 引用 t->。
+      // 未注册的局部目标（AllocOutputs 跳过的声明路径 / 单测）不得因此失败：静默探测
+      // 后按回退规则（post-Reduce 对齐 / 其余 packed）写回。
+      const Tensor *local_target =
+          tpipe.HasTensor(chains[i].target_tensor_id) ? tpipe.GetTensor(chains[i].target_tensor_id) : nullptr;
+      std::string write_index;
+      GE_ASSERT_SUCCESS(BuildSimtLocalRowWriteIndex(local_target, logical_view.output.sizes.back(), dtype, tpipe,
+                                                    offset_type, prefer_aligned_fallback, runtime_sizes, write_index));
+      ss << "    targets.output" << i << "[" << write_index << "] = outputs.output" << i << ";" << std::endl;
       continue;
     }
     // [后置 Reduce 行对齐写回加速] 行宽是运行期符号时，写回索引
     // (local_index / inner) * SizeAlign(inner, 8) + local_index % inner 若逐元素直译为软件
     // 除模（AIV 无硬件除法器，数十 cycle/次），会成为与融合算子/图规模无关的固定开销
-    // （同图定/动态实测 49us/68us——静态字面量被 aicc 折叠为恒等 local_index）。
+    // （同图定/动态实测 49us/68us；静态常量形态的行距由 BuildSimtLocalRowWriteIndex
+    // 直接内联/退化为 local_index）。
     // 行尾补齐量 pad 由 Context 初始化处预算一次：pad == 0（行宽已 32B 对齐，主流形态）
     // 时写回索引恒等于 local_index，与静态常量路径完全同构；非对齐形态才走 magic/shift
     // 乘移除法（与 rt_size_N 坐标分解同法），取余展开为 local_index - 商 * inner。
@@ -2079,6 +2154,11 @@ Status IndirectLoadRegApiCall::ResolveSimtMetadata(const ascir::NodeView &node,
                  node->outputs().size());
   GE_ASSERT_TRUE(logical_view_.input.sizes.size() < 64UL, "IndirectLoad SIMT rank must be smaller than 64.");
   has_post_reduce_ = metadata.has_post_reduce;
+  // 行写回布局解析失败时的回退偏好：本 IL 是 post-Reduce 输入，或当前图存在下游
+  // Reduce 消费者（组员共享 Reduce / 边界化+Reduce 的 producer 链）→ 对齐行。
+  prefer_aligned_row_fallback_ =
+      has_post_reduce_ || (node != nullptr && ascgen_utils::indirect_load::GetPostReduceConsumer(
+                                                  std::dynamic_pointer_cast<af::AscNode>(node)) != nullptr);
   simt_policy_ = metadata.policy;
   simt_gm_tensors_ = metadata.gm_tensors;
   index_result_tensor_id_ = metadata.index_result_tensor_id;
@@ -2292,9 +2372,9 @@ Status IndirectLoadRegApiCall::GenerateFuncDefinition(const TPipe &tpipe, const 
                                                 simt_index_loads_, logical_view_, tpipe, has_post_reduce_,
                                                 runtime_sizes, ss));
     }
-    GE_ASSERT_SUCCESS(GenerateSimtOutputsEvaluator(input_dtype, body_offset_type, axis_, simt_value_tensor_id_,
-                                                   output_chains_, output_nodes_, simt_output_loads_, logical_view_,
-                                                   tpipe, has_post_reduce_, runtime_sizes, ss));
+    GE_ASSERT_SUCCESS(GenerateSimtOutputsEvaluator(
+        input_dtype, body_offset_type, axis_, simt_value_tensor_id_, output_chains_, output_nodes_, simt_output_loads_,
+        logical_view_, tpipe, has_post_reduce_, prefer_aligned_row_fallback_, runtime_sizes, ss));
     ss << "};" << std::endl;
     ss << "#endif" << std::endl;
   }
@@ -2319,9 +2399,9 @@ std::vector<std::string> IndirectLoadRegApiCall::CollectSimtRuntimeSizeExprs(
                                               simt_index_loads_, logical_view_, tpipe, has_post_reduce_, runtime_sizes,
                                               scratch));
   }
-  GE_ASSERT_SUCCESS(GenerateSimtOutputsEvaluator(input_dtype, offset_type, axis_, simt_value_tensor_id_, output_chains_,
-                                                 output_nodes_, simt_output_loads_, logical_view_, tpipe,
-                                                 has_post_reduce_, runtime_sizes, scratch));
+  GE_ASSERT_SUCCESS(GenerateSimtOutputsEvaluator(
+      input_dtype, offset_type, axis_, simt_value_tensor_id_, output_chains_, output_nodes_, simt_output_loads_,
+      logical_view_, tpipe, has_post_reduce_, prefer_aligned_row_fallback_, runtime_sizes, scratch));
   return runtime_sizes.TakeEntries();
 }
 
@@ -2856,7 +2936,8 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
   // AddressPolicy 寻址 → load。L2（寄存器归并）：归并树在 FusedEval 内以 N 个 value 为种子
   // 经 EmitSimtEvaluatorNodes 按拓扑序折叠为标量表达式（任意 element-wise 算子，不可交换
   // 算子按操作数序），结果直写 GM 输出链；L3（UB 归并）：各路 value 写各自 UB 局部目标
-  // （行对齐寻址），归并链由向量代码执行。相比 V2（N 个 VF_CALL + N 个 PipeBarrier）→
+  // （行距按调度后视图推导：紧凑 packed / 对齐行按 stride；post-Reduce 回退对齐公式），
+  // 归并链由向量代码执行。相比 V2（N 个 VF_CALL + N 个 PipeBarrier）→
   // 1 个 VF_CALL + 1 个 PipeBarrier。L4（V2）不进入本分支（无 fused primary 标记）。
   if (node != nullptr && ascgen_utils::indirect_load::IsSimtFusedPrimary(node)) {
     const auto member_names = ascgen_utils::indirect_load::GetSimtFusedMemberNames(node);
@@ -3115,6 +3196,10 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       merge_store_chains.emplace_back(MakeSimtOutputChain(merge_chain));
     }
     SimtRuntimeSizeRegistry fused_runtime_sizes;
+    // L3 成员 value 行写回的回退偏好：组存在下游 Reduce（共享 AR Reduce）时对齐行，
+    // 无 Reduce 的单行形态保持 packed。
+    const bool fused_prefer_aligned_fallback =
+        node != nullptr && ascgen_utils::indirect_load::GetPostReduceConsumer(node) != nullptr;
     {
       const std::string collect_offset_type = GetSimtOffsetType(members.front().policy);
       std::stringstream scratch;
@@ -3151,14 +3236,22 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
                                                collect_offset_type, fused_runtime_sizes, scratch_store_coords, scratch);
         }
       }
-      if (!merge_info.register_merge && !members.front().logical_view.output.sizes.empty()) {
-        // [SIMT 动态 shape] L3 Store 行宽（output inner size）在 FusedBody 静态方法体内
-        // 消费：动态 shape 下是运行期符号尺寸（t->ksN，t 在静态方法作用域不可见），须经
-        // FusedCtx 的 rt_size_N 字段传入；FusedCtx 先于 FusedBody 发射，故先在此登记（空跑
-        // 输出丢弃，正式发射按 tiler 表达式命中同一条目）。静态 shape 为编译期常量，
-        // InlineOrContext 直接内联，不新增注册条目。
-        (void)fused_runtime_sizes.InlineOrContext(members.front().logical_view.output.sizes.back(), tpipe,
-                                                  collect_offset_type);
+      if (!merge_info.register_merge) {
+        // [SIMT 动态 shape] L3 成员 value 写回行距按调度后成员 value tensor 的实际视图生成
+        // （紧凑 → local_index；对齐 → 行 stride），运行期符号经 FusedCtx rt_size_N 传入；
+        // FusedCtx 先于 FusedBody 发射，故先在此空跑登记（正式发射命中同一条目）。
+        // [成员 inner] inner/空判定逐成员取自身 logical_view（与发射侧同参）：组语义上成员
+        // 共享 inner，但取自身视图可与写回判定同源，不一致时按该成员视图回退而非静默错位。
+        for (size_t k = 0; k < member_count; ++k) {
+          if (members[k].logical_view.output.sizes.empty()) {
+            continue;
+          }
+          GE_ASSERT_NOTNULL(members[k].ub_target, "IndirectLoad fused member[%zu] UB target is missing.", k);
+          std::string scratch_index;
+          GE_ASSERT_SUCCESS(BuildSimtLocalRowWriteIndex(
+              members[k].ub_target, members[k].logical_view.output.sizes.back(), members[k].dtype_name, tpipe,
+              collect_offset_type, fused_prefer_aligned_fallback, fused_runtime_sizes, scratch_index));
+        }
       }
     }
     // Phase 2 前置：OffsetType 按成员策略位宽选优（全 uint32 → 32 位偏移）——FusedCtx 的
@@ -3193,12 +3286,12 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     // 断言（register_merge 分支，见构建点注释）——此处不再需要"空则退 u64 单体"的
     // 降级防御：guard 逐链计 target 跨度时元数据必已完备。
     // [L3 调用形态与表达式同分支绑定] 判据与 codegen_kernel_loop 的提升判据同源
-    // （GetPostReduceConsumer）：无共享 Reduce 的 L3（组路径 boundary=rank、整空间合并轴、
-    // 恒提升）——一次调用覆盖整核，与 L2 同形态（block_dim_offset 单位=元素、actual_size=
-    // 块元素数，提升作用域内 <Tb>_loop_size 与 block_dim_offset 均已声明）；有共享 Reduce 的
-    // L3（boundary=first_reduce、outer=G/inner=R）不被提升、逐 tile 调用——
-    // (block_dim_offset + Tb) 单位=行，×tile 元素数（成员 value tensor 的向量化元素数）为
-    // 元素偏移，与单 gather post-Reduce 的 local-target 形态同构。
+    // （GetPostReduceConsumer）。发射侧（见下方 fused_variant_size_offset 分支）：L2（寄存
+    // 器归并）按整核一次调用——actual_size 取 <Tb>_loop_size、偏移取 block_dim_offset；
+    // L3（UB 归并，含无共享 Reduce 与有共享 Reduce 两种形态）恒按逐 tile 表达式发射——
+    // offset 为 (block_dim_offset + Tb)×tile 元素数（成员 value tensor 的向量化元素数），
+    // 与单 gather post-Reduce 的 local-target 形态同构（成员 value 只驻留单 tile 的 UB 目
+    // 标，整核一次调用会使 local_index 空间与 tile 目标错位，见 Phase 4 注释）。
     const bool fused_has_post_reduce_consumer =
         node != nullptr && ascgen_utils::indirect_load::GetPostReduceConsumer(node) != nullptr;
     // 与单路调用的漂移检测同口径：组员（含 fused primary）的 metadata.has_post_reduce_
@@ -3435,24 +3528,21 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
           ss << "      t.out" << i << "[" << merge_store_exprs[i] << "] = o.out" << i << ";\n";
         }
       } else {
-        // L3：UB 局部目标行对齐寻址（与单 gather GenerateSimtOutputsEvaluator 的 local target
-        // Store 一致）。inner size 在 FusedBody 静态方法体内消费：静态 shape 为编译期常量
-        // 直接内联；动态 shape 下是运行期符号尺寸（t->ksN，t 在静态方法作用域不可见），经
-        // FusedCtx 的 rt_size_N 字段传入（登记见上方空跑段）。
-        std::string inner_size_expr;
-        if (!members.front().logical_view.output.sizes.empty()) {
-          inner_size_expr = fused_runtime_sizes.InlineOrContext(members.front().logical_view.output.sizes.back(), tpipe,
-                                                                body_offset_type);
-        }
+        // L3：成员 value 的 UB 局部目标写回行距按调度后视图生成（与单 gather 同一
+        // helper）：紧凑视图写 local_index，对齐视图（共享 AR Reduce 消费链）按实际
+        // 行 stride 写回；解析失败按组是否有下游 Reduce 回退对齐/packed。inner/空判定
+        // 逐成员取自身 logical_view（与上方空跑登记同参，注册表条目一致）。
         for (size_t k = 0; k < member_count; ++k) {
-          if (inner_size_expr.empty()) {
+          if (members[k].logical_view.output.sizes.empty()) {
             ss << "      t.val" << k << "[local_index] = o.v" << k << ";\n";
-          } else {
-            const std::string row_stride =
-                "KernelUtils::SizeAlign(" + inner_size_expr + ", 32/sizeof(" + members[k].dtype_name + "))";
-            ss << "      t.val" << k << "[(local_index / (" << inner_size_expr << ")) * (" << row_stride
-               << ") + local_index % (" << inner_size_expr << ")] = o.v" << k << ";\n";
+            continue;
           }
+          GE_ASSERT_NOTNULL(members[k].ub_target, "IndirectLoad fused member[%zu] UB target is missing.", k);
+          std::string write_index;
+          GE_ASSERT_SUCCESS(BuildSimtLocalRowWriteIndex(
+              members[k].ub_target, members[k].logical_view.output.sizes.back(), members[k].dtype_name, tpipe,
+              body_offset_type, fused_prefer_aligned_fallback, fused_runtime_sizes, write_index));
+          ss << "      t.val" << k << "[" << write_index << "] = o.v" << k << ";\n";
         }
       }
       ss << "    }\n";
