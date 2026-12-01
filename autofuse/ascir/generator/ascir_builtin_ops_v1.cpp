@@ -398,6 +398,7 @@ REG_ASC_IR(Max)
 REG_ASC_IR(Sum)
     .Input("x", "T")
     .Output("y", "T")
+    .Attr<bool>("native_layernorm_reduce")
     .ComputeType(ComputeType::kComputeReduce)
     .Impl(v1_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::SumAscIrAttImpl>(),
                             af::ascir::AscIrImplCreator<af::ascir::SumAscIrCodegenImpl>(),

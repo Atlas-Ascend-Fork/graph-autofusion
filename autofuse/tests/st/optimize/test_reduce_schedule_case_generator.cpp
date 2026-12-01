@@ -50,7 +50,7 @@ void InitFourAxisLoad(Load &load, af::AscGraph &graph, const std::vector<af::Axi
   *load.y.repeats = sizes;
 }
 
-af::AscGraph ConstructReduceTailFullLoadFourAxis(const std::string &name) {
+af::AscGraph ConstructReduceTailFullLoadFourAxis(const std::string &name, int32_t native_attr = -1) {
   af::AscGraph graph(name.c_str());
   std::vector<af::Expression> sizes;
   const auto axes = CreateFourAxes(graph, sizes);
@@ -58,6 +58,9 @@ af::AscGraph ConstructReduceTailFullLoadFourAxis(const std::string &name) {
   InitFourAxisLoad(load, graph, axes, sizes);
 
   Sum sum("sum");
+  if (native_attr >= 0) {
+    EXPECT_EQ(sum.ir_attr.SetNative_layernorm_reduce(native_attr != 0), af::GRAPH_SUCCESS);
+  }
   sum.attr.sched.axis = axes;
   sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
   sum.x = load.y;
@@ -122,6 +125,16 @@ TEST(ReduceScheduleCaseGeneratorSt, TestReduce_AllLoadTailReduceFourAxis) {
   OptimizerOptions options;
   EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
+}
+
+TEST(ReduceScheduleCaseGeneratorSt, TestReduce_NativeLayerNormFullTailAllLoadOnly) {
+  auto graph = ConstructReduceTailFullLoadFourAxis("REDUCE_NATIVE_LAYERNORM_FULL_TAIL", 1);
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  ASSERT_EQ(tasks.size(), 1U);
+  EXPECT_EQ(tasks[0].reduce_type, ReduceTemplateType::kAllLoad);
 }
 
 TEST(ReduceScheduleCaseGeneratorSt, TestReduce_AllLoadSoftmaxUnchangedTailRepeat) {

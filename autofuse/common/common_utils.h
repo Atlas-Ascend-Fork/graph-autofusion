@@ -116,6 +116,7 @@ inline constexpr char kAr[] = "AR";
 inline constexpr char kRa[] = "RA";
 inline constexpr char kReuseSrc[] = "ReuseSrc";
 inline constexpr char kNoReuseSrc[] = "NoReuseSrc";
+inline constexpr char kOrdered64[] = "Ordered64";
 inline constexpr char kMultiRound[] = "MultiRound";
 inline constexpr char kInner[] = "Inner";
 inline constexpr char kTotalSuffix[] = "/Total";

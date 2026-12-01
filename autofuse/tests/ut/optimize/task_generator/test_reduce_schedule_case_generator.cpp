@@ -191,7 +191,7 @@ af::AscGraph BuildArgminWithValuePostFusionGraph() {
   return graph;
 }
 
-void ConstructFourAxisReduce(af::AscGraph &graph, bool tail_reduce) {
+void ConstructFourAxisReduce(af::AscGraph &graph, bool tail_reduce, int32_t native_attr = -1) {
   auto s0 = graph.CreateSizeVar(128);
   auto s1 = graph.CreateSizeVar(64);
   auto s2 = graph.CreateSizeVar(32);
@@ -215,6 +215,9 @@ void ConstructFourAxisReduce(af::AscGraph &graph, bool tail_reduce) {
   *load.y.repeats = {s0, s1, s2, s3};
 
   Sum sum("sum");
+  if (native_attr >= 0) {
+    EXPECT_EQ(sum.ir_attr.SetNative_layernorm_reduce(native_attr != 0), af::GRAPH_SUCCESS);
+  }
   sum.attr.sched.axis = axes;
   sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
   sum.x = load.y;
@@ -628,6 +631,54 @@ TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_AllLoadTailReduceFourAxis) {
   OptimizerOptions options;
   EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
+}
+
+void ExpectGeneralReduceFallback(af::AscGraph &graph) {
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_GT(tasks.size(), 1UL);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NativeLayerNormFullTailGenerateAllLoadOnly) {
+  af::AscGraph graph("native_layernorm_full_tail_all_load_only");
+  ConstructFourAxisReduce(graph, true, 1);
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  ASSERT_EQ(tasks.size(), 1UL);
+  EXPECT_EQ(tasks[0].reduce_type, ReduceTemplateType::kAllLoad);
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NativeLayerNormMissingOrFalseFallsBack) {
+  for (int32_t native_attr : {-1, 0}) {
+    SCOPED_TRACE(native_attr);
+    af::AscGraph graph("native_layernorm_missing_or_false_fallback");
+    ConstructFourAxisReduce(graph, true, native_attr);
+    ExpectGeneralReduceFallback(graph);
+  }
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NativeLayerNormNonContiguousTailFallsBack) {
+  af::AscGraph graph("native_layernorm_non_contiguous_tail_fallback");
+  ConstructFourAxisReduce(graph, true, 1);
+  auto load = graph.FindNode("load");
+  ASSERT_NE(load, nullptr);
+  load->outputs[0].attr.strides.back() = af::Symbol(2);
+  ExpectGeneralReduceFallback(graph);
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NativeLayerNormNonZeroOutputTailStrideFallsBack) {
+  af::AscGraph graph("native_layernorm_non_zero_output_tail_stride_fallback");
+  ConstructFourAxisReduce(graph, true, 1);
+  auto sum = graph.FindNode("sum");
+  ASSERT_NE(sum, nullptr);
+  sum->outputs[0].attr.strides.back() = af::ops::One;
+  ExpectGeneralReduceFallback(graph);
 }
 
 TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_AllLoadForFourAxisNonTailReduce) {

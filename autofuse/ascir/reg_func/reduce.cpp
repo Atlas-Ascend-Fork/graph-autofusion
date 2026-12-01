@@ -17,6 +17,7 @@ constexpr int32_t kTwo = 2;
 constexpr int32_t kFloatAlignSize = 8;
 constexpr int32_t kPerformanceOptimization = 256;
 constexpr int32_t kBlockSize = 32;
+constexpr int32_t kLayerNormOrderedTmpSize = 64 * sizeof(float);
 
 static AscGraphAttr *GetOrCreateGraphAttrsGroup(const ComputeGraphPtr &graph) {
   GE_CHECK_NOTNULL_EXEC(graph, return nullptr;);
@@ -38,6 +39,17 @@ bool IsNeedAccumulation(const AscNode &node) {
     return true;
   }
   return false;
+}
+
+static Expression AddLayerNormOrderedTmpSize(const AscNode &node, bool isAr, Expression api_size) {
+  bool native_layernorm_reduce = false;
+  if (node.attr.ir_attr != nullptr && node.attr.ir_attr->HasAttr("native_layernorm_reduce")) {
+    (void)node.attr.ir_attr->GetAttrValue("native_layernorm_reduce", native_layernorm_reduce);
+  }
+  if (isAr && native_layernorm_reduce) {
+    api_size = sym::Add(api_size, Symbol(kLayerNormOrderedTmpSize));
+  }
+  return api_size;
 }
 
 std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSize(const AscNode &node) {
@@ -76,7 +88,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSize(const AscNode &node) 
   Expression rFusedExpression = attr->axis[node.attr.sched.loop_axis]->size;
   if (IsNeedAccumulation(node)) {
     // 高阶API使用  a.UB * r.UB， ar场景需要加一个block，生命周期为-1
-    Expression api_size = GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp));
+    Expression api_size = AddLayerNormOrderedTmpSize(node, isAr, GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp)));
     if (node.GetType() == "Prod") {
       api_size = sym::Add(api_size, Symbol(kPerformanceOptimization));
     }
