@@ -17,6 +17,9 @@ add_executable(optimize_st
         ${CODE_ROOT_DIR}/tests/v35/ut/optimize/test_concat_inputs_unification_pass.cpp
         # L2 cache hint 豁免用例由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖 L2 hint 管理路径。
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_l2_cache_hint_manager.cpp
+        # Loop group 分组/重编号/组排序契约由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖
+        # BuildLoopGroups 种子独立编组（reduce->brc->reduce两侧reduce不合并）变更路径。
+        ${CODE_ROOT_DIR}/tests/ut/optimize/test_loop_group_ut.cpp
 )
 
 if (ENABLE_ASAN)

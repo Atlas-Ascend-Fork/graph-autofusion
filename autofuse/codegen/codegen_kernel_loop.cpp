@@ -1082,9 +1082,9 @@ bool Loop::IsHaveReduceType(const std::string &type) const {
 }
 
 /* 获取reduce api的输出tensor */
-const Tensor *Loop::GetReduceOutputTensor(const TPipe &tpipe) const {
+const Tensor *Loop::GetReduceOutputTensor(const TPipe &tpipe, const std::string &reduce_type) const {
   for (auto it = this->bodys.rbegin(); it != this->bodys.rend(); ++it) {
-    if (it->type == LoopType::CALL) {
+    if (it->type == LoopType::CALL && it->call->type == reduce_type) {
       auto out_tensor_ptr = tpipe.GetTensor(it->call->outputs[0].id);
       return out_tensor_ptr;
     }
@@ -1094,9 +1094,9 @@ const Tensor *Loop::GetReduceOutputTensor(const TPipe &tpipe) const {
 }
 
 /* 获取reduce api的输入tensor */
-const Tensor *Loop::GetReduceInputTensor(const TPipe &tpipe) const {
+const Tensor *Loop::GetReduceInputTensor(const TPipe &tpipe, const std::string &reduce_type) const {
   for (auto it = this->bodys.rbegin(); it != this->bodys.rend(); ++it) {
-    if (it->type == LoopType::CALL) {
+    if (it->type == LoopType::CALL && it->call->type == reduce_type) {
       auto in_tensor_ptr = tpipe.GetTensor(it->call->inputs[0]->id);
       return in_tensor_ptr;
     }
@@ -1329,9 +1329,10 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
     if (tpipe.cv_fusion_type != ascir::CubeTemplateType::kUBFuse) {
       ss << tiler.GenRestoreInnerActualSize(this->axis_id);
     }
-    if (IsReduceDoubleTile(tiler, tpipe, this->is_graph_has_reduce_node) && GetReduceType() == "Mean") {
-      auto reduce_src_tensor = GetReduceInputTensor(tpipe);
-      auto reduce_dst_tensor = GetReduceOutputTensor(tpipe);
+    const std::string reduce_type = GetReduceType();
+    if (IsReduceDoubleTile(tiler, tpipe, this->is_graph_has_reduce_node) && reduce_type == "Mean") {
+      auto reduce_src_tensor = GetReduceInputTensor(tpipe, reduce_type);
+      auto reduce_dst_tensor = GetReduceOutputTensor(tpipe, reduce_type);
       std::string dtype_name;
       Tensor::DtypeName(reduce_dst_tensor->dtype, dtype_name);
       std::set<ascir::AxisId> r_from_axis;
