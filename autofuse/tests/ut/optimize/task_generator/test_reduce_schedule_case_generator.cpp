@@ -14,6 +14,7 @@
 #include "ascir_utils.h"
 #include "asc_graph_utils.h"
 #include "ascir_ops.h"
+#include "common_utils.h"
 #include "task_generator/schedule_case_generator.h"
 #include "task_generator/reduce_schedule_case_generator.h"
 #include "asc_graph_builder.h"
@@ -98,6 +99,51 @@ size_t CountCommonTaskNodesByName(const std::vector<ScheduleTask> &tasks, const 
     }
   }
   return count;
+}
+
+// 在任务列表中按语义名查找任务, 未找到返回 nullptr
+const ScheduleTask *FindTaskBySemanticName(const std::vector<ScheduleTask> &tasks, const std::string &semantic_name) {
+  for (const auto &task : tasks) {
+    if (task.semantic_name == semantic_name) {
+      return &task;
+    }
+  }
+  return nullptr;
+}
+
+// 在任务全部子图中按名字前缀收集节点
+std::vector<af::AscNodePtr> FindTaskNodesByPrefix(const ScheduleTask &task, const std::string &prefix) {
+  std::vector<af::AscNodePtr> nodes;
+  for (const auto &grouped_graph : task.grouped_graphs) {
+    for (const auto &node : grouped_graph.GetAllNodes()) {
+      if (node->GetName().rfind(prefix, 0UL) == 0UL) {
+        nodes.emplace_back(node);
+      }
+    }
+  }
+  return nodes;
+}
+
+// 在任务全部子图中按名字精确查找节点, 未找到返回 nullptr
+af::AscNodePtr FindTaskNodeByName(const ScheduleTask &task, const std::string &name) {
+  for (const auto &grouped_graph : task.grouped_graphs) {
+    for (const auto &node : grouped_graph.GetAllNodes()) {
+      if (node->GetName() == name) {
+        return node;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// 返回节点第 in_idx 个数据输入的源节点名, 无边时返回空串
+std::string GetInputSourceName(const af::AscNodePtr &node, size_t in_idx) {
+  const auto in_anchor = node->GetInDataAnchor(static_cast<int32_t>(in_idx));
+  if (in_anchor == nullptr || in_anchor->GetPeerOutAnchor() == nullptr) {
+    return "";
+  }
+  const auto owner = in_anchor->GetPeerOutAnchor()->GetOwnerNodeBarePtr();
+  return owner == nullptr ? "" : owner->GetName();
 }
 
 struct ArgminFusionLayout {
@@ -1203,5 +1249,102 @@ TEST_F(ReduceScheduleCaseGeneratorTest, TestArgminWithValuePostFusionPartitionsO
   EXPECT_EQ(value_pre_group, index_pre_group);
   EXPECT_EQ(value_post_group, index_post_group);
   EXPECT_NE(value_pre_group, value_post_group);
+}
+
+// pow(x, 2) 被 lowering 成 mul(x, x) 后, a 有两条出边但都落在 sq 的两个输入口上(单消费者)。
+// NormRecompute 的多输出判定若按出边数, BFS 从 var 向上会在 a 上提前终止, 真正的分叉点 center
+// 找不到, 一条边都不会改接; 按唯一消费者数判定时应越过 a 找到 center, 并把非发现侧的 z 边改接
+// 到 center 的重计算副本:
+//   load0 ──► mean ───────────────┐
+//                                  ▼
+//   load1 ─────────────► center ──► a ──0──► sq ──► var ──┐
+//                           │            └──1───┘          ├──► merge
+//                           └──────────────► z ───────────┘
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormRecompute_PowLoweredMulFindsRealMultiOutput) {
+  auto graph = AscGraphBuilder("reduce_norm_recompute_pow_lowered_mul")
+                   .Loops({Sym(128), Sym(64)})
+                   .Data("data0", 0)
+                   .Load("load0", "data0")
+                   .Sum("mean", "load0", {1})
+                   .Data("data1", 1)
+                   .Load("load1", "data1")
+                   .Sub("center", "load1", "mean")
+                   .Abs("a", "center")
+                   .Mul("sq", "a", "a")
+                   .Sum("var", "sq", {1})
+                   .Relu("z", "center")
+                   .Mul("merge", "z", "var")
+                   .Store("store", "merge")
+                   .Output("output", "store", 0)
+                   .Build();
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+
+  const ScheduleTask *recompute_task =
+      FindTaskBySemanticName(tasks, ascgen_utils::template_semantic::kReduceNormRecompute);
+  ASSERT_NE(recompute_task, nullptr);
+  // BFS 越过了单消费者的 a, 分叉点 center 被复制一份给 z 分支; a 自身未被当成多输出节点复制
+  const auto center_copies = FindTaskNodesByPrefix(*recompute_task, "center_recompute_");
+  ASSERT_EQ(center_copies.size(), 1UL);
+  EXPECT_TRUE(FindTaskNodesByPrefix(*recompute_task, "a_recompute_").empty());
+  // 发现侧 var 路径保留原始计算: sq 的两个输入仍来自原 a; 非发现侧 z 改接 center 的副本
+  const auto a_node = FindTaskNodeByName(*recompute_task, "a");
+  const auto sq_node = FindTaskNodeByName(*recompute_task, "sq");
+  const auto z_node = FindTaskNodeByName(*recompute_task, "z");
+  ASSERT_NE(a_node, nullptr);
+  ASSERT_NE(sq_node, nullptr);
+  ASSERT_NE(z_node, nullptr);
+  EXPECT_EQ(GetInputSourceName(a_node, 0UL), "center");
+  EXPECT_EQ(GetInputSourceName(sq_node, 0UL), "a");
+  EXPECT_EQ(GetInputSourceName(sq_node, 1UL), "a");
+  EXPECT_EQ(GetInputSourceName(z_node, 0UL), center_copies[0]->GetName());
+}
+
+// 分叉点 q 同时被 sq 的两个输入口引用和 z 单独引用, 且 BFS 经 z 发现 q(from_node = z), sq 的
+// 两条边都属于非发现侧。同一消费者只复制一份 q 的重计算链, sq 的两个输入口都接到该副本;
+// 逐边复制会得到两条等价链。r2 所在分支不经过 q, 其 BFS 不会影响 q 的处理次序:
+//   load0 ──► q ──0──► sq ──► merge ──► out ──► store ──► output
+//             │ └──1───┘         ▲       ▲
+//             │                   │       │
+//             └──────► z ──► r1 ──┘       r2 ◄── load1
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormRecompute_SameConsumerEdgesShareOneRecomputeCopy) {
+  auto graph = AscGraphBuilder("reduce_norm_recompute_same_consumer_one_copy")
+                   .Loops({Sym(128), Sym(64)})
+                   .Data("data0", 0)
+                   .Load("load0", "data0")
+                   .Abs("q", "load0")
+                   .Relu("z", "q")
+                   .Sum("r1", "z", {1})
+                   .Mul("sq", "q", "q")
+                   .Add("merge", "r1", "sq")
+                   .Data("data1", 1)
+                   .Load("load1", "data1")
+                   .Sum("r2", "load1", {1})
+                   .Mul("out", "merge", "r2")
+                   .Store("store", "out")
+                   .Output("output", "store", 0)
+                   .Build();
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+
+  const ScheduleTask *recompute_task =
+      FindTaskBySemanticName(tasks, ascgen_utils::template_semantic::kReduceNormRecompute);
+  ASSERT_NE(recompute_task, nullptr);
+  // sq 是唯一的非发现侧消费者, q 及其上游各只复制一份
+  const auto q_copies = FindTaskNodesByPrefix(*recompute_task, "q_recompute_");
+  ASSERT_EQ(q_copies.size(), 1UL);
+  EXPECT_EQ(FindTaskNodesByPrefix(*recompute_task, "load0_recompute_").size(), 1UL);
+  // sq 的两个输入口接到同一副本, 发现侧 z 仍接原 q
+  const auto sq_node = FindTaskNodeByName(*recompute_task, "sq");
+  const auto z_node = FindTaskNodeByName(*recompute_task, "z");
+  ASSERT_NE(sq_node, nullptr);
+  ASSERT_NE(z_node, nullptr);
+  EXPECT_EQ(GetInputSourceName(sq_node, 0UL), q_copies[0]->GetName());
+  EXPECT_EQ(GetInputSourceName(sq_node, 1UL), q_copies[0]->GetName());
+  EXPECT_EQ(GetInputSourceName(z_node, 0UL), "q");
 }
 }  // namespace schedule
