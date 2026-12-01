@@ -8,22 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include "ascendc_ir.h"
-#include "asc_graph_builder.h"
-#include "ascir_ops.h"
-#include "ascir_utils.h"
-
-#include "gtest/gtest.h"
-#include "ascendc_ir_def.h"
-#define private public
-#include "autoschedule/alignment_handler.h"
-#include "optimize/partition/vector_func_partitioner.h"
-#undef private
-#include "ascir_ops_utils.h"
-#include "schedule_utils.h"
-#include "platform_context.h"
-#include "ascgraph_info_complete.h"
-#include "runtime_stub.h"
+#include "vf_partition_test_fixture.h"
 
 using namespace std;
 using namespace ascir;
@@ -235,414 +220,6 @@ std::vector<std::string> GetGraphNodeNames(const af::AscGraph &graph) {
 
 }  // namespace
 
-class VfPartition : public testing::Test {
- protected:
-  void SetUp() override {
-    // setenv("DUMP_GE_GRAPH", "2", 1);
-    ge::PlatformContext::GetInstance().Reset();
-    auto stub_v2 = std::make_shared<af::RuntimeStubV2>();
-    ge::RuntimeStub::SetInstance(stub_v2);
-  }
-
-  void TearDown() override {
-    // setenv("DUMP_GE_GRAPH", "0", 1);
-    ge::RuntimeStub::Reset();
-    ge::PlatformContext::GetInstance().Reset();
-  }
-};
-
-TEST_F(VfPartition, brc_abs) {
-  af::AscGraph graph("brc_abs");
-  auto s0 = af::Symbol(10);
-  auto s1 = af::Symbol(10);
-  auto s2 = af::Symbol(10);
-  auto z0 = graph.CreateAxis("z0", s0);
-  auto z1 = graph.CreateAxis("z1", s1);
-  auto z2 = graph.CreateAxis("z1", s2);
-
-  af::ascir_op::Data data0("data0", graph);
-  data0.y.dtype = af::DT_FLOAT;
-  data0.ir_attr.SetIndex(1);
-  data0.attr.api.type = af::ApiType::kAPITypeBuffer;
-
-  af::ascir_op::Load load0("load0");
-  load0.x = data0.y;
-  load0.attr.api.compute_type = af::ComputeType::kComputeLoad;
-  load0.attr.sched.axis = {z0.id, z1.id, z2.id};
-  load0.y.dtype = af::DT_FLOAT;
-  *load0.y.axis = {z0.id, z1.id, z2.id};
-  *load0.y.repeats = {s0, One, s2};
-  *load0.y.strides = {s2, Zero, One};
-  *load0.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Abs abs00("abs00");
-  abs00.x = load0.y;
-  abs00.attr.api.compute_type = af::ComputeType::kComputeElewise;
-  abs00.attr.sched.axis = {z0.id, z1.id, z2.id};
-  abs00.y.dtype = af::DT_FLOAT;
-  *abs00.y.axis = {z0.id, z1.id, z2.id};
-  *abs00.y.repeats = {s0, One, s2};
-  *abs00.y.strides = {s2, Zero, One};
-  *abs00.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Abs abs01("abs01");
-  abs01.x = abs00.y;
-  abs01.attr.api.compute_type = af::ComputeType::kComputeElewise;
-  abs01.attr.sched.axis = {z0.id, z1.id, z2.id};
-  abs01.y.dtype = af::DT_FLOAT;
-  *abs01.y.axis = {z0.id, z1.id, z2.id};
-  *abs01.y.repeats = {s0, One, s2};
-  *abs01.y.strides = {s2, Zero, One};
-  *abs01.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Abs abs02("abs02");
-  abs02.x = abs01.y;
-  abs02.attr.api.compute_type = af::ComputeType::kComputeElewise;
-  abs02.attr.sched.axis = {z0.id, z1.id, z2.id};
-  abs02.y.dtype = af::DT_FLOAT;
-  *abs02.y.axis = {z0.id, z1.id, z2.id};
-  *abs02.y.repeats = {s0, One, s2};
-  *abs02.y.strides = {s2, Zero, One};
-  *abs02.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Broadcast brc("brc");
-  brc.x = abs02.y;
-  brc.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
-  brc.attr.sched.axis = {z0.id, z1.id, z2.id};
-  brc.y.dtype = af::DT_FLOAT;
-  *brc.y.axis = {z0.id, z1.id, z2.id};
-  *brc.y.repeats = {s0, s1, s2};
-  *brc.y.strides = {s1 * s2, s1, One};
-  *brc.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Abs abs("abs");
-  abs.x = brc.y;
-  abs.attr.api.compute_type = af::ComputeType::kComputeElewise;
-  abs.attr.sched.axis = {z0.id, z1.id, z2.id};
-  abs.y.dtype = af::DT_FLOAT;
-  *abs.y.axis = {z0.id, z1.id, z2.id};
-  *abs.y.repeats = {s0, s1, s2};
-  *abs.y.strides = {s1 * s2, s1, One};
-  *abs.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Abs abs1("abs1");
-  abs1.x = brc.y;
-  abs1.attr.api.compute_type = af::ComputeType::kComputeElewise;
-  abs1.attr.sched.axis = {z0.id, z1.id, z2.id};
-  abs1.y.dtype = af::DT_FLOAT;
-  *abs1.y.axis = {z0.id, z1.id, z2.id};
-  *abs1.y.repeats = {s0, s1, s2};
-  *abs1.y.strides = {s1 * s2, s1, One};
-  *abs1.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Add add("add");
-  add.x1 = abs.y;
-  add.x2 = abs1.y;
-  add.attr.api.compute_type = af::ComputeType::kComputeElewise;
-  add.attr.sched.axis = {z0.id, z1.id, z2.id};
-  add.y.dtype = af::DT_FLOAT;
-  *add.y.axis = {z0.id, z1.id, z2.id};
-  *add.y.repeats = {s0, s1, s2};
-  *add.y.strides = {s1 * s2, s1, One};
-  *add.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  af::ascir_op::Store store("store");
-  store.x = add.y;
-  store.attr.api.compute_type = af::ComputeType::kComputeStore;
-  store.attr.sched.axis = {z0.id, z1.id, z2.id};
-  store.y.dtype = af::DT_FLOAT;
-  *store.y.axis = {z0.id, z1.id, z2.id};
-  *store.y.repeats = {s0, s1, s2};
-  *store.y.strides = {s1 * s2, s1, One};
-  *store.y.vectorized_axis = {z0.id, z1.id, z2.id};
-
-  ASSERT_EQ(AlignmentHandler::AlignVectorizedStrides(graph), af::SUCCESS);
-
-  VectorFuncPartitioner partitioner(graph);
-  ASSERT_EQ(partitioner.Partition(), af::SUCCESS);
-
-  for (const auto &node : graph.GetAllNodes()) {
-    if (node->GetType() == "VectorFunc") {
-      const std::string *graph_name = af::AttrUtils::GetStr(node->GetOpDescBarePtr(), "sub_graph_name");
-      ASSERT_NE(graph_name, nullptr);
-      af::AscGraph subgraph("tmp");
-      ASSERT_EQ(graph.FindSubGraph(*graph_name, subgraph), af::SUCCESS);
-    }
-  }
-}
-
-TEST_F(VfPartition, brc_only_revert) {
-  af::AscGraph graph("brc_abs");
-  auto s0 = af::Symbol(10);
-  auto z0 = graph.CreateAxis("z0", s0);
-
-  af::ascir_op::Scalar scalar0("scalar0", graph);
-  *scalar0.y.repeats = {af::sym::kSymbolOne, af::sym::kSymbolOne};
-  *scalar0.y.strides = {af::sym::kSymbolZero, af::sym::kSymbolZero};
-  scalar0.ir_attr.SetValue("888");
-  scalar0.attr.api.type = af::ApiType::kAPITypeBuffer;
-
-  af::ascir_op::Broadcast brc("brc");
-  brc.x = scalar0.y;
-  brc.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
-  brc.attr.sched.axis = {z0.id};
-  brc.y.dtype = af::DT_FLOAT;
-  *brc.y.axis = {z0.id};
-  *brc.y.repeats = {s0};
-  *brc.y.strides = {One};
-  *brc.y.vectorized_axis = {z0.id};
-
-  af::ascir_op::Store store("store");
-  store.x = brc.y;
-  store.attr.api.compute_type = af::ComputeType::kComputeStore;
-  store.attr.sched.axis = {z0.id};
-  store.y.dtype = af::DT_FLOAT;
-  *store.y.axis = {z0.id};
-  *store.y.repeats = {s0};
-  *store.y.strides = {One};
-  *store.y.vectorized_axis = {z0.id};
-
-  ASSERT_EQ(AlignmentHandler::AlignVectorizedStrides(graph), af::SUCCESS);
-
-  VectorFuncPartitioner partitioner(graph);
-  ASSERT_EQ(partitioner.Partition(), af::SUCCESS);
-  std::vector<af::AscGraph> sub_graphs;
-  graph.GetAllSubGraphs(sub_graphs);
-  EXPECT_TRUE(sub_graphs.empty());
-}
-
-TEST_F(VfPartition, ArangeStoreControlEdgeRejectsSingletonPartition) {
-  af::AscGraph graph("arange_store_control");
-  const auto size = af::Symbol(32);
-  const auto axis = graph.CreateAxis("z0", size);
-  af::ascir_op::Arange arange("arange");
-  arange.ir_attr.SetBase(af::Symbol(0));
-  arange.ir_attr.SetStep(af::Symbol(1));
-  arange.y.dtype = af::DT_INT32;
-  af::ascir_op::Store store("store");
-  store.y.dtype = af::DT_INT32;
-  af::ascir_op::Output output("output");
-  ASSERT_NE(graph.AddNode(arange), nullptr);
-  ASSERT_NE(graph.AddNode(store), nullptr);
-  ASSERT_NE(graph.AddNode(output), nullptr);
-  store.x = arange.y;
-  output.x = store.y;
-  output.ir_attr.SetIndex(0);
-  for (const auto &node : graph.GetAllNodes()) {
-    node->attr.sched.axis = {axis.id};
-    for (auto &node_output : node->outputs()) {
-      node_output->attr.axis = {axis.id};
-      node_output->attr.repeats = {size};
-      node_output->attr.strides = {One};
-      node_output->attr.vectorized_axis = {axis.id};
-      node_output->attr.vectorized_strides = {One};
-    }
-  }
-  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
-  ASSERT_EQ(af::GraphUtils::AddEdge(graph.FindNode("arange")->GetOutControlAnchor(),
-                                    graph.FindNode("store")->GetInControlAnchor()),
-            af::GRAPH_SUCCESS);
-
-  auto cluster = std::make_shared<Cluster>(graph.FindNode("arange"), 0UL);
-  cluster->meta_data_.enable_vf = true;
-  cluster->out_nodes_.insert(graph.FindNode("arange"));
-  VectorFuncPartitioner partitioner(graph);
-  partitioner.cluster_dict_.AddCluster(cluster);
-  ASSERT_NE(partitioner.BuildSubgraphs(), af::SUCCESS);
-  std::vector<af::AscGraph> subgraphs;
-  ASSERT_EQ(graph.GetAllSubGraphs(subgraphs), af::SUCCESS);
-  EXPECT_TRUE(subgraphs.empty());
-  EXPECT_EQ(graph.FindNode("arange")->GetOutControlNodesSize(), 1UL);
-  EXPECT_EQ(graph.FindNode("store")->GetInControlNodesSize(), 1UL);
-}
-
-TEST_F(VfPartition, ArangeWithMismatchedVectorizedLayoutIsNotPartitioned) {
-  af::AscGraph graph("arange_invalid_vectorized_layout");
-  const auto size = af::Symbol(32);
-  const auto axis = graph.CreateAxis("z0", size);
-  af::ascir_op::Arange arange("arange", graph);
-  arange.ir_attr.SetBase(af::Symbol(0));
-  arange.ir_attr.SetStep(af::Symbol(1));
-  arange.y.dtype = af::DT_INT32;
-  af::ascir_op::Store store("store");
-  store.x = arange.y;
-  store.y.dtype = af::DT_INT32;
-  af::ascir_op::Output output("output");
-  output.x = store.y;
-  output.ir_attr.SetIndex(0);
-  for (const auto &node : graph.GetAllNodes()) {
-    node->attr.sched.axis = {axis.id};
-    for (auto &node_output : node->outputs()) {
-      node_output->attr.axis = {axis.id};
-      node_output->attr.repeats = {size};
-      node_output->attr.strides = {One};
-      node_output->attr.vectorized_axis = {axis.id};
-      node_output->attr.vectorized_strides = {One};
-    }
-  }
-  graph.FindNode("arange")->outputs[0].attr.vectorized_strides.clear();
-  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
-
-  VectorFuncPartitioner partitioner(graph);
-  ASSERT_EQ(partitioner.Partition(), af::SUCCESS);
-
-  std::vector<af::AscGraph> subgraphs;
-  ASSERT_EQ(graph.GetAllSubGraphs(subgraphs), af::SUCCESS);
-  EXPECT_TRUE(subgraphs.empty());
-  EXPECT_NE(graph.FindNode("arange"), nullptr);
-}
-
-TEST_F(VfPartition, ArangeVectorFunctionRequiresUnitStride) {
-  af::AscGraph graph("arange_vf_capability");
-  const auto size = af::Symbol(32);
-  const auto axis = graph.CreateAxis("z0", size);
-  af::ascir_op::Arange arange("arange", graph);
-  arange.ir_attr.SetBase(af::Symbol(0));
-  arange.ir_attr.SetStep(af::Symbol(1));
-  arange.y.dtype = af::DT_INT32;
-  *arange.y.vectorized_axis = {axis.id};
-  *arange.y.vectorized_strides = {One};
-  auto arange_node = graph.FindNode("arange");
-  ASSERT_NE(arange_node, nullptr);
-  auto codegen_impl = ascgen_utils::GetAscIrCodegenImpl(arange_node->GetType());
-  ASSERT_NE(codegen_impl, nullptr);
-  EXPECT_TRUE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-
-  arange_node->outputs[0].attr.vectorized_strides = {Zero};
-  EXPECT_FALSE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-  arange_node->outputs[0].attr.vectorized_strides = {af::Symbol(2)};
-  EXPECT_FALSE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-  arange_node->outputs[0].attr.vectorized_strides.clear();
-  EXPECT_FALSE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-}
-
-TEST_F(VfPartition, ArangeVectorFunctionSupportsContiguousMultiAxisLayout) {
-  af::AscGraph graph("arange_contiguous_multi_axis");
-  const auto rows = af::Symbol(4);
-  const auto cols = af::Symbol(8);
-  const auto row_axis = graph.CreateAxis("row", rows);
-  const auto col_axis = graph.CreateAxis("col", cols);
-  af::ascir_op::Arange arange("arange", graph);
-  arange.ir_attr.SetBase(af::Symbol(0));
-  arange.ir_attr.SetStep(af::Symbol(1));
-  arange.y.dtype = af::DT_INT64;
-  *arange.y.axis = {row_axis.id, col_axis.id};
-  *arange.y.repeats = {rows, cols};
-  *arange.y.strides = {cols, One};
-  *arange.y.vectorized_axis = {row_axis.id, col_axis.id};
-  *arange.y.vectorized_strides = {cols, One};
-
-  auto arange_node = graph.FindNode("arange");
-  ASSERT_NE(arange_node, nullptr);
-  auto codegen_impl = ascgen_utils::GetAscIrCodegenImpl(arange_node->GetType());
-  ASSERT_NE(codegen_impl, nullptr);
-  EXPECT_TRUE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-}
-
-TEST_F(VfPartition, ArangeVectorFunctionSupportsAlignedOuterVectorizedStride) {
-  af::AscGraph graph("arange_aligned_outer_stride");
-  const auto rows = af::Symbol(4);
-  const auto cols = af::Symbol(8);
-  const auto row_axis = graph.CreateAxis("row", rows);
-  const auto col_axis = graph.CreateAxis("col", cols);
-  af::ascir_op::Arange arange("arange", graph);
-  arange.ir_attr.SetBase(af::Symbol(0));
-  arange.ir_attr.SetStep(af::Symbol(1));
-  arange.y.dtype = af::DT_INT64;
-  *arange.y.axis = {row_axis.id, col_axis.id};
-  *arange.y.repeats = {rows, cols};
-  *arange.y.strides = {cols, One};
-  *arange.y.vectorized_axis = {row_axis.id, col_axis.id};
-  *arange.y.vectorized_strides = {af::Symbol(16), One};
-
-  auto arange_node = graph.FindNode("arange");
-  ASSERT_NE(arange_node, nullptr);
-  auto codegen_impl = ascgen_utils::GetAscIrCodegenImpl(arange_node->GetType());
-  ASSERT_NE(codegen_impl, nullptr);
-  EXPECT_TRUE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-}
-
-TEST_F(VfPartition, ArangeVectorFunctionUsesLastNonZeroStride) {
-  af::AscGraph graph("arange_trailing_singleton");
-  const auto rows = af::Symbol(8);
-  const auto row_axis = graph.CreateAxis("row", rows);
-  const auto singleton_axis = graph.CreateAxis("singleton", One);
-  af::ascir_op::Arange arange("arange", graph);
-  arange.ir_attr.SetBase(af::Symbol(0));
-  arange.ir_attr.SetStep(af::Symbol(1));
-  arange.y.dtype = af::DT_INT64;
-  *arange.y.axis = {row_axis.id, singleton_axis.id};
-  *arange.y.repeats = {rows, One};
-  *arange.y.strides = {One, Zero};
-  *arange.y.vectorized_axis = {row_axis.id, singleton_axis.id};
-  *arange.y.vectorized_strides = {One, Zero};
-
-  auto arange_node = graph.FindNode("arange");
-  ASSERT_NE(arange_node, nullptr);
-  auto codegen_impl = ascgen_utils::GetAscIrCodegenImpl(arange_node->GetType());
-  ASSERT_NE(codegen_impl, nullptr);
-  EXPECT_TRUE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-
-  arange_node->outputs[0].attr.vectorized_strides = {af::Symbol(2), Zero};
-  EXPECT_FALSE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-  arange_node->outputs[0].attr.vectorized_strides = {Zero, Zero};
-  EXPECT_FALSE(codegen_impl->IsVectorFunctionSupported(*arange_node));
-}
-
-TEST_F(VfPartition, ArangeWithMoreThanFourUnmergedAxesSupportsPartition) {
-  af::AscGraph graph("high_rank_arange");
-  std::vector<af::AxisId> axes;
-  for (size_t i = 0UL; i < 5UL; ++i) {
-    axes.push_back(graph.CreateAxis("z" + std::to_string(i), af::Symbol(2)).id);
-  }
-  af::ascir_op::Arange arange("arange", graph);
-  arange.ir_attr.SetBase(af::Symbol(0));
-  arange.ir_attr.SetStep(af::Symbol(1));
-  arange.y.dtype = af::DT_INT32;
-  af::ascir_op::Store store("store");
-  store.y.dtype = af::DT_INT32;
-  af::ascir_op::Output output("output");
-  output.ir_attr.SetIndex(0);
-  output.y.dtype = af::DT_INT32;
-  ASSERT_NE(graph.AddNode(store), nullptr);
-  ASSERT_NE(graph.AddNode(output), nullptr);
-  store.x = arange.y;
-  output.x = store.y;
-  const std::vector<af::Expression> repeats(5UL, af::Symbol(2));
-  const std::vector<af::Expression> strides = {af::Symbol(16), af::Symbol(8), af::Symbol(4), af::Symbol(2), One};
-  for (const auto &node : graph.GetAllNodes()) {
-    node->attr.sched.axis = axes;
-    for (auto &node_output : node->outputs()) {
-      node_output->attr.axis = axes;
-      node_output->attr.repeats = repeats;
-      node_output->attr.strides = strides;
-      node_output->attr.vectorized_axis = axes;
-      node_output->attr.vectorized_strides = strides;
-    }
-  }
-  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
-
-  VectorFuncPartitioner partitioner(graph);
-  ASSERT_EQ(partitioner.Partition(), af::SUCCESS);
-  EXPECT_EQ(graph.FindNode("arange"), nullptr);
-  EXPECT_NE(graph.FindNode("store"), nullptr);
-  EXPECT_NE(graph.FindNode("output"), nullptr);
-  const auto vf_node = graph.FindNode("high_rank_arange_VfNode_0");
-  ASSERT_NE(vf_node, nullptr);
-  EXPECT_EQ(vf_node->GetAllInDataAnchorsSize(), 0UL);
-  EXPECT_EQ(vf_node->GetAllOutDataAnchorsSize(), 1UL);
-  std::vector<af::AscGraph> subgraphs;
-  ASSERT_EQ(graph.GetAllSubGraphs(subgraphs), af::SUCCESS);
-  ASSERT_EQ(subgraphs.size(), 1UL);
-  EXPECT_NE(subgraphs[0].FindNode("arange"), nullptr);
-  const auto store_inputs = graph.FindNode("store")->GetInDataNodes();
-  ASSERT_EQ(store_inputs.size(), 1UL);
-  EXPECT_EQ((*store_inputs.begin())->GetName(), "high_rank_arange_VfNode_0");
-  const auto output_inputs = graph.FindNode("output")->GetInDataNodes();
-  ASSERT_EQ(output_inputs.size(), 1UL);
-  EXPECT_EQ((*output_inputs.begin())->GetName(), "store");
-}
-
 TEST_F(VfPartition, SingletonArangeIsPartitionedByFullPipeline) {
   af::AscGraph graph("singleton_arange");
   af::ascir_op::Arange arange("arange", graph);
@@ -710,6 +287,39 @@ TEST_F(VfPartition, CompareRejectsIndexExprOnlyOnFirstInput) {
 
   EXPECT_FALSE(is_supported(true));
   EXPECT_TRUE(is_supported(false));
+}
+
+TEST_F(VfPartition, CompareWithInt64InputDisablesVF) {
+  const auto is_vf_enabled = [](af::DataType dtype) {
+    af::AscGraph graph("compare_int64_root");
+    const auto size = af::Symbol(32);
+    const auto axis = graph.CreateAxis("z0", size);
+    af::ascir_op::Arange arange("arange", graph);
+    arange.ir_attr.SetBase(af::Symbol(0));
+    arange.ir_attr.SetStep(af::Symbol(1));
+    arange.y.dtype = dtype;
+    af::ascir_op::Le compare("compare");
+    compare.y.dtype = af::DT_UINT8;
+    EXPECT_NE(graph.AddNode(compare), nullptr);
+    compare.x1 = arange.y;
+    compare.x2 = arange.y;
+    for (const auto &node : graph.GetAllNodes()) {
+      if (node->outputs().empty()) {
+        continue;
+      }
+      node->outputs[0].attr.vectorized_axis = {axis.id};
+      node->outputs[0].attr.vectorized_strides = {One};
+    }
+    auto compare_node = graph.FindNode("compare");
+    EXPECT_NE(compare_node, nullptr);
+    bool enable_vf = true;
+    VectorFuncPartitioner partitioner(graph);
+    partitioner.RefineEnableVFFlag(compare_node, enable_vf);
+    return enable_vf;
+  };
+
+  EXPECT_FALSE(is_vf_enabled(af::DT_INT64));
+  EXPECT_TRUE(is_vf_enabled(af::DT_INT32));
 }
 
 TEST_F(VfPartition, ArangeZeroInputClusterBuildsSubgraphWithoutDynamicInputs) {
@@ -2566,4 +2176,179 @@ TEST_F(VfPartition, vf_tensor_order_is_independent_of_parallel_node_insertion_or
   EXPECT_EQ(GetGraphNodeOrder(graph), GetGraphNodeOrder(reversed_graph));
   EXPECT_EQ(GetVfSubgraphTensorOrder(graph), GetVfSubgraphTensorOrder(reversed_graph));
 }
+
+TEST_F(VfPartition, brc_abs) {
+  af::AscGraph graph("brc_abs");
+  auto s0 = af::Symbol(10);
+  auto s1 = af::Symbol(10);
+  auto s2 = af::Symbol(10);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z1", s2);
+
+  af::ascir_op::Data data0("data0", graph);
+  data0.y.dtype = af::DT_FLOAT;
+  data0.ir_attr.SetIndex(1);
+  data0.attr.api.type = af::ApiType::kAPITypeBuffer;
+
+  af::ascir_op::Load load0("load0");
+  load0.x = data0.y;
+  load0.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load0.attr.sched.axis = {z0.id, z1.id, z2.id};
+  load0.y.dtype = af::DT_FLOAT;
+  *load0.y.axis = {z0.id, z1.id, z2.id};
+  *load0.y.repeats = {s0, One, s2};
+  *load0.y.strides = {s2, Zero, One};
+  *load0.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Abs abs00("abs00");
+  abs00.x = load0.y;
+  abs00.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  abs00.attr.sched.axis = {z0.id, z1.id, z2.id};
+  abs00.y.dtype = af::DT_FLOAT;
+  *abs00.y.axis = {z0.id, z1.id, z2.id};
+  *abs00.y.repeats = {s0, One, s2};
+  *abs00.y.strides = {s2, Zero, One};
+  *abs00.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Abs abs01("abs01");
+  abs01.x = abs00.y;
+  abs01.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  abs01.attr.sched.axis = {z0.id, z1.id, z2.id};
+  abs01.y.dtype = af::DT_FLOAT;
+  *abs01.y.axis = {z0.id, z1.id, z2.id};
+  *abs01.y.repeats = {s0, One, s2};
+  *abs01.y.strides = {s2, Zero, One};
+  *abs01.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Abs abs02("abs02");
+  abs02.x = abs01.y;
+  abs02.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  abs02.attr.sched.axis = {z0.id, z1.id, z2.id};
+  abs02.y.dtype = af::DT_FLOAT;
+  *abs02.y.axis = {z0.id, z1.id, z2.id};
+  *abs02.y.repeats = {s0, One, s2};
+  *abs02.y.strides = {s2, Zero, One};
+  *abs02.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Broadcast brc("brc");
+  brc.x = abs02.y;
+  brc.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  brc.attr.sched.axis = {z0.id, z1.id, z2.id};
+  brc.y.dtype = af::DT_FLOAT;
+  *brc.y.axis = {z0.id, z1.id, z2.id};
+  *brc.y.repeats = {s0, s1, s2};
+  *brc.y.strides = {s1 * s2, s1, One};
+  *brc.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Abs abs("abs");
+  abs.x = brc.y;
+  abs.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  abs.attr.sched.axis = {z0.id, z1.id, z2.id};
+  abs.y.dtype = af::DT_FLOAT;
+  *abs.y.axis = {z0.id, z1.id, z2.id};
+  *abs.y.repeats = {s0, s1, s2};
+  *abs.y.strides = {s1 * s2, s1, One};
+  *abs.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Abs abs1("abs1");
+  abs1.x = brc.y;
+  abs1.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  abs1.attr.sched.axis = {z0.id, z1.id, z2.id};
+  abs1.y.dtype = af::DT_FLOAT;
+  *abs1.y.axis = {z0.id, z1.id, z2.id};
+  *abs1.y.repeats = {s0, s1, s2};
+  *abs1.y.strides = {s1 * s2, s1, One};
+  *abs1.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Add add("add");
+  add.x1 = abs.y;
+  add.x2 = abs1.y;
+  add.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  add.attr.sched.axis = {z0.id, z1.id, z2.id};
+  add.y.dtype = af::DT_FLOAT;
+  *add.y.axis = {z0.id, z1.id, z2.id};
+  *add.y.repeats = {s0, s1, s2};
+  *add.y.strides = {s1 * s2, s1, One};
+  *add.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Store store("store");
+  store.x = add.y;
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+  store.attr.sched.axis = {z0.id, z1.id, z2.id};
+  store.y.dtype = af::DT_FLOAT;
+  *store.y.axis = {z0.id, z1.id, z2.id};
+  *store.y.repeats = {s0, s1, s2};
+  *store.y.strides = {s1 * s2, s1, One};
+  *store.y.vectorized_axis = {z0.id, z1.id, z2.id};
+
+  ASSERT_EQ(AlignmentHandler::AlignVectorizedStrides(graph), af::SUCCESS);
+
+  VectorFuncPartitioner partitioner(graph);
+  ASSERT_EQ(partitioner.Partition(), af::SUCCESS);
+
+  for (const auto &node : graph.GetAllNodes()) {
+    if (node->GetType() == "VectorFunc") {
+      const std::string *graph_name = af::AttrUtils::GetStr(node->GetOpDescBarePtr(), "sub_graph_name");
+      ASSERT_NE(graph_name, nullptr);
+      af::AscGraph subgraph("tmp");
+      ASSERT_EQ(graph.FindSubGraph(*graph_name, subgraph), af::SUCCESS);
+    }
+  }
+}
+
+TEST_F(VfPartition, ArangeWithMoreThanFourUnmergedAxesSupportsPartition) {
+  af::AscGraph graph("high_rank_arange");
+  std::vector<af::AxisId> axes;
+  for (size_t i = 0UL; i < 5UL; ++i) {
+    axes.push_back(graph.CreateAxis("z" + std::to_string(i), af::Symbol(2)).id);
+  }
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT32;
+  af::ascir_op::Store store("store");
+  store.y.dtype = af::DT_INT32;
+  af::ascir_op::Output output("output");
+  output.ir_attr.SetIndex(0);
+  output.y.dtype = af::DT_INT32;
+  ASSERT_NE(graph.AddNode(store), nullptr);
+  ASSERT_NE(graph.AddNode(output), nullptr);
+  store.x = arange.y;
+  output.x = store.y;
+  const std::vector<af::Expression> repeats(5UL, af::Symbol(2));
+  const std::vector<af::Expression> strides = {af::Symbol(16), af::Symbol(8), af::Symbol(4), af::Symbol(2), One};
+  for (const auto &node : graph.GetAllNodes()) {
+    node->attr.sched.axis = axes;
+    for (auto &node_output : node->outputs()) {
+      node_output->attr.axis = axes;
+      node_output->attr.repeats = repeats;
+      node_output->attr.strides = strides;
+      node_output->attr.vectorized_axis = axes;
+      node_output->attr.vectorized_strides = strides;
+    }
+  }
+  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+
+  VectorFuncPartitioner partitioner(graph);
+  ASSERT_EQ(partitioner.Partition(), af::SUCCESS);
+  EXPECT_EQ(graph.FindNode("arange"), nullptr);
+  EXPECT_NE(graph.FindNode("store"), nullptr);
+  EXPECT_NE(graph.FindNode("output"), nullptr);
+  const auto vf_node = graph.FindNode("high_rank_arange_VfNode_0");
+  ASSERT_NE(vf_node, nullptr);
+  EXPECT_EQ(vf_node->GetAllInDataAnchorsSize(), 0UL);
+  EXPECT_EQ(vf_node->GetAllOutDataAnchorsSize(), 1UL);
+  std::vector<af::AscGraph> subgraphs;
+  ASSERT_EQ(graph.GetAllSubGraphs(subgraphs), af::SUCCESS);
+  ASSERT_EQ(subgraphs.size(), 1UL);
+  EXPECT_NE(subgraphs[0].FindNode("arange"), nullptr);
+  const auto store_inputs = graph.FindNode("store")->GetInDataNodes();
+  ASSERT_EQ(store_inputs.size(), 1UL);
+  EXPECT_EQ((*store_inputs.begin())->GetName(), "high_rank_arange_VfNode_0");
+  const auto output_inputs = graph.FindNode("output")->GetInDataNodes();
+  ASSERT_EQ(output_inputs.size(), 1UL);
+  EXPECT_EQ((*output_inputs.begin())->GetName(), "store");
+}
+
 }  // namespace optimize
