@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round3 多维统一模型：对齐 HW_GE_ATT，不使用 d_0
 
-[English](round3_multidim_model_en.md)
-
 继承 Round2 的 base、N_G、N_GU、rho，不拟合任何新的多维参数。
 与 HW Round7 的未缩放预测（以及统一预测工具）对齐，**不拟合或应用 d_0**。
 HW Round7 拟合 d_0 后的结果不作为本版本对齐目标。

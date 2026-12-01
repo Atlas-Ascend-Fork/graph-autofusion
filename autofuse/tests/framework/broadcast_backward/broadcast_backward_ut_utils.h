@@ -435,6 +435,40 @@ inline af::AscGraph BuildMultiLevelChainSiblingGraph(const std::string &name) {
       .Build();
 }
 
+// partial backward 标量守卫用例的统一图：张量分支 A0(s0)->A1(s1) 保留非公共轴 s1，
+// 标量分支 B0 仅扩公共轴 s0，提交时会被整链删除使标量直连 Add。scalar_first 控制
+// 标量输入位：Add 仅 in-1 支持标量，in-0 不支持。
+inline af::AscGraph BuildPartialScalarBranchGraph(const std::string &name, bool scalar_first) {
+  const auto s0 = af::testing::Sym("s0");
+  const auto s1 = af::testing::Sym("s1");
+  const auto s2 = af::testing::Sym("s2");
+  af::testing::AscGraphBuilder builder(name);
+  builder.Loops({s0, s1, s2})
+      .Data("dataA", 0)
+      .Load("loadA", "dataA", {af::sym::kSymbolOne, af::sym::kSymbolOne, s2},
+            {af::sym::kSymbolZero, af::sym::kSymbolZero, af::sym::kSymbolOne})
+      .Broadcast("A0", "loadA", {0})
+      .Broadcast("A1", "A0", {1})
+      .Scalar("scalar0", "1.0")
+      .Broadcast("B0", "scalar0", {s0, af::sym::kSymbolOne, af::sym::kSymbolOne});
+  if (scalar_first) {
+    builder.Add("merge", "B0", "A1");
+  } else {
+    builder.Add("merge", "A1", "B0");
+  }
+  return builder.Store("store", "merge").Output("output", "store").Build();
+}
+
+// 还原真实前端的 scalar-like 空视图（构图协议），使 GetAllBrcAxisesFromNode 能正确
+// 推断 B0 的扩维轴集合（否则 Scalar 只有 repeats 无 axis/strides，视图不一致）。
+inline void ClearScalarView(af::AscGraph &graph, const char *scalar_name) {
+  const auto scalar_node = FindNode(graph, scalar_name);
+  ASSERT_NE(scalar_node, nullptr);
+  scalar_node->outputs[0].attr.axis.clear();
+  scalar_node->outputs[0].attr.repeats.clear();
+  scalar_node->outputs[0].attr.strides.clear();
+}
+
 }  // namespace broadcast_backward_test
 
 #endif  // AUTOFUSE_TESTS_FRAMEWORK_BROADCAST_BACKWARD_UT_UTILS_H_

@@ -12,15 +12,15 @@ The tool supports two running modes:
 ### Precision Metrics
 
 | Metric | Formula |
-|--------|---------|
+| -------- | --------- |
 | Cosine similarity | `dot(a, b) / (norm(a) * norm(b) + 1e-8)` |
-| Max absolute error | `max(|a - b|)` |
-| Max relative error | `max(|a - b| / (max(|a|, |b|) + 1e-8))` |
+| Max absolute error | `max(\|a - b\|)` |
+| Max relative error | `max(\|a - b\| / (max(\|a\|, \|b\|) + 1e-8))` |
 
 ### Data Difference Handling
 
 | Scenario | Handling | Status |
-|----------|----------|--------|
+| ---------- | ---------- | -------- |
 | NPY file not found | Skip | `FILE_NOT_FOUND` |
 | NPY load failure | Skip | `NPY_LOAD_ERROR` |
 | Array shape does not match the declared layout | Skip current pair | `FORMAT_CONVERSION_ERROR` |
@@ -53,7 +53,7 @@ python3 fusion_precision_analyzer.py \
 ```
 
 | Parameter | Required | Description |
-|-----------|----------|-------------|
+| ----------- | ---------- | ------------- |
 | `--mode` | No | Running mode, 1 or 2, default 1 |
 | `--af-open-graph` | Yes | Dump graph JSON file path with auto-fusion enabled |
 | `--af-close-graph` | Yes | Dump graph JSON file path with auto-fusion disabled |
@@ -71,7 +71,7 @@ python3 fusion_precision_analyzer.py \
 ```
 
 | Parameter | Required | Description |
-|-----------|----------|-------------|
+| ----------- | ---------- | ------------- |
 | `--mode` | No | Running mode, set to 2 |
 | `--npy-a` | Yes | First NPY file path |
 | `--npy-b` | Yes | Second NPY file path |

@@ -126,7 +126,7 @@ Source: [https://docs.pytorch.org/docs/stable/torch.compiler_troubleshooting_old
 ## 5. Comparison Table
 
 | Dimension | Eager Handwritten Operators | Automatic Fusion |
-|------|---------------|----------|
+| ------ | --------------- | ---------- |
 | Source Code | Human-fixed | JIT generated |
 | Binary Consistency | Baseline | **Not guaranteed** (computation type) / Can be consistent (pure data movement type) |
 | Intermediate Calculation Precision | Limited by inter-operator dtype (often fp16) | fp32 inside fusion block |
@@ -166,7 +166,7 @@ Recommended measures:
 Inductor fusion stage introduces numerical differences due to regenerating execution kernels. Involved fusion types are as follows:
 
 | Fusion Type | Affects Binary Precision | Numerical Difference Source | User Configurable |
-|----------|----------------|--------------|------------|
+| ---------- | ---------------- | -------------- | ------------ |
 | Reduction Type | Yes | Different accumulation order | Requires patch or source code modification |
 | Pointwise Type | Yes | Type promotion rules, instruction mapping, iteration algorithm differences | Requires patch or source code modification |
 | MM/FA Template Type | Yes | Algorithm implementation differences | Requires patch or source code modification |
@@ -192,12 +192,12 @@ Recommended measures:
 Automatic fusion currently supports fusion of the following operator types. Default strategy and controllability are as follows:
 
 | Fusion Type | Default Status | Affects Binary Precision | User Configurable |
-|----------|----------|----------------|------------|
+| ---------- | ---------- | ---------------- | ------------ |
 | elemwise (including broadcast) | Enabled | Yes | No |
-| reduce    | Disabled | Yes | Yes |
-| concat    | Disabled | No | Yes |
-| slice     | Disabled | No | Yes |
-| gather    | Disabled | No | Yes |
+| reduce | Disabled | Yes | Yes |
+| concat | Disabled | No | Yes |
+| slice | Disabled | No | Yes |
+| gather | Disabled | No | Yes |
 | transpose | Disabled | No | Yes |
 
 Fusion types disabled by default can be explicitly enabled through environment variables. Using concat as example:

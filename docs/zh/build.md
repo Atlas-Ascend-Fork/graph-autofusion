@@ -43,7 +43,7 @@ git clone https://gitcode.com/cann/graph-autofusion.git
 2. 下载`makeself`，`cann-cmake`第三方开源软件。先在联网机器上解压源码，再读取该份源码要求的版本：
 
    | 开源软件 | 版本 | 下载地址 |
-   |---|---|---|
+   | --- | --- | --- |
    | makeself | 2.5.0 | [makeself-release-2.5.0-patch1.tar.gz](https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz) |
    | cann-cmake | 读取源码中的`CANN_CMAKE_TAG` | 使用下方命令下载 |
 
@@ -153,7 +153,7 @@ bash scripts/check_env.sh
 检查结果说明如下：
 
 | 状态 | 含义 | 处理建议 |
-|---|---|---|
+| --- | --- | --- |
 | **[PASS]** | 检查通过 | 无需处理 |
 | **[WARNING]** | 非关键依赖缺失或版本存在偏差 | 建议修复，不影响核心编译 |
 | **[ERROR]** | 关键依赖缺失或版本不兼容 | 必须修复，否则无法编译 |
@@ -190,6 +190,7 @@ bash build.sh --pkg
 ```
 
 > [!NOTE] 说明
+>
 > - `build.sh` 会自动检测并继承当前 shell 中的 `http_proxy` 和 `https_proxy` 环境变量，无需额外配置。
 > - 如果使用 git 代理（通过 `git config --global http.proxy` 配置），需确认 shell 环境中也设置了对应的环境变量。可通过 `echo $http_proxy` 验证。
 
@@ -207,17 +208,17 @@ bash build.sh --pkg
    ```
 
    | 第三方包 | 版本 | 下载地址 |
-   |---------|------|---------|
+   | --------- | ------ | --------- |
    | cann-cmake | 读取源码中的`CANN_CMAKE_TAG` | 使用下方命令下载 |
-   | abseil-cpp | 20230802.1 | https://gitcode.com/cann-src-third-party/abseil-cpp/releases/download/20230802.1/abseil-cpp-20230802.1.tar.gz |
-   | json | 3.11.3 | https://gitcode.com/cann-src-third-party/json/releases/download/v3.11.3/json-3.11.3.tar.gz |
-   | boost | 1.87.0 | https://gitcode.com/cann-src-third-party/boost/releases/download/v1.87.0/boost_1_87_0.tar.gz |
-   | protobuf | 25.1 | https://gitcode.com/cann-src-third-party/protobuf/releases/download/v25.1/protobuf-25.1.tar.gz |
-   | symengine | 0.12.0 | https://gitcode.com/cann-src-third-party/symengine/releases/download/v0.12.0/symengine-0.12.0.tar.gz |
-   | googletest | 1.14.0 | https://gitcode.com/cann-src-third-party/googletest/releases/download/v1.14.0/googletest-1.14.0.tar.gz |
-   | mockcpp | 2.7 | https://cann-3rd.obs.cn-north-4.myhuaweicloud.com/mockcpp/mockcpp-2.7.tar.gz |
-   | mockcpp patch | 2.7-h5 | https://gitcode.com/cann-src-third-party/mockcpp/releases/download/v2.7-h5/mockcpp-2.7-h5.patch |
-   | makeself | 2.5.0 | https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz |
+   | abseil-cpp | 20230802.1 | <https://gitcode.com/cann-src-third-party/abseil-cpp/releases/download/20230802.1/abseil-cpp-20230802.1.tar.gz> |
+   | json | 3.11.3 | <https://gitcode.com/cann-src-third-party/json/releases/download/v3.11.3/json-3.11.3.tar.gz> |
+   | boost | 1.87.0 | <https://gitcode.com/cann-src-third-party/boost/releases/download/v1.87.0/boost_1_87_0.tar.gz> |
+   | protobuf | 25.1 | <https://gitcode.com/cann-src-third-party/protobuf/releases/download/v25.1/protobuf-25.1.tar.gz> |
+   | symengine | 0.12.0 | <https://gitcode.com/cann-src-third-party/symengine/releases/download/v0.12.0/symengine-0.12.0.tar.gz> |
+   | googletest | 1.14.0 | <https://gitcode.com/cann-src-third-party/googletest/releases/download/v1.14.0/googletest-1.14.0.tar.gz> |
+   | mockcpp | 2.7 | <https://cann-3rd.obs.cn-north-4.myhuaweicloud.com/mockcpp/mockcpp-2.7.tar.gz> |
+   | mockcpp patch | 2.7-h5 | <https://gitcode.com/cann-src-third-party/mockcpp/releases/download/v2.7-h5/mockcpp-2.7-h5.patch> |
+   | makeself | 2.5.0 | <https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz> |
 
 2. 将下载的包拷贝到编译环境的 `output/third_party/` 对应子目录下（如不存在则创建）：
 
@@ -272,8 +273,8 @@ bash build.sh --pkg
      git apply ${GRAPH_AUTOFUSION_HOME}/output/third_party/mockcpp-2.7-h5.patch
    )
    ```
-   上述校验在子Shell中执行，退出后仍位于源码根目录，可继续执行后续构建命令。
 
+   上述校验在子Shell中执行，退出后仍位于源码根目录，可继续执行后续构建命令。
 
    如果 patch 放在备用路径，请将上述命令中的 patch 路径替换为 `${GRAPH_AUTOFUSION_HOME}/output/third_party/pkg/mockcpp-2.7-h5.patch`。
 
@@ -290,6 +291,7 @@ bash build.sh --pkg
    ```
 
 > [!NOTE] 说明
+>
 > - 如果不指定 `--cann_3rd_lib_path`，默认查找路径为 `./output/third_party`，因此只要包放在该默认路径下，编译时也可省略此参数。
 > - CMake 构建脚本会优先检查本地路径是否已存在对应 tarball，存在则跳过下载。
 
@@ -308,6 +310,7 @@ bash build.sh --pkg
 ```
 
 > [!NOTE]说明
+>
 > - 此处的安装路径（无论默认还是指定）需与前面安装 cann-toolkit 包时的路径保持一致。
 > - --full          全量模式安装。
 > - --install-path  指定安装路径，不指定则默认安装在`/usr/local/Ascend`（root 用户）或`${HOME}/Ascend`（非 root 用户）目录。

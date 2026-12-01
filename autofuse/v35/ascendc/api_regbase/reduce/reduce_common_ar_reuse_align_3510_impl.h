@@ -274,10 +274,10 @@ __simd_vf__ inline void ReduceAROverVLVFImpl(__ubuf__ T *dstAddr, __ubuf__ T *sr
       for (uint16_t loopR = 0; loopR < inplaceRepeats; loopR++) {
         mask = Reg::UpdateMask<T, Trait>(sreg0);
         for (uint16_t loopA = 0; loopA < static_cast<uint16_t>(dimA); loopA++) {
-          Reg::LoadAlign(vregMain, srcAddr + loopA * dimRAxis + loopR * vlSize);
-          Reg::LoadAlign(vregTail, srcAddr + loopA * dimRAxis + mainR + loopR * vlSize);
+          Reg::LoadAlign(vregMain, srcAddr + loopA * dimR + loopR * vlSize);
+          Reg::LoadAlign(vregTail, srcAddr + loopA * dimR + mainR + loopR * vlSize);
           Binaryfunc(vregMain, vregMain, vregTail, mask);
-          Reg::StoreAlign(addr + loopA * dimRAxis + loopR * vlSize, vregMain, mask);
+          Reg::StoreAlign(addr + loopA * dimR + loopR * vlSize, vregMain, mask);
         }
       }
       Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
@@ -466,7 +466,8 @@ template <class T, const Reg::RegTrait &Trait, const uint16_t vlSize, auto Binar
           bool isReuseSource>
 __aicore__ inline void ReduceAROverVLImpl(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, __ubuf__ T *tmpAddr, uint32_t dimA,
                                           uint32_t dimR) {
-  uint32_t mainR = ReduceOpInternal::CalculateMainR(dimR, true, vlSize);
+  uint32_t mainR = isReuseSource ? (1U << (63U - AscendC::ScalarCountLeadingZero(static_cast<uint64_t>(dimR))))
+                                 : ReduceOpInternal::CalculateMainR(dimR, true, vlSize);
   uint32_t tailR = dimR - mainR;
   // A is at least 8 Bytes, dimRAxis will not over b16 max
   // use b16 dimR to accelerate load store address

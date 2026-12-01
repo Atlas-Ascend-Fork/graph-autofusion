@@ -24,14 +24,42 @@
 
 #include "v35/ascir/ascir_codegen_v2.h"
 #include "ascgraph_info_complete.h"
+#include "arg_reduce_utils.h"
 #include "schedule_result.h"
 
 namespace optimize {
 namespace indirect_load_detail {
+// 前端 aten.max.dim/aten.min.dim 会合成为单个 ArgmaxWithValue/ArgminWithValue 节点
+// （value+index 双输出，value 固定在端口 0，见 v2 注册 Output("value")/Output("index")）。
+// 此类 post Reduce 的布局与归约轴推导仅依据 value 输出，与 unary Max/Min 同构；
+// index 输出悬空（无消费者）时安全忽略，index 被外部消费时当前模板不支持，
+// 仍按非法布局拒绝候选。
+bool IsDanglingIndexArgReduce(const af::AscNodePtr &reduce) {
+  if (reduce == nullptr || !ascgen_utils::IsArgReduceWithValueFrontend(reduce->GetType())) {
+    return false;
+  }
+  if (reduce->outputs().size() != 2UL) {
+    return false;
+  }
+  const auto index_anchor = reduce->GetOutDataAnchor(1);
+  return index_anchor == nullptr || index_anchor->GetPeerInDataNodesSize() == 0UL;
+}
+
+// post Reduce 允许的输入输出形态：unary（1 入 1 出），或 index 悬空的
+// ArgmaxWithValue/ArgminWithValue（1 入 2 出，布局推导取 value）。
+bool IsPostReduceOutputShapeSupported(const af::AscNodePtr &reduce) {
+  if (reduce == nullptr || reduce->inputs().size() != 1UL) {
+    return false;
+  }
+  const auto outputs = reduce->outputs();
+  return outputs.size() == 1UL || (outputs.size() == 2UL && IsDanglingIndexArgReduce(reduce));
+}
+
 af::Status BuildPostReduceLayout(const af::AscNodePtr &reduce, PostReduceLayout &layout, bool &is_legal) {
   is_legal = false;
-  GE_ASSERT_TRUE(reduce->inputs().size() == 1UL && reduce->outputs().size() == 1UL,
-                 "IndirectLoad post Reduce must be unary, node[%s] input num:%zu, output num:%zu.",
+  GE_ASSERT_TRUE(IsPostReduceOutputShapeSupported(reduce),
+                 "IndirectLoad post Reduce must be unary or a dangling-index Argmin/ArgmaxWithValue, node[%s] "
+                 "input num:%zu, output num:%zu.",
                  reduce->GetNamePtr(), reduce->inputs().size(), reduce->outputs().size());
   const auto input = reduce->inputs()[0];
   const auto output = reduce->outputs()[0];
@@ -199,9 +227,14 @@ bool HasReduceBeforeGatherAxis(const af::AscNodePtr &indirect_load) {
 // stride 差作为归约依据；保留轴在重排 View 下也可能改变 stride。
 std::vector<af::AxisId> CalcReduceAxesFromNode(const af::AscNodePtr &reduce) {
   std::vector<af::AxisId> reduced_axes;
+  // AscNodeInputs/Outputs::operator()() 每次调用都会执行 Init() 重建内部容器，
+  // 此前返回的元素指针随之失效。因此判定（内部会再次访问 inputs()/outputs()）
+  // 必须先于取元素指针完成，保证 inputs[0]/outputs[0] 存在于最新容器的
+  // 生命周期内；判定与取指针之间不得再插入任何 inputs()/outputs() 调用。
+  const bool shape_supported = IsPostReduceOutputShapeSupported(reduce);
   const auto inputs = reduce->inputs();
   const auto outputs = reduce->outputs();
-  if (inputs.empty() || outputs.empty() || inputs.size() != 1UL || outputs.size() != 1UL) {
+  if (!shape_supported || inputs.empty() || outputs.empty()) {
     return reduced_axes;
   }
   const auto &input_attr = inputs[0]->attr;

@@ -35,6 +35,60 @@ bool HasNodeWithName(AscGraph &graph, const std::string &name) {
   return false;
 }
 
+void SetTensorAttr(AscOpOutput &out, ge::DataType dtype, const std::vector<AxisId> &axes,
+                   const std::vector<Expression> &repeats, const std::vector<Expression> &strides) {
+  out.dtype = dtype;
+  *out.axis = axes;
+  *out.repeats = repeats;
+  *out.strides = strides;
+}
+
+AscGraph BuildArgmaxIndexCastGraph() {
+  AscGraph graph("ut_argmax_index_cast");
+  auto s0 = graph.CreateSizeVar(32);
+  auto s1 = graph.CreateSizeVar(128);
+  auto a0 = graph.CreateAxis("a0", s0);
+  auto a1 = graph.CreateAxis("a1", s1);
+  const std::vector<AxisId> axes = {a0.id, a1.id};
+  const std::vector<Expression> input_shape = {s0, s1};
+  const std::vector<Expression> input_strides = {s1, af::sym::kSymbolOne};
+  const std::vector<Expression> output_shape = {s0, af::sym::kSymbolOne};
+  const std::vector<Expression> output_strides = {af::sym::kSymbolOne, af::sym::kSymbolZero};
+  Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetTensorAttr(data.y, ge::DT_FLOAT, axes, input_shape, input_strides);
+  Load load("load");
+  load.x = data.y;
+  load.attr.sched.axis = axes;
+  SetTensorAttr(load.y, ge::DT_FLOAT, axes, input_shape, input_strides);
+  ArgmaxWithValue argmax("argmax");
+  argmax.x = load.y;
+  argmax.attr.sched.axis = axes;
+  SetTensorAttr(argmax.value, ge::DT_FLOAT, axes, output_shape, output_strides);
+  SetTensorAttr(argmax.index, ge::DT_INT64, axes, output_shape, output_strides);
+  Cast cast("cast");
+  cast.x = argmax.index;
+  SetTensorAttr(cast.y, ge::DT_FLOAT, axes, output_shape, output_strides);
+  Scalar scalar("scalar");
+  scalar.ir_attr.SetValue("1.0");
+  scalar.y.dtype = ge::DT_FLOAT;
+  Broadcast broadcast("broadcast");
+  broadcast.x = scalar.y;
+  SetTensorAttr(broadcast.y, ge::DT_FLOAT, axes, output_shape, output_strides);
+  Add add("add");
+  add.x1 = cast.y;
+  add.x2 = broadcast.y;
+  SetTensorAttr(add.y, ge::DT_FLOAT, axes, output_shape, output_strides);
+  Store store("store");
+  store.x = add.y;
+  SetTensorAttr(store.y, ge::DT_FLOAT, axes, output_shape, output_strides);
+  Output output("output");
+  output.ir_attr.SetIndex(0);
+  output.x = store.y;
+  output.y.dtype = ge::DT_FLOAT;
+  return graph;
+}
+
 class TestImprovePrecisionUT : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -85,6 +139,20 @@ TEST_F(TestImprovePrecisionUT, Fp32ToFp16CastBeforeStore_CastPreserved) {
 
   EXPECT_TRUE(HasNodeWithName(graph, "cast0"));
   EXPECT_TRUE(HasCastOutputDtype(graph, ge::DT_FLOAT16));
+}
+
+TEST_F(TestImprovePrecisionUT, ArgmaxIndexCastToFloat_CastPreserved) {
+  auto graph = BuildArgmaxIndexCastGraph();
+
+  ASSERT_EQ(ImprovePrecisionForAscGraph(graph), af::SUCCESS);
+
+  const auto cast = graph.FindNode("cast");
+  const auto add = graph.FindNode("add");
+  ASSERT_NE(cast, nullptr);
+  ASSERT_NE(add, nullptr);
+  ASSERT_EQ(cast->GetInDataAnchor(0)->GetPeerOutAnchor()->GetIdx(), 1);
+  EXPECT_EQ(cast->GetInDataAnchor(0)->GetPeerOutAnchor()->GetOwnerNode()->GetName(), "argmax");
+  EXPECT_EQ(add->GetInDataAnchor(0)->GetPeerOutAnchor(), cast->GetOutDataAnchor(0));
 }
 
 TEST_F(TestImprovePrecisionUT, UnsupportedCastChain_PreservesRequiredCast) {

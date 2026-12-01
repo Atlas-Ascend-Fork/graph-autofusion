@@ -1,0 +1,10 @@
+case_id,purpose,descriptor,scan,controls,role,model_target
+single_A,GM一维修正,1D且os=1,input_stride;bytes;dtype,单核;继承连续Base;拟合bytes<50000,fit,N_G
+single_B,UB单侧敏感性,1D且is=1,output_stride;bytes;dtype,单核;不重复拟合Base,diagnostic,UB_only_effect
+single_C,GM/UB联合修正,1D且is>1及os>=2,input_stride;output_stride;bytes,继承A/B;拟合bytes<50000,fit,N_GU
+single_large,大数据量外推,1D,bytes>=50000,不参与单核参数估计,validation,N_1_bytes_generalization
+multicore_G,GM非连续多核倍率,1D且os=1,k=1|2|4|8|15|32|56;B;is,冻结Base和单核项;只用约定核数及stride段拟合rho,fit,rho
+multicore_H,联合非连续多核倍率,1D且os=2,k=1|2|4|8|15|32|56;B;is,冻结单核项;与G联合识别rho,fit,rho
+multicore_F_I_J,独立多核验证,原F/I/J descriptor,核数;stride;数据量,不参与rho拟合,validation,N_1_multicore_generalization
+transpose_pilot,二维转置先导实验,二维转置与一维切片,shape;stride,与一维主线分开分析,diagnostic,transpose_inheritance
+dense_validation,密集一维公式验证,1D,k=1|2|4|8|15|32|56;B=32..40960;is=1|2|4|16|32|128|256|1024|2048;os=1|2|8|16,GM/UB span加guard安全过滤;不重拟合以掩盖验证误差,validation,N_1_dense_validation

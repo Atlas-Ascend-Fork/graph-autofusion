@@ -3,63 +3,132 @@ Copyright (c) 2026 Huawei Technologies Co., Ltd.
 Licensed under the CANN Open Software License Agreement Version 2.0.
 -->
 
-# Autofuse Tools
+# Autofuse Tools Description
 
-These tools support Autofuse development, debugging, and issue analysis. They are not runtime APIs. Use each command's `--help` output as the authoritative reference for options.
+The tools here are for development debugging and problem localization, and are not part of the Autofuse runtime APIs. The current tools are described below by 'responsibility—input—command—effect'. For parameter changes, refer to each command's `--help`.
 
-See the [modeling tool index](modeling/README.md) for collection, fitting and replay tools, including [GetOpHeadCost](modeling/v35/common/op_head_cost/README.md) and [IsInf](modeling/v35/vector/isinf/README_en.md).
+For collection, fitting, and recalculation tools, see [the modeling tools directory](modeling/README_en.md), which includes [GetOpHeadCost](modeling/v35/common/op_head_cost/README_en.md) and [IsInf](modeling/v35/vector/isinf/README_en.md).
 
-## MTE2 calibration replay
+## MTE2 Modeling Re-verification
 
-The [Load / NDDMA offline tool](modeling/v35/mte2/README.md) checks archived errors and refits selected models.
+[The Load / NDDMA offline tool](modeling/v35/mte2/README_en.md) supports archived error checking and partial model refitting.
 
-## NDDMA: modeling and ad-hoc prediction/collection
+## NDDMA: Modeling, Single-Configuration Prediction, and Collection
 
 Tool directory: [`modeling/v35/nddma/`](modeling/v35/nddma/README_en.md).
 
-- Purpose: Round1–5 collection, fitting and analysis, plus single-configuration prediction and measurement.
-- Inputs: shape, GM/UB strides, core count and dtype, or measurement CSVs and model JSONs.
-- Commands (from the repository root):
+- Responsibility: Round1–5 data collection, fitting, and analysis, plus ad-hoc single-configuration prediction and measurement.
+- Input: shape, GM/UB strides, core count, and dtype, or existing measurement CSVs and model JSON.
+- Usage (from the repository root):
 
   ```bash
   python3 autofuse/tools/modeling/v35/nddma/Modeling/Data_collection/common/tools/predict_nddma_ad_hoc.py --help
   python3 autofuse/tools/modeling/v35/nddma/Modeling/Data_collection/common/tools/run_nddma_ad_hoc.py --help
   ```
 
-- Results: cycle predictions, formula terms, fitted parameters and measurement analysis. Historical snapshot metrics are marked invalid; collection requires CANN and an Ascend device.
+- Effect: Outputs cycles predictions, per-term formula breakdowns, fitted parameters, and measurement analysis results. Metrics of historical snapshots are marked invalid. Actual collection requires a CANN/Ascend environment.
 
+## ATT-ANALYZE: Template, Tiling, and Profiling Analysis
 
-## ATT-ANALYZE: template, tiling, and profiling analysis
-
-Tool directory: [`att_analyze/`](att_analyze/). The common entry point is:
+Tool directory: [`att_analyze/`](att_analyze/), unified entry:
 
 ```bash
 python3 autofuse/tools/att_analyze/src/att.py --help
 ```
 
-- `summary`: parses a log file or directory and exports operator, case, tiling, objective, and measured performance fields to CSV or text. Missing fields remain empty and are marked by `parse_status`.
-- `compare`: compares two `summary` CSV files, such as default Autofuse versus PGO or a forced template. It reports matched operators, case/tiling differences, and performance changes.
-- `evidence`: converts logs to JSONL evidence with source paths, line numbers, and parse status for subsequent automated analysis.
-- `split-slog`: separates compiler DFX and runtime PROF fragments by operator and graph/result/group/case. It accepts slog, stdout, or a log directory without requiring fixed filenames.
-- `perf-formula`: parses `[PERF]` pipe formulas from tiling output, identifies the bottleneck, and writes a `perf_formula.svg` comparison. It returns a non-zero status when the required evidence is absent.
-- `verify-tiling`: compiles user-provided TensorFlow or Inductor tiling code and checks the `AutofuseTiling` ABI, including block dimensions and workspace results. It prints the selected `aiv_num` and saves `result.json`; `preset_B` defaults to 56 but must be checked against the target hardware.
+### `summary`: Summarize ATT logs
 
-Examples:
+- Responsibility: Extracts operators, graph/result/group/case, tiling arguments, objectives, and result performance from `[PROF]` logs.
+- Input: One log file or a log directory.
+- Usage:
 
-```bash
-python3 autofuse/tools/att_analyze/src/att.py summary run.log -f csv -o summary.csv
-python3 autofuse/tools/att_analyze/src/att.py compare default.csv candidate.csv -f text -o compare.txt
-python3 autofuse/tools/att_analyze/src/att.py evidence run.log -o evidence/
-python3 autofuse/tools/att_analyze/src/att.py split-slog slog/ --op FlashAttentionScore -o split/
-python3 autofuse/tools/att_analyze/src/att.py perf-formula generated/ run.log -o perf/
-python3 autofuse/tools/att_analyze/src/att.py verify-tiling generated/ --scene tf --preset B --aiv-num 56 -o verify/
-```
+  ```bash
+  python3 autofuse/tools/att_analyze/src/att.py summary run.log -f csv -o summary.csv
+  ```
 
-`FINAL_TILING` records include graph/result/group/case/key, template name, `score`, pipe estimates, and tiling representation. Long records use `FINAL_TILING_BEGIN/CHUNK/END`; the producer uses `hash_alg=att_mix64_v1` for integrity checks, while the parser remains compatible with historical SHA-256 framed logs.
+- Effect: Generates a CSV with columns such as `Operator`, `Case`, and `Objective Value`. When log fields are missing, empty values are kept and `parse_status` is marked. It never fakes measured values with 0 or the objective.
 
-## NWA `fusion_precision_analyzer`: fusion precision diagnosis
+The `FINAL_TILING` runtime records use the readable value `src=runtime` (the historical compact alias `src=r` stays compatible), and candidate records use `src=compile` or
+`src=candidate`. A record contains at least `graph/result/group/case/key`, the template name, `score`, `pipe_est`, and
+`tiling_repr`; `case` and `key` must not be mixed. When a single record exceeds about 800 characters, use
+`FINAL_TILING_BEGIN/CHUNK/END`. The parser validates the chunk order, lengths, and ATT-Mix64-v1, and marks failures as
+`incomplete_final_tiling` without keeping partial reprs. With only plog, candidates are all that can be analyzed. Adding profiling
+enables comparing model estimates with measured cycles, but `FINAL_TILING` is still required to confirm the runtime final selection.
 
-Tool directory: [`nwa_tool/`](nwa_tool/). Compare graphs and NPY data from Autofuse enabled and disabled runs to locate the fusion operator responsible for a precision regression.
+### `compare`: Compare Two Selection Results
+
+- Responsibility: Compares the CSVs of the default configuration against PGO, forced templates, or other candidate configurations, identifying field and performance differences.
+- Input: Two CSVs generated by `summary`. The same graph/result/group matches even when cases differ.
+- Usage:
+
+  ```bash
+  python3 autofuse/tools/att_analyze/src/att.py compare default.csv candidate.csv -f text -o compare.txt
+  ```
+
+- Effect: Outputs common operators, operators existing on only one side, case/tiling differences, and performance changes. A negative cycle difference usually means the candidate is faster.
+
+### `evidence`: Export Machine-Readable Evidence
+
+- Responsibility: Converts raw ATT logs into JSONL with source line numbers and parse statuses, for skills or other programs to analyze further.
+- Input: A log file or directory.
+- Usage:
+
+  ```bash
+  python3 autofuse/tools/att_analyze/src/att.py evidence run.log -o evidence/
+  ```
+
+- Effect: Generates `att-evidence.jsonl` and a tool manifest. Each record contains the operator, case, tiling, objective, `source_path`, `source_line`, and `parse_status`.
+
+### `split-slog`: Split DFX/PROF Logs
+
+- Responsibility: Splits build-time `[DFX]` model-info segments and runtime `[PROF]` segments by operator and graph/result/group/case.
+- Input: slog, stdout, or a log directory. Fixed file names are not required.
+- Usage:
+
+  ```bash
+  python3 autofuse/tools/att_analyze/src/att.py split-slog slog/ --op FlashAttentionScore --case r=1,g=0,c=2 -o split/
+  ```
+
+- Effect: Generates real-numbered `case*.log` files under `split/<operator>/compiler/...` and `split/<operator>/runtime/...`, making DFX boundaries viewable per case.
+
+### `perf-formula`: Analyze `[PERF]` Pipe Formulas
+
+- Responsibility: Parses the Load/Store/Vector pipe formulas output by tiling functions, marks bottlenecks, and compares sensitive arguments across cases.
+- Input: A directory containing tiling source files and `[PERF]` logs.
+- Usage:
+
+  ```bash
+  python3 autofuse/tools/att_analyze/src/att.py perf-formula generated/ run.log --case r=0,g=0,c=1 -o perf/
+  ```
+
+- Effect: Generates `perf_formula.svg`. Red nodes in the figure are the current largest pipe, and cross-case regions show the arguments with the largest variance. Without `[PERF]`, the command returns non-zero and reports insufficient evidence.
+
+### `verify-tiling`: Verify the TensorFlow/Inductor Tiling ABI
+
+- Responsibility: Builds the user-provided tiling functions, calls `AutofuseTiling` with an explicit ABI, and checks the block_dim and workspace return values.
+- Input: A directory of TensorFlow tiling C++ files, or an Inductor directory containing `output_code.py`. Requires an Ascend build environment.
+- Usage:
+
+  ```bash
+  python3 autofuse/tools/att_analyze/src/att.py verify-tiling generated/ \
+    --scene inductor --input-json input.json --keep-build -o verify/
+
+  # TensorFlow dynamic ABI. The actual aiv_num used is printed before execution, and --aiv-num overrides the preset
+  python3 autofuse/tools/att_analyze/src/att.py verify-tiling generated/ \
+    --scene tf --preset B --aiv-num 56 -o verify/
+  ```
+
+- Effect: The console shows the build and run results, and `verify/result.json` stores the status, return values, and failure reasons. Build or run failures return a non-zero exit code. `output_code.py` reads only literal artifacts and never executes code in them.
+- Before execution, `aiv_num`, `ub_size`, dynamic dimensions, and the configuration source are printed for the user to check the hardware. `preset_B` defaults to `aiv_num=56`, which must not be treated as a fixed spec for all chips. `aiv_num` is used only by the TensorFlow tiling ABI, and the Inductor ABI does not use it.
+
+## NWA `fusion_precision_analyzer`: Fusion Precision Localization
+
+Tool directory: [`nwa_tool/`](nwa_tool/). When precision is normal with automatic fusion off but degrades with it on, compare the dumped graphs and NPY data on both sides to locate the fused operator causing the error.
+
+- Mode 1 (default): Batch-compare fused operator inputs/outputs by dumped-graph mapping.
+- Mode 2: Directly compare two NPY files.
+
+Example:
 
 ```bash
 python3 autofuse/tools/nwa_tool/fusion_precision_analyzer.py \
@@ -70,4 +139,12 @@ python3 autofuse/tools/nwa_tool/fusion_precision_analyzer.py --mode 2 \
   --npy-a open.npy --npy-b close.npy
 ```
 
-The tool reports cosine similarity, maximum absolute and relative errors, and statuses such as `OK`, `FILE_NOT_FOUND`, and `SHAPE_MISMATCH`. See [`nwa_tool/README.md`](nwa_tool/README.md) for the complete option and format reference.
+Effect: Outputs cosine similarity, maximum absolute error, maximum relative error, and status (such as `OK`, `FILE_NOT_FOUND`, and `SHAPE_MISMATCH`). For the full arguments and format conversion rules, see [`nwa_tool/README_en.md`](nwa_tool/README_en.md).
+
+## Common Notes
+
+- ATT `[PROF]`/`[DFX]` collection usually requires `ASCEND_SLOG_PRINT_TO_STDOUT=1` and `ASCEND_GLOBAL_LOG_LEVEL=1` in the user command. `att_profiling` only means the tiling function duration statistics.
+- Skills are read-only by default. Re-execution, building, profiling, or PGO must be provided by the user with explicit authorization.
+- Raw evidence and analysis conclusions should be archived separately, and existing archives are not overwritten.
+- Install dependencies: ATT Excel output needs `openpyxl`, and the NWA tools need `numpy`.
+- `autofuse/tools/att_analyze/tests/data/` holds fixed regression samples. When real log formats change, add sanitized new fixtures and sync the `summary`/`evidence` expectations instead of overwriting old samples.

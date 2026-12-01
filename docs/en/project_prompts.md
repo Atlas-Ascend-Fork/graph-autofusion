@@ -2,11 +2,12 @@
 
 ## File Description
 
-This file stores **AI-assisted development prompts related to the Graph-autofusion project**.  
-You can copy these prompts directly to VSCode Chat (GitHub Copilot Chat / ChatGPT Codex) for use.  
+This file stores **AI-assisted development prompts related to the Graph-autofusion project**.
+You can copy these prompts directly to VSCode Chat (GitHub Copilot Chat / ChatGPT Codex) for use.
 They help developers quickly initialize environments, run tests, or collaborate with intelligent agents.
 
 > Note:
+>
 > - This file only records reusable intelligent agent prompts. It does not execute during project build or runtime.
 > - Agents do not automatically read this file. They load only when manually referenced (for example, typing "read #file:doc/project_prompts.md").
 > - When the project adds new development workflows, test tasks, or components (such as superkernel or autofuse-core), append corresponding prompt templates to this file.
@@ -15,7 +16,7 @@ They help developers quickly initialize environments, run tests, or collaborate 
 
 ## Environment Initialization and Testing Prompt
 
-This prompt helps quickly initialize the Graph-autofusion project development environment in VSCode Copilot / ChatGPT Codex.  
+This prompt helps quickly initialize the Graph-autofusion project development environment in VSCode Copilot / ChatGPT Codex.
 It also verifies whether pytest tests pass correctly.
 
 ```prompt
@@ -35,12 +36,12 @@ Use the Python virtual environment in the project root directory:
 
 ## Initial Task
 
-1. **Read and understand the project structure and dependencies**  
-2. **Execute pytest tests** (run `pytest` in project root)  
-   - If tests fail, list failed test items, error stack (traceback), and possible causes.  
-   - Do not modify any code.  
-3. **Report results** (summarize test results)  
-   - When successful, state the number of tests and execution time.  
+1. **Read and understand the project structure and dependencies**
+2. **Execute pytest tests** (run `pytest` in project root)
+   - If tests fail, list failed test items, error stack (traceback), and possible causes.
+   - Do not modify any code.
+3. **Report results** (summarize test results)
+   - When successful, state the number of tests and execution time.
    - When failed, focus on possible dependency or environment issues.
 
 ---
@@ -55,8 +56,8 @@ After all pytest tests pass, we will:
 ---
 
 ## Rules
-- Execute all system commands (such as `pytest`, `pip install`, `python setup.py build`) in the project root directory.  
-- Modify source code only when I explicitly instruct.  
-- Use Chinese for output reports. Keep code and commands in English.  
+- Execute all system commands (such as `pytest`, `pip install`, `python setup.py build`) in the project root directory.
+- Modify source code only when I explicitly instruct.
+- Use Chinese for output reports. Keep code and commands in English.
 
 ```

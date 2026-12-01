@@ -46,9 +46,9 @@ Use the table below to route quickly to a sample. Refer to the README in each sa
 
 | Type | Sample | Documentation and instructions |
 | --- | --- | --- |
-| JIT | [example01_super_kernel_base](./jit/example01_super_kernel_base/README_en.md) | [README.md](./jit/example01_super_kernel_base/README.md) / [README_en.md](./jit/example01_super_kernel_base/README_en.md) |
-| JIT | [example02_super_kernel_profiling](./jit/example02_super_kernel_profiling/README_en.md) | [README.md](./jit/example02_super_kernel_profiling/README.md) / [README_en.md](./jit/example02_super_kernel_profiling/README_en.md) |
-| JIT | [example03_super_kernel_runtime_ascendc_only](./jit/example03_super_kernel_runtime_ascendc_only/README_en.md) | [README.md](./jit/example03_super_kernel_runtime_ascendc_only/README.md) / [README_en.md](./jit/example03_super_kernel_runtime_ascendc_only/README_en.md) |
-| AOT | [example01_dual_stream](./aot/example01_dual_stream/README_en.md) | [README.md](./aot/example01_dual_stream/README.md) / [README_en.md](./aot/example01_dual_stream/README_en.md) |
-| AOT | [example02_sk_options](./aot/example02_sk_options/README_en.md) | [README.md](./aot/example02_sk_options/README.md) / [README_en.md](./aot/example02_sk_options/README_en.md) |
-| AOT | [example03_kernel_pybind](./aot/example03_kernel_pybind/README_en.md) | [README.md](./aot/example03_kernel_pybind/README.md) / [README_en.md](./aot/example03_kernel_pybind/README_en.md) |
+| JIT | [example01_super_kernel_base](./jit/example01_super_kernel_base/README_en.md) | [README.md](jit/example01_super_kernel_base/README_en.md) / [README_en.md](./jit/example01_super_kernel_base/README_en.md) |
+| JIT | [example02_super_kernel_profiling](./jit/example02_super_kernel_profiling/README_en.md) | [README.md](jit/example02_super_kernel_profiling/README_en.md) / [README_en.md](./jit/example02_super_kernel_profiling/README_en.md) |
+| JIT | [example03_super_kernel_runtime_ascendc_only](./jit/example03_super_kernel_runtime_ascendc_only/README_en.md) | [README.md](jit/example03_super_kernel_runtime_ascendc_only/README_en.md) / [README_en.md](./jit/example03_super_kernel_runtime_ascendc_only/README_en.md) |
+| AOT | [example01_dual_stream](./aot/example01_dual_stream/README_en.md) | [README.md](aot/example01_dual_stream/README_en.md) / [README_en.md](./aot/example01_dual_stream/README_en.md) |
+| AOT | [example02_sk_options](./aot/example02_sk_options/README_en.md) | [README.md](aot/example02_sk_options/README_en.md) / [README_en.md](./aot/example02_sk_options/README_en.md) |
+| AOT | [example03_kernel_pybind](./aot/example03_kernel_pybind/README_en.md) | [README.md](aot/example03_kernel_pybind/README_en.md) / [README_en.md](./aot/example03_kernel_pybind/README_en.md) |

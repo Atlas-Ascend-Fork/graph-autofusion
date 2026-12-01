@@ -23,7 +23,7 @@ opencode 启动
 ### 第一层：本地自定义 Skills
 
 | 属性 | 说明 |
-|-----------|-------------|
+| ----------- | ------------- |
 | 路径 | `.claude/skills/<name>/SKILL.md` |
 | 管理方式 | 随项目 git 提交，团队共享 |
 | 适用场景 | 项目强相关的定制能力 |
@@ -31,7 +31,7 @@ opencode 启动
 当前包含：
 
 | Skill | 功能 |
-|-------|------|
+| ------- | ------ |
 | `cann-toolkit-installer` | 自动下载安装 CANN Toolkit |
 | `default-skills` | 默认 Skills 安装入口（触发远程安装脚本） |
 | `af-build-runner` | 编译构建辅助（build.sh、CMake 配置、编译错误解析） |
@@ -41,7 +41,7 @@ opencode 启动
 ### 第二层：远程自动安装 Skills
 
 | 属性 | 说明 |
-|------|------|
+| ------ | ------ |
 | 路径 | `.claude/skills/_remote/<name>/SKILL.md`（符号链接到一级目录） |
 | 管理方式 | 启动时自动从远程仓库拉取更新，`.gitignore` 忽略 |
 | 远程仓库 | `https://gitcode.com/cann-agent/skills.git` |
@@ -50,7 +50,7 @@ opencode 启动
 当前包含：
 
 | Skill | 功能 |
-|-------|------|
+| ------- | ------ |
 | `gitcode-pr` | 创建 PR、获取评论、查看讨论 |
 | `gitcode-issue` | 读取 Issue 详情和评论 |
 | `gitcode-pipeline` | 触发流水线并监控状态 |
@@ -87,7 +87,7 @@ opencode 启动
 ### 第三层：第三方插件 Skills
 
 | 属性 | 说明 |
-|------|------|
+| ------ | ------ |
 | 路径 | `~/.cache/opencode/node_modules/superpowers/skills/` |
 | 管理方式 | 在 `.opencode/opencode.json` 中配置 git 仓库，opencode 自动安装到缓存目录 |
 | 适用场景 | 通用开发方法论，社区维护，按需引入 |
@@ -103,7 +103,7 @@ opencode 启动
 当前包含 14 个通用工作流 Skills：
 
 | 类别 | Skills |
-|------|--------|
+| ------ | -------- |
 | 流程控制 | `brainstorming`, `writing-plans`, `executing-plans` |
 | 开发方法 | `test-driven-development`, `systematic-debugging` |
 | 代码审查 | `requesting-code-review`, `receiving-code-review` |
@@ -166,7 +166,7 @@ opencode 启动
 **效果：**
 
 | 内容 | 状态 | 说明 |
-|------|------|------|
+| ------ | ------ | ------ |
 | 白名单内 5 个本地 Skills | 跟踪 | git 管控，团队共享 |
 | 远程 Skills（`_remote/` + 符号链接） | 忽略 | 启动时自动安装，不提交 |
 | 开发者自建 Skill | 忽略 | 需显式添加白名单才能提交 |
@@ -224,17 +224,17 @@ description: |
 mkdir -p .claude/skills/my-skill
 ```
 
-2. 编写 `SKILL.md`，遵循标准格式（见上方"模块化 Skill 包结构"章节）
+1. 编写 `SKILL.md`，遵循标准格式（见上方"模块化 Skill 包结构"章节）
 
-3. 编写 `README.md`，说明 Skill 的用途、触发场景和使用示例
+2. 编写 `README.md`，说明 Skill 的用途、触发场景和使用示例
 
-4. 在 `.claude/skills/.gitignore` 中添加白名单条目：
+3. 在 `.claude/skills/.gitignore` 中添加白名单条目：
 
 ```gitignore
 !my-skill/
 ```
 
-5. 提交到 git 即可团队共享
+1. 提交到 git 即可团队共享
 
 ### 新增远程 Skill
 
@@ -276,7 +276,7 @@ mkdir -p .claude/skills/my-skill
 ### 贡献规范
 
 | 规则 | 说明 |
-|------|------|
+| ------ | ------ |
 | **命名** | 小写字母 + 连字符，项目专属 Skill 使用 `af-` 前缀（如 `af-build-runner`），通用 Skill 不加前缀 |
 | **作用域** | 必须与 graph-autofusion 项目相关 |
 | **无副作用** | Skill 不应修改用户文件系统（除明确告知的操作） |
@@ -297,7 +297,7 @@ mkdir -p .claude/skills/my-skill
 ## 各层对比
 
 | | 本地 Skills | 远程 Skills | 插件 Skills |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | **存放位置** | `.claude/skills/` | `.claude/skills/_remote/` | `~/.cache/opencode/` |
 | **版本管控** | 项目 git | 远程仓库独立 git | 插件仓库独立 git |
 | **更新方式** | 手动 git pull | 启动时自动拉取 | opencode 自动安装 |

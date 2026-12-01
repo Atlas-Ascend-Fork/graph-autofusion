@@ -256,7 +256,7 @@ Reuse `PlanSelection`, `TilingFieldSchema`, and field identities. `TilingCodeBun
 
 Enumerate candidates linearly in schedule order. Map winning keys through existing identity helpers. Build any required index within the current request, without a persistent template inventory. PlanSelector does not evaluate cost expressions or infer global identity from a local group_id.
 
-Follow the [Codegen semantic naming rules](../../../../docs/zh/autofuse/design/features/codegen.md#template-semantic-naming) and [Schedule semantic propagation rules](../../../../docs/zh/autofuse/design/features/schedule.md#template-semantic-propagation). Do not add implementation categories. Propagate strategies/roles from Schedule and collect API features at final API selection points. Carry complete graph/result/group/key/subcase/template and reuse logical identities in the winning snapshot. Do not solve again to obtain names or mask missing information with parent names.
+Follow the [Codegen semantic naming rules](../../../../docs/en/autofuse/design/features/codegen.md#template-semantic-naming) and [Schedule semantic propagation rules](../../../../docs/en/autofuse/design/features/schedule.md#template-semantic-propagation). Do not add implementation categories. Propagate strategies/roles from Schedule and collect API features at final API selection points. Carry complete graph/result/group/key/subcase/template and reuse logical identities in the winning snapshot. Do not solve again to obtain names or mask missing information with parent names.
 
 ### Process Design
 

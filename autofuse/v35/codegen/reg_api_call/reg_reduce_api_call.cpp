@@ -114,18 +114,6 @@ Status GetReduceTmpBufferId(const std::unordered_map<int64_t, int64_t> &tmp_buf_
   return af::SUCCESS;
 }
 
-Status GetReduceMainTmpBufferId(const std::unordered_map<int64_t, int64_t> &tmp_buf_id,
-                                const std::string &is_reuse_source, int64_t &buffer_id) {
-  const auto iterator = tmp_buf_id.find(-1L);
-  if (iterator != tmp_buf_id.end()) {
-    buffer_id = iterator->second;
-    return af::SUCCESS;
-  }
-  GE_CHK_BOOL_RET_STATUS(is_reuse_source == "true", af::FAILED,
-                         "RegReduceApiCall(id) cannot find tmp buffer id to use.");
-  return af::SUCCESS;
-}
-
 Status PrepareReduceApiParam(const TPipe &tpipe, const Tensor &x, const Tensor &y, const std::string &api_name,
                              const std::string &dtype_name, const std::string &x_name_after_reinterpret,
                              int32_t type_value, const std::string &reduce_pattern, const std::string &is_reuse_source,
@@ -182,10 +170,6 @@ Status RegReduceApiCall::ParseAttr(const ascir::NodeView &node) {
 Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                                        const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                                        const std::vector<std::reference_wrapper<const Tensor>> &outputs) const {
-  // 获取tmp_buf复用TBuf的id
-  int64_t id = -1L;
-  GE_CHK_STATUS_RET(GetReduceMainTmpBufferId(this->tmp_buf_id, is_reuse_source_, id));
-
   auto iter = reduce_type_map.find(this->api_name_);
   GE_CHK_BOOL_RET_STATUS(iter != reduce_type_map.end(), af::FAILED, "Codegen unsupported reg reduce api::%s",
                          this->api_name_.c_str());
@@ -225,8 +209,10 @@ Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<asc
   // need_multi_reduce 时输出到 tmp_reduce[0]
   AppendReduceInputOutputParams(tpipe, x, y, current_axis, input_name, output_name, need_multi_reduce, *api_param);
 
-  // 设置tmp_buf_name（如果不是reuse_source）
-  if (is_reuse_source_ != "true") {
+  const bool needs_widened_tmp = x.dtype == ge::DT_INT8 && api_name_ == "ReduceSum";
+  if (is_reuse_source_ != "true" || needs_widened_tmp) {
+    int64_t id = -1L;
+    GE_CHK_STATUS_RET(GetReduceTmpBufferId(tmp_buf_id, -1L, "sharedTmpBuffer", id));
     api_param->tmp_buf_name = tpipe.tmp_buf.name + "_" + std::to_string(id);
   }
   api_param->cal_count = CombinedExprFactory::SymbolVar("tmp_reduce_shape");

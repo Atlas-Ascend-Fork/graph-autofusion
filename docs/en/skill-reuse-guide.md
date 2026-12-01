@@ -10,7 +10,7 @@ The project ships 30 local Skills: 9 general development Skills, 7 SuperKernel o
 
 | Document | Purpose | Audience |
 |----------|---------|----------|
-| [opencode-skill-management.md](../zh/opencode-skill-management.md) | Three-layer Skill architecture, management, contribution | Skill maintainers, contributors |
+| [opencode-skill-management.md](opencode-skill-management.md) | Three-layer Skill architecture, management, contribution | Skill maintainers, contributors |
 | **This document** | **How to reuse built-in Skills without cannbot** | **External developers (integrating with other AI tools or manual reading)** |
 
 ## Skill Overview
@@ -279,11 +279,11 @@ Reusing existing Skills is unaffected. **To add a new custom Skill**, add a whit
 !my-skill/**
 ```
 
-See [opencode-skill-management.md](../zh/opencode-skill-management.md) "`.gitignore` Configuration" section for details.
+See [opencode-skill-management.md](opencode-skill-management.md) "`.gitignore` Configuration" section for details.
 
 ### Third-Party Plugin Skills Out of Scope
 
-Third-party plugin Skills like `superpowers` are configured by `.opencode/opencode.json`, located in `~/.cache/opencode/`, and are not project-built-in. This document does not provide reuse guidance for them. See [opencode-skill-management.md](../zh/opencode-skill-management.md) "Third Layer: Third-Party Plugin Skills" section.
+Third-party plugin Skills like `superpowers` are configured by `.opencode/opencode.json`, located in `~/.cache/opencode/`, and are not project-built-in. This document does not provide reuse guidance for them. See [opencode-skill-management.md](opencode-skill-management.md) "Third Layer: Third-Party Plugin Skills" section.
 
 ## FAQ
 
@@ -305,8 +305,8 @@ A: No. In manual reading scenarios, scripts are for reference only; understandin
 
 **Q: What's the difference between remote and local Skills?**
 
-A: Local Skills (30) are git-tracked; `git clone` gets them. Remote Skills (4) are not in git; install via `default-skills` or manual clone to `.claude/skills/_remote/`. See [opencode-skill-management.md](../zh/opencode-skill-management.md).
+A: Local Skills (30) are git-tracked; `git clone` gets them. Remote Skills (4) are not in git; install via `default-skills` or manual clone to `.claude/skills/_remote/`. See [opencode-skill-management.md](opencode-skill-management.md).
 
 **Q: How do I contribute a new Skill?**
 
-A: See the "Add a Local Skill" section of [opencode-skill-management.md](../zh/opencode-skill-management.md): create a modular Skill package → write `SKILL.md` + `README.md` → add whitelist entry to `.gitignore` → submit a PR.
+A: See the "Add a Local Skill" section of [opencode-skill-management.md](opencode-skill-management.md): create a modular Skill package → write `SKILL.md` + `README.md` → add whitelist entry to `.gitignore` → submit a PR.

@@ -1,77 +1,747 @@
-# MLIR Workspace Offset Chain
+# Workspace Offset Chain Design for the MLIR Path
 
 English | [简体中文](./2026-09-23-mlir-workspace-offset-chain-design.md)
 
-> English companion summary, not a full translation. The [Chinese source](2026-09-23-mlir-workspace-offset-chain-design.md)
-> retains the detailed design, tables, commands, dated evidence and open decisions.
-> Historical results below are source records, not newly executed validation.
+> Status: In design (2026-09-23)
+> Related: [2026-09-21-afir-reduce-sum-ra-lowering-design.md](2026-09-21-afir-reduce-sum-ra-lowering-design_en.md) §3.8 / §3.10,
+> [2026-08-13-tiling-data-schema-and-header-generation-design.md](2026-08-13-tiling-data-schema-and-header-generation-design_en.md)
 
-## Introduction
+# Introduction
 
-### Purpose
+## Purpose
 
-Represent scheduled Workspace tensors through the bridge, AFIR and lowering as offset GlobalTensor views. Two-stage RCore execution must read the intermediates written by the preceding stage.
+The RCore (reduce multi-core two-phase) template requires phase 2 to read the intermediate results phase 1 wrote into the GM workspace.
+The current MLIR lowering path pushes the `Workspace` node back at `ScheduleToAfir`, and the whole template chain cannot go through.
 
-### Scope
+This document settles the complete representation and lowering scheme for workspace tensors on the MLIR path, from a "scheduler node"
+to "an offset-carrying `GlobalTensor` in the kernel". The target readers are developers of the autofuse MLIR backend. The expected output is an implementable change list,
+acceptance conventions, and a test design.
 
-This page summarizes the linked Autofuse MLIR record. It introduces no new runtime
-behavior, API, supported platform or implementation decision.
+## Scope
 
-## General Overview
+**Included**:
 
-### Software and Product Environment
+- The representation of the `Workspace` scheduling node in AFIR (bridge: `ScheduleToAfir` / `AfirBuilder`)
+- The AFIRToAscendC side materializing that representation into `GlobalTensor` + a byte-offset `SetGlobalBuffer`
+- The docking of the above representation with the existing tiling-side workspace protocol (the ATT-generated Reset/Update/Finalize),
+  and the validation that "the offset really will be assigned"
 
-The subject belongs to the Autofuse MLIR compilation and validation workflow.
-CANN, AscendC, ATT and LLVM/MLIR requirements are those documented in the source;
-this summary does not change their versions or supported configurations.
+**Not included**:
 
-### Functionality, Constraints, Assumptions and Dependencies
+- The workspace allocation policy itself (reuse, alignment, lifetime) — following the existing ATT/scheduler convention, unchanged this time
+- The lowering of RCore's reduce semantics (belongs to the RA design document)
+- The legacy `autofuse/codegen` path — untouched this time, referenced only as the behavioral baseline
 
-Workspace identity, byte offsets, tiling fields and aggregate kernel arguments must remain consistent across stages. The source contains the detailed implementation plan and historical status; this companion does not assert a fresh device validation.
+## Components Involved
 
-## Requirements and Design
+Autofuse Codegen/Backend (`autofuse/mlir/bridge`, `autofuse/mlir/conversion`, `autofuse/mlir/common`).
+SuperKernel, Python bindings, and packaging are not involved.
 
-### Overall Approach and Functional Requirements
+# General Overview
 
-Follow the source for inputs, processing rules, outputs, failure behavior and
-module-level responsibilities. Existing identifiers and historical commands must
-be interpreted with the source migration notes; this summary adds no alternatives.
+## Software Overview
 
-### Nonfunctional Requirements and Cross-Feature Impact
+### Project Introduction
 
-This documentation-only addition does not change SuperKernel Python or C++/AOT
-interfaces, Autofuse graph rewriting, code generation, AscendC/runtime calls,
-Python/C++ bindings, packaging or compatibility. Implementation requirements and
-cross-feature decisions remain those of the linked source.
+The workspace is a piece of GM space requested by the host side per the tiling result and passed in through the kernel's last
+`GM_ADDR` parameter. Multiple workspace tensors share this one parameter, each one's starting position determined by the
+**byte offset** given by the `workspace<ID>` field in TilingData.
 
-### Performance
+### The legacy Behavior Baseline (findings of this investigation)
 
-No compilation, execution, memory or package-size change is introduced by this
-companion page. Performance conclusions about the implementation require the
-source measurement conditions and cannot be inferred from this summary.
+The legacy path consists of a three-stage protocol, all completed by the **ATT-generated tiling func**:
 
-### Interfaces and Software Design
+| Stage | Generation location | Generated content |
+|----|----------|----------|
+| Reset | `tiling_code_gen_impl.cpp:3532` `ResetWorkspaceSizes` | For each id, `set_workspace<ID>(0)` |
+| Update | `tiling_code_gen_impl.cpp:3564` `GenUpdateWorkspace` | `set_workspace<ID>(max(get_workspace<ID>(), workspace_map[ID]))` |
+| Finalize | `tiling_code_gen_impl.cpp:3538` `FinalizeWorkspaceOffsets` | Prefix sum over the fixed id order, rewriting **sizes** into **offsets** |
 
-No interface is added or modified here; no API/ABI review or caller migration is
-introduced by this page. Data structures, ownership, algorithms, control flow,
-module changes, system errors and interface errors are described in the source.
+That is, the `workspace<ID>` field is dual-semantics: during tiling it stores sizes, and after `FinalizeWorkspaceOffsets`
+it stores offsets. The comment in the ATT source states this (`tiling_code_gen_impl.cpp:3530`).
 
-### Safety and Compatibility
+The source of `workspace_map`: `AscendGraphParser::ParseWorkspaceNode` (`ascend_graph_parser.cpp:612`)
+takes `CalculateOneWorkspaceSize` for each `Workspace` node by `tensor_id`, takes the `Max` for the same id, stores it in
+`tuning_space_->workspace_size_map`, and then through `model_info.workspace_size_map` the body of `SetWorkspaceSize` is generated by
+`GenWorkspaceRelatedVars` (`base_types_printer.cpp:104`).
 
-No new code or resource lifecycle is introduced. This page does not relax input
-validation, arithmetic bounds, deterministic graph rewriting, runtime lifetimes,
-license obligations, or the source compatibility constraints.
+The kernel-side read is at `codegen_kernel.cpp:2087` `AppendWorkspaceTensorInit`:
 
-### Test Design
+```cpp
+tensor->second.SetGlobalBuffer(workspace_buffer_arg, "workspace" + to_string(tId), local_result);
+```
 
-The validation boundary for this change is documentation: check the companion
-link, preserve the source file, and run the PR Markdown and pre-commit checks.
-Implementation UT, ST, lit, CPU/NPU E2E, performance and compatibility coverage
-must follow the linked record; creating this page does not establish new passes.
+It finally lands as pointer arithmetic (`codegen_kernel.cpp:521`):
+
+```cpp
+name.SetGlobalBuffer((__gm__ T*)((__gm__ uint8_t*)(workspace) + (workspace2)));
+```
+
+The total (the `workspaceSize` passed to the host) is generated by `TilingLib::GenGetWorkspaceSizeFunc`
+(`codegen_tiling.cpp:1017`): per impl graph, `ws_size += <the sum of this graph's workspace node sizes>`, guarded by that graph's `tiling_key`,
+finally aligned to 512.
+
+### The MLIR Current State and Corrections to Earlier Records
+
+After the investigation, two earlier records need correcting.
+
+**Correction 1: the assignment chain of `workspace<ID>` is already running on the MLIR path; it is not missing.**
+
+Item 4 of RA design document §3.8 wrote "nobody assigns the `workspace<ID>` field". The actual situation: MLIR **splices the ATT-produced
+tiling sources as is** (`TilingFuncEmitter.cpp:378` `AssembleSources(bundle.tiling_functions)`),
+and what `AutofuseTiling` calls is exactly `optiling::GetTiling` (`TilingFuncEmitter.cpp:368`) —
+Reset/Update/Finalize are all inside it. The field names agree on both sides (both `workspace<ID>`), and so do the scopes
+(the `AutofuseTilingData` root layer: on the MLIR side see `GenAggregateTilingData.cpp:116` / `GenTilingData.cpp:50`;
+on the schema side see the `"fusion"` scope of `tiling_field_schema.cpp:211`).
+
+The currently observed "the field is not assigned" is only a **corpus conclusion**: the RCommon corpus has no `Workspace` nodes,
+`workspace_size_map` is empty, so the ATT-generated `SetWorkspaceSize` is just
+`(void)tiling_data; (void)workspace_map;` (`tiling_code_gen_impl.cpp:2264`),
+and `GenWorkspaceOffsetHelpers` is skipped entirely because `workspace_tensor_id_set_` is empty.
+
+**Correction 2: "summing across stages instead of taking the union" is not a defect introduced by MLIR.**
+
+Item 3 of §3.8 recorded `AppendStageWorkspace`'s per-stage accumulation as a risk. After checking,
+`TilingFuncEmitter::EmitWorkspaceHelper` (`TilingFuncEmitter.cpp:278`) is a faithful port of legacy
+`GenGetWorkspaceSizeFunc`: the same per-impl-graph accumulation, the same `tiling_key` guard,
+and the same 512 alignment; even the source of the size expression is the same (both sides use
+`ascgen_utils::CalculateWorkspaceSize(workspaceNodes)`; on the MLIR side see `ScheduleToAfir.cpp:712`).
+
+Both paths double-count the total when "multiple impl graphs share the same workspace tensor" — the total is too large,
+the offsets are correct; it is a **shared conservative over-allocation**, not an out-of-bounds risk. Not changed this time; the convention is only pinned in the document.
+
+**The only genuinely missing segment is the kernel-side read.** Legacy has `AppendWorkspaceTensorInit`; the MLIR side has
+no counterpart; and the gap starts even earlier — the `Workspace` node is not mapped into an AFIR value in `ScheduleToAfir` at all,
+and compilation stops at the bridge stage.
+
+### Why Workspace Cannot Be Mapped Directly to `Data`
+
+In the bridge, `Data` is a synonym for **input argument**, not just "a piece of GM":
+
+- `NodeOutputRole` (`ScheduleToAfir.cpp:792`) judges `Data` as `Role::Input`;
+- `AppendNodeIo` (`:834`) accordingly collects it into `info.inputs`;
+- `AfirBuilder` then, per that list, does `setKernelArgAttr(func, idx, KernelArgRole::Input, input.index)` (`:1242`),
+  which decides the kernel's formal parameter list and the index of the launch-side arguments.
+
+A workspace tensor is not an argument passed in by the host; its address is "the existing workspace parameter + a tiling offset".
+Mapping it as `Data` would conjure an extra input argument, scramble the existing argument numbering, and make the launch side look for a nonexistent tensor.
+
+The correct analogy is not "an input argument" but "**an offset-carrying view over an existing GM parameter**".
+
+### Product Environment Introduction
+
+No new dependencies on CANN Toolkit or runtime. The generated code's `SetGlobalBuffer` is identical to legacy's,
+and the AscendC API surface is unchanged. External APIs (the `AutofuseTiling` signature, the kernel ABI parameter list) are unchanged.
+
+## Software Functions
+
+1. The `Workspace` scheduling node gains a representation in AFIR, and the bridge no longer reports `UnsupportedOperation`.
+2. Each workspace block gains one more `ui32` offset parameter in the kernel body, filled by the entry from the root tiling's `workspace<ID>`.
+3. The representation lowers in AFIRToAscendC into `GlobalTensor` + "add the offset on `uint8_t*` and cast back to the element pointer".
+4. Before binding the offset, confirm the offset really will be assigned by ATT; if it cannot be confirmed, error out, never silently degrading to 0.
+
+## Design Constraints
+
+- **The kernel body ABI must be extended, and only in legacy's shape.** The offset is **not** in the TilingData the kernel body can
+  get: the body's tiling parameter is the stage-level `Stage<N>TilingData`
+  (the `tilingDataType` passed in at `AFIRKernelBodySignature.cpp:239` comes from `getStageTilingType`),
+  while `workspace<ID>` is on the root-layer `AutofuseTilingData`. Legacy's approach is **one independent `uint32_t`
+  parameter per workspace block**: the signature `(..., GM_ADDR workspace, uint32_t workspace2, ..., const T *t)`
+  (`codegen_kernel.cpp:1935-1938`), with the entry reading it out of the root tiling and passing it in
+  (`codegen_kernel.cpp:2631-2634`). This design follows that shape and does not invent a second one.
+- **Do not change the tiling-side protocol**: Reset/Update/Finalize are generated by ATT; the MLIR side only consumes `workspace<ID>`
+  and does not assign it itself, avoiding a second write point.
+- **When to read `workspace<ID>`**: only after `FinalizeWorkspaceOffsets`, that is, at kernel execution time.
+  What the kernel side reads is always offset semantics.
+- The offset field type is `uint32_t` (`GenAggregateTilingData.cpp:132`), consistent with ATT's
+  `static_cast<uint32_t>` convention.
+- Follow items 2/3 of `编码红线.md`: the offset's source must be validated before it enters pointer arithmetic, and integer overflow must not occur.
+
+## Assumptions and Dependencies
+
+- Assume the RCore phase 1 / phase 2 impl graphs each contain one `Workspace` node, and the two share the same
+  `outputs[0].attr.mem.tensor_id`. **To be confirmed** — S1 must pin it with the graph dumps of a real RCore plan's graphs.
+- Assume that within one impl graph there is at most one `Workspace` node per `tensor_id`.
+  `ToWorkspaceDescriptor` + `AppendWorkspaceDescriptor` (`ScheduleToAfir.cpp:343/370`)
+  already deduplicate per `map<int64_t, BufferDescDTO>`; this design follows that.
+- Depends on ATT's `workspace_tensor_id_set_` and `fused_result.workspace_nodes` sharing the same source. **To be confirmed** —
+  it enters through `ext_params` (`tiling_code_gen_impl.cpp:5149`); whether the calling side passes the same
+  `fused_result` as MLIR needs checking at S1. The validation item (FR5) is exactly the backstop for this assumption.
+
+# Requirements Analysis and Design
+
+## Overall Introduction
+
+Data flow (top-down):
+
+```
+Scheduler ImplGraph
+  ├─ Workspace node ──┬─► [bridge] BufferDescDTO{space=GM, bufferId=tensor_id, sizeBytesExpr}
+  │                   │        (existing, plan-level workspace_plan, ToWorkspaceDescriptor:343)
+  │                   │
+  │                   └─► [bridge, new] one GM value in the template body
+  │                            memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space=gm,
+  │                                                                buffer_id=<tensor_id>, ...>}
+  │
+  └─ fused_result.workspace_nodes ─► common::BuildTilingFieldSchema ─► workspace<ID> in the schema
+                                   └─► ATT workspace_size_map ─► Reset/Update/Finalize (existing)
+
+AFIRToAscendC
+  afir-kernel-body-signature
+      └─ [new] one ui32 parameter appended per bound workspace,
+                role = KernelArgRole::WorkspaceOffset, argIndex = buffer_id
+  CanonicalFunctionMemoryAllocator::materializeGlobalValue (existing, triggered when space==GM)
+      └─ [new branch] when buffer_id ∈ workspace_tensor_ids:
+             %p = emitasc.ptr_offset %wsArg[%off]        // __gm__ uint8_t* + offset
+             %t = emitasc.reinterpret_cast %p            // cast back to the element pointer
+             SetGlobalBuffer(global, %t)
+         Other GM values stay as is: SetGlobalBuffer(global, info.value)
+
+GenKernelEntry
+  └─ [new] KernelArgumentKind::WorkspaceOffset: the argument is the root tiling's workspace<ID> member
+```
+
+In control flow, this design inserts at only two places: the bridge's node classification, and materialization's `SetGlobalBuffer` construction.
+All other steps (tiling generation, field declaration, kernel parameters) reuse the existing chain entirely.
+
+## Functional Requirements
+
+### Functional Requirement 1: Mapping the `Workspace` Node to GM Storage in the Template Body
+
+1. **Introduction**
+
+   For a node with `type == "Workspace"`, `ScheduleToAfir` produces a GM value carrying `#afir.buffer_desc`,
+   instead of reporting `UnsupportedOperation`, and does not record it into `info.inputs` / `info.outputs`.
+
+2. **Inputs**
+
+   The `Workspace` nodes in `ImplGraph`. Legal form: exactly one output tensor,
+   `outputs[0].attr.mem.position == kPositionGM`, `tensor_id >= 0`, and a mappable dtype.
+   These three are already validated by `ToWorkspaceDescriptor` (`ScheduleToAfir.cpp:343`); this requirement reuses that validation.
+
+   Illegal inputs: multiple outputs, a non-GM position, `tensor_id < 0`, an unmappable dtype — following the existing
+   `InvalidWorkspace:` diagnostic.
+
+3. **Processing**
+
+   - `NodeOutputRole` (`:792`): `Workspace` keeps returning `Role::Compute`, **unchanged**. What it decides is the
+     tensor descriptor's role, while in the write template the workspace is the target the Store persists to, and in the read template it is the source the Load
+     fetches from; neither is a role of the kernel's input/output arguments.
+   - `AppendNodeIo` (`:834`): stays as is (collecting only `Data` / `Output`), **unchanged**. This is the dividing line between this design and the
+     "map it as Data" scheme.
+   - The buffer-form exemption list of `AppendTemplateNode` (`:873`) gains `"Workspace"`, and within that branch it produces one
+     `NodeInfo` for it, carrying what `ToWorkspaceDescriptor` gave:
+     `{space=GM, bufferId=tensor_id, sizeBytesExpr}`.
+   - `AfirBuilder` builds a `memref.alloc()` for it in the template body and attaches `afir.buffer_desc`, with the space GM.
+
+   Exception: if a `Workspace` node appears in the template but the plan's `workspace_plan` has no entry with the same
+   `bufferId`, report `InvalidWorkspace: workspace node <id> is not declared in workspace_plan`.
+
+4. **Outputs**
+
+   One more GM `memref` in the template func body, referenced as a Store's destination or a Load's source.
+   `afir.workspace_plan` / `afir.workspace_tensor_ids` are unchanged (they are already produced by the existing chain).
+
+### Functional Requirement 2: The kernel body Gains workspace Offset Parameters
+
+1. **Introduction**
+
+   `afir-kernel-body-signature` appends one `ui32` parameter for each workspace tensor bound by this body,
+   carrying that block's byte offset. This is a port of legacy's shape, not a new invention — the offset does not exist in the
+   `Stage<N>TilingData` the body can get and must be passed in from outside.
+
+2. **Inputs**
+
+   All values in the function body carrying a GM `#afir.buffer_desc` whose `buffer_id` hits the module's
+   `afir.workspace_tensor_ids`, deduplicated by `buffer_id` and sorted ascending.
+
+3. **Processing**
+
+   - The parameters are inserted **after** the existing workspace parameter and **before** the tiling parameter, matching legacy's
+     `(..., GM_ADDR workspace, uint32_t workspace<ID>..., const T *t)`.
+   - Each parameter carries `KernelArgRole::WorkspaceOffset`, with `argIndex` taken as `buffer_id`.
+     This requires relaxing two existing constraints (see "API Design"): `KernelArgAttr::verify` today allows only
+     input / output to carry `argIndex`; `verifyKernelArgumentRoles` today requires at most one workspace
+     — the new role and `Workspace` are two roles; the latter still has at most one, but the new role can have several,
+     with the rule being that `argIndex` does not repeat within a role.
+   - With no workspace binding, not one parameter is added, and the existing kernel's signature stays byte-for-byte identical.
+
+4. **Outputs**
+
+   ```mlir
+   func.func @..._stage0_template0(%in: memref<...>, %out: memref<...>,
+                                   %ws: memref<ui8, #gm> {afir.kernel_arg = <workspace>},
+                                   %ws2_off: ui32 {afir.kernel_arg = <workspace_offset, 2>},
+                                   %tiling: !ascendc.tiling<...>)
+   ```
+
+### Functional Requirement 3: GM workspace Values Lower to an Offset `SetGlobalBuffer`
+
+1. **Introduction**
+
+   For workspace values, `CanonicalFunctionMemoryAllocator::materializeGlobalValue` generates a
+   `SetGlobalBuffer` that "adds the offset on `uint8_t*` and casts back to the element pointer"; other GM values behave unchanged.
+
+2. **Inputs**
+
+   `CanonicalValueInfo`, whose `view.resource.space == afir::Space::GM`
+   (`CanonicalMaterialization.cpp:540` already filters on this), and whose `info.buffer.getBufferId()` hits
+   the module's `afir.workspace_tensor_ids`.
+
+   Boundaries: `bufferId < 0` (ordinary GM input/output) takes the original branch; when the `workspace_tensor_ids` attribute is missing,
+   always take the original branch.
+
+3. **Processing**
+
+   - Find the workspace parameter: `afir::findKernelArgument(func, KernelArgRole::Workspace)`
+     (`AFIR.h:279`; not finding it returns `nullopt` for the call site to diagnose). If it cannot be taken, report
+     `InvalidBinding: workspace tensor requires a workspace kernel argument`.
+   - Find the offset parameter: the one with role `WorkspaceOffset` and `argIndex == buffer_id`. If it cannot be found, error out,
+     **never degrading to 0** — degrading to 0 makes two workspace blocks write overlapping, silent data corruption.
+   - Build three ops:
+
+     ```mlir
+     %i = arith.index_cast %off : ui32 to index
+     %p = emitasc.ptr_offset %ws[%i] : memref<ui8, #gm>, memref<ui8, #gm>
+     %t = emitasc.reinterpret_cast %p : memref<ui8, #gm> to memref<...x f32, #gm>
+     ascendc.global_tensor.set_global_buffer %g, %t
+     ```
+
+     `emitasc.ptr_offset` (`EmitAsc/IR/Ops.td:146`) prints as `base + off`,
+     and `emitasc.reinterpret_cast` (`:160`) prints as `reinterpret_cast<T*>(...)`;
+     both are already in `Translation.cpp:131`'s printable list, needing no new op or new printing.
+
+4. **Outputs**
+
+   The generated kernel contains three lines equivalent to legacy's:
+
+   ```cpp
+   __gm__ uint8_t* vA = v4 + vOff;
+   __gm__ float*   vB = reinterpret_cast<__gm__ float*>(vA);
+   vC.SetGlobalBuffer(vB);
+   ```
+
+### Functional Requirement 4: The entry Passes the stage tiling's `workspace<ID>` to the Body
+
+> **Implementation-time correction**: this section's first draft said "taken from the **root** tiling", based on legacy's entry
+> (`codegen_kernel.cpp:2631`) and ATT's field scopes (`tiling_field_schema.cpp:225` puts
+> `workspace<ID>` in the fusion scope). The MLIR side's layout differs from that and is settled:
+> `GenTilingData.cpp`'s `collectStageFields` copies `block_dim` / `corenum` / `ub_size` /
+> `hbm_size` / `workspace<ID>` / `tiling_key` into **every** `Stage<N>TilingData`,
+> and the plan-level struct has only each stage's nested members (this form is pinned verbatim by
+> `test/lit/conversion/afir-to-ascendc-gen-tiling-data.mlir:68`). All tiling member reads in the entry (`tiling_key`, size_var) already go through the stage struct, and the offset does the same. Reading from the
+> root tiling fails directly: the plan-level struct has no `workspace<ID>` field.
+
+1. **Introduction**
+
+   `GenKernelEntry` provides arguments for the body's `WorkspaceOffset` parameters, taken from that stage's
+   `Stage<N>TilingData` `workspace<ID>` member.
+
+2. **Inputs**
+
+   The body's parameter identity table (the `afir.kernel_arg` written by FR2), and the entry's stage tiling value fetched for this stage.
+
+3. **Processing**
+
+   - `KernelArgumentIdentity` gains `KernelArgumentKind::WorkspaceOffset`, distinguished from same-kind parameters by `index = buffer_id`;
+     `getKernelArgumentPermutation` orders it after `Workspace` and before `Tiling`.
+   - `collectTemplateAbi` today uses the single sentinel `mapping[i] == UINT_MAX` to mean "pass the stage tiling".
+     Adding another sentinel would turn this table into a convention needing synchronization in two places, so the mapping's element changes from `unsigned` to
+     a small three-state structure (main argument index / stage tiling / some workspace field of the stage tiling).
+   - `buildTemplateArguments` emits `readMember(stageTiling, "workspace<ID>")` for the third state.
+     `readMember` already exists (`GenKernelEntry.cpp:328`) and reads exactly a `TilingSchema` member.
+
+4. **Outputs**
+
+   The entry's call to the body gains arguments, of the same shape as legacy's
+   `impl_graph(... , workspace, t.workspace2, ... , &tiling_data)`; the only difference is that
+   `t` is the stage struct rather than the root struct, for the reason in the correction at the top of this section.
+
+### Functional Requirement 5: workspace Offset Availability Validation (driven by the consumer side)
+
+1. **Introduction**
+
+   When FR3 binds a `workspace<ID>` offset to a GM tensor, it must first confirm that this offset **really will be assigned**.
+   Otherwise the offset is constantly 0 and multiple workspace blocks write overlapping — silent data corruption. One targeted validation is added.
+
+2. **Inputs**
+
+   - A: the set of `workspace<ID>` field names generated by `common::BuildTilingFieldSchema` from `fused_result.workspace_nodes`
+     (`tiling_field_schema.cpp:211`)
+   - B: the set of `workspace<ID>` names actually referenced in the ATT-generated sources
+   - C: the set of workspace ids **actually bound this time**, that is, the `buffer_desc.buffer_id` that FR2 / FR3 hit in each template func
+
+3. **Processing**
+
+   **Schema-driven validation is not possible.** Both A and `afir.workspace_tensor_ids` come from the **fused-level**
+   `fusedResult.workspace_nodes` (`ScheduleToAfir.cpp:387` / `tiling_field_schema.cpp:199`);
+   for a plan that does not use a workspace (for example, RCommon) they are non-empty all the same, while the ATT side references no
+   `workspace<ID>` at all. "The schema declared it, so someone should write it" would false-positive on every reduce corpus today —
+   which is exactly the conclusion left by RA design document 3.8 item 2 after its correction.
+
+   The validation is driven by the **consumer side**, with only one direction:
+
+   - **C ⊆ B**: for every id FR3 really binds an offset for, the ATT-generated sources must contain the corresponding
+     `get_workspace<ID>` / `set_workspace<ID>`. If absent, ATT's
+     `workspace_tensor_id_set_` does not contain that id, `FinalizeWorkspaceOffsets` will not compute an offset for it,
+     and what is read is constantly 0. The error text must state that conclusion directly, not a vague "field missing".
+   - C ⊆ A is indirectly covered by the existing `detail::ValidateGeneratedFieldReferences`
+     (`AttSchemaAdapter.cpp:114`, call site `:172`): ATT referencing a field the schema lacks is
+     blocked by it first. This requirement does not duplicate that side.
+
+   There is one ordering problem in placement: `RunAttForCandidates` runs before AFIR lowering and cannot get C.
+   So the validation lands on the **entry side** — when FR4 looks for an argument for a `WorkspaceOffset` parameter, checking whether the root `TilingSchema` has a
+   `workspace<ID>` member suffices (that member exists only when both ATT and the schema accept this id),
+   with no need to carry the ATT source text into the lowering stage. This is also the design reason for FR4's "error when the root tiling lacks the `workspace<ID>` member".
+
+4. **Outputs**
+
+   The diagnostic is returned through an MLIR diagnostic; that candidate plan is discarded, backstopped by `PrepareMlirCandidates`' existing
+   fallback. No new log levels.
+
+## Nonfunctional Requirements
+
+### Maintainability
+
+- The three changes each land on an existing single-responsibility point (node classification / value materialization / adapter validation), with no new modules.
+- No second `workspace<ID>` write point is introduced: the MLIR side **only reads, never writes**; the write point is unique and in ATT.
+  This is this design's core invariant and must be stated in code comments, otherwise successors will easily add another assignment in `TilingFuncEmitter`.
+- `EmitWorkspaceHelper`'s per-stage accumulation convention matches legacy and is untouched this time; one line is added to its comment
+  noting "same origin as `GenGetWorkspaceSizeFunc`, sharing the over-allocation convention", so it is not dug up repeatedly as a bug.
+
+### Testability
+
+- Bridge side: `ScheduleToAfirTest` already has workspace cases (`:347` reads `afir.workspace_plan`);
+  add to the same fixture the assertion "a GM alloc appears in the template body and does not enter the kernel parameter list".
+- Lowering side: a lit case whose input is AFIR with a GM `buffer_desc`, `CHECK`ing the generated
+  `SetGlobalBuffer` carrying the offset argument.
+- Validation side: the same lit suite as the lowering side — construct a TilingData parameter missing the `workspace<ID>` member,
+  asserting the error text points to "this id's offset will not be assigned" rather than a vague field absence.
+- E2E: the CPU-side `MlirE2eCpu` cannot cover multi-core workspace semantics (single-core simulation); it can only cover "the generated
+  kernel compiles and the offset expression exists". Numeric correctness must wait for verification on 910B.
+
+### Portability
+
+No chip model, platform, or framework type judgments (red line Graph-autofusion item 2). The offset field name
+`workspace<ID>` is agreed jointly by ATT and the schema; no chip-related constants are hardcoded on the MLIR side.
+
+### Reliability
+
+- All "cannot be found" branches error out and return, never silently degrading. An offset degraded to 0 causes multiple workspace blocks
+  to write overlapping, which is silent data corruption and must be rejected.
+- No new dynamic memory or resource holding; no exception-branch release issues.
+- Graph rewrite determinism (red line Graph-autofusion item 5): the traversal order of workspace ids follows the existing
+  `llvm::sort` + `unique` (`GenAggregateTilingData.cpp:130`) and ATT's `std::set` order;
+  both sides are id-ascending, and generation results are deterministic.
+
+### Cross-Feature Impact
+
+Item by item per `cross_feature_check.md`:
+
+| Scenario | Applicability | Analysis |
+|------|--------|----------|
+| SuperKernel Python API | Not applicable | Touches no file, option parsing, or wheel content under `super_kernel/` |
+| SuperKernel C++/AOT API | Not applicable | Does not change `libascendsk.so` exported symbols or structs |
+| Autofuse graph optimization | Not applicable | Does not change the ASCIR graph structure or fusion passes; only reads the `ImplGraph` the scheduler already produced |
+| Autofuse Codegen/Backend | **Applicable** | The entirety of this design. Change points: `bridge/ScheduleToAfir`, `bridge/AfirBuilder`, `conversion/AFIRToAscendC/MemoryAllocate`. Neither legacy `autofuse/codegen` nor `bridge/AttSchemaAdapter` changes |
+| AscendC API / Runtime interaction | **Applicable** | One `SetGlobalBuffer` call is added, of exactly legacy's form. workspace memory is requested by the host per the `workspaceSize` backfilled by `AutofuseTiling`, with a lifetime covering the whole kernel, satisfying red line Graph-autofusion item 7 |
+| Python/C++ mixed bindings | Not applicable | `autofuse/compiler/py_module/` not involved |
+| Build and packaging | Not applicable | No new source directories, third-party dependencies, or installation path changes |
+| Testing and coverage | **Applicable** | Adds bridge UT, lowering lit, adapter UT; see "Test Design" |
+| Performance and logging | **Applicable (negligible impact)** | See "Performance". No logging enabled by default |
+| Compatibility | Not applicable | The kernel ABI parameter list, the `AutofuseTiling` signature, and TilingData field names and layout are all unchanged |
+
+## Performance
+
+### Compilation Duration
+
+All three changes are constant-level traversals of O(workspace node count), and the workspace node count is single digits.
+FR5's validation queries the root `TilingSchema` members once, adding no source scanning.
+The compilation duration impact is unmeasurable.
+
+### Execution Performance
+
+The generated code adds one pointer addition in the kernel's initialization section, identical to legacy. No execution performance change.
+
+### Memory and Artifact Size
+
+The `workspace<ID>` field already exists in TilingData (currently a dead field); this design only makes it written and read,
+and the TilingData size is unchanged. The generated kernel source gains one line per workspace block, negligible.
+
+Device-side memory: the total convention is unchanged (the existing per-stage accumulation continues), so no new over-allocation is introduced.
+
+## API Design
+
+### Description of New/Modified APIs
+
+No external API changes. The internally added/modified function signatures:
+
+| Location | Change | Description |
+|------|------|------|
+| `ScheduleToAfir.cpp` `AppendTemplateNode` | The exemption list gains `"Workspace"` | Internal static function, no external callers |
+| `AFIREnums.td` `KernelArgRole` | Adds `WorkspaceOffset = 4` | Appended at the enum tail, existing values unchanged; the enum appears only in IR attributes and does not cross the SO boundary |
+| `AFIR.h` `setKernelArgAttr` / `verifyKernelArgumentRoles` | Allow the new role to carry `argIndex`, and to have several | Signature unchanged, only validation relaxed |
+| `AFIRKernelBodySignature.cpp` `appendKernelArguments` | Appends the offset parameters | Static member function, signature unchanged |
+| `CanonicalMaterialization.cpp` `materializeGlobalValue` | Adds the workspace branch | Member function signature unchanged |
+| `GenKernelEntry.cpp` `collectTemplateAbi` / `buildTemplateArguments` | The mapping element changes from `unsigned` to a three-state structure | Internal static functions, no external callers. FR5's validation is merged into FR4's argument resolution, without changing `AttSchemaAdapter` |
+
+### API Check Items
+
+| Check Item | Sub-item | Involved | Description |
+|--------|----------|----------|------|
+| API description | Whether API review is required | No | No external APIs |
+| API description | Whether supplementary documentation is required | Yes | This document + the RA design document §3.8 corrections |
+| API compatibility | Whether behavior is compatible | Yes | Graphs without workspace nodes behave byte-for-byte identically (the new branch does not trigger) |
+| API compatibility | Whether ABI/API is compatible | Yes | TilingData layout unchanged; the kernel body parameter list gains ui32 offset parameters **only when there are workspace bindings**, of legacy's same shape. Body and entry are generated in the same batch, so no cross-version mixing exists |
+| API constraints | Whether errors are clearly reported when constraints are violated | Yes | Each failure kind has its targeted diagnostic; see FR1/FR3/FR4/FR5 |
+| API testing | Whether standalone API test cases are required | No | Coverage falls within the existing UT suite |
+
+## Software Design
+
+### Key Data Structures
+
+- `BufferDescDTO{space, bufferId, sizeBytesExpr, lifeTimeAxisId}` (existing) —
+  workspace uses `space = GM`, `bufferId = tensor_id`, `lifeTimeAxisId = -1`.
+- `#afir.buffer_desc` (existing) — attached to the GM `memref` in the template body.
+  `CanonicalFunctionMemoryAllocator::validateResource` (`CanonicalResources.cpp:115`)
+  only forbids queue fields for GM and allows `buffer_id`, so no validation relaxation is needed.
+- `afir.workspace_tensor_ids` (existing, module-level `DenseI64ArrayAttr`) —
+  the judgment basis of FR2 / FR3 and one of FR5's validation objects.
+
+Ownership: AFIR attributes are held by MLIRContext, with no manual lifetime management.
+
+### Key Technologies/Algorithms
+
+The core is one judgment only: **is a GM value a workspace**. The criterion is
+`buffer_desc.buffer_id ∈ afir.workspace_tensor_ids`.
+
+The reason for choosing it over "is it a kernel parameter" is that the latter requires reverse inference (parameter vs non-parameter), while AFIR's existing
+convention is "identity by marking, not by positional reverse inference" (`AFIREnums.td:208` already records "inferring the workspace parameter by type equality" as outstanding technical debt).
+Judging by the id set is explicit marking, consistent with that direction.
+
+Complexity O(1) (the id set is single digits; linear search suffices, with no hash set needed).
+
+### Process Design
+
+The main flow is the data flow diagram in "Overall Introduction".
+
+Exception flow:
+
+| Failure point | Diagnostic prefix | Result |
+|--------|----------|------|
+| Illegal Workspace node form | `InvalidWorkspace:` | Bridge failure; the whole plan is discarded |
+| The node is not declared in `workspace_plan` | `InvalidWorkspace:` | Same as above |
+| The workspace parameter cannot be found | `InvalidBinding:` | Lowering failure |
+| No offset parameter matching `buffer_id` | `InvalidBinding:` | Lowering failure |
+| The stage tiling lacks the `workspace<ID>` member (FR5) | `GenKernelEntry:` | Entry generation failure |
+
+
+No rollback/cleanup flow — all failures happen in the purely functional graph-construction stage; on failure the whole candidate is discarded,
+backstopped by `PrepareMlirCandidates`' existing fallback.
+
+### Changes to Submodules
+
+| Directory / File | Changes |
+|-----------|--------|
+| `autofuse/mlir/bridge/ScheduleToAfir/ScheduleToAfir.cpp` | The `AppendTemplateNode` exemption list + the `NodeInfo` production for Workspace nodes |
+| `autofuse/mlir/bridge/AfirBuilder/AfirBuilder.cpp` | Builds a GM `memref.alloc` for the Workspace `NodeInfo` and attaches `afir.buffer_desc` |
+| `autofuse/mlir/dialect/AFIR/IR/AFIREnums.td`, `AFIRDialect.cpp` | Adds `KernelArgRole::WorkspaceOffset`; relaxes the `argIndex` and "at most one" validations |
+| `autofuse/mlir/conversion/AFIRToAscendC/AFIRKernelBodySignature.cpp` | Appends the per-workspace ui32 offset parameters |
+| `autofuse/mlir/conversion/AFIRToAscendC/MemoryAllocate/CanonicalMaterialization.cpp` | `materializeGlobalValue` gains the workspace offset branch (ptr_offset + reinterpret_cast) |
+| `autofuse/mlir/conversion/AFIRToAscendC/AFIRMemoryAllocate.cpp` | `getDependentDialects` adds the declarations of `emitasc` / `emitc` — the op created on the line above comes from these two dialects; in the whole pipeline other passes pull them up, and running this pass alone without the declarations hits `report_fatal_error` |
+| `autofuse/mlir/conversion/AFIRToAscendC/GenKernelEntry.cpp` | Adds the `WorkspaceOffset` argument kind; the mapping element changes from `unsigned` to three-state |
+| `autofuse/mlir/dialect/AFIR/Transforms/LoopGenerate.cpp` | See below, "Two LoopGenerate Defects Discovered at Implementation Time" |
+| `autofuse/mlir/artifact/TilingSource/TilingFuncEmitter.cpp` | Comment only (noting the over-allocation convention shared with legacy), no logic changes |
+| `autofuse/mlir/docs/design/2026-09-21-...-ra-lowering-design.md` | Items 2/3/4 of §3.8 revised per this document's "Corrections 1/2" |
+
+### Closing RCore Prerequisite 3 Along the Way: `need_sync_all`
+
+This design connected the workspace's **address**, but multi-core reduce still lacks one thing: **timing**. After phase 1's cores finish writing their own
+rows and before phase 2 starts reading the whole block, all cores must synchronize. `ascendc.need_sync_all` previously had only a consumer
+(`GenKernelEntry` emits `ascendc.sync_all_hard` right after the call), and nothing produced it, so in real
+RCore kernels `SyncAll` was 0 — and this is a kind of error **invisible on a single core by necessity**; CPU E2E passes by luck.
+
+The producer is added at `AFIRKernelBodySignature`'s `markNeedSyncAll`, with a criterion sharing legacy's origin
+(`codegen_kernel.cpp:2748`):
+
+```
+need_sync_all = kernel.has_workspace_node && j != schedule_groups.size() - 1
+```
+
+The two sides map one to one: `has_workspace_node` (this impl graph has a `Workspace` node) is, on the MLIR side,
+`collectBoundWorkspaceIds` being non-empty — sharing the same criterion as the offset parameters, not a separate one; `j` is the stage index, taken from
+`#afplan.variant`, with the total taken from the module's `afplan.stages`. After the last stage there is no reader, so nothing is emitted.
+
+When a workspace is bound but the stage coordinates cannot be obtained, **error out** rather than silently skipping: skipping's consequence is exactly the "invisible on
+a single core" data race above. None of the existing corpora is affected — their binding count is 0, and the first criterion returns immediately.
+
+### An Emission-Side Constraint Discovered at Implementation Time
+
+The **address space** of the `reinterpret_cast` result type must be the AscendC one
+(`ascendc::AddressSpace`, printed as `22 : i32`); the `#afir.space<gm>` on `info.value` cannot be reused. This memref is emitted by `emitasc.reinterpret_cast` as a variable declaration into C++, and
+`CodeEmitter::emitBaseMemRefType` takes the memory space as an `IntegerAttr` — giving it a dialect attribute would
+assert away directly at **emission time**.
+
+Ordinary GM input/output binds to kernel parameters, whose types are already switched to the AscendC one in `afir-kernel-body-signature`;
+only the workspace's new road hand-builds a memref, and only it hits this.
+
+This constraint is worth a separate note, because the MLIR side stays all green and cannot find it: `af-opt` runs only to MLIR, and C++ emission is
+another segment. The lit case therefore pins the result type verbatim, rather than merely asserting that `reinterpret_cast` appeared.
+
+### Two LoopGenerate Defects Discovered at Implementation Time
+
+This design covers only the workspace offset chain, but after truly lowering the RCore phase 1 graph once, two existing defects unrelated to this design
+yet blocking this whole chain were hit. Both are triggered **for the first time** by the RCore phase 1 graph's shape; the existing
+corpora's loop tree shapes cannot reach them, hence they have stayed latent until now.
+
+**Defect 1: `emitTree` used an insertion-point anchor that goes stale.**
+
+`OpBuilder`'s insertion point stores an **iterator pointing to the successor Op**; this layer's anchor initially is exactly the function's first
+AFIR Op. After a sub-loop moves that Op into its own body, the anchor iterator points at a node in another block; taking it again to
+`moveBefore(this layer's block, that iterator)`, `splice` splices the Op into the sub-loop body by the iterator's physical position, yet records its parent as this layer's block per the target linked list. The list is henceforth self-contradictory, and any later `isBeforeInBlock`
+steps on the sentinel node and aborts outright (manifesting as `af-opt` at `rc=134` in the dominance check).
+
+Only the shape of "a loop node followed by a same-layer sibling Op" exposes it. The RCore phase 1 graph is exactly this shape:
+`reduce` is at `loop_axis = 7`, and the workspace-writing `store` is at `loop_axis = 8` (the block axis), so the store is the same-layer sibling after the loop. The fix moves the loop item's anchor to be re-fetched **after `emitLoop` returns** — by then the subtree has moved everything it should, and the first Op remaining after the loop is the stable successor; `emitLoop` is thereby changed to return the `scf.for` it created (the block axis builds no loop and returns empty).
+
+**Defect 2: a `BlockOuter` axis merged from multiple source axes did not split out the source axis indices.**
+
+`generateSplitOuterAxisValue` already recognizes the form "a `BlockOuter` can be merged from multiple source axes" and
+computes its size as the running product of the source axes' `loop_size`; but the index side's `generateMergedAxisSourceIndices` recognizes only
+`AxisType::Merged`, so these source axes' runtime indices simply do not exist. Downstream `findOuterAxisIndex` cannot find them,
+and the transfer cannot be emitted (`failed to legalize operation 'afir.load'`, inner diagnostic
+`cannot emit the scheduled transfer`).
+
+The RCore phase 1 graph merges `z1T` and `z0TT` onto the block axis `z1Tz0TTB`, exactly this form. The fix folds "whether to split by multiple source axes" into one criterion `isMergedLike` (`Merged`, or a `BlockOuter` with more than one source axis),
+shared by the size pre-computation, index splitting, and recursion, and called once at `emitLoop`'s block-axis branch.
+
+Both fixes stay inside `LoopGenerate.cpp` and do not spill into other modules; they have no impact on the existing corpora's loop tree shapes (the criteria are true only on RCore-like shapes), confirmed by full regression of `check-ut` / `check-e2e-cpu` / lit.
+
+### Error Handling
+
+#### System Errors
+
+This design requests no memory, reads or writes no files, and calls no runtime. Compilation failures follow the existing path.
+
+#### API Errors
+
+All return through MLIR diagnostics, ultimately manifesting as that candidate plan being discarded + `GELOGW`. No new external error codes.
+Note that `PrepareMlirCandidates`' failures go only into `GELOGW`; when investigating, one must enable
+`ASCEND_SLOG_PRINT_TO_STDOUT=1 ASCEND_GLOBAL_LOG_LEVEL=2` to see them.
+
+## Security Check
+
+Item by item per `编码红线.md`:
+
+- **1 Hardcoded sensitive information**: none. No keys, accounts, or public network addresses added.
+- **2 External inputs as indices/lengths/offsets**: **directly relevant**. `workspace<ID>`'s value comes from tiling computation
+  and enters pointer arithmetic. The defense already exists on the tiling side: `FinalizeWorkspaceOffsets`' prefix sum accumulates in `uint32_t`,
+  and `CalculateWorkspaceSize` (`TilingFuncEmitter.cpp:304`) returns false when `ws_size > UINT32_MAX - 511`, failing the whole tiling. The kernel side does not re-validate (the device cannot report errors) and depends on the host-side
+  gate. This dependency must be written into code comments.
+- **3 Integer overflow/reversal/division by 0**: offset and size are `uint32_t` throughout, with the accumulation point inside `FinalizeWorkspaceOffsets`,
+  whose upper bound is guaranteed by item 2's gate. This design adds no arithmetic.
+- **4 Resource release covers exception branches**: no new resources.
+- **5 Memory requests**: no new request points. The host's existing logic requesting per `*workspaceSize` is unchanged.
+- **6 Undefined behavior/evaluation order**: no new expression side effects.
+- **7 No expansion of the change scope**: this design explicitly does not change `EmitWorkspaceHelper`'s accumulation convention, does not change
+  `NodeOutputRole` / `AppendNodeIo`, and does not touch legacy `autofuse/codegen`. The 6 findings recorded in the RA code review are out of this round's scope.
+- **Graph-autofusion 1 ABI/API compatibility**: the TilingData layout is unchanged. The kernel body parameter list changes when there are workspace
+  bindings, but the body and entry are produced and compiled together by the same codegen run, so no cross-version mixing exists;
+  the external `AutofuseTiling` signature and the launch-side argument list are unchanged. `KernelArgRole`'s new enum value sits at the tail,
+  and the enum appears only in IR attributes, not crossing the SO boundary. See "API Check Items".
+- **Graph-autofusion 2 Hardcoded chip/platform/framework types**: none.
+- **Graph-autofusion 3 Graph rewrite equivalence**: this design rewrites no graph; it only adds a representation for one kind of node.
+- **Graph-autofusion 5 Graph rewrite determinism**: workspace ids are ascending on both sides; see "Reliability".
+- **Graph-autofusion 6 Hot-path logging**: no logging added.
+- **Graph-autofusion 7 AscendC API lifecycle**: the GM address bound by `SetGlobalBuffer` comes from a kernel
+  parameter, with a lifetime covering the whole kernel execution, satisfying the constraint.
+
+## Compatibility Check
+
+- No script parameters, configuration files, installation directories, dynamic library names, or Python packages are affected.
+- Historical artifacts are unaffected: graphs with no `Workspace` node bindings (all current RCommon corpora) generate byte-for-byte identical results —
+  the offset parameters are appended only when this body really binds a workspace, and RCommon adds none.
+  Note the criterion is "**bound**", not "`afir.workspace_tensor_ids` non-empty": the latter is fused-level and
+  is non-empty on RCommon all the same (see RA design document 3.8 item 2). This property serves as one regression assertion.
+
+## Test Design
+
+### Test Boundary
+
+- **Entries**: `ScheduleToAfir`'s `TemplateInfo` construction (UT feeding `ImplGraph` directly);
+  AFIRToAscendC's materialization pass (lit feeding AFIR text directly, including the TilingData parameter).
+- **Exits**: AFIR text (`FileCheck`), the generated AscendC source text (`FileCheck`),
+  and diagnostic strings (gtest `EXPECT_*`).
+- **Stubs**: no stubs needed — the lowering side's input is AFIR text, and the TilingData parameter is written by the case itself.
+- **Verification data**: the graph dumps of the real RCore plan produced by S1 (`AUTOFUSE_DFX_FLAGS=codegen_compile_debug=true`).
+
+### Test Case Design
+
+| Test Category | Key Test Item | Test Method | Case Type |
+|----------|------------|----------|----------|
+| Functional | The Workspace node produces a GM `buffer_desc` and does not enter the kernel parameter list | `ScheduleToAfirTest` asserts the parameter role sequence + the in-body alloc | UT |
+| Functional | The body signature appends ui32 offset parameters in `buffer_id` ascending order | `demo/afir_memory_allocate_workspace_offset.mlir` | UT |
+| Functional | The GM workspace value lowers to `ptr_offset` + `reinterpret_cast` + `SetGlobalBuffer` | The same lit case | UT |
+| Functional | Non-workspace GM input/output still takes the offset-free branch | The `%input` control within the same lit case | UT |
+| Functional | The entry passes the stage tiling's `workspace<ID>` to the body as an argument | `afir-to-ascendc-workspace-offset.mlir` | UT |
+| Exception | The node is not declared in `workspace_plan` → `InvalidWorkspace:` | `ScheduleToAfirTest` | UT |
+| Exception | Missing workspace parameter → `InvalidBinding:` | lit `expected-error` | UT |
+| Exception | The bound id has no matching offset parameter → `InvalidBinding:` | `demo/afir_memory_allocate_workspace_offset_missing.mlir` | UT |
+| Exception | The stage tiling lacks `workspace<ID>` → text pointing to "the offset will not be assigned" | `afir-to-ascendc-workspace-offset-invalid.mlir` | UT |
+| Exception | `workspace_offset` missing `index` → blocked by the attribute verifier | `smoke/afir_kernel_arg_invalid.mlir` | UT |
+| Compatibility | The corpora without workspaces generate unchanged results | Full regression of the existing `load_sum_store_*` | E2E |
+| Cross-feature | The RCore plan can go through bridge → lowering → kernel generation | An e2e smoke pinned by the S1 corpus | E2E |
+| Performance | Not involved | The compilation duration and execution time impacts are unmeasurable; no separate item | — |
+
+### Test Commands
+
+```bash
+find /workspace/build \( -name "*.o" -o -name "*.a" \) -size 0 -delete
+cmake --build /workspace/build --target check-ut check-e2e-cpu -j 8
+llvm-lit -sv /workspace/build/autofuse/mlir/test/lit
+```
+
+Expected: all green. The lit cases are not in the ctest set and must be run separately.
+
+The 910B numeric verification has no device yet; it is recorded as a leftover item and does not block this phase's merge.
 
 ## Acceptance Criteria
 
-- The English companion links to the authoritative Chinese record.
-- The summary does not claim full translation or fresh implementation validation.
-- Source implementation requirements, limitations and evidence remain unchanged.
-- The companion is included with its source in the PR bilingual file check.
+1. **Functionality**: a real RCore plan can go through `ScheduleToAfir` → `AfirBuilder` → AFIRToAscendC,
+   with phase 1's Store destination and phase 2's Load source in the generated kernel pointing to the same
+   `workspace + tiling_data.workspace<ID>`. (Achieved: `af-opt --afir-plan-candidate-lowering-pipeline`
+   gives `rc=0` on a real RCore plan, with both stages emitting `emitc.cast` + `emitasc.ptr_offset` +
+   `emitasc.reinterpret_cast` + `set_global_buffer`, and the entry side emitting `emitasc.member ... "workspace2"` twice.)
+2. **Correctness**: the generated offset expression is character-for-character comparable with legacy's `SetGlobalBuffer` generated for the same plan
+   (variable name differences allowed; offset source differences not allowed).
+3. **Testing**: all UT/E2E in the table above pass; `check-ut`, `check-e2e-cpu`, and lit all green.
+4. **Compatibility**: all existing CPU E2E corpora's generated artifacts are byte-for-byte identical to before the change.
+5. **Documentation**: items 2/3/4 of RA design document §3.8 revised per this document's "Corrections 1/2" (completed at `1de8715e`).
+6. **Leftovers**: the numeric verification on 910B, and the workspace total's per-stage over-allocation convention, are both recorded as known items,
+   outside this phase's acceptance scope.
+
+## Phasing
+
+Cut by "each phase can verify itself", not by file:
+
+| Phase | Content | Self-verification |
+|----|------|----------|
+| W0 | Pin the corpus: run the RCore probe through, dump the two real graphs of phase 1 / phase 2, and confirm the `Workspace` node is the sink in phase 1 (`reduce → store → workspace`) and the source in phase 2 (`workspace → load → reduce`), with the same `tensor_id` on both sides | Graph dump comparison, landing in this document's "Assumptions and Dependencies" |
+| W1 | FR1: the bridge produces the GM value | `ScheduleToAfirTest` + an RCore plan can produce an AFIR module (lowering still fails) |
+| W2 | FR2 + FR4: ABI parameters and entry arguments | lit asserts the signature and call arguments; `SetGlobalBuffer` not yet connected at this point |
+| W3 | FR3 + FR5: materialization and validation | lit asserts `ptr_offset` / `reinterpret_cast`; the RCore plan produces a compilable kernel |
+| W4 | Regression and acceptance | `check-ut`, `check-e2e-cpu`, lit all green; existing corpora's artifacts byte-for-byte unchanged |
+
+W0's conclusion may overturn W1-W3's shapes (for example, if the two phases' `tensor_id` differ, the binding is not one block but two),
+so it must be done first and cannot run in parallel with W1.
+
+### Design Document Check Results
+
+- [x] Cross-feature impact: checked item by item per `cross_feature_check.md`; the applicable items are Autofuse Codegen/Backend,
+      AscendC/Runtime interaction, testing and coverage, and performance and logging, with each one's scheme in the body
+- [x] Coding red lines: checked item by item per `编码红线.md`. The highlights are items 2/3 (the offset entering pointer arithmetic) —
+      the defense is on the host-side tiling; the kernel side depends on that gate, already stated in the body; item 7 (no scope expansion) explicitly
+      lists what this round does not change
+- [x] Test design: bridge UT + lowering lit + adapter UT + E2E regression, covering positive and the four kinds of exceptional inputs
+- [x] Performance evaluation: constant-level traversal at compile time, one pointer addition at execution time, and the memory total convention unchanged;
+      all three impacts are unmeasurable

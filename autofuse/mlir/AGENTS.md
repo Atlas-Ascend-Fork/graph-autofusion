@@ -56,7 +56,7 @@ bash scripts/test/run_autofuse_test.sh -u -s -m mlir -j 10
 >
 > `npussh list`
 >
-> 输出演示`AF_MLIR_0814	运行中	8e939b1bbxxxxxxx	8e939b1bbxxxxxxx`
+> 输出演示`AF_MLIR_0814 运行中 8e939b1bbxxxxxxx 8e939b1bbxxxxxxx`
 >
 > Step4：使用上一步输出的`设备名称`或`ID`登录：
 >
@@ -112,13 +112,13 @@ npu-smi info
 
 ### 2.4 使用准则
 
-#### 2.4.1 运行产生的临时文件、debug、profiling、dump、日志和 cache 只放在 `/mnt/workspace/agent/<case>-<sha>-<purpose>` 或 `/tmp`。不要把临时产物放在源码目录。
+#### 2.4.1 运行产生的临时文件、debug、profiling、dump、日志和 cache 只放在 `/mnt/workspace/agent/<case>-<sha>-<purpose>` 或 `/tmp`。不要把临时产物放在源码目录
 
-#### 2.4.2 如果不指定代码目录，则默认在 `/mnt/workspace/agent/<case>-<sha>-<purpose>` 中从 `git clone git@gitcode.com:niuyuhu/graph-autofusion.git` 上克隆最新的 `af-mlir` 分支代码进行调试；
+#### 2.4.2 如果不指定代码目录，则默认在 `/mnt/workspace/agent/<case>-<sha>-<purpose>` 中从 `git clone git@gitcode.com:niuyuhu/graph-autofusion.git` 上克隆最新的 `af-mlir` 分支代码进行调试
 
-#### 2.4.3 不允许改动 `/opt/llvm`、`${HOME}/Ascend`、`/usr/local/Ascend` 和其他 CANN/驱动安装目录。禁止把 build 中的 `pyautofuse.so` 或 Python 文件复制覆盖到 CANN 安装包。
+#### 2.4.3 不允许改动 `/opt/llvm`、`${HOME}/Ascend`、`/usr/local/Ascend` 和其他 CANN/驱动安装目录。禁止把 build 中的 `pyautofuse.so` 或 Python 文件复制覆盖到 CANN 安装包
 
-#### 2.4.4 一个 shell 只 source 一套 CANN，并使用显式的 Python 解释器。运行前检查 `torch`、`torch_npu`、`autofuse.pyautofuse`、`autofuse.ascendc_compile` 和 `autofuse.compile_adapter` 的实际导入路径。
+#### 2.4.4 一个 shell 只 source 一套 CANN，并使用显式的 Python 解释器。运行前检查 `torch`、`torch_npu`、`autofuse.pyautofuse`、`autofuse.ascendc_compile` 和 `autofuse.compile_adapter` 的实际导入路径
 
 ```bash
 "$PYTHON_BIN" - <<'PY'
@@ -138,7 +138,7 @@ for name in (
 PY
 ```
 
-#### 2.4.5 `pyautofuse.so`、`ascendc_compile.py`、`compile_adapter.py` 和 `libaihac_codegen.so` 必须来自同一份源码/build 版本。涉及 Python 修复时，确认对应函数存在；手工 `chmod` 不能替代版本验证。
+#### 2.4.5 `pyautofuse.so`、`ascendc_compile.py`、`compile_adapter.py` 和 `libaihac_codegen.so` 必须来自同一份源码/build 版本。涉及 Python 修复时，确认对应函数存在；手工 `chmod` 不能替代版本验证
 
 ```bash
 "$PYTHON_BIN" - <<'PY'
@@ -150,7 +150,7 @@ print("has_remove_group_other_write=",
 PY
 ```
 
-#### 2.4.6 使用本地 build 时通过临时 overlay 同时覆盖匹配版本的 Python 文件和 `pyautofuse.so`，并用 `ldd` 检查 `libaihac_codegen.so` 的实际解析路径。不能只看 `RUNPATH`。
+#### 2.4.6 使用本地 build 时通过临时 overlay 同时覆盖匹配版本的 Python 文件和 `pyautofuse.so`，并用 `ldd` 检查 `libaihac_codegen.so` 的实际解析路径。不能只看 `RUNPATH`
 
 ```bash
 export PYTHONPATH="$OVERLAY_DIR:${PYTHONPATH-}"
@@ -168,7 +168,7 @@ PY
 ldd "$PY_MODULE" | grep -E 'libaihac_codegen|libaihac_ir|libgraph_af|libgraph_base'
 ```
 
-#### 2.4.7 切换分支或更换关键依赖后，不复用未经核验的旧 `build/`、TorchInductor cache 或 NPU kernel cache。每个实验使用独立输出目录；不同 route 不共用 cache。
+#### 2.4.7 切换分支或更换关键依赖后，不复用未经核验的旧 `build/`、TorchInductor cache 或 NPU kernel cache。每个实验使用独立输出目录；不同 route 不共用 cache
 
 ```bash
 export RUN_DIR="/mnt/workspace/agent/<case>-<git-sha>-<purpose>"
@@ -178,14 +178,13 @@ export TORCHINDUCTOR_CACHE_DIR="$RUN_DIR/torchinductor"
 export INDUCTOR_CACHE_DIR="$RUN_DIR/inductor_cache"
 ```
 
-#### 2.4.8 真实 NPU 按 eager、legacy、MLIR 的顺序分阶段验证。只有源码、Python 扩展、codegen 动态库和 cache 已确认一致，才能把失败归因于代码变更。
+#### 2.4.8 真实 NPU 按 eager、legacy、MLIR 的顺序分阶段验证。只有源码、Python 扩展、codegen 动态库和 cache 已确认一致，才能把失败归因于代码变更
 
-#### 2.4.9 每次问题验证完成后，询问用户是否清理本次文件和数据：`/mnt/workspace/agent/<case>-<sha>-<purpose>`，禁止 `rm -rf /tmp/*`、按扩展名批量删除或删除来源不明文件。
+#### 2.4.9 每次问题验证完成后，询问用户是否清理本次文件和数据：`/mnt/workspace/agent/<case>-<sha>-<purpose>`，禁止 `rm -rf /tmp/*`、按扩展名批量删除或删除来源不明文件
 
-#### 2.4.10 本环境编译可以使用 `-j 40` 并发编译验证。
+#### 2.4.10 本环境编译可以使用 `-j 40` 并发编译验证
 
-#### 2.4.11 每次问题定位完成后，输出根因分析和经验总结，并咨询用户是否记录到本文档中第3节中。
-
+#### 2.4.11 每次问题定位完成后，输出根因分析和经验总结，并咨询用户是否记录到本文档中第3节中
 
 ## 3. 经验总结
 
@@ -366,11 +365,11 @@ RA 的 A 组单轴时求和循环一次都不进，退化成 `actual` 本身。
 
 一眼区分噪声与真缺陷：
 
-| | fp32 噪声 | 真缺陷（地址错位 / 丢项 / 漏块）|
-|---|---|---|
+| | fp32 噪声 | 真缺陷（地址错位 / 丢项 / 漏块） |
+| --- | --- | --- |
 | 错的元素数 | 个别（如 1/20） | 整行、整片，或 100% |
-| 偏差量级 | 与 `sqrt(n) × eps × E|x|` 同阶 | **与真值本身同阶** |
-| 规律性 | 换形状随机出现 | 有周期或稳定全错（见 3.4、3.5）|
+| 偏差量级 | 与 `sqrt(n) × eps × E | x | ` 同阶 | **与真值本身同阶** |
+| 规律性 | 换形状随机出现 | 有周期或稳定全错（见 3.4、3.5） |
 
 **（二）「在册阻塞」的结论会被后续提交悄悄拆除，而文档不会自己更新。**
 矩阵里 RCore 两格被记作「卡在 `Workspace` 节点与 tiling_key 命名分歧上，进不了 lowering」。

@@ -8,6 +8,9 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <functional>
+#include <memory>
+
 #include "gtest/gtest.h"
 
 #include "ascendc_ir.h"
@@ -3893,7 +3896,8 @@ class IndirectLoadSimtFusedUbMergeTest : public IndirectLoadConstructFromNodesTe
  protected:
   // 生成 L3 融合发射并返回 Store 静态方法体区段（Store 签名至 Phase 4 的 ftgt 初始化之间，
   // 该区段内不得出现 tiling 数据指针引用——t 在静态方法作用域不可见）。
-  std::string GenerateUbMergeStoreSection(ILTestGraph &g, std::string &generated) {
+  std::string GenerateUbMergeStoreSection(ILTestGraph &g, std::string &generated,
+                                          const std::function<void(ILTestGraph &)> &before_add_tensor = {}) {
     AnnotateSimtFusedUbMergeGroupTemplate(g);
     auto il0 = g.graph.FindNode("indirect_load0");
     EXPECT_NE(il0, nullptr);
@@ -3901,6 +3905,11 @@ class IndirectLoadSimtFusedUbMergeTest : public IndirectLoadConstructFromNodesTe
     SetupTiler(g.graph, tiler);
     TPipe tpipe("tpipe", tiler);
     tpipe.CollectQues(g.graph);
+    // 视图注入放在 Init 之前：value tensor 的视图由模板 logical view stamp 而来，
+    // 仅改节点 attr 不足以影响 helper（见 padded 输入用例的重 stamp 说明）。
+    if (before_add_tensor) {
+      before_add_tensor(g);
+    }
 
     IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
     EXPECT_EQ(call.Init(il0), af::SUCCESS);
@@ -3955,16 +3964,35 @@ TEST_F(IndirectLoadSimtFusedUbMergeTest, GeneratesUbMergeStoreRowWidthViaContext
   EXPECT_NE(generated.find("out.v0 = value0;"), std::string::npos);
   EXPECT_NE(generated.find("out.v1 = value1;"), std::string::npos);
   EXPECT_EQ(generated.find("out.out0 = "), std::string::npos);
-  // FusedCtx 运行期尺寸字段 + magic/shift 配对（kernel 作用域 t 可见处初始化/预算）。
-  EXPECT_NE(generated.find("uint64_t rt_size_"), std::string::npos);
-  EXPECT_NE(generated.find("uint64_t rt_div_magic_"), std::string::npos);
-  EXPECT_NE(generated.find("static_cast<uint64_t>(t->"), std::string::npos);
-  EXPECT_NE(generated.find("IndirectLoadGetUintDivMagicAndShift"), std::string::npos);
-  // Store 行宽经 FusedCtx 运行期尺寸寻址（行对齐 + 取余），不得渲染 tiling 数据指针引用。
-  EXPECT_NE(store_section.find("context.rt_size_"), std::string::npos);
-  EXPECT_NE(store_section.find("KernelUtils::SizeAlign("), std::string::npos);
+  // 无 post-Reduce 的 L3 成员（value 视图紧凑，row stride == inner）：Store 行距退化
+  // 为 local_index，不为运行期行宽生成除模/magic（对齐公式仅 post-Reduce 形态使用）。
+  EXPECT_EQ(generated.find("uint64_t rt_size_"), std::string::npos);
+  EXPECT_EQ(generated.find("IndirectLoadGetUintDivMagicAndShift"), std::string::npos);
+  // Store 行距按成员 value 视图生成：紧凑视图退化为 local_index，不再固定 SizeAlign。
+  EXPECT_NE(store_section.find("t.val0[local_index] = o.v0;"), std::string::npos);
+  EXPECT_NE(store_section.find("t.val1[local_index] = o.v1;"), std::string::npos);
+  EXPECT_EQ(store_section.find("KernelUtils::SizeAlign("), std::string::npos);
   EXPECT_EQ(store_section.find("t->"), std::string::npos);
   EXPECT_NE(generated.find("AscendC::IndirectLoadSimtFused<FusedBody>(ftgt, fctx"), std::string::npos);
+}
+
+TEST_F(IndirectLoadSimtFusedUbMergeTest, GeneratesUbMergeStoreRowWidthViaContextRuntimeSizeWithSharedReduce) {
+  // 共享 Reduce 终端（形态 2）+ 动态 shape：成员 value 由 Reduce 按
+  // SizeAlign(inner, 32B/dtype) 行消费，Store 必须回退旧对齐公式，运行期行宽经
+  // FusedCtx 的 rt_size_N 传入（除模走 magic/shift），与 index prepass 表行宽一致。
+  ILTestGraph g("simt_fused_ub_merge_dynamic_reduce");
+  BuildSimtFusedGroupGraph(g, true);
+  std::string generated;
+  const std::string store_section = GenerateUbMergeStoreSection(g, generated);
+  ASSERT_FALSE(store_section.empty());
+
+  EXPECT_NE(generated.find("uint64_t rt_size_"), std::string::npos);
+  EXPECT_NE(generated.find("uint64_t rt_div_magic_"), std::string::npos);
+  EXPECT_NE(generated.find("IndirectLoadGetUintDivMagicAndShift"), std::string::npos);
+  EXPECT_NE(store_section.find("local_index / ("), std::string::npos);
+  EXPECT_NE(store_section.find("KernelUtils::SizeAlign("), std::string::npos);
+  // FusedBody 静态方法作用域内不得直接引用 tiling 数据指针。
+  EXPECT_EQ(store_section.find("t->"), std::string::npos);
 }
 
 TEST_F(IndirectLoadSimtFusedUbMergeTest, KeepsUbMergeStoreRowWidthConstInlineForStaticShape) {
@@ -3978,12 +4006,11 @@ TEST_F(IndirectLoadSimtFusedUbMergeTest, KeepsUbMergeStoreRowWidthConstInlineFor
 
   EXPECT_NE(generated.find("// IndirectLoad SIMT Fused (seq-V1: single evaluator, serial loads, 2 paths, UB merge)"),
             std::string::npos);
-  // 行宽编译期常量直接内联（精确形态）：偏移位宽 uint32 渲染 local_index / (16)；
-  // uint64 经 PromoteSizeExpr 包装为 local_index / (static_cast<uint64_t>(16))——两形态之一。
-  EXPECT_TRUE(store_section.find("local_index / (16)") != std::string::npos ||
-              store_section.find("local_index / (static_cast<uint64_t>(16))") != std::string::npos)
-      << "static UB-merge Store must inline the constant row width";
-  EXPECT_NE(store_section.find("KernelUtils::SizeAlign("), std::string::npos);
+  // 静态 shape 且成员 value 视图紧凑（inner=16，row stride == inner）：写回索引退化为
+  // local_index，不产生除模/对齐补齐；注册表为空。
+  EXPECT_NE(store_section.find("t.val0[local_index] = o.v0;"), std::string::npos);
+  EXPECT_NE(store_section.find("t.val1[local_index] = o.v1;"), std::string::npos);
+  EXPECT_EQ(store_section.find("KernelUtils::SizeAlign("), std::string::npos);
   EXPECT_EQ(store_section.find("context.rt_size_"), std::string::npos);
   EXPECT_EQ(store_section.find("t->"), std::string::npos);
   EXPECT_EQ(generated.find("uint64_t rt_size_"), std::string::npos);
@@ -4137,15 +4164,14 @@ void AnnotateSimtGroupMemberTemplate(ILTestGraph &g) {
   ASSERT_TRUE(metadata_supported);
 }
 
-TEST_F(IndirectLoadConstructFromNodesTest, GeneratesGroupMemberStoreRowWidthViaContextRuntimeSize) {
-  // L4 逐成员发射 + 动态 shape（s0~s3 符号尺寸）：组员 Store（local-target 行对齐
-  // 寻址）的行宽在静态方法体内消费，动态 shape 下是运行期符号尺寸（t->sN），必须经
-  // Context 的 rt_size_N 字段传入——组员形态 post-Reduce 置空，不走 post-Reduce 主
-  // 路径的 output_inner_size 专用字段，否则设备侧编译报 t 未声明。
-  // Body/Context 定义经 GenerateFuncDefinition 发射（resolver 的 Generate 只发射
-  // kernel 作用域的 Context 初始化与调用段）。
-  ILTestGraph g("simt_group_member_dynamic");
-  BuildSimtFusedGroupGraph(g);
+ascir::AxisId FindAxisIdByName(const af::AscGraph &graph, const char *name);
+
+// 组员逐成员发射（L4）的 public body 生成：compact / shared-Reduce 两种形态共用同一
+// 建图与 tpipe 装配，避免用例间复制粘贴。
+void EmitGroupMemberBodies(const char *graph_name, bool shared_reduce_terminal, std::string &definition,
+                           std::string &invocation) {
+  ILTestGraph g(graph_name);
+  BuildSimtFusedGroupGraph(g, shared_reduce_terminal);
   AnnotateSimtGroupMemberTemplate(g);
 
   auto il0 = g.graph.FindNode("indirect_load0");
@@ -4170,24 +4196,38 @@ TEST_F(IndirectLoadConstructFromNodesTest, GeneratesGroupMemberStoreRowWidthViaC
 
   std::stringstream definition_stream;
   ASSERT_EQ(call.GenerateFuncDefinition(tpipe, tiler, definition_stream), af::SUCCESS);
-  const std::string definition = definition_stream.str();
-  ascir::AxisId outer_tb = af::kIdNone;
-  for (const auto &axis : g.graph.GetAllAxis()) {
-    if (axis != nullptr && axis->name == "z2z3Tb") outer_tb = axis->id;
-  }
+  definition = definition_stream.str();
+  const ascir::AxisId outer_tb = FindAxisIdByName(g.graph, "z2z3Tb");
   ASSERT_NE(outer_tb, af::kIdNone);
-  std::string invocation;
   ASSERT_EQ(call.Generate(tpipe, {outer_tb}, invocation), af::SUCCESS);
+}
 
-  // 定义段：成员 Store 行宽经 Context 运行期尺寸寻址——除法操作数直接是 t-> 是
-  // 成员形态的历史 bug 形态，不得出现。
+TEST_F(IndirectLoadConstructFromNodesTest, GeneratesGroupMemberStoreRowWidthViaContextRuntimeSize) {
+  // L4 逐成员发射 + 动态 shape（s0~s3 符号尺寸）：组员 value 视图紧凑（row stride ==
+  // inner）且无 post-Reduce → Store 行距退化为 local_index，不为运行期行宽生成除模/
+  // magic；也不得直接引用 tiling 数据指针 t。
+  std::string definition;
+  std::string invocation;
+  EmitGroupMemberBodies("simt_group_member_dynamic", false, definition, invocation);
+
+  EXPECT_NE(definition.find("targets.output0[local_index]"), std::string::npos);
   EXPECT_EQ(definition.find("local_index / (t->"), std::string::npos);
-  EXPECT_NE(definition.find("local_index / (static_cast<"), std::string::npos);
-  // 定义段：Context 携带 rt_size_N 字段（空跑收集含 Store 发射）。
-  EXPECT_NE(definition.find("uint64_t rt_size_"), std::string::npos);
-  // 组员形态不走 post-Reduce 主路径的专用字段。
+  EXPECT_EQ(definition.find("local_index / (static_cast<"), std::string::npos);
   EXPECT_EQ(definition.find("output_inner_size"), std::string::npos);
-  // 调用段：Context 初始化在 kernel 作用域（t 可见）取 tiler 表达式。
+}
+
+TEST_F(IndirectLoadConstructFromNodesTest, GeneratesGroupMemberAlignedStoreRowWidthViaContextRuntimeSize) {
+  // 共享 Reduce 终端（形态 2）+ 动态 shape：组员 value 按 SizeAlign(inner) 对齐行消费，
+  // Store 必须回退对齐公式，运行期行宽经 Context 的 rt_size_N 传入（除模走 magic/shift），
+  // 与 index prepass 表一致；静态方法体内不得直接引用 t。
+  std::string definition;
+  std::string invocation;
+  EmitGroupMemberBodies("simt_group_member_dynamic_reduce", true, definition, invocation);
+
+  EXPECT_NE(definition.find("local_index / (static_cast<"), std::string::npos);
+  EXPECT_NE(definition.find("uint64_t rt_size_"), std::string::npos);
+  EXPECT_EQ(definition.find("local_index / (t->"), std::string::npos);
+  EXPECT_EQ(definition.find("output_inner_size"), std::string::npos);
   EXPECT_NE(invocation.find("static_cast<uint64_t>(t->"), std::string::npos);
 }
 
@@ -4817,4 +4857,123 @@ TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionLocalTargetUsesPerTileFo
   EXPECT_EQ(result.find(".template ReinterpretCast<"), std::string::npos)
       << "boundary fusion must skip the explicit TensorAlloc for the value tensor.";
   ExpectBoundaryFusionSemanticFeature(il_node);
+}
+
+// 单 gather 边界化写回的两个视图分支：vectorized 对齐（对齐行）/ 非 inner 末轴（拒绝后
+// 回退紧凑）。公共装配收敛一处，避免用例复制。
+enum class BoundaryRowView { kVectorizedAligned, kNonInnerVectorized, kVectorizedDynamic };
+
+// value tensor 按 lowering metadata 的 target id 注册（与链判据同源，可能与 IL 输出 id
+// 不同）。对齐分支：终化已把 value 视图重写为 tile 轴 rank-3（tile 轴尺寸与 metadata
+// inner 不可证等，按设计走 packed），模拟调度对齐推断的产物须整体重置为逻辑 rank-2 视
+// 图（axis/repeats/strides 三件套同源，末轴尺寸与 metadata inner 为同一表达式），行距
+// Align(inner, 16)=32；拒绝分支：vectorized 末轴非 inner，由秩/末轴校验拒绝后回退紧凑。
+void RegisterBoundaryValueTensor(ILTestGraph &g, const af::AscNodePtr &il_node, BoundaryRowView view, TPipe &tpipe) {
+  ascgen_utils::indirect_load::IndirectLoadLoweringMetadata meta;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetLoweringMetadata(il_node, meta), af::SUCCESS);
+  ASSERT_FALSE(meta.simt.output_chains.empty());
+  il_node->outputs[0].attr.mem.tensor_id = meta.simt.output_chains[0].target_tensor_id;
+  if (view == BoundaryRowView::kVectorizedAligned) {
+    il_node->outputs[0].attr.axis = {g.z2.id, g.z3.id};
+    il_node->outputs[0].attr.repeats = {g.s2, g.s3};
+    il_node->outputs[0].attr.strides = {af::Symbol(32L), af::sym::kSymbolOne};
+    il_node->outputs[0].attr.vectorized_axis.clear();
+    il_node->outputs[0].attr.vectorized_strides.clear();
+  } else if (view == BoundaryRowView::kVectorizedDynamic) {
+    // 动态行宽：inner 为运行期符号（图用 CreateSizeVar 构造）、行距常量 32（≠inner）→
+    // 写回走乘移除法分支（UintDiv + rt_size_N/magic/shift，Context 预算）。
+    il_node->outputs[0].attr.axis = {g.z2.id, g.z3.id};
+    il_node->outputs[0].attr.repeats = {g.s2, g.s3};
+    il_node->outputs[0].attr.strides = {af::Symbol(32L), af::sym::kSymbolOne};
+    il_node->outputs[0].attr.vectorized_axis = {g.z2.id, g.z3.id};
+    il_node->outputs[0].attr.vectorized_strides = {af::Symbol(32L), af::sym::kSymbolOne};
+  } else {
+    il_node->outputs[0].attr.strides = {af::Symbol(18L), af::sym::kSymbolOne};
+    il_node->outputs[0].attr.vectorized_axis = {g.z2.id};
+    il_node->outputs[0].attr.vectorized_strides = {af::Symbol(32L)};
+  }
+  tpipe.AddTensor(*il_node->outputs()[0]);
+}
+
+void EmitBoundaryFusionLocalRowBody(BoundaryRowView view, std::string &definition) {
+  // 动态行宽分支用 CreateSizeVar 符号尺寸构图（inner 非编译期常量），其余分支用常量图。
+  std::unique_ptr<ILTestGraph> graph_holder(view == BoundaryRowView::kVectorizedDynamic
+                                                ? new ILTestGraph("simt_boundary_fusion_local_row_dyn")
+                                                : new ILTestGraph("simt_boundary_fusion_local_row", 8L, 64L, 4L, 18L));
+  ILTestGraph &g = *graph_holder;
+  SimtCodegenContext context;
+  BuildSimtEmbeddingGraph(g);
+  AnnotateSimtEmbeddingTemplate(g.graph);
+
+  auto il_node = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il_node, nullptr);
+  il_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  il_node->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareUB;
+  il_node->outputs[0].attr.mem.position = af::Position::kPositionVecCalc;
+  il_node->outputs[0].attr.que.id = af::kIdNone;
+  il_node->outputs[0].attr.buf.id = 0;
+  il_node->outputs[0].attr.opt.merge_scope = af::kIdNone;
+  ASSERT_EQ(ascgen_utils::indirect_load::SetSimtBoundaryFusion(il_node, true), af::SUCCESS);
+  bool metadata_supported = false;
+  ASSERT_EQ(ascgen_utils::indirect_load::FinalizeLoweringMetadata(il_node, metadata_supported), af::SUCCESS);
+  ASSERT_TRUE(metadata_supported);
+
+  IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
+  EXPECT_EQ(call.Init(il_node), af::SUCCESS);
+  Tiler tiler;
+  SetupTiler(g.graph, tiler);
+  TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(g.graph);
+  ApiTensor x1, x2;
+  x1.id = il_node->inputs[0].attr.mem.tensor_id;
+  x2.id = il_node->inputs[1].attr.mem.tensor_id;
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  tpipe.AddTensor(il_node->inputs[0]);
+  tpipe.AddTensor(il_node->inputs[1]);
+  RegisterBoundaryValueTensor(g, il_node, view, tpipe);
+
+  const ascir::AxisId outer_tb = FindAxisIdByName(g.graph, "z2z3Tb");
+  ASSERT_NE(outer_tb, af::kIdNone);
+  SeedCodegenApiParam(il_node);
+  std::stringstream definition_stream;
+  ASSERT_EQ(call.GenerateFuncDefinition(tpipe, tiler, definition_stream), af::SUCCESS);
+  definition = definition_stream.str();
+}
+
+// [单 gather 边界化·对齐行] 完整视图紧凑、vectorized 视图对齐（行 stride 32）：
+// vectorized 优先，写回按 32 行距（local_index / 18 * 32 + local_index % 18）。
+// [单 gather 边界化·末轴校验] vectorized 末轴不是 inner：拒绝该视图，回退完整紧凑视图，
+// 写回退化为 local_index——不得按非 inner 轴步长错位写回。
+// [单 gather 边界化·对齐行] value tensor 按 lowering metadata 的 target id 注册，完整视图
+// 行距 32（Align(18,16)）→ 写回必须按 32 行距（local_index / 18 * 32 + local_index % 18）。
+TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionUsesAlignedLocalRowWriteback) {
+  std::string definition;
+  EmitBoundaryFusionLocalRowBody(BoundaryRowView::kVectorizedAligned, definition);
+  EXPECT_NE(definition.find("local_index / (18)"), std::string::npos)
+      << "aligned local target must divide by the logical inner width";
+  EXPECT_NE(definition.find("* (32)"), std::string::npos) << "padded row stride must be used for aligned local target";
+  EXPECT_EQ(definition.find("targets.output0[local_index] = outputs.output0;"), std::string::npos);
+}
+
+TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionRejectsNonInnerVectorizedAxis) {
+  std::string definition;
+  EmitBoundaryFusionLocalRowBody(BoundaryRowView::kNonInnerVectorized, definition);
+  EXPECT_NE(definition.find("targets.output0[local_index] = outputs.output0;"), std::string::npos)
+      << "non-inner vectorized axis must be rejected; compact full view stays packed";
+  EXPECT_EQ(definition.find("local_index / ("), std::string::npos);
+}
+
+// [单 gather 边界化·动态行宽] inner 为运行期符号、行距常量 32（≠inner）：写回索引的商/模
+// 走 UintDiv 乘移序列（rt_size_N 配对 magic/shift，Context 初始化处预算一次），不得直译软
+// 件除模（AIV 无硬件除法器，逐元素除模为与图规模无关的固定开销）。
+TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionDynamicRowWidthUsesMagicDiv) {
+  std::string definition;
+  EmitBoundaryFusionLocalRowBody(BoundaryRowView::kVectorizedDynamic, definition);
+  EXPECT_NE(definition.find("Simt::UintDiv(local_index, context.rt_div_magic_"), std::string::npos)
+      << "dynamic row width must use the magic/shift division sequence";
+  EXPECT_NE(definition.find("context.rt_size_"), std::string::npos)
+      << "dynamic inner width must be carried via the Context runtime size field";
+  EXPECT_EQ(definition.find("(local_index / ("), std::string::npos)
+      << "dynamic row width must not emit a literal software division";
 }

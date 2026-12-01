@@ -29,6 +29,7 @@ export PATH="$PYENV_ROOT/bin:$PATH"
 ### 2. 安装指定 Python 版本
 
 根据所需 TF 版本选择 Python 版本：
+
 - TF 1.15.0 → Python 3.7
 - TF 2.6.5 → Python 3.9
 
@@ -113,7 +114,6 @@ git clone https://gitcode.com/cann/tensorflow.git
 cd tensorflow/tf_adapter_2.x && bash build.sh -c -j8
 pip3 install build/dist/python/dist/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl --upgrade --no-deps
 ```
-
 
 ---
 

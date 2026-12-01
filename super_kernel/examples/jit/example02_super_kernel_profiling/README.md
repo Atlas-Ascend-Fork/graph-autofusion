@@ -9,9 +9,11 @@
 ## 融合算子
 
 使用如下with语句块（super_kernel），语句块内算子均被融合为一个超级Kernel进行计算
+
 ```python
 with torchair.scope.super_kernel("sk1"):
 ```
+
 详细功能介绍见[图内标定SuperKernel范围](https://www.hiascend.com/document/redirect/PytorchTorchairSuperKernel)。
 
 ## 环境依赖
@@ -44,7 +46,9 @@ python3 superkernel_compare.py
 ```text
 execute sample success
 ```
+
 在执行目录生成prof_result文件夹，目录如下，获取数据后对比耗时
+
 ```text
 prof_result
 ├── sk_model                             # 带superkernel结果
@@ -58,24 +62,26 @@ prof_result
 │        ├── mindstudio_profiler_output
 │           ├── op_statistic.csv         # profiling数据
 ```
+
 分别从两份op_statistic.csv表中得到如下数据
+
 | OP_Type | Core Type | Total Time(us) |
-|--|--|--|
+| -- | -- | -- |
 | GroupedMatmul | MIX_AIC | 126.26 |
 | Transpose | AI_VECTOR_CORE | 90.02 |
-| MoeGatingTopK | AI_VECTOR_CORE |  68.32|
-|Tile  |  AI_VECTOR_CORE| 24.96 |
-| DequantSwigluQuant |AI_VECTOR_CORE  | 24.18 |
-| ReduceMeanD |  MIX_AIV| 16.36 |
-| ConcatV2D|  AI_VECTOR_CORE| 14.9 |
+| MoeGatingTopK | AI_VECTOR_CORE | 68.32 |
+| Tile | AI_VECTOR_CORE | 24.96 |
+| DequantSwigluQuant | AI_VECTOR_CORE | 24.18 |
+| ReduceMeanD | MIX_AIV | 16.36 |
+| ConcatV2D | AI_VECTOR_CORE | 14.9 |
 | ReduceMeanD | AI_VECTOR_CORE | 14.14 |
-| SplitVD |AI_VECTOR_CORE  | 10.04 |
-| MatMul |AI_CORE  | 6.26 |
-| Cast |  AI_VECTOR_CORE|3.96 |
-| Data |  AI_VECTOR_CORE| 3.3 |
-| StridedSliceD | AI_VECTOR_CORE |3.18  |
-| AutomaticBufferFusionOp |AI_VECTOR_CORE  |1.66  |
-|no_sk_model|总耗时|407.54|
+| SplitVD | AI_VECTOR_CORE | 10.04 |
+| MatMul | AI_CORE | 6.26 |
+| Cast | AI_VECTOR_CORE | 3.96 |
+| Data | AI_VECTOR_CORE | 3.3 |
+| StridedSliceD | AI_VECTOR_CORE | 3.18 |
+| AutomaticBufferFusionOp | AI_VECTOR_CORE | 1.66 |
+| no_sk_model | 总耗时 | 407.54 |
 
 | OP_Type | Core Type | Total Time(us) |
 |--|--|--|

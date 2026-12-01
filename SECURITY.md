@@ -15,19 +15,21 @@
 在源码编译安装本项目时，需要您自行编译，编译过程中会生成一些中间文件，建议您在编译完成后，对中间文件做好权限控制，以保证文件安全。
 
 ## 运行安全声明
+
 在运行异常时会退出进程并打印报错信息，建议根据报错提示定位具体错误原因。
 
 ## 公网地址声明
+
 本项目代码中包含的公网地址声明如下所示：
 
 |      类型      |                                           开源代码地址                                           |                            文件名                             |             公网IP地址/公网URL地址/域名/邮箱地址/压缩文件地址             | 用途说明                        |
 | :------------: |:------------------------------------------------------------------------------------------:|:----------------------------------------------------------| :---------------------------------------------------------- |:----------------------------|
-|  依赖  | 不涉及  | docs/zh/build.md、docs/en/build.md | https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz | 从gitcode下载makeself源码，作为编译依赖 |
-|  依赖  | 不涉及  | super_kernel/requirements-dev.txt | https://pypi.tuna.tsinghua.edu.cn/simple | 从pypi下载python whl包，作为编译运行依赖 |
-|  依赖  | 不涉及  | cmake/fetch_cann_cmake.cmake | https://gitcode.com/cann/cmake.git | CANN cmake 编译依赖 |
-
+|  依赖  | 不涉及  | docs/zh/build.md、docs/en/build.md | <https://gitcode.com/cann-src-third-party/makeself/releases/download/release-2.5.0-patch1.0/makeself-release-2.5.0-patch1.tar.gz> | 从gitcode下载makeself源码，作为编译依赖 |
+|  依赖  | 不涉及  | super_kernel/requirements-dev.txt | <https://pypi.tuna.tsinghua.edu.cn/simple> | 从pypi下载python whl包，作为编译运行依赖 |
+|  依赖  | 不涉及  | cmake/fetch_cann_cmake.cmake | <https://gitcode.com/cann/cmake.git> | CANN cmake 编译依赖 |
 
 ## 漏洞机制说明
+
 [漏洞管理](https://gitcode.com/cann/community/blob/master/security/security.md)
 
 ## 附录

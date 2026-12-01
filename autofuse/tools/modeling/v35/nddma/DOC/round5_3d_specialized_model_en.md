@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round5: 3D specialized model
 
-[简体中文](round5_3d_specialized_model.md)
-
 Round5 uses the same multidimensional formula as Round3 but refits corrections using only 3D measurements.
 Copy the Round2 baseline unchanged; do not fit d_0 or use the 2D N_G2 specialization.
 Round3/4 and their predictors retain their respective parameter sets.

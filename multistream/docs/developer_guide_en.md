@@ -142,4 +142,4 @@ By default, exceeding a duration limit produces a warning without failing the te
 
 Use pytest temporary directories for temporary test inputs and `coverage/` for coverage output. Set the performance report path through its environment variable. Maintain ignore rules in the repository root `.gitignore`, and do not commit generated test files or reports.
 
-Read the project's [Contribution Guide](../../CONTRIBUTING.md) before contributing. Update the [README](../README_en.md) and relevant tests when interfaces or behavior change. Update this guide when shared fixtures, execution commands, or output paths change.
+Read the project's [Contribution Guide](../../CONTRIBUTING_en.md) before contributing. Update the [README](../README_en.md) and relevant tests when interfaces or behavior change. Update this guide when shared fixtures, execution commands, or output paths change.

@@ -123,6 +123,8 @@ class IndirectLoadRegApiCall final : public ApiCall {
   ascgen_utils::indirect_load::IndirectLoadAccessInfo access_info_;
   mutable ascgen_utils::indirect_load::SimdLoweringMetadata simd_metadata_;
   bool has_post_reduce_{false};
+  // 行写回布局无法解析时是否按对齐行回退（post-Reduce / 组员共享 Reduce / 边界化+Reduce）。
+  bool prefer_aligned_row_fallback_{false};
   std::vector<af::AscNodePtr> index_nodes_;
   std::vector<af::AscNodePtr> output_nodes_;
   std::vector<SimtOutputChain> output_chains_;

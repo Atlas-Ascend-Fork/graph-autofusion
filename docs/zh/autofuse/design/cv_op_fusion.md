@@ -3,6 +3,7 @@
 Matmul+Elemwise 融合是 GE 自动融合子系统（compiler/graph/optimize/autofuse/）的关键特性之一，属于 Cube+Vector（CV）融合范畴。该特性通过将 Matmul 算子（Cube 类型）与后继的 Elemwise 算子（Vector 类型）融合，实现 AIC（Cube 核）与 AIV（Vector 核）的混合执行，减少中间数据的搬运开销，提升整体执行性能。
 
 本特性是自动融合能力的重要组成部分，替代了早期的手动融合方式，为用户提供自动化的算子融合优化能力。
+
 ### 功能要点
 
 Matmul+Elemwise 融合的主要功能：
@@ -40,6 +41,7 @@ Matmul+Elemwise 融合属于 CV（Cube+Vector）融合的一种，通过将 Cube
 #### 1. 介绍
 
 自动识别图中的 Matmul 算子及其后继的 Elemwise 算子，判断是否满足融合条件。融合条件的判断包括：
+
 - Matmul 输出的消费者数量
 - 后继算子的类型（必须是 Elemwise 类型）
 - 中间是否存在其他算子（如 Reduce、Gather 等）
@@ -162,6 +164,7 @@ UB 融合模板生成的处理流程：
 #### 1. 介绍
 
 融合算子的 Tiling 策略继承 Matmul 单算子的 Tiling 策略，确保融合不影响 Cube 的计算效率。Tiling 策略继承包括：
+
 - Tile 大小（L1Tile、L0Tile）
 - 全载模式选择（A 全载、B 全载、AB 全载）
 - L0C2OUT 模式选择（OnTheFly、Fixpipe）
@@ -180,10 +183,11 @@ UB 融合模板生成的处理流程：
 #### 3. 处理
 
 Tiling 策略继承的处理流程：
+
 ##### 1. Tiling 继承与对齐原则
 
 | 原则 | 说明 |
-|------|------|
+| ------ | ------ |
 | **Cube Tiling 继承** | Vector Tiling 严格基于 Cube 的 baseM/baseN |
 | **UB 对齐强制** | Vector 核处理的数据必须对齐到 32 字节 |
 | **向上对齐策略** | baseN 不满足对齐时，向上对齐（增加元素，确保硬件兼容） |
@@ -191,7 +195,7 @@ Tiling 策略继承的处理流程：
 ##### 2. Vector Tiling 计算公式
 
 | 参数 | 计算公式 | 说明 |
-|------|---------|------|
+| ------ | --------- | ------ |
 | **ub_align_value** | `32 / cube_output_type_size` | UB 对齐粒度（元素数量） |
 | **basen_align** | `ceil(baseN / ub_align_value) * ub_align_value` | baseN 对齐到 UB 粒度 |
 | **basen_basem_align** | `(baseM * basen_align) / 2 + basen_align` | Vector 核单次处理大小（估算 UB/workspace） |
@@ -199,11 +203,10 @@ Tiling 策略继承的处理流程：
 ##### 3. UB 融合可行性判断
 
 | Vector Tiling Key | 判断条件 | 融合模式 |
-|-------------------|---------|---------|
+| ------------------- | --------- | --------- |
 | **0（No DB）** | `basen_basem_align * dtype_size <= ub_size` | UB 全载，单缓冲 |
 | **1（DB）** | `basen_basem_align * dtype_size * 2 <= ub_size` | UB 非全载循环，双缓冲 |
 | **-1（Safety）** | 不满足上述条件 | Safety 融合，Cube 输出到 GM |
-
 
 #### 4. 输出
 
@@ -260,7 +263,6 @@ ACT代码生成的处理流程：
 - **时序**：在 Codegen 和 Build 阶段生成，运行时使用。
 - **有效输出范围**：生成的代码必须符合 AscendC 规范，编译后的二进制必须能在昇腾芯片上执行。
 
-
 ### 关键技术/算法
 
 #### 1. CV 融合并行流程
@@ -281,6 +283,7 @@ T2: AIC 执行 Matmul Tile 3
 ```
 
 收益分析：
+
 - **减少数据搬运**：UB 融合减少了 GM-UB 的数据搬运，节省约 20-40% 的搬运时间。
 - **并行执行**：AIC 和 AI1/AI2 并行执行，整体性能提升约 15-30%。
 - **内存复用**：UB 内存复用，减少内存占用。
@@ -291,7 +294,6 @@ Nddma 节点是将 Load-Broadcast 模式融合为单一节点的关键技术。�
 
 - **Load-Broadcast 融合**：将 Load 算子和 Broadcast 算子融合为 Nddma 算子，支持从 GM 加载到 UB 并同时执行广播操作。
 - **Load-Cast-Broadcast 融合**：处理更复杂的模式，将 Load、Cast、Broadcast 融合为 Nddma 算子。
-
 
 #### 3. ACT 模板库使用
 
@@ -330,6 +332,7 @@ Tiling Key 用于生成 Matmul 算子的 Tiling 策略，关键参数：
 - `L0C2OUT_MODEL`：L0C 输出模式（OnTheFly、Fixpipe）
 
 全载模式说明：
+
 - **No Full Load**：非全载模式，Matmul 的输入分多次载入 L1。
 - **A Full Load**：A 矩阵全载，A 矩阵一次性载入 L1。
 - **B Full Load**：B 矩阵全载，B 矩阵一次性载入 L1。
@@ -407,7 +410,6 @@ Codegen 阶段:
 
 ### 相关文档
 
-
 ### 测试方案
 
 | **测试类别** | **关键测试项** | **测试方法** | **用例类型** |
@@ -420,6 +422,7 @@ Codegen 阶段:
 | **性能** | 数据搬运开销 | 测量 UB 融合和兜底融合的数据搬运时间差异 | ST |
 | **精度** | 融合算子精度 | 对比融合前后算子的输出精度，确保无精度损失 | ST |
 | **兼容性** | 老 OM 在新版本执行 | 使用老版本编译的 OM（无融合算子），在新版本运行时执行 | ST |
+
 ### 验收标准
 
 1. **功能验收**：
@@ -438,5 +441,6 @@ Codegen 阶段:
    - 典型推荐模型精度无损失
 
 ### 备注
+
 补充UB全载模板收益评估模型
 ![cv_fusion_diagram_v2.drawio.png](https://raw.gitcode.com/user-images/assets/8824148/5c7bc09a-2066-4457-914f-4223f69171af/cv_fusion_diagram_v2.drawio.png 'cv_fusion_diagram_v2.drawio.png')

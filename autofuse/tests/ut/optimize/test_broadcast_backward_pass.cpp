@@ -3252,6 +3252,61 @@ TEST(BroadcastBackwardSharedSplit, MergesBackSplitMultiConsumerCastChain) {
   EXPECT_TRUE(IsConnected(graph, "brc", "cast"));
 }
 
+TEST(BroadcastBackwardSharedSplit, SkipsBranchSplitFromScalarLikeSources) {
+  // CollectCandidates 已为消费者拆分放开标量输入；分支拆分须排除全部 scalar-like 源
+  // （Scalar/ScalarData/IndexExpr，输出视图为空），否则把广播搬过 consumer 后会留下
+  // 空视图生产者 + 扩维广播的非法链。下图为可触发分支拆分的形态：非标量源（Load）
+  // 会产生 b1_branch_split_1，scalar-like 源则不产生。
+  const auto s0 = Sym("s0");
+  const auto s1 = Sym("s1");
+  const std::vector<af::Expression> compact = {af::sym::kSymbolOne, s1};
+  const std::vector<af::Expression> compact_strides = {af::sym::kSymbolZero, af::sym::kSymbolOne};
+  const std::vector<af::Expression> expanded = {s0, s1};
+  const std::vector<af::Expression> expanded_strides = {s1, af::sym::kSymbolOne};
+
+  auto build_graph = [&](const char *name, int source_kind) -> AscGraph {
+    AscGraphBuilder builder(name);
+    builder.Loops({s0, s1});
+    if (source_kind == 0) {
+      builder.Scalar("src", "1.0");
+    } else if (source_kind == 1) {
+      builder.ScalarData("src");
+    } else if (source_kind == 2) {
+      builder.IndexExpr("src", "s0");
+    } else {
+      builder.Data("src_data", 0).Load("src", "src_data", compact, compact_strides);
+    }
+    return builder.Broadcast("b1", "src", expanded)
+        .Data("data1", 0)
+        .Data("data2", 1)
+        .Load("load1", "data1", expanded, expanded_strides)
+        .Load("load2", "data2", expanded, expanded_strides)
+        .Neg("neg", "b1")
+        .Abs("abs", "b1")
+        .Add("add1", "neg", "load1")
+        .Sub("sub1", "abs", "load2")
+        .Store("store1", "add1")
+        .Store("store2", "sub1")
+        .Output("output1", "store1")
+        .Output("output2", "store2")
+        .Build();
+  };
+
+  for (const int source_kind : {0, 1, 2}) {
+    auto graph = build_graph("broadcast_backward_branch_split_scalar_like", source_kind);
+    CompleteApiInfo(graph);
+    ASSERT_EQ(optimize::broadcast_backward_shared_split::SplitSharedBroadcastBranches(graph), af::SUCCESS);
+    EXPECT_FALSE(HasNode(graph, "b1_branch_split_1"));
+    EXPECT_TRUE(IsConnected(graph, "b1", "neg"));
+    EXPECT_TRUE(IsConnected(graph, "b1", "abs"));
+  }
+
+  auto load_graph = build_graph("broadcast_backward_branch_split_load_control", 3);
+  CompleteApiInfo(load_graph);
+  ASSERT_EQ(optimize::broadcast_backward_shared_split::SplitSharedBroadcastBranches(load_graph), af::SUCCESS);
+  EXPECT_TRUE(HasNode(load_graph, "b1_branch_split_1"));
+}
+
 TEST(BroadcastBackwardPass, MovesArangeChainCascadePartialGroups) {
   // Arange 退化视图生产者 + 标量链级联组合：Sub 组走 Arange 公共轴放行
   // （生产者 [1,1,s2]/[1,s1,1] 含公共轴 s0 且退化），标量链走 scalar-like
@@ -3705,4 +3760,42 @@ TEST(BroadcastBackwardPass, RollsBackAllConsumersWhenClonesMergeBeforeLongerChai
   EXPECT_TRUE(IsConnected(graph, "brc0", "add2"));
   EXPECT_TRUE(IsConnected(graph, "brc0", "mul2"));
   EXPECT_EQ(FindNode(graph, "brc0")->GetOutDataNodesSize(), 4U);
+}
+
+TEST(BroadcastBackwardPass, SkipsPartialBackwardWhenScalarBranchFullyRemovedButUnsupported) {
+  // 标量位于 Add 的 in-0（仅 in-1 支持标量）。B0 扩维轴 {s0} 全落在公共轴 s0 内，
+  // 提交时会被整链删除并使标量直连 Add；守卫按 CheckNodeSupportsScalarInput 判定
+  // 不支持后 fail-closed：不改写图、不置 is_changed，B0/A0 保持原状。
+  ScopedTestPlatform platform("3510");
+  auto graph = BuildPartialScalarBranchGraph("broadcast_backward_partial_scalar_unsupported", true);
+  CompleteApiInfo(graph);
+  ClearScalarView(graph, "scalar0");
+
+  optimize::BroadcastBackwardPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  EXPECT_TRUE(HasNode(graph, "A0"));
+  EXPECT_TRUE(HasNode(graph, "B0"));
+  EXPECT_TRUE(IsConnected(graph, "scalar0", "B0"));
+  EXPECT_TRUE(IsConnected(graph, "B0", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "A1", "merge"));
+  EXPECT_FALSE(HasNode(graph, "backward_broadcast_merge_0"));
+}
+
+TEST(BroadcastBackwardPass, MovesPartialBackwardWhenScalarBranchFullyRemovedAndSupported) {
+  // 标量位于 Add 的 in-1（支持标量）。守卫放行后 partial backward 正常提交：公共轴
+  // s0 的分支广播 A0/B0 被删除，A1 的非公共轴 s1 扩维保留，merge 之后重建 s0 广播。
+  ScopedTestPlatform platform("3510");
+  auto graph = BuildPartialScalarBranchGraph("broadcast_backward_partial_scalar_supported", false);
+  CompleteApiInfo(graph);
+  ClearScalarView(graph, "scalar0");
+
+  optimize::BroadcastBackwardPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  EXPECT_FALSE(HasNode(graph, "A0"));
+  EXPECT_FALSE(HasNode(graph, "B0"));
+  EXPECT_TRUE(IsConnected(graph, "loadA", "A1"));
+  EXPECT_TRUE(IsConnected(graph, "A1", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "scalar0", "merge"));
+  EXPECT_TRUE(IsConnected(graph, "merge", "backward_broadcast_merge_0"));
+  EXPECT_TRUE(IsConnected(graph, "backward_broadcast_merge_0", "store"));
 }

@@ -10,7 +10,7 @@
 * `mul + reducesum`：将乘法和求和归约算子融合为一个算子；
 * `gather + add`：构造索引取数和逐元素加法图模式
 
-注：当前暂不支持gather融合能力，等待[ issue175 ](https://gitcode.com/cann/graph-autofusion/issues/175)这个issue完成后gather可以和add进行融合。
+注：当前暂不支持gather融合能力，等待[issue175](https://gitcode.com/cann/graph-autofusion/issues/175)这个issue完成后gather可以和add进行融合。
 
 三个用例均开启 NPU Profiling，可通过生成的性能分析文件查看算子执行情况和融合结果。
 
@@ -36,14 +36,14 @@ pytorch
 
 ## 前置说明
 
-运行本用例前，请先认真阅读[ PyTorch环境安装说明 ](../../../docs/env_install/pytorch/env_pytorch.md)。需完成以下步骤：
+运行本用例前，请先认真阅读[PyTorch环境安装说明](../../../docs/env_install/pytorch/env_pytorch.md)。需完成以下步骤：
 
-1. CANN 包版本要求为 `9.0.0` 及以上，通过 [CANN 快速安装](https://www.hiascend.com/cann/download?versionId=745&ids=d802%2Ch0501%2Ch0602%2Ch0701) 正确安装 toolkit 和 ops 包，可以参考[ 安装指导 ](../../../docs/zh/quick_install.md)。
+1. CANN 包版本要求为 `9.0.0` 及以上，通过 [CANN 快速安装](https://www.hiascend.com/cann/download?versionId=745&ids=d802%2Ch0501%2Ch0602%2Ch0701) 正确安装 toolkit 和 ops 包，可以参考[安装指导](../../../docs/zh/quick_install.md)。
 2. `torch_npu` 版本要求为 `2.9.0` 及以上，可以根据 [环境快速安装脚本](../../../scripts/env_install/pytorch/setup_torch_npu_daily.sh) 快速安装python环境和 `torch_npu` 。
 
 ## 设置环境变量
 
-执行用例前，请确保当前终端已进入安装有 PyTorch 和 `torch_npu` 的 Python 环境。Python 环境的安装和激活方式请参考[ PyTorch环境安装说明 ](../../../docs/env_install/pytorch/env_pytorch.md)。
+执行用例前，请确保当前终端已进入安装有 PyTorch 和 `torch_npu` 的 Python 环境。Python 环境的安装和激活方式请参考[PyTorch环境安装说明](../../../docs/env_install/pytorch/env_pytorch.md)。
 
 每次新开终端后，执行：
 

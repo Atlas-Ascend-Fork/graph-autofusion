@@ -136,14 +136,15 @@ __aicore__ inline void SumExtend(const LocalTensor<T> &dst, const LocalTensor<T>
 }
 
 template <typename T, bool isReuseSource = false>
-__aicore__ inline void ReduceXorSumExtend(LocalTensor<T> &dst, const LocalTensor<T> &src0, const LocalTensor<T> &src1,
-                                          LocalTensor<uint8_t> &sharedTmpBuffer, uint32_t calCount) {
+__aicore__ inline void ReduceXorSumExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src0,
+                                          const LocalTensor<T> &src1, LocalTensor<uint8_t> &sharedTmpBuffer,
+                                          uint32_t calCount) {
   ReduceExtendInternal::ReduceXorSumCompute<T, isReuseSource>(dst, src0, src1, sharedTmpBuffer, calCount);
 }
 
 template <typename T, bool isReuseSource = false>
-__aicore__ inline void ReduceXorSumExtend(LocalTensor<T> &dst, const LocalTensor<T> &src0, const LocalTensor<T> &src1,
-                                          uint32_t calCount) {
+__aicore__ inline void ReduceXorSumExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src0,
+                                          const LocalTensor<T> &src1, uint32_t calCount) {
   LocalTensor<uint8_t> sharedTmpBuffer;
   bool ans = PopStackBuffer<uint8_t, TPosition::LCM>(sharedTmpBuffer);
   ASCENDC_ASSERT((ans), { KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer Error!"); });

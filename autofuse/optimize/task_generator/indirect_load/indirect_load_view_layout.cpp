@@ -513,6 +513,275 @@ void MarkColumnTileInputRoles(const af::AscNodePtr &indirect_load) {
   }
 }
 
+// [列分块] 收集多分支 Store 根与链集合：以 IL 输出前向闭包内全部 Store 为根收集
+// backward 并集，并校验覆盖全部计算节点。IndirectLoad 输出可扇出到多条 Store 链：仅以
+// 单个 output_store 收集 backward 闭包时，其余分支的 tensor 视图/sched 轴不会同步拆列轴，
+// 调度期 GenTilingGroup 的轴组一致性校验会因 [col_outer,col_inner] 与旧列轴混用而失败
+// （如 fmod 同时直出 store 与经 gt/where 分支）。任一校验不满足返回 false（放弃列分块，
+// 此时尚未建轴，原图不变）。
+// chain 返回完整列分块同步集合（脊 + index 链 + 输入闭包）；ub_resident 返回预算口径的
+// "脊"快照（backward 输出链 + IL 本身——这些节点每家驻留一份列块，含汇入 side-input
+// 的物化 tile）。其后加入的 index 链与 ExpandColumnTileInputClosure 递归收进来的输入
+// producer（表 Load 等）为 GM 直读 / 寄存器级消费的"免租户"，不驻留列块缓冲。
+// [数据汇点收集] backward 收集根取全部数据汇点：Store、Workspace 与 Output。融合图改
+// 写期 ProcessOutputNodes 会把不直连的 Output 替换为 Workspace——其类型既不在
+// IsIOBuffer 豁免集、也不是 Store；只认 Store 会让这种旁路汇点（IL→…→Workspace）的
+// 整条生产链落在 backward 之外，被覆盖校验误判为"not covered"而静默放弃列分块（该图
+// 若依赖拆块满足 UB，则静态 UB 过滤判死全模板）。Output 虽被 IsIOBuffer 豁免覆盖校
+// 验，其生产链仍应纳入 backward 以同步拆轴（根治两根不对称，替代对旁路节点做豁免
+// ——豁免判据因 tensor attr 跨节点共享会引入真实 AXIS_GROUP 失败，见检视）。
+// store_count 返回真·Store 计数：多分支（≥2 条 Store 输出链）才进预算收缩——
+// Store→Output 的单链图 Output 只是汇聚点，不构成"多分支"（P1-A：汇点作门禁信号
+// 会让单链图也过预算模型，块被保守上界压小、性能 ratio 回归）。
+void CollectDataSinkRoots(af::AscGraph &graph, const af::AscNodePtr &output_store, const NodeSet &consumer_closure,
+                          NodePath &sink_roots, size_t &store_count) {
+  store_count = 0UL;
+  for (const auto &node : graph.GetAllNodes()) {
+    const bool is_data_sink =
+        node != nullptr && (ScheduleUtils::IsStore(node) || af::ops::IsOps<af::ascir_op::Workspace>(node) ||
+                            af::ops::IsOps<af::ascir_op::Output>(node));
+    if (is_data_sink && consumer_closure.count(node.get()) != 0UL) {
+      sink_roots.emplace_back(node);
+      if (ScheduleUtils::IsStore(node)) {
+        ++store_count;
+      }
+    }
+  }
+  if (sink_roots.empty() && output_store != nullptr) {
+    sink_roots.emplace_back(output_store);
+    store_count = 1UL;
+  }
+}
+
+// [P1-B 最小改动面] 覆盖校验豁免类汇点（Output，IsIOBuffer 豁免）与新引入的
+// Workspace 从 chain 擦除：覆盖校验不依赖它们在链内，留在 chain 只会放大拆轴面
+// （Output/Workspace 的输出张量是 GM 侧描述，视图不该被列轴改写）与预算分母。
+// Store 保持原版行为留在 chain（其输入视图同步拆轴是既有语义）。
+static void EraseNonStoreSinksFromChain(const NodePath &sink_roots, NodeSet &chain) {
+  for (const auto &sink : sink_roots) {
+    if (sink != nullptr &&
+        (af::ops::IsOps<af::ascir_op::Output>(sink) || af::ops::IsOps<af::ascir_op::Workspace>(sink))) {
+      chain.erase(sink.get());
+    }
+  }
+}
+
+// [覆盖校验] IL 前向闭包内的计算节点（非 IO/Buffer 豁免类）必须全部落在 backward 并
+// 集内；任一未覆盖即拒绝列分块（此时尚未建轴，原图不变），GELOGW 带节点名/类型。
+static bool ValidateConsumerCoverage(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                     const NodeSet &consumer_closure, const NodeSet &chain) {
+  for (const auto &node : graph.GetAllNodes()) {
+    if (node == nullptr || consumer_closure.count(node.get()) == 0UL || ScheduleUtils::IsIOBuffer(node) ||
+        ScheduleUtils::IsBuffer(node)) {
+      continue;
+    }
+    if (chain.count(node.get()) == 0UL) {
+      GELOGW(
+          "[IndirectLoad] boundary fusion column tile skipped: consumer node[%s] (type[%s]) is not covered by "
+          "any data-sink backward region, give up column tiling on node[%s].",
+          node->GetNamePtr(), node->GetTypePtr(), indirect_load->GetNamePtr());
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CollectBoundaryFusionChain(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                const af::AscNodePtr &output_store, const std::vector<af::AscNodePtr> &index_region,
+                                NodePath &sink_roots, NodeSet &chain, NodeSet &ub_resident, size_t &store_count) {
+  NodeSet consumer_closure;
+  CollectSimtOutputConsumerClosure(indirect_load, consumer_closure);
+  CollectDataSinkRoots(graph, output_store, consumer_closure, sink_roots, store_count);
+  if (sink_roots.empty() || !CollectSimtBackwardRegion(sink_roots, indirect_load, chain)) {
+    return false;
+  }
+  chain.emplace(indirect_load.get());
+  EraseNonStoreSinksFromChain(sink_roots, chain);
+  ub_resident = chain;
+  for (const auto &region_node : index_region) {
+    if (region_node != nullptr) {
+      chain.emplace(region_node.get());
+    }
+  }
+  if (!ValidateConsumerCoverage(graph, indirect_load, consumer_closure, chain)) {
+    return false;
+  }
+  ExpandColumnTileInputClosure(chain);
+  return true;
+}
+
+// [多分支 UB 预算模型] 收集预算口径输入：dtype_bytes 取脊上 tensor dtype 的最大字节
+// （fp32=4B、fp16/bf16=2B，混合链取 max——每份按最大字节为上界；取不到时回退 4B）；
+// tmp_orig_bytes 为链上每块 tmp 的图改写期固定值（非常量按 0 记，由候选宽 ×4B 的动态
+// 口径覆盖）。
+void CollectUbBudgetModel(const NodeSet &ub_resident, const NodeSet &chain, int64_t &dtype_bytes,
+                          std::vector<int64_t> &tmp_orig_bytes) {
+  dtype_bytes = 0L;
+  for (const auto *resident : ub_resident) {
+    if (resident == nullptr) {
+      continue;
+    }
+    for (const auto &out : const_cast<af::AscNode *>(resident)->outputs()) {
+      if (out == nullptr) {
+        continue;
+      }
+      const int64_t bytes = static_cast<int64_t>(af::GetSizeByDataType(out->attr.dtype));
+      if (bytes > 0) {
+        dtype_bytes = std::max(dtype_bytes, bytes);
+      }
+    }
+  }
+  if (dtype_bytes <= 0) {
+    dtype_bytes = 4L;
+  }
+  for (const auto *chain_node : chain) {
+    if (chain_node == nullptr) {
+      continue;
+    }
+    for (const auto &tmp_buffer : const_cast<af::AscNode *>(chain_node)->attr.tmp_buffers) {
+      int64_t tmp_size = 0;
+      if (tmp_buffer.buf_desc.size.IsValid() && tmp_buffer.buf_desc.size.GetConstValue(tmp_size) && tmp_size > 0) {
+        tmp_orig_bytes.emplace_back(tmp_size);
+      } else {
+        tmp_orig_bytes.emplace_back(0L);
+      }
+    }
+  }
+}
+
+// [P1-2 分母口径] 把 chain 里会物化驻留 UB 的 vectorized 侧链节点并入预算分母（脊之外）。
+// 背景：ApplyColumnTileToNode 对 chain 全员的 inputs/outputs 都拆列轴，其中汇入 VF 输出链
+// 的 side-input（vectorized 视图）发射走 MTE2 向量搬运，整列块物化进 UB——静态 UB 过滤
+// 按模板真实用量会计入它们；预算分母若只算脊（backward 输出链 + IL），口径与终审分叉：
+// 预筛放行的块偏大，终审按真实份数复核被毙，本可收缩出的可行块未被探索（融合白丢）。
+// 口径（保守侧）：
+// 1) gm_direct_excluded（IL 表/index 输入的直接 producer，由 caller 用 GetInputProducer
+//    构造）：SIMT fused body 直接 __gm__ 寻址，不驻留，排除；
+// 2) 输出视图带 vectorized_axis 的节点：按 MTE2 物化驻留计入；
+// 3) 非 vectorized 侧链（标量/边界形态，寄存器级消费）：不驻留，不计；
+// 4) 远端 producer 误计（实际被折叠为 GM 直读）只会让分母偏大、块偏小——安全侧。
+void IncludeVectorizedSideTenants(const NodeSet &chain, const NodeSet &gm_direct_excluded, NodeSet &ub_resident) {
+  for (const auto *chain_node : chain) {
+    if (chain_node == nullptr || ub_resident.count(chain_node) != 0UL || gm_direct_excluded.count(chain_node) != 0UL) {
+      continue;
+    }
+    for (const auto &out : const_cast<af::AscNode *>(chain_node)->outputs()) {
+      if (out != nullptr && !out->attr.vectorized_axis.empty()) {
+        ub_resident.emplace(chain_node);
+        break;
+      }
+    }
+  }
+}
+
+// [多分支 UB 预算求解] 在 usable 预算内求最大 8 对齐整除列块。需求模型（安全侧粗估，
+// 非精确账本，勿据此对账）：驻留集合（脊 + vectorized 侧链租户，见
+// IncludeVectorizedSideTenants）每家一份列块 × dtype_bytes + 每块 tmp 占
+// max(固定值, w×4B)（tmp 侧 4B 为保守上界，fp16 实际 2B——保守套保守，只放大不缩小）。
+// 有意未计入的口径：流水/乒乓双缓冲按单份驻留计；多输出节点按一份计；ub_size 为平台
+// 整池口径（32KB 预留对齐 IL dcache）。偏保守方向最坏结果是块偏小（循环变多、性能
+// 损失）；偏乐观方向（块偏大）由静态 UB 过滤按模板真实用量兜底回退，均不产生错误
+// 数据。8 对齐因子死路（列宽无 8 倍数因子，如素数列宽）或 tmp 计入后预算不足时，与
+// PickColumnTile 的非对齐 fallback 同口径降级 step-1：取预算内最大整除因子，仅失去
+// 32B 对齐（由 DataCopy 非 8 对齐/tail 路径处理），避免静默保持超预算大块后被静态
+// UB 过滤判死全模板。无解（预算容不下任何 ≥8 的整除因子）返回 0，由 caller 放弃
+// 列分块走回退，不返回原大块（否则与上述 fail-safe 语义自相矛盾）。
+int64_t SolveUbBudgetColumnTile(int64_t col_size, int64_t col_tile, int64_t usable, int64_t ub_tensors,
+                                int64_t dtype_bytes, const std::vector<int64_t> &tmp_orig_bytes) {
+  const int64_t budget_elems = usable / (dtype_bytes * ub_tensors);
+  const auto ub_demand = [&ub_tensors, &dtype_bytes, &tmp_orig_bytes](int64_t w) {
+    int64_t total = ub_tensors * w * dtype_bytes;
+    for (const int64_t orig : tmp_orig_bytes) {
+      total += std::max(orig, w * 4L);
+    }
+    return total;
+  };
+  int64_t capped = std::min(col_tile, budget_elems);
+  capped -= capped % kColumnTileAlign;
+  while (capped >= kColumnTileAlign && !(IsExactDivisor(col_size, capped) && ub_demand(capped) <= usable)) {
+    capped -= kColumnTileAlign;
+  }
+  if (capped < kColumnTileAlign) {
+    capped = std::min(col_tile, budget_elems);
+    while (capped >= kColumnTileAlign && !(IsExactDivisor(col_size, capped) && ub_demand(capped) <= usable)) {
+      --capped;
+    }
+  }
+  return (capped >= kColumnTileAlign) ? capped : 0L;
+}
+
+// [列分块] 按生效块宽建轴并应用到链上全部节点：拆列轴（col_outer/col_inner）、tmp 扩容
+// （与 applied 块宽对齐——收缩后按 applied 口径扩容，与"缩块省 UB"的初衷一致，未收缩时
+// 等于原行为；4B 对 fp16/bf16 为保守上界，扩容只放大不缩小，桶大水小不会错）、标记
+// IL 输入 GM 直读角色与 tile 内跨度属性。
+af::Status ApplyBoundaryFusionColumnTile(af::AscGraph &graph, const NodeSet &chain, const af::AscNodePtr &indirect_load,
+                                         const ascir::AxisId col_axis_id, int64_t applied_col_tile) {
+  ascir::AxisId col_outer = af::kIdNone;
+  ascir::AxisId col_inner = af::kIdNone;
+  GE_ASSERT_SUCCESS(CreateFixedTileSplit(graph, col_axis_id, col_outer, col_inner, applied_col_tile));
+  const auto *inner_axis = graph.FindAxis(col_inner);
+  GE_ASSERT_NOTNULL(inner_axis);
+  const int64_t min_tmp_bytes = applied_col_tile * 4L;
+  for (const auto *chain_node : chain) {
+    if (chain_node != nullptr) {
+      ApplyColumnTileToNode(*const_cast<af::AscNode *>(chain_node), col_axis_id, col_outer, col_inner, inner_axis->size,
+                            min_tmp_bytes);
+    }
+  }
+  MarkColumnTileInputRoles(indirect_load);
+  const auto il_op_desc = indirect_load->GetOpDesc();
+  if (il_op_desc != nullptr) {
+    // 标记单次 SIMT 调用的 tile 内跨度，供 lowering metadata 只在 boundary fusion 列分块场景
+    // 把 inner span 从整列宽改为列块大小。
+    (void)af::AttrUtils::SetInt(il_op_desc, "af.internal.indirect_load.column_tile_inner", applied_col_tile);
+  }
+  GELOGI("[IndirectLoad] boundary fusion column tile %ld applied for node[%s].", applied_col_tile,
+         indirect_load->GetNamePtr());
+  return af::SUCCESS;
+}
+
+// [多分支 UB 预算收缩] 按平台 UB 预算求收缩后的列块宽：分母口径 = 脊 + vectorized 侧链
+// 物化租户（P1-2，排除 IL 直接 producer 的 GM 直读，见 IncludeVectorizedSideTenants），
+// 使预筛与静态 UB 过滤的模板真实用量同口径；模型输入见 CollectUbBudgetModel，求解见
+// SolveUbBudgetColumnTile。返回收缩后的块宽；无解（预算容不下任何 ≥8 的整除因子）
+// 返回 0（caller 放弃列分块，fail-safe）。
+int64_t ShrinkTileByUbBudget(const NodeSet &chain, NodeSet &ub_resident, const af::AscNodePtr &indirect_load,
+                             int64_t col_size, int64_t col_tile) {
+  int64_t ub_size = 0L;
+  if (!TryGetIndirectLoadPlatformUbSize(ub_size) || ub_size <= kIndirectLoadUbReservedBytes) {
+    return col_tile;
+  }
+  NodeSet gm_direct_excluded;
+  for (size_t input_idx = 0UL; input_idx < static_cast<size_t>(kIndirectLoadInputCount); ++input_idx) {
+    const auto producer = ascgen_utils::indirect_load::GetInputProducer(indirect_load, input_idx);
+    if (producer != nullptr) {
+      gm_direct_excluded.emplace(producer.get());
+    }
+  }
+  IncludeVectorizedSideTenants(chain, gm_direct_excluded, ub_resident);
+  int64_t dtype_bytes = 4L;
+  std::vector<int64_t> tmp_orig_bytes;
+  CollectUbBudgetModel(ub_resident, chain, dtype_bytes, tmp_orig_bytes);
+  const int64_t ub_tensors = static_cast<int64_t>(std::max<size_t>(ub_resident.size(), 1UL));
+  const int64_t solved = SolveUbBudgetColumnTile(col_size, col_tile, ub_size - kIndirectLoadUbReservedBytes, ub_tensors,
+                                                 dtype_bytes, tmp_orig_bytes);
+  if (solved <= 0) {
+    // [P1-1 fail-safe] 预算容不下任何 ≥8 的整除因子：返回 0 由 caller 放弃列分块（不建
+    // 轴，原图不变），形态决策交还上游调度走回退路径——避免按原大块建轴后被静态 UB
+    // 过滤判死全模板（afError，根因 B 复发）。
+    GELOGW(
+        "[IndirectLoad] boundary fusion column tile abandoned: no feasible tile within ub=%ld, ub_tensors=%ld, "
+        "dtype_bytes=%ld, keep whole column and fall back, node[%s].",
+        ub_size, ub_tensors, dtype_bytes, indirect_load->GetNamePtr());
+    return 0L;
+  }
+  GELOGI(
+      "[IndirectLoad] boundary fusion column tile budget: ub=%ld, ub_tensors=%ld, tmp_bufs=%zu, dtype_bytes=%ld, "
+      "tile=%ld (picked %ld), node[%s].",
+      ub_size, ub_tensors, tmp_orig_bytes.size(), dtype_bytes, solved, col_tile, indirect_load->GetNamePtr());
+  return solved;
+}
+
 af::Status SplitBoundaryFusionColumnTile(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                          const af::AscNodePtr &output_store,
                                          const std::vector<af::AscNodePtr> &index_region) {
@@ -531,34 +800,28 @@ af::Status SplitBoundaryFusionColumnTile(af::AscGraph &graph, const af::AscNodeP
   if (col_tile >= col_size) {
     return af::SUCCESS;  // 找不到整除列块（或列本身很小），保持整列
   }
-  ascir::AxisId col_outer = af::kIdNone;
-  ascir::AxisId col_inner = af::kIdNone;
-  GE_ASSERT_SUCCESS(CreateFixedTileSplit(graph, col_axis_id, col_outer, col_inner, col_tile));
-  const auto *inner_axis = graph.FindAxis(col_inner);
-  GE_ASSERT_NOTNULL(inner_axis);
+  NodePath sink_roots;
   NodeSet chain;
-  if (!CollectColumnTileChain(indirect_load, output_store, index_region, chain)) {
+  NodeSet ub_resident;
+  size_t store_count = 0UL;
+  if (!CollectBoundaryFusionChain(graph, indirect_load, output_store, index_region, sink_roots, chain, ub_resident,
+                                  store_count)) {
     return af::SUCCESS;
   }
-  ExpandColumnTileInputClosure(chain);
-  const int64_t min_tmp_bytes = col_tile * 4L;  // 按 4B 元素保守估算
-  for (const auto *chain_node : chain) {
-    if (chain_node != nullptr) {
-      ApplyColumnTileToNode(*const_cast<af::AscNode *>(chain_node), col_axis_id, col_outer, col_inner, inner_axis->size,
-                            min_tmp_bytes);
+  // [多分支 UB 预算] 扇出到多条 Store 链（store_count ≥ 2）时输出链 tensor 数量成倍
+  // 增加，逐 tensor 一份列块缓冲；按 8192 固定块可能整体超出平台 UB（静态 UB 过滤会把
+  // 全部模板判死）。以真·Store 计数作门禁（P1-A）：数据汇点不作门禁信号——单链图
+  // （1 Store，其 Output 只是汇聚点）保持原块大小不变；预算模型的保守上界只作用于
+  // 多分支形态。
+  int64_t applied_col_tile = col_tile;
+  if (store_count > 1UL) {
+    applied_col_tile = ShrinkTileByUbBudget(chain, ub_resident, indirect_load, col_size, col_tile);
+    if (applied_col_tile <= 0) {
+      return af::SUCCESS;  // 无解：放弃列分块（原图不变），回退由上游调度决定
     }
   }
-  MarkColumnTileInputRoles(indirect_load);
-  const auto il_op_desc = indirect_load->GetOpDesc();
-  if (il_op_desc != nullptr) {
-    // 标记单次 SIMT 调用的 tile 内跨度，供 lowering metadata 只在 boundary fusion 列分块场景
-    // 把 inner span 从整列宽改为列块大小。
-    (void)af::AttrUtils::SetInt(il_op_desc, "af.internal.indirect_load.column_tile_inner", col_tile);
-  }
-  GELOGI("[IndirectLoad] boundary fusion column tile %ld applied for node[%s].", col_tile, indirect_load->GetNamePtr());
-  return af::SUCCESS;
+  return ApplyBoundaryFusionColumnTile(graph, chain, indirect_load, col_axis_id, applied_col_tile);
 }
-
 af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::AxisId> &axes, size_t boundary,
                                    af::AxisId &outer_axis, af::AxisId &inner_axis) {
   GE_ASSERT_TRUE(!axes.empty(), "IndirectLoad output axis is empty.");
@@ -576,6 +839,34 @@ af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::Ax
     GE_ASSERT_SUCCESS(MergeAxesForTemplate(graph, inner_axes, kInnerAxisName, inner_axis));
   }
   return af::SUCCESS;
+}
+
+bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load) {
+  const auto &output = indirect_load->outputs()[0]->attr;
+  const size_t rank = output.axis.size();
+  if (output.repeats.size() != rank || output.strides.size() != rank) {
+    return false;
+  }
+  for (size_t i = 0U; i + 1U < rank; ++i) {
+    if (af::SymbolicUtils::StaticCheckEq(output.strides[i], output.repeats[i + 1U] * output.strides[i + 1U]) !=
+        af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_index) {
+  // axis=0 时轴前缀为空，boundary=0 会让 BuildAxisViewByBoundary 生成合成单轴（size=1），
+  // IL 的输入/输出整体落入 inner 全量视图，静态全量驻留估算超平台 UB，SK 被
+  // StaticUbTemplateFilter 淘汰；输出视图连续时改用输出 rank，outer 为完整输出视图。
+  // 不连续视图（如尺寸为 1 的首轴 stride 为 0）在调度期无法合并到模板 outer 轴，输出张量
+  // 停留在原轴空间：actual_size 恒为整行宽，而 outer 逐元素枚举输出，单次调用的驻留与写入
+  // 都会越出 tile，此时保持 boundary=axis_index。
+  if (axis_index == 0UL && IsOutputViewContinuous(indirect_load)) {
+    return indirect_load->outputs()[0]->attr.axis.size();
+  }
+  return axis_index;
 }
 
 bool CanEmitSimtScalar(const af::AscNodePtr &node) {

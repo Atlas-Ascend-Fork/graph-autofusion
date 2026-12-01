@@ -1,0 +1,5 @@
+case_id,purpose,descriptor,scan,controls,role,model_target
+A,固定dtype和核数的数据量线性拟合,GM/UB连续,dtype;bytes_per_core,对齐;enable_store=0;固定block_dim,fit,N_base
+B,等量shape和dim检查,GM/UB连续,shape;dim,固定dtype和基准核数;控制数据量,diagnostic,shape_dim_invariance
+C,T与alpha随核数的模型,GM/UB连续,dtype;block_dim=1..56;bytes,统一换算每核数据量,fit,T_H_vs_core_count
+D,最终公式外推,GM/UB连续,dtype;block_dim;留出配置,不参与选型与参数拟合,validation,N_base_generalization

@@ -18,6 +18,9 @@ add_executable(codegen_st
         # SIMT 融合组（hoist 点 primary 选择 / fused 调用形态）codegen 用例由 UT 维护，
         # ST 复用同一组用例，保证 ST 增量覆盖率覆盖 codegen_kernel_loop.cpp 的 hoist 路径。
         ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_indirect_load_fused_group.cpp
+        # SK 模板 axis=0 输出视图连续性 + 内层轴 loop_size 去重的 codegen 用例同样由 UT 维护，
+        # ST 复用以覆盖 indirect_load_view_layout 的 boundary 判定与 codegen_kernel_loop 的内轴发射路径。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_indirect_load_sk_axis0_view.cpp
 )
 target_compile_definitions(codegen_st PRIVATE
         CMAKE_BINARY_DIR="${CMAKE_BINARY_DIR}"

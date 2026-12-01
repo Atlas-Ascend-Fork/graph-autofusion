@@ -65,7 +65,7 @@ __simd_vf__ inline void ReduceXorSumCoreImpl(__ubuf__ T *dstUb, __ubuf__ T *src0
 }  // namespace ReduceXorSumAPI
 
 template <typename T, bool isReuseSource = false>
-__aicore__ inline void ReduceXorSumCheckParams(LocalTensor<T> &dstTensor, const LocalTensor<T> &src0Tensor,
+__aicore__ inline void ReduceXorSumCheckParams(const LocalTensor<T> &dstTensor, const LocalTensor<T> &src0Tensor,
                                                const LocalTensor<T> &src1Tensor, LocalTensor<uint8_t> &sharedTmpBuffer,
                                                const uint32_t calCount) {
   static_assert(std::is_same<T, int16_t>::value, "ReduceXorSum only support int16_t data type on current device!");
@@ -78,7 +78,7 @@ __aicore__ inline void ReduceXorSumCheckParams(LocalTensor<T> &dstTensor, const 
 }
 
 template <typename T, bool isReuseSource = false>
-__aicore__ inline void ReduceXorSumCompute(LocalTensor<T> &dstTensor, const LocalTensor<T> &src0Tensor,
+__aicore__ inline void ReduceXorSumCompute(const LocalTensor<T> &dstTensor, const LocalTensor<T> &src0Tensor,
                                            const LocalTensor<T> &src1Tensor, LocalTensor<uint8_t> &sharedTmpBuffer,
                                            const uint32_t calCount) {
   // Only for AI Vector Core.

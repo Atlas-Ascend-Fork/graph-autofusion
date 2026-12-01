@@ -170,6 +170,50 @@ TEST_F(SpecificParamsCoverageTest, RejectsMissingPayloadAndInvalidBuildStateWith
   params_->status = ascir_param::ParamBuildStatus::kBuilt;
   EXPECT_EQ(Fill("Add", std::monostate{}), af::SUCCESS);
 }
+
+TEST_F(SpecificParamsCoverageTest, CopiesReducePayloadForSupportedReduceTypes) {
+  ascir_param::ReduceNodeParams payload;
+  payload.canonical_params.valid = true;
+  payload.canonical_params.reduce_type = "Issue347Reduce";
+  payload.canonical_params.merge_size = ge::Symbol(16);
+  payload.canonical_params.merge_times = ge::Symbol(3);
+  for (const auto &type : {kSum, kMax, kMin, kMean, kProd, kAll, kAny, kReduceSum, kReduceMax, kReduceMin, kReduceMean,
+                           kReduceProd, kReduceAll, kReduceAny}) {
+    SCOPED_TRACE(type);
+    info_.reduce_specific_params = {};
+    ASSERT_EQ(Fill(type, payload), af::SUCCESS);
+    EXPECT_TRUE(info_.reduce_specific_params.canonical_params.valid);
+    EXPECT_EQ(info_.reduce_specific_params.canonical_params.reduce_type, payload.canonical_params.reduce_type);
+    EXPECT_EQ(info_.reduce_specific_params.canonical_params.merge_size, payload.canonical_params.merge_size);
+    EXPECT_EQ(info_.reduce_specific_params.canonical_params.merge_times, payload.canonical_params.merge_times);
+    params_->specific_params = std::monostate{};
+    EXPECT_EQ(info_.reduce_specific_params.canonical_params.merge_size, payload.canonical_params.merge_size);
+  }
+}
+
+TEST_F(SpecificParamsCoverageTest, CopiesBroadcastPayloadWithoutAliasing) {
+  ascir_param::BroadcastNodeParams payload;
+  payload.valid = true;
+  payload.is_scalar = true;
+  payload.const_rank = 2;
+  payload.duplicate_count = ge::Symbol(8);
+  payload.src_shape = {{ge::Symbol(1), ascir_param::ParamExprRole::kSemantic},
+                       {ge::Symbol(8), ascir_param::ParamExprRole::kActualSize}};
+  payload.dst_shape = {{ge::Symbol(4), ascir_param::ParamExprRole::kActualSize},
+                       {ge::Symbol(8), ascir_param::ParamExprRole::kActualSize}};
+  info_.broadcast_node_params = {};
+  ASSERT_EQ(Fill(kBroadcast, payload), af::SUCCESS);
+  EXPECT_TRUE(info_.broadcast_node_params.valid);
+  EXPECT_TRUE(info_.broadcast_node_params.is_scalar);
+  EXPECT_EQ(info_.broadcast_node_params.const_rank, 2);
+  EXPECT_EQ(info_.broadcast_node_params.duplicate_count, payload.duplicate_count);
+  EXPECT_EQ(info_.broadcast_node_params.src_shape[0].expr, ge::Symbol(1));
+  EXPECT_EQ(info_.broadcast_node_params.dst_shape[1].role, ascir_param::ParamExprRole::kActualSize);
+  params_->specific_params = std::monostate{};
+  EXPECT_TRUE(info_.broadcast_node_params.valid);
+  EXPECT_EQ(info_.broadcast_node_params.dst_shape[0].expr, ge::Symbol(4));
+}
+
 TEST_F(SpecificParamsCoverageTest, CacheExecutionSurvivesSkippedSpecificPayloadAndIsCopiedByValue) {
   params_->status = ascir_param::ParamBuildStatus::kSkipped;
   params_->cache_executions.emplace_back();
@@ -202,6 +246,7 @@ TEST_F(SpecificParamsCoverageTest, EnrichmentClearsPriorGenerationCacheExecution
   ASSERT_EQ(ascir_param::EnrichAscirGraphNodeParams(graph_), af::SUCCESS);
   EXPECT_TRUE(ascir_param::GetAscirNodeParams(node_)->cache_executions.empty());
 }
+
 TEST_F(SpecificParamsCoverageTest, EnrichmentDoesNotClearAnotherCandidatesRecords) {
   node_->GetOpDesc()->SetType("Broadcast");
   ascir_param::BroadcastNodeParams payload;

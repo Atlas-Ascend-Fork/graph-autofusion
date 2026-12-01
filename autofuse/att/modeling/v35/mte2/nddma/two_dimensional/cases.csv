@@ -1,0 +1,14 @@
+case_id,purpose,descriptor,scan,controls,role,model_target
+A,一维实测锚点,dims=N;is=is1;os=os1,N;is1;os1;dtype,按anchor_token严格配对;不用预测代替实测,diagnostic,T1D_anchor
+B,外轴为1的退化等价性,"dims=[1,N];is=[1,is1];os=[1,os1]",与A相同参数,真实地址一致;默认相对容差3%,validation,descriptor_equivalence
+C,二维切片继承诊断,"dims=[M,N];is=[1,M];os=[N,1]",M;N;dtype,匹配A组一维锚点;只诊断继承假设,diagnostic,N_G2_inheritance
+D,转置输入stride与M解耦,"dims=[M,N];is=[1,is1];os=[N,1]",M;N;is1;dtype,is1>=M;GM/UB安全过滤,fit,N_G2
+E,高stride一维增量锚点,dims=N;is=is1;os=1,未覆盖的高stride节点,已有锚点复用,diagnostic,T1D_high_stride_anchor
+F,高stride二维增量,"dims=[M,N];is=[1,is1];os=[N,1]",is1>128;M;N,复用D组已覆盖节点,fit,N_G2
+G,GM外轴stride与N_G2,"dims=[M,N];is=[is2,is1];os=[N,1]",is2=2|4|6|8|16;M;N,is2*M<=is1;UB连续,fit,N_G2
+H,UB外轴非连续验证,"dims=[M,N];is=[1,is1];os=[os2,1]",os2=N+1|N+16|N+128,复用一维锚点;不进入当前默认N_G2拟合,validation,UB_outer_stride_generalization
+I,GM/UB非连续多核外推,"dims=[M,N];is=[is0,is1];os=[os2,1]",k=2|4|8|32|54;M;N;stride,冻结一维rho与二维参数,validation,N2_multicore_generalization
+J,三维参数继承,"dims=[K,M,N];is=[1,is2,is1];os=[M*N,N,1]",K;M;N;is1;is2,K<=is2;实际span安全;冻结当前一维参数,validation,N_D_inheritance
+K,GM连续分支的多核UB外推,"dims=[M,N];is=[1,is1];os=[os2,1]",k=2|4|8|32|54;M;N;is1,冻结一维rho;is1>=M,validation,N2_multicore_generalization
+M,二维slice独立外推,"dims=[M,N];is=[K,1];os=[N,1]",K=N|N+4|N+16|N+8|N+32,映射K为is2;不进入N_G2拟合,validation,N_G2_slice_generalization
+N,二维完全连续基线,"dims=[M,N];is=[N,1];os=[N,1]",M;N;dtype,block_dim=1,diagnostic,N_base_2D

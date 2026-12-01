@@ -1,0 +1,13 @@
+case_id,purpose,descriptor,scan,controls,role,model_target
+A,dtype与维数敏感性,连续访问,dtype=float16|float32|int8;dim=1..5,固定数据量;配置外部重复,diagnostic,dtype_dim_sensitivity
+B,数据量与形状趋势,连续访问,bytes;shape,分别控制shape和数据量;核对是否真正等量,diagnostic,bytes_shape_sensitivity
+C,GM逐轴stride敏感性,仅改变input_stride,dim;axis;multiplier=1|2|4|8|16,其余条件固定;按dim分别分析,diagnostic,GM_stride_sensitivity
+D,UB逐轴stride敏感性,仅改变output_stride,dim;axis;multiplier=1|2|4|8|16,其余条件固定;按dim分别分析,diagnostic,UB_stride_sensitivity
+E,源与目的地址对齐,改变src/dst_offset,src_align_mod32=0..31;dst_align_mod32=0..31;bytes,分别比较偏移与数据量,diagnostic,alignment_sensitivity
+F,广播轴敏感性,某一input_stride轴为0,dim=2..5;broadcast_axis,其余轴保持基线,diagnostic,broadcast_sensitivity
+G,目的偏移异常锚点重复,dst_align_mod32=1,重复执行,同一descriptor,diagnostic,offset_measurement_stability
+H,dtype/dim异常锚点重复,int8异常descriptor,重复执行,固定token对应参数,diagnostic,dtype_dim_measurement_stability
+I,bytes与MTE2指标关系,连续访问,dtype;bytes,保持repeat策略一致,diagnostic,bytes_baseline
+J,bytes曲线重复性,连续访问,dtype;bytes,固定repeat并对照相同配置,diagnostic,bytes_baseline_repeatability
+followup_A,区分真实dim效应和顺序污染,int8单点与dim循环,单点重复;换序;dim循环,相同配置与统一测量口径,diagnostic,dtype_dim_measurement_stability
+followup_E,验证offset稳定性与周期性,目的偏移及交替对照,单点重复;高repeat;0/1交替;offset循环,保持地址与数据量可比,diagnostic,offset_measurement_stability

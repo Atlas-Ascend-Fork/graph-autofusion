@@ -20,7 +20,7 @@ Complete the following prerequisites:
 
 `pyenv install` compiles Python on the current machine, so you must install the system dependencies required for compiling Python in advance. If the machine already has a complete Python build environment, you can skip this step.
 
-First, check the operating system:
+First, check the operating system.
 
 ```bash
 cat /etc/os-release

@@ -1,75 +1,606 @@
-# Multidimensional Elementwise calCount
+> One-dimensional calCount design for elementwise on multidimensional tiles
+>
+> Status: **Completed** (written back per the implementation results on 2026-09-22). All nine acceptance criteria are met; see the verification record at the end of this document.
+>
+> The implementation includes one change beyond the original scope (relaxing the access-form gate of `Implementations/Reduce.cpp`);
+> the rationale and impact are recorded in the "Changes to Submodules" section.
+>
+> Prerequisite: S4 of the [Two-Dimensional Tile Addressing Design for Transfers](2026-09-20-two-dim-transfer-addressing-design_en.md) —
+> without it, `TransferPlan::extents` would never hold more than one item, and this scheme would have nothing to build on.
 
-> English companion summary, not a full translation. The [Chinese source](2026-09-22-elementwise-multidim-calcount-design.md)
-> retains the detailed design, tables, commands, dated evidence and open decisions.
-> Historical results below are source records, not newly executed validation.
+# Introduction
 
-## Introduction
+## Purpose
 
-### Purpose
+This document defines the final lowering scheme for AFIR elementwise operators on multidimensional tiles: reproduce the semantics
+of legacy `Tiler::TensorActualSize`, fold a multidimensional local view into a single one-dimensional `calCount`, keep calling the existing one-dimensional
+AscendC elementwise API, and remove the temporary rejection of multidimensional plans in `isLoweringSupportedForCompute`.
 
-Flatten multidimensional local views into the one-dimensional calCount expected by existing AscendC elementwise APIs, matching legacy TensorActualSize semantics.
+The target readers are the maintainers of TransferPlan, AFIRToAscendC conversion, and the E2E tests of Autofuse MLIR. The expected output is an S4 closeout scheme that can be implemented
+directly and accepted against numeric results.
 
-### Scope
+## Scope
 
-This page summarizes the linked Autofuse MLIR record. It introduces no new runtime
-behavior, API, supported platform or implementation decision.
+Included in this change:
 
-## General Overview
+- Multidimensional local span computation for scheduled unary/binary elementwise;
+- Capability query and actual conversion using the same set of layout criteria;
+- Structural and numeric validation of fused elementwise-reduce graphs;
+- Removal of the temporary rejection gate for multidimensional compute.
 
-### Software and Product Environment
+Not included in this change:
 
-The subject belongs to the Autofuse MLIR compilation and validation workflow.
-CANN, AscendC, ATT and LLVM/MLIR requirements are those documented in the source;
-this summary does not change their versions or supported configurations.
+- Adding two-dimensional elementwise APIs;
+- Modifying the scheduler, ASCIR graph structure, or legacy codegen;
+- Introducing the legacy `tiles` data structure from `origin/af-mlir`;
+- Opening up new broadcast-inline, dtype, or AscendC API family capabilities;
+- Modifying reduce's AR/RA planning or DMA multidimensional emission rules.
 
-### Functionality, Constraints, Assumptions and Dependencies
+# General Overview
 
-This work depends on multidimensional TransferPlan extents. Removing the temporary multidimensional rejection must retain correct physical spans and account for the documented widening of Reduce implementation eligibility.
+## Software Overview
 
-## Requirements and Design
+### Project Introduction
 
-### Overall Approach and Functional Requirements
+S3 already allows `TransferPlan::extents` to express multidimensional effective views. DMA can map the innermost two items to
+`blockCount/blockLen`, and more items are emitted by outer `scf.for` loops; reduce separately composes the semantic A/R axes into a two-dimensional shape.
 
-Follow the source for inputs, processing rules, outputs, failure behavior and
-module-level responsibilities. Existing identifiers and historical commands must
-be interpreted with the source migration notes; this summary adds no alternatives.
+The current unary/binary elementwise reuses the DMA emitter and passes `blockLen` directly as the API length, so it handles only one-dimensional
+effective views correctly. `TransferPlanCapability.h::isLoweringSupportedForCompute` temporarily rejects `extents.size() > 1` to avoid the silent numeric error of computing only
+the innermost segment. This also causes elementwise-reduce fused plans already supported by legacy to be rejected by the MLIR backend.
 
-### Nonfunctional Requirements and Cross-Feature Impact
+Legacy does not call a two-dimensional elementwise API. Instead, it uses `Tiler::TensorActualSize` to compute the physical span of the current local tile from the first valid element to
+the last valid element, then calls the one-dimensional API once.
 
-This documentation-only addition does not change SuperKernel Python or C++/AOT
-interfaces, Autofuse graph rewriting, code generation, AscendC/runtime calls,
-Python/C++ bindings, packaging or compatibility. Implementation requirements and
-cross-feature decisions remain those of the linked source.
+### Product Environment Introduction
 
-### Performance
+This feature affects only the AscendC kernel body generated by Autofuse MLIR. It does not change the CANN Toolkit, runtime, host launch, Python
+package, or run package APIs, and adds no AscendC API. The generated code keeps calling the one-dimensional unary/binary API already selected by the target profile.
 
-No compilation, execution, memory or package-size change is introduced by this
-companion page. Performance conclusions about the implementation require the
-source measurement conditions and cannot be inferred from this summary.
+## Software Functions
 
-### Interfaces and Software Design
+- Compute the local physical span of the current tile for any non-empty `TransferPlan::extents`;
+- Use the actual extent for the tail tile and the nominal local stride for the UB row pitch;
+- Share one span-materialization logic across unary, tensor-tensor binary, and tensor-scalar binary;
+- Keep explicitly rejecting inputs with incompatible layouts or incomplete runtime bindings;
+- Support complete lowering and numeric execution of fused plans where elementwise is followed by reduce.
 
-No interface is added or modified here; no API/ABI review or caller migration is
-introduced by this page. Data structures, ownership, algorithms, control flow,
-module changes, system errors and interface errors are described in the source.
+## Design Constraints
 
-### Safety and Compatibility
+- `TransferPlan` is the only tile addressing data structure on the current branch; do not reference the legacy `tiles` again.
+- The AscendC elementwise API signature stays unchanged and still accepts only a single one-dimensional `calCount`.
+- The capability query is a read-only phase; it must not create SSA values or modify the IR.
+- `LoopGenerate` is only responsible for producing loop/index/actual-size bindings and carries no API parameter semantics.
+- The physical UB row pitch is determined by the nominal tile layout; the tail block shrinks only the actual extent and must not shrink the local stride.
+- Only the local span semantics identical to legacy are opened up; existing unsupported items such as layout mismatch and inline broadcast are not opened by this requirement.
+- All build commands use at most `-j 8`.
+- **A single one-dimensional call computes across the alignment gaps between rows as well**. `localSpan` covers the entire contiguous address range `[base, base + span)`,
+  which includes the padding between rows in a multidimensional layout. The scheme holds only if all three preconditions are met; none can be missing:
+  1. No out-of-bounds access — guaranteed by `actual <= nominal` plus "buffers are allocated by nominal";
+  2. Values overwritten in the gaps are not later read as data — on the reduction path, `ReduceInit` resets the R-direction
+     padding to the identity element before the reduction; on the store-out path, the `blockCount/blockLen` of `DataCopyPadExtend` skips the gaps;
+  3. The A direction never reaches beyond nominal — `span` uses the actual extent.
+  All three are properties of **other modules**, not something this algorithm proves by itself. If a downstream operator that "reads an entire UB block
+  by the length of `LocalTensorGetSizeOp`" is added in the future, condition 2 breaks; the symptom is reading filler values that elementwise has overwritten —
+  wrong numbers, no error. At that point, either that operator resets the padding itself first, or this scheme falls back to segment-by-segment emission.
 
-No new code or resource lifecycle is introduced. This page does not relax input
-validation, arithmetic bounds, deterministic graph rewriting, runtime lifetimes,
-license obligations, or the source compatibility constraints.
+## Assumptions and Dependencies
 
-### Test Design
+- `LoopGenerate` has produced `actual_size` bindings for TileInner axes that can shrink.
+- `TransferPlan::extents` keeps the outer-to-inner order, and each item stores the normalized extent and local stride.
+- The actual extent satisfies `1 <= actual <= nominal`; this constraint is guaranteed by the existing tiling/loop generation contract.
+- MemoryAllocate allocates the full tile by the nominal local layout, so the actual local span never exceeds the LocalTensor capacity.
+- The main tensor input, the destination, and the tensor RHS (if any) of elementwise have compatible local effective views. When this cannot be proven, reject with
+  `UnsupportedShape`; do not guess.
 
-The validation boundary for this change is documentation: check the companion
-link, preserve the source file, and run the PR Markdown and pre-commit checks.
-Implementation UT, ST, lit, CPU/NPU E2E, performance and compatibility coverage
-must follow the linked record; creating this page does not establish new passes.
+# Requirements Analysis and Design
+
+## Overall Introduction
+
+The scheme adds no new pass. Phase B's `LoopGenerate` stays as is; Phase C's implementation choice does only structural checks; the actual `calCount`
+SSA value is materialized in the unary/binary patterns of `ConvertAFIRToAscendC`.
+
+```text
+canonical TensorDesc + axis actual-size bindings
+                    |
+                    v
+          buildTransferPlan(Operand)
+                    |
+          compatible local views?
+              /             \
+            no               yes
+            |                 |
+   UnsupportedShape    materialize local span
+                              |
+                              v
+             AscendC::<Elementwise>(..., calCount)
+```
+
+## Functional Requirements
+
+### Functional Requirement 1: Materialize the Local Physical Span of a Scheduled Tile
+
+1. Introduction
+
+   Add to `TransferPlan` a materialization API that describes only the local address geometry. It selects no API and creates no extra loops.
+
+2. Inputs
+
+   - A `TransferPlan` that has been built successfully with `kind == Scheduled`;
+   - `plan.dims` is non-empty, in outer-to-inner order;
+   - The tiling parameters and actual-size bindings in the function containing the current op;
+   - The `extent` and `localStride` of each item.
+
+3. Processing
+
+   New API:
+
+   ```cpp
+   FailureOr<Value> materializeScheduledLocalSpan(
+       Operation *op, OpBuilder &builder, const TransferPlan &plan);
+   ```
+
+   The formula is equivalent to legacy `Tiler::TensorActualSize`:
+
+   ```text
+   localSpan = 1 + sum((actualExtent[i] - 1) * nominalLocalStride[i])
+   ```
+
+   - `actualExtent[i]` uses the actual-size substitution result after `collectExtentBindings`;
+   - `nominalLocalStride[i]` uses the nominal binding of the tiling parameter, without actual-size substitution;
+   - An item whose local stride is 0 contributes 0;
+   - After contiguous axes are merged by the effective view, the formula stays unchanged;
+   - The one-dimensional case degenerates to `actualExtent`;
+   - Returns failure when any expression, symbol binding, or plan precondition is missing.
+
+   Example: a two-dimensional local layout whose actual extent is `[3, 5]`, with nominal row pitch 8 and innermost stride 1:
+
+   ```text
+   localSpan = 1 + (3 - 1) * 8 + (5 - 1) * 1 = 21
+   ```
+
+4. Outputs
+
+   Returns an index-type SSA `Value`, representing the number of elements that a single one-dimensional elementwise call must cover,
+   starting from the LocalTensor base address.
+
+### Functional Requirement 2: Elementwise Lowers Using the One-Dimensional Span
+
+1. Introduction
+
+   unary/binary lowering no longer treats the DMA `blockLen` as the elementwise `calCount`, and no longer interprets
+   `blockCount/blockLen` for compute through `emitScheduledTransfer`.
+
+2. Inputs
+
+   - unary: the main tensor input and the destination;
+   - binary: lhs, the destination, and a tensor RHS or a scalar RHS;
+   - The AscendC implementation already selected by the capability stage.
+
+3. Processing
+
+   - The Identity plan stays as is, using `LocalTensorGetSizeOp`;
+   - The Scheduled plan is built from the main tensor operand, consistent with legacy's behavior of using the input `x.actual_size`;
+   - Check local view compatibility for all participating one-dimensional tensor operands; the scalar RHS does not participate in layout checks;
+   - Call `materializeScheduledLocalSpan` to obtain `calCount`;
+   - All LocalTensors are still passed from the current tile's base address; no compute inner loops or subviews are generated for the dimensions of the effective view;
+   - Create the existing AscendC unary/binary op; the parameter list and API family selection stay unchanged.
+
+   "Compatible local views" requires at least: the same number of effective extents, and each pair of extents and local strides provably equal. What cannot be proven is treated as unsupported;
+   it must not degrade into string guessing or comparing only ranked tensor shapes.
+
+4. Outputs
+
+   Produces a single one-dimensional AscendC elementwise call. Multidimensionality appears only in the computation expression of `calCount`; no two-dimensional API or in-kernel
+   elementwise inner loop is added.
+
+### Functional Requirement 3: Capability Query Stays Consistent with Conversion
+
+1. Introduction
+
+   Remove the `extents.size() <= 1` temporary gate of `isLoweringSupportedForCompute(plan)`, but the split where the capability query claims support
+   and conversion then fails on the same structure must not appear.
+
+2. Inputs
+
+   The `buildTransferPlan` result, canonical descriptors, the target profile, and the existing elementwise mapping.
+
+3. Processing
+
+   - The capability query keeps calling `buildTransferPlan`;
+   - Uses the same purely read-only local view compatibility criteria as conversion;
+   - Multidimensionality itself is no longer `UnsupportedShape`;
+   - Incompatible layouts still return `UnsupportedShape`;
+   - Missing descriptors or symbolic closures still return `MissingInformation` through `toCapabilityReason`;
+   - The dtype, API family, tmp buffer, and target feature criteria stay unchanged.
+
+4. Outputs
+
+   Multidimensional elementwise that can lower under the legacy one-dimensional span semantics gets selected; plans that cannot be folded safely get a clear capability diagnostic.
+
+### Functional Requirement 4: Elementwise-Reduce Fusion Numeric Closed Loop
+
+1. Introduction
+
+   Validate the combined semantics of elementwise, ReduceInit, and ReduceSum with an unaligned tail axis and multidimensional effective views.
+
+2. Inputs
+
+   At least one `Load -> unary elementwise -> ReduceSum -> Store` graph whose inputs contain both positive and negative numbers, whose R axis is not an integer multiple of 32B,
+   and whose selected tiling candidate produces an effective view of two or more items.
+
+3. Processing
+
+   - elementwise first calls the one-dimensional API once over the local span;
+   - ReduceInit then resets the R-axis padding to the sum identity element 0;
+   - ReduceSum reduces per the existing AR/RA rules;
+   - The CPU E2E compares the results element by element against the host reference.
+
+4. Outputs
+
+   The generated kernel is no longer rejected because of multidimensional elementwise, and the tail block, padding, and cross-round accumulation results are correct.
+
+## Nonfunctional Requirements
+
+### Maintainability
+
+- The local span algorithm shared across unary/binary is implemented only once;
+- Do not keep stuffing compute semantics into `emitScheduledTransfer`; avoid polluting the DMA and elementwise parameter models with each other;
+- `TransferPlanCapability.h` keeps the failure reason conversion and removes the temporary compute shape gate and its outdated comments;
+- Comments document the convention difference between the actual extent and the nominal local stride.
+
+### Testability
+
+- The formula layer uses gtest to cover one-dimensional, two-dimensional, three-dimensional, zero-stride, contiguous merging, and tail block cases;
+- Conversion uses lit to pin the generated index arithmetic and one-dimensional AscendC calls;
+- CPU E2E validates the actual numbers of elementwise-reduce, not only the source text.
+
+### Portability
+
+The algorithm uses only AFIR descriptors, index/arith ops, and the existing AscendC elementwise ops, with no chip model branching. The two API families
+keep following the target profile selection, and the capability behavior stays consistent between 910B and 950.
+
+### Reliability
+
+- Conservatively reject when layout compatibility cannot be proven;
+- Produce no offsets beyond the LocalTensor nominal capacity;
+- Do not mask bad descriptors with `min(span, capacity)`;
+- Materialization failure terminates conversion through pattern match failure and is reported by the existing pipeline diagnostics.
+
+### Cross-Feature Impact
+
+| Scenario | Applicability | Analysis |
+|------|--------|----------|
+| SuperKernel Python API | Not applicable | Does not modify the Python package, parameters, or wheel |
+| SuperKernel C++/AOT API | Not applicable | Does not modify `libascendsk.so`, AOT APIs, or symbols |
+| Autofuse graph optimization | Not applicable | Does not modify the ASCIR graph or fusion passes; only inherits existing fusion results |
+| Autofuse Codegen/Backend | Applicable | Modifies MLIR TransferPlan materialization and unary/binary lowering; adds backend E2E |
+| AscendC API / Runtime interaction | Applicable | Adds no API; only corrects the `calCount` of the existing one-dimensional API; no new runtime lifecycles |
+| Python/C++ mixed bindings | Not applicable | Does not modify pyautofuse or CPython extensions |
+| Build and packaging | Not applicable | Expected to add no targets, dependencies, or installation files; if a test directory is added, only the test CMake is updated |
+| Testing and coverage | Applicable | Adds gtest, lit, and CPU E2E, covering positive and rejection paths |
+| Performance and logging | Applicable | Each elementwise in the kernel adds O(rank) integer arithmetic; the number of calls is the same as legacy, and no logging is added |
+| Compatibility | Applicable | External API/ABI unchanged; previously rejected fused plans become lowerable; existing one-dimensional generation results should stay verbatim or equivalent |
+
+## Performance
+
+### Compilation Duration
+
+Materialization itself does one linear traversal over at most a handful of extent items, with complexity O(rank) and no repeated scans of the whole graph.
+
+But **the capability query side costs an order of magnitude more**, which only became clear at implementation time: `checkElementwiseLocalViews` builds one
+`TransferPlan` for each participating descriptor (two for unary, three for binary tensor-tensor), then performs two `proveEqual` symbolic proofs per
+extent item; and the capability query calls once per candidate implementation, with a binary op having
+tensor-tensor and tensor-scalar candidates. So one `afir.add` actually builds 6 plans and runs O(rank)
+expression parsing and simplification passes.
+
+This is still acceptable (measured: the full lit suite of 125 cases takes 2.1 seconds), but it is **symbolic-layer** cost, not integer arithmetic cost;
+if the number of candidate implementations or descriptor copies grows in the future, this is the first place to add caching. Do not estimate it as
+"one O(rank) traversal".
+
+### Execution Performance
+
+Uses legacy's single one-dimensional API call, does not increase the number of calls per row, and avoids extra `scf.for` and vector API launch overhead. The dynamic
+`calCount` adds O(rank) index additions, subtractions, and multiplications, placed before each tile's elementwise call, on the same order as the runtime
+computation of legacy string expressions.
+
+### Memory and Artifact Size
+
+Adds no buffer, workspace, or resident object. The generated kernel adds only a small amount of index arithmetic; the artifact size impact is negligible.
+
+## API Design
+
+### Description of New/Modified APIs
+
+New internal APIs:
+
+```cpp
+FailureOr<Value> materializeScheduledLocalSpan(
+    Operation *op, OpBuilder &builder, const TransferPlan &plan);
+```
+
+- Parameters: the current AFIR op, the builder for inserting SSA, and the scheduled plan built from the main tensor operand;
+- Returns: on success, an index-type local span; on failure, `failure()`; **identity plans always return `failure()`**,
+  with no fallback length — a fallback length reports nothing whether it counts too many or too few, and callers on the identity branch already use
+  `LocalTensorGetSizeOp` and should not reach here;
+- Lifecycle: the returned Value is held by the current MLIR region; no new ownership is added;
+- Visibility: used only inside Autofuse MLIR; no dynamic library ABI is exported.
+
+Also adds a purely read-only elementwise local-view compatibility helper (`ElementwiseTransferPlan.{h,cpp}`),
+with the capability query and conversion calling the same implementation. It needs to build a plan from an **explicitly given local descriptor** (instead of
+reverse-looking-up by the op's direction), so it also adds:
+
+```cpp
+FailureOr<TransferPlan> buildTransferPlanForDescriptor(
+    Operation *op, TensorDescAttr localDescriptor, TransferPlanFailure *reason = nullptr);
+detail::TruthValue proveEqual(ExprAttr lhs, ExprAttr rhs);   // formerly an internal function of TransferPlan.cpp, promoted to an API
+```
+
+`buildTransferPlan` and `buildTransferPlanForDescriptor` share the same body; the only difference is where the descriptor comes from;
+do not write separate copies, because two copies drift apart.
+
+The helper's compatibility check returns `LocalViewCompatibility` (a three-valued enum), **not wrapped in `std::optional`**:
+there is no fourth state of "cannot ask for a result"; wrapping it would only make callers believe there is one. The check optionally also outputs the
+`TransferPlanKind` set of the plans being compared — the rank gate holds only for identity, and only the plan knows this distinction.
+
+### API Check Items
+
+| Check Item | Sub-item | Involved | Description |
+|--------|----------|----------|------|
+| API description | Whether API review is required | No | Internal C++ APIs only |
+| API description | Whether supplementary documentation is required | Yes | This design document and header file comments |
+| API compatibility | Whether behavior is compatible | Yes | One-dimensional stays unchanged; multidimensional changes from rejected to supported |
+| API compatibility | Whether ABI/API is compatible | Yes | Does not modify exported APIs or struct layouts |
+| API constraints | Whether errors are clearly reported when constraints are violated | Yes | MissingInformation and UnsupportedShape are routed separately |
+| API testing | Whether standalone API test cases are required | Yes | TransferPlan gtest + conversion lit |
+
+## Software Design
+
+### Key Data Structures
+
+No persistent data structures are added. Continue using:
+
+- `TransferPlan::extents`: the effective view, outer to inner;
+- `TransferDim::{extent, localStride}`: inputs to the span formula;
+- The `AxisValueRole::ActualSize` SSA bindings produced by LoopGenerate;
+- Nominal tiling parameter bindings: materialize stable UB row pitches.
+
+### Key Technologies/Algorithms
+
+The pseudocode is as follows:
+
+```cpp
+FailureOr<Value> materializeScheduledLocalSpan(Operation *op, OpBuilder &builder,
+                                               const TransferPlan &plan) {
+  if (plan.kind != TransferPlanKind::Scheduled || plan.dims.empty()) {
+    return failure();
+  }
+
+  auto actualBindings = collectExtentBindings(func, op, graph, plan.dims);
+  auto nominalBindings = collectTilingParamBindings(func);
+  Value span = constantIndex(1);
+  Value one = constantIndex(1);
+
+  for (const TransferDim &item : plan.dims) {
+    Value extent = materialize(item.extent, actualBindings);
+    Value stride = materialize(item.localStride, nominalBindings);
+    Value distance = muli(subi(extent, one), stride);
+    span = addi(span, distance);
+  }
+  return span;
+}
+```
+
+`emitScheduledTransfer` is not used because it interprets the innermost two items as the DMA's two-dimensional parameters; compute needs the
+one-dimensional length of the entire local address range. The formula generates no compute inner loop and uses no GM offset/stride.
+
+### Process Design
+
+Normal flow:
+
+1. The capability query builds a plan from the main tensor operand;
+2. Checks local view compatibility of the participating tensors;
+3. Selects the existing unary/binary implementation;
+4. Conversion then performs the same structural checks;
+5. Identity uses the LocalTensor size; Scheduled materializes the local span;
+6. Creates one AscendC elementwise op;
+7. reduce executes ReduceInit and ReduceSum in the existing order.
+
+Exception flow:
+
+- Missing descriptor/bindings: `MissingInformation`;
+- Incompatible tensor local layout: `UnsupportedShape`;
+- Conversion materialization failure: match failure, pipeline failure, and no partially correct kernel is generated;
+- No fallback strategy to `blockLen`, default stride, or truncated counts.
+
+### Changes to Submodules
+
+- `dialect/AFIR/Analysis/TransferPlan.{h,cpp}`
+  - Adds `materializeScheduledLocalSpan`;
+  - Adds `buildTransferPlanForDescriptor`, sharing the same body with `buildTransferPlan`;
+  - `proveEqual` is promoted from an anonymous namespace to an API;
+  - Reuses the existing actual/nominal symbol bindings and expression materialization;
+  - Adds formula-level UTs.
+- `conversion/AFIRToAscendC/Implementations/UnaryElementwise.cpp`
+  - The scheduled path now uses the operand plan and local span;
+  - Removes the compute reuse of `emitScheduledTransfer`.
+- `conversion/AFIRToAscendC/Implementations/BinaryElementwise.cpp`
+  - In sync with unary; the scalar RHS does not participate in layout checks;
+  - "Whether the right operand is a tile" takes `mapping_->rhsForm`, not the type of the actual value — the conversion side has only
+    this one source, and taking the same source in both places avoids the "capability says supported, rewrite match fails" split.
+- `conversion/AFIRToAscendC/Implementations/TransferPlanCapability.h`
+  - Keeps `toCapabilityReason`;
+  - Deletes `isLoweringSupportedForCompute` and the temporary restriction notes.
+- `conversion/AFIRToAscendC/Implementations/ElementwiseTransferPlan.{h,cpp}` (new)
+  - Carries the local-view compatibility criteria, avoiding four-way divergence between unary/binary and capability/conversion;
+  - Is not merged into `ElementwiseApiFamily`, which is only responsible for API families, avoiding mixed responsibilities.
+- `conversion/AFIRToAscendC/Implementations/Reduce.cpp` (**declared as beyond the original scope**, see below)
+  - The access-form gate on input/destination is relaxed from "must be a queue" to "must be in UB".
+- `test/lit/conversion`
+  - Changes `afir-two-dim-compute-rejected.mlir` into the positive lowering case `afir-two-dim-compute.mlir`;
+  - Adds the layout-incompatible negative case `afir-two-dim-compute-mismatch.mlir`.
+- `test/e2e/cpu/cases/load_neg_sum_store` (new)
+  - `Load -> Neg -> ReduceSum -> Store`, with two registrations: a two-dimensional unaligned R axis and a four-dimensional ARAR candidate.
+
+#### One Change Beyond the Original Scope: the Reduce Access-Form Gate
+
+The Scope section states "not included in this change: modifying reduce's AR/RA planning and DMA multidimensional emission rules". At implementation time it turned out that **without changing it,
+Functional Requirement 4 could not be met**: after fusion, the input of `afir.sum` is the output of the previous elementwise, which is a TBuf rather than a
+queue, and is blocked by the queue-only precondition of `Reduce.cpp`, manifesting as `failed to legalize operation 'afir.sum'`.
+
+Basis for the relaxation: the access points of both buffer kinds are index 0 — a queue's tile offset is consumed by `DeQue`, while a TBuf, per ATT's
+`b{id}_size`, holds exactly one tile and is rewritten in full each round within the block. This is the same criterion that the elementwise side already uses for the same batch of buffers,
+and chained cases such as `load_exp_sqrt_store` have long run under this premise. The criterion was changed to "both ends are in UB" rather than "not a
+queue", because the latter also holds for GM values and would grant a GM value a UB access form.
+
+Side effect: `afir::isQueueBuffer` loses its only caller and is deleted along with it (its comment originally said "the caller is
+`Implementations/Reduce.cpp`"; keeping it would leave a false statement).
+
+**Remaining asymmetry**: reduce's capability query does not check the buffer space, so the "capability says supported, rewrite match fails" split
+still exists on reduce; only the trigger surface is smaller. Functional Requirement 3 required two-sided consistency only for elementwise; reduce was not required.
+Eliminating it would require promoting this space criterion into `ReduceCapabilityProvider::queryLowering` as well.
+
+### Error Handling
+
+#### System Errors
+
+This feature requests no host/device resources and adds no files or runtime calls. MLIR op creation failures follow the pass failure mechanism.
+
+#### API Errors
+
+The error classification stays stable: incomplete information reports `MissingInformation`; a known layout that the current one-dimensional call cannot safely cover reports
+`UnsupportedShape`. Incompatible layouts must not be disguised as missing attributes.
+
+## Security Check
+
+- [x] No sensitive information, public network addresses, or hardcoded chip models are added.
+- [x] extent/stride come from canonical descriptors and tiling SSA; no unvalidated user strings are used directly.
+- [x] The actual extent is confined within the nominal extent by the existing tiling contract, and the local span and allocation use the same nominal
+  layout; bad descriptors are not masked by truncation.
+- [x] No division is added and no division by zero is introduced; addition, subtraction, and multiplication use the MLIR index type, and constant expressions continue to be handled by symbolic security checks.
+- [x] No resource ownership or exception release paths are added.
+- [x] ABI/API, runtime lifecycles, or non-open APIs are not modified.
+- [x] Graph structure and control edges stay unchanged; only the lowering parameters of one op are modified; the generation order is deterministic and does not depend on unordered container traversal.
+- [x] No high-frequency logging is added.
+
+During implementation, additionally confirm: the non-zero contract of dynamic actual extents has been verified by LoopGenerate/the scheduler; if the existing entry allows zero-dimensional tensors,
+this requirement must not lower directly with `extent - 1`; establish unified semantics for zero dimensions first and add a guard. This issue must not be masked by unsigned reversal.
+
+## Compatibility Check
+
+- External C/C++, Python, AscendC APIs, and generated artifact file names all stay unchanged;
+- The IR and generated calls of one-dimensional elementwise stay unchanged;
+- Multidimensional elementwise changes from explicit rejection to support, which is an expected capability extension;
+- Layout mismatch is still rejected; broadcast or cross-layout capabilities are not expanded;
+- Legacy codegen is not modified and is kept as the behavioral baseline.
+
+## Test Design
+
+### Test Boundary
+
+Test inputs start from canonical AFIR descriptors, and the exits are, respectively, the TransferPlan materialized IR, AscendC dialect IR, generated kernels,
+and CPU numeric results. The scheduler's legacy `tiles` are not mocked; lit/UT directly construct the current `AscGraphAttrGroupsAttr`, TensorDesc, and
+axis bindings.
+
+### Test Case Design
+
+| Test Category | Key Test Item | Test Method | Case Type |
+|----------|------------|----------|----------|
+| Functional | One-dimensional scheduled span equals the actual inner extent | Check the materialized constant/SSA | gtest |
+| Functional | Multidimensional item by item: extent takes the actual binding, stride takes the nominal | Decompose the left-associated addition chain and compare the SSA item by item | gtest |
+| Functional | Span equivalence before and after merging three-dimensional and contiguous axes | Compare the materialization results | gtest |
+| Functional | Zero-stride axes add nothing to the span | Positive case | gtest |
+| Functional | unary multidimensional plan generates one one-dimensional API call whose count is the local span | FileCheck the AscendC IR | lit |
+| Functional | binary tensor/scalar both kinds share the multidimensional count | FileCheck both target ops | lit |
+| Exception | operand/destination local layouts incompatible | Check the UnsupportedShape diagnostic | lit |
+| Exception | actual-size binding missing | Check MissingInformation/conversion failure | gtest/lit |
+| Compatibility | Existing one-dimensional elementwise output unchanged | Run the existing conversion corpus | lit |
+| Cross-feature | elementwise-reduce fusion with an unaligned R axis | Compare against the host reference | CPU E2E |
+| Cross-feature | ARAR has at least one multidimensional candidate | Pin the candidate and check the numbers | CPU E2E |
+| Performance | Single one-dimensional call, no new per-row loops | Check that the generated source has no new compute `for` | lit/manual |
+
+It is recommended that the E2E use `Load -> Neg -> ReduceSum -> Store`: the input uses mixed positive and negative values, the reference is `sum(-x)`; choose an R axis of
+37 or another length not aligned to 32B, ensuring that after elementwise covers the padding, ReduceInit can still restore the sum identity element before the reduction.
+
+Two deviations at implementation time:
+
+- "Two-dimensional `[3,5]` with row pitch 8 yields 21" cannot be written as a value-level assertion. What is materialized is `arith` arithmetic over tiling symbols,
+  and the UT fixture has no constants to fold, so it cannot fold to the literal 21. Changed to **item-by-item structural assertions**: split the left-associated addition chain back into
+  `1 + Σ (actual_i - 1) * stride_i`, and compare item by item, in `plan.dims` order, which SSA each of the two factors comes from
+  (actual binding vs. nominal tiling parameter). This is stronger than counting the multiplications, and it pins the tail-block convention exactly.
+- The layout-incompatible negative case must **simultaneously** replace the `destination_descs`, `result_descs`, and the downstream Store's
+  `operand_descs`. Replacing only the first hits the verifier's
+  `InvalidBinding: tied result and destination descriptors differ` first; replacing only the first two hits
+  `conflicting canonical descriptors for one SSA value` — in both cases what gets pinned is not this criterion.
+
+Add two mutation verifications:
+
+1. Temporarily change `calCount` back to `blockLen`; the fused E2E must fail;
+2. Restore the `extents.size() <= 1` gate; the positive multidimensional conversion lit must fail at that single point.
+
+### Test Commands
+
+Written back per the repository's actual target names (all inside the dev container, `/workspace/build`):
+
+```bash
+make check-ut -j 4                                            # all gtest suites, including AFIRDialectTest
+/opt/llvm/bin/llvm-lit -s /workspace/build/autofuse/mlir/test/lit
+make check-e2e-cpu -j 2                                       # generate and run the CPU E2E kernel
+ctest --test-dir /workspace/build/autofuse/mlir               # UT + ST + E2E summary
+```
+
+Two traps that both silently return 0:
+
+- **lit must point at the build tree**. Pointing at the source tree fails with
+  `AttributeError: 'TestingConfig' object has no attribute 'autofuse_mlir_test_exec_root'`.
+- **lit is not in ctest**. Running only ctest does not cover the 125 lit cases.
+
+Also: the container may be rebuilt midway through a long build, leaving 0-byte `.o`/`.a` files that make considers up to date (manifesting as cross-module
+undefined references). Before each build round, first run
+`find /workspace/build \( -name "*.o" -o -name "*.a" \) -size 0 -delete`.
 
 ## Acceptance Criteria
 
-- The English companion links to the authoritative Chinese record.
-- The summary does not claim full translation or fresh implementation validation.
-- Source implementation requirements, limitations and evidence remain unchanged.
-- The companion is included with its source in the PR bilingual file check.
+- [x] `materializeScheduledLocalSpan` produces correct results for one-dimensional, two-dimensional, three-dimensional, zero-stride, merged-axis, and tail-block cases.
+  — in `TransferPlanTest`: `LocalSpanOfOneExtentIsTheInnermostActualExtent` /
+  `LocalSpanUsesActualExtentAndNominalStride` (three items, also pinning the convention difference between actual and nominal) /
+  `LocalSpanOfMergedAxesHasOneTerm` / `LocalSpanOfZeroStrideExtentContributesNothing` /
+  `LocalSpanOfIdentityPlanFails`. The tail block is covered by the second: it asserts that the extent takes the actual binding and the stride does not.
+- [x] unary/binary scheduled lowering no longer calls the DMA-semantic `emitScheduledTransfer` to obtain the elementwise count.
+- [x] Multidimensional elementwise still generates only one one-dimensional AscendC API call, with `calCount` equivalent to legacy
+  `TensorActualSize`. — `afir-two-dim-compute.mlir` pins the IR; in the generated kernel,
+  `NegExtend<float>(dst, src, 1 + (A-1)*rowPitch + (R-1)*1)`, with no new compute `for`.
+- [x] The `isLoweringSupportedForCompute` temporary gate is deleted; incompatible layouts still clearly report `UnsupportedShape`.
+  — negative case `afir-two-dim-compute-mismatch.mlir`, with the observation point
+  `'afir.add' op has no supported Ascend implementation`.
+- [x] All existing one-dimensional lit, UT, and CPU E2E cases pass, with no unintended changes in generated behavior.
+- [x] The unaligned tail-axis CPU E2E numbers of the fused elementwise-reduce pass. — `load_neg_sum_store_16x37`.
+- [x] The elementwise-reduce numbers of at least one ARAR multidimensional candidate pass. — `load_neg_sum_store_arar_case3`,
+  with a two-item effective view for the transfer. **Only candidate 3 is covered**: the `TILE_ACCESSOR` of candidates 0/1/2 slices a different axis,
+  and the axis length reported for coverage in `KernelTest.cpp` is hardcoded by the registered dimension count (dimension 0 for 2D, dimension 2 for 4D);
+  adding one more candidate would require making "which axis to slice" a per-case compile-time definition as well. Not done, because acceptance required only one.
+- [x] Both mutation checks break only their corresponding new acceptance cases. See below.
+- [x] Legacy codegen, the legacy `tiles`, external ABI/API, packaging content, and runtime lifecycles are not modified.
+
+### Verification Record (2026-09-22, Ascend910B1 + Ascend950DT_950x)
+
+| Suite | Result |
+|------|------|
+| lit | 125 / 125 |
+| `make check-ut` | All green, 0 FAILED; `TransferPlanTest` 30 / 30 |
+| `ctest --test-dir build/autofuse/mlir` | 33 / 33 (including 22 CPU E2E) |
+| `make check-e2e-cpu` | MAKE=0, 17 kernels regenerated |
+
+Mutation verification (both run to completion and reverted):
+
+| Mutation | Broken cases | Breaks only the corresponding cases |
+|------|------------|--------------------|
+| `localSpan` accumulates only the innermost item (equivalent to falling back to `blockLen`) | lit `afir-two-dim-compute.mlir`; UT `LocalSpanUsesActualExtentAndNominalStride`, `LocalSpanOfZeroStrideExtentContributesNothing`; E2E `load_neg_sum_store_16x37`, `load_neg_sum_store_arar_case3` | Yes. The remaining 124 lit and 20 E2E cases all still pass — a one-dimensional plan's span is exactly the innermost item, so existing cases should never have moved anyway |
+| Restore the `extents.size() <= 1` gate | lit `afir-two-dim-compute.mlir` | Yes, single point |
+
+### Design Document Check Results
+
+- [x] Cross-feature impact: checked per `cross_feature_check.md`; only Autofuse MLIR codegen, testing, and performance are related.
+- [x] Coding red lines: checked integer ranges, graph rewrite determinism, ABI/API, resource, and runtime lifecycle constraints.
+- [x] Test design: covers TransferPlan gtest, conversion lit, CPU E2E, negative cases, and mutation checks.
+- [x] Performance evaluation: keeps one one-dimensional API call, adds only O(rank) index arithmetic, and adds no buffers or logging.

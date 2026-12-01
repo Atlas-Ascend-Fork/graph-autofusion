@@ -2,160 +2,185 @@
 
 ## Purpose
 
-Align v35 ATT normal aligned RA Reduce cost dispatch with production `ReduceRAImpl` when the inner width is symbolic.
+Make the RA Reduce estimates of ATT for symbolic inner axes consistent with the branch selection of production `ReduceRAImpl`. This document targets ATT model maintainers.
 
 ## Scope
 
-Reuse existing concat, less-than-VL and over-VL formulas and coefficients. Device implementation, templates, VF accounting and shared head cost are unchanged.
+This change modifies the formula dispatch of the v35 normal aligned RA Reduce and reuses the existing concat, less-than-VL and over-VL formulas and coefficients. It does not change the device Reduce implementation, the Codegen templates, the VF instruction accounting or the shared head cost.
 
 # Overview
 
-## Software overview
+## Software Overview
 
-### Project
+### Project Description
 
-A static input can still have a symbolic tile width. Previously such a width always used the over-VL cost, even if the executed API selected concat.
+When ATT constructs estimates, the tile inner axis of a static input can also be symbolic. Previously this path used the over-VL formula directly, while the device might actually execute concat. This raised the estimates of small-inner-axis RA candidates and affected the default solution selection.
 
-### Product environment
+### Product Environment Description
 
-Autofuse v35 ATT and existing CANN AscendC Reduce APIs; no public API, ABI or package changes.
+This change belongs to the Autofuse v35 ATT and reuses the existing expressions, parameter tables and the CANN AscendC Reduce. External APIs, ABI, installation and package layout are unchanged.
 
-## Functions
+## Software Functions
 
-Dispatch by resolved inner width A, matching constant-width behavior.
+The dispatch selects the existing cost branches by the resolved actual inner axis A, keeping the static and symbolic descriptors consistent.
 
-## Constraints
+## Design Constraints
 
-No network/case/device-core-count special cases, additional searches or cross-pipe compensation.
+There is no special case on device total core counts, cases or network names; VEC is not compensated with MTE2/MTE3 deviation; only bounded conditional expressions are added.
 
-## Assumptions and dependencies
+## Assumptions and Dependencies
 
-Production ReduceRAImpl uses REGULAR_FOLD_NUM=2 and the dtype VL. Model boundaries and tests must follow that implementation.
+Production `reduce_common_ra_reuse_align_3510_impl.h::ReduceRAImpl` uses `REGULAR_FOLD_NUM=2`, and the normal VL is decided by the dtype. If the production boundary changes, synchronize the model and the boundary tests accordingly.
 
-# Requirements and design
+# Requirements Analysis and Design
 
-## Overview
+## Overall Description
 
-BuildRaNormalAlignedCost reuses SelectByLessEqual and three existing formulas.
+The symbolic-A branch of `BuildRaNormalAlignedCost` reuses `SelectByLessEqual` and establishes the same judgment chain as constant A.
 
-## Functional requirements
+## Functional Requirements
 
-### Requirement 1: symbolic dispatch
+### Functional Requirement 1: symbolic inner-axis dispatch
 
-1. Introduction: concat for A≤VL/2 or A>65535, less-than-VL for VL/2<A≤VL, otherwise over-VL.
-2. Input: existing positive RA dimensions, dtype and reuse flag.
-3. Processing: construct three conditions, propagate existing status failures.
-4. Output: AIV_VEC estimate and ternary expressions; constant input behavior is retained.
+1. Description: concat for A≤VL/2 or A>65535; less-than-VL for VL/2<A≤VL; over-VL for the rest.
+2. Input: the dtype, reduce_extent, inner_extent and reuse_source of normal aligned RA. The existing positive-dimension contract is kept.
+3. Processing: compute the three existing branches first and then generate the three conditional expressions. Errors keep returning through `GE_ASSERT_SUCCESS`, with no silent swallowing.
+4. Output: the AIV_VEC estimate and a bounded ternary table. The constant path, other Reduce paths and the parameters keep their original values.
 
-## Nonfunctional requirements
+## Non-functional Requirements
 
 ### Maintainability
 
-No new cost vocabulary or template names; production APIs and strategies are unchanged.
+The existing branches and helpers are reused, with no second instruction model or naming table. The semantic names of device templates follow the existing classification, because the production APIs and the actual strategies are unchanged.
 
 ### Testability
 
-[Cases](cases.csv) check F32/F16/BF16, reuse and threshold neighbors, including symbolic R and A.
+The [cases](cases.csv) fix the dtype, reuse and both sides of the thresholds; they verify, separately, symbolic A against constant A, and symbolic R/A against symbolic R with constant A.
 
 ### Portability
 
-Only v35; existing C++ and expression interfaces are reused.
+Only the v35 model; other platforms are not modified. The existing C++ and expression APIs are used, with no new build dependency.
 
 ### Reliability
 
-No new resources or shared mutable state; construction is bounded.
+There are no new resources or shared states. The estimate expressions of unselected branches are maintained by the existing generator, and the construction complexity is constant.
 
-### Cross-feature effects
+### Cross-feature Impact
 
-SuperKernel Python/C++/AOT, graph optimization, runtime, bindings and packaging are unchanged. Host formula generation, model UT and default ordering are affected. Device implementation, ABI and logging are unchanged.
+| Scenario | Applicability and conclusion |
+| --- | --- |
+| SuperKernel Python / C++ / AOT | Not applicable; the source code and APIs are unchanged |
+| Autofuse graph optimization | Not applicable; no graph rewrite |
+| Autofuse Codegen/Backend | Applicable; the generated Host cost dispatch changes, while device templates and naming are unchanged |
+| AscendC / Runtime | Not applicable; no new call, synchronization or resource |
+| Python/C++ bindings | Not applicable; the APIs are unchanged |
+| Build and packaging | Not applicable; the artifact layout and dependencies are unchanged |
+| Tests and coverage | Applicable; model UTs and default solution selection verification |
+| Performance and logging | Applicable; 3 conditions are added per symbolic RA, with no new solving or logging |
+| Compatibility | Applicable; the default ordering changes to the correct branch, while ABI/API is unchanged |
 
 ## Performance
 
-### Compilation
+### Compile Time
 
-Three conditions per symbolic RA, no extra solves or traversal. Native Host timing and regression identity evidence are in the [validation report](../../mte2/load/results/dense-bulk-v1/report_en.md).
+3 conditions are generated per symbolic RA, reusing the existing cost functions, with no graph traversal or extra candidate solving. For the Host first-hit and cache-hit timings and the comparison of generated artifacts, see the [companion validation report](../../mte2/load/results/dense-bulk-v1/report_en.md#impact-screening-and-engineering-performance).
 
-### Execution
+### Execution Performance
 
-No added device instructions. The chain selects PGO cases1/1/4 with the accompanying independently calibrated ordinary Load model.
+No device instruction is added. The new default of transpose+Softmax selects the PGO case1/1/4 combination; the actual tile and core count may differ from PGO. The related Load calibration has separate independent data, and not all of its benefit is attributed to this fix.
 
-### Memory and artifacts
+### Memory and Artifact Size
 
-Only bounded Host expressions; no new device layout, cache or logs.
+Only bounded Host expressions; the device source code and ABI layout are unchanged, and no runtime cache or logging is added.
 
-## Interfaces
+## API Design
 
-### Changes
+### New/Changed API Description
 
-No public changes; BuildRaNormalAlignedCost keeps its signature and status propagation.
+No external API is added; the signature of the internal `BuildRaNormalAlignedCost` is unchanged, and failures return the original af::Status.
 
-### Interface checks
+### API Checklist
 
-| Check | Affected | Conclusion |
-| --- | --- | --- |
-| Interface review | No | Existing interface |
-| Documentation | Yes | This design and cases |
-| Behavior | Yes | Corrected symbolic costs |
-| ABI/API | No | Unchanged |
-| Error contract | No | Existing statuses |
-| Tests | Yes | Numeric branch-equivalence UT |
+| Item | Sub-item | Involved | Notes |
+| --- | --- | --- | --- |
+| API description | API review | No | No API is added |
+| API description | Supplementary documentation | Yes | This design and the cases |
+| API compatibility | Behavior compatibility | Yes | Wrong estimates are corrected; the constant path is unchanged |
+| API compatibility | ABI/API | No | No layout or signature change |
+| API constraints | Failure error reporting | No | The original status propagation is kept |
+| API testing | Independent cases | Yes | UTs for threshold and symbolic equivalence |
 
-## Software design
+## Software Design
 
-### Structures
+### Key Data Structures
 
-Existing PerfOutputInfo.ternary_ops owns the expressions.
+`PerfOutputInfo.ternary_ops` is reused; its lifecycle is managed by the existing generator, with no new member.
 
-### Algorithm
+### Key Technique/Algorithm
 
-A>65535 selects concat; otherwise A≤VL/2 selects concat, then A≤VL selects less-than-VL, else over-VL. See the [flow diagram](design.md#关键技术算法).
+```mermaid
+flowchart TD
+  A[symbolic inner axis A] --> B{A > 65535?}
+  B -- yes --> C[existing concat cost]
+  B -- no --> D{A ≤ VL/2?}
+  D -- yes --> C
+  D -- no --> E{A ≤ VL?}
+  E -- yes --> F[existing less-than-VL cost]
+  E -- no --> G[existing over-VL cost]
+```
 
-### Flow
+### Flow Design
 
-Build costs, dispatch by A, solve and select. Constants and unrelated API paths retain their behavior.
+Build the model → generate conditions by A → solve the costs → select the default. Constant A keeps the original code, and out-of-domain APIs keep the original entry; no device implementation rollback is needed.
 
-### Submodules
+### Changes to Submodules
 
-reduce_api_perf_v2.cpp dispatch and test_reduce_min_max_api_perf_v2.cpp coverage. BF16 assertions compare actual numeric results with FP16 because valid concat folds can simplify to 1/64.
+`reduce_api_perf_v2.cpp` adds the symbolic dispatch; `test_reduce_min_max_api_perf_v2.cpp` covers the rule. The original BF16 test no longer forbids 1/64 at any position of the formulas: a valid concat fold can legitimately simplify to that value, so the test instead checks that the BF16 and FP16 branches agree numerically.
 
-### Errors
+### Error Handling
 
-#### System errors
+#### System Errors
 
-No new allocations, files or runtime calls; existing propagation remains.
+No new memory, file or runtime call; the model-construction status propagation is kept.
 
-#### Interface errors
+#### API Errors
 
-No new error codes or input contracts.
+No new error code is added, and the original model input contract is unchanged.
 
-## Safety
+## Security Check
 
-Encoding redlines checked: no secrets, external indices, pointer offsets, divisions, new lifecycle, graph rewrite or ABI changes.
+Checked against the coding red lines: no sensitive information, external indices, new memory offsets, division by zero or asynchronous lifetimes; no ABI or graph-rewrite risk. The constant thresholds are the same as the device implementation, and no core-count or address special case is introduced.
 
-## Compatibility
+## Compatibility Check
 
-Script arguments, configuration, installation and device APIs are unchanged.
+Shared scripts, installation paths, configuration and device APIs all keep the original conventions. The model only fixes the symbolic dispatch of the v35 normal aligned RA.
 
-## Tests
+## Test Design
 
-### Boundaries
+### Test Boundary
 
-Upper-level ReducePerf inputs; numeric evaluation of symbolic/constant paths across dtype and reuse boundaries.
+Real NodeDetail objects are constructed from the upper-level ReducePerf entry, and the numbers are compared after the ternary expressions are parsed; the coverage spans F32/F16/BF16, reuse and non-reuse, and the VL/2, VL and 65535 boundaries.
 
-### Cases
+### Test Case Design
 
-| Category | Coverage | Type |
-| --- | --- | --- |
-| Functional | Symbolic A vs constant A | UT |
-| Functional | Symbolic R/A dispatch | UT |
-| Boundary | VL/2, VL, 65536; reuse and dtype | UT |
-| Performance | Default vs frozen PGO independent replay | Device |
-| Cross-feature | 17/48 complete identity | Incremental regression |
+| Category | Test item | Method | Type |
+| --- | --- | --- | --- |
+| Function | Symbolic A equivalent to constant A | Numeric evaluation; string forms are not compared | UT |
+| Function | Symbolic R/A dispatch | Keep the symbolic R and compare against a fixed A | UT |
+| Boundary/compatibility | Multiple dtypes, reuse, 65536 | Confirm the original device dispatch boundaries | UT |
+| Performance | Default versus known PGO independent replay | Check the current package and the complete identity | On-device |
+| Cross-feature | 17/48 complete identity | Recompute on Host; only changed inputs go on-device | Incremental regression |
 
-### Commands
+### Test Commands
 
-Use the bounded build (-j8 maximum) and gtest filter in the [Chinese design](design.md#测试命令). Related tests: 195 passed; the new branch test fails on the original implementation.
+The build is limited to `-j 8`; the already-built test targets are executable as:
 
-## Acceptance
+```bash
+"$ut_binary" --gtest_filter='UTestReduceMinMaxApiPerfV2.*:UTestAscirPerfV2.*Load*:UTestAscirPerfV2.*Transpose*:UTestAscirPerfV2.*Nddma*:NddmaModelV2.*'
+```
 
-Branch-equivalence UT, precision and fast-template default selection pass; changed regression execution identities require device runs. No claim that every absolute Reduce cost is calibrated, and no VF coefficients are fitted from aggregate kernel data.
+195 items passed in this round; the new symbolic-inner-axis test failed before the change. The complete results are in the companion report.
+
+## Acceptance Criteria
+
+The symbolic/constant dispatch UTs above pass; the real default selects the fast template and passes the precision check; the related regressions show no execution-identity change, and any change requires supplementary on-device testing. This design does not claim that the absolute estimate errors of all Reduce paths are calibrated, and it does not refit the VF coefficients from candidate profiles.

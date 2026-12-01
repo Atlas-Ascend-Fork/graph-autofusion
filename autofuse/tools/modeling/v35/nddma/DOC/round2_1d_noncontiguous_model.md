@@ -5,8 +5,6 @@ Licensed under the CANN Open Software License Agreement Version 2.0.
 
 # Round2 一维非连续建模（对齐 HW_GE_ATT Round4）
 
-[English](round2_1d_noncontiguous_model_en.md)
-
 本轮继承 Round1 连续 Base，仅拟合一维非连续 N_G、N_GU 和多核 rho。
 实现对齐 HW_GE_ATT Round4 的最终一维模型，不包含其历史候选模型/特征搜索诊断。
 拟合需要 Python 与 NumPy，采用与参考实现相同的最小二乘求解方式。

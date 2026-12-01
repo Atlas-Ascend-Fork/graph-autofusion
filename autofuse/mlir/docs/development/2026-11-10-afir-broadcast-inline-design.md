@@ -319,7 +319,7 @@ emitter 渲染调用。任一步失败都走能力不足。
 
 ## 安全检查
 
-按 [编码红线.md](../../../../docs/guidelines/编码红线.md)：
+按 [Coding Redlines](../../../../docs/guidelines/codeing_redline_en.md)：
 
 - 敏感信息：不涉及。
 - 外部输入作索引/长度：向量化轴下标来自 descriptor，使用前校验长度一致；两个

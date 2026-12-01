@@ -1,13 +1,15 @@
 # super_kernel Minimal Sample
 
-## Use Case Function:
+## Use Case Function
 
 This sample demonstrates how to use super_kernel to complete operator fusion, including operator fusion definition, compilation, execution, and other steps.
 Core features:
+
 - Simple dependencies, only depends on AscendC and runtime environment.
 - Uses Python wrapper for underlying C interfaces, simplifying development workflow.
 
 ## Directory Structure
+
 ```text
 example03_super_kernel_runtime_ascendc_only/
 ├── README.md                                     # Chinese documentation
@@ -35,6 +37,7 @@ graph TB
 ```
 
 This use case demonstrates super_kernel basic functionality through compile-time dependency on ascendc and runtime dependency. Main steps:
+
 - 1. Initialization
 - 2. Compile sub_kernel, compile SuperKernel, set sub-kernel topology relationship in SuperKernel for memory allocation
 - 3. Memory allocation, input data construction
@@ -44,6 +47,7 @@ This use case demonstrates super_kernel basic functionality through compile-time
 - 7. Resource cleanup and release, including memory, kernel, stream, and so on
 
 > Explanation:
+>
 > 1. Sub-kernel topology relationship is represented through strings. For example, if pow output is isinf input, then pow output and isinf input use the same string representation.
 > 2. When allocating memory, use strings to express same memory addresses.
 > 3. When launching args, layout follows [pow_in1, pow_in2, pow_ws, isinf_in1, isinf_out1, isinf_ws]
@@ -75,6 +79,7 @@ python3 superkernel_runtime_ascendc_basic.py
 ## Expected Result
 
 On success, the sample prints the following key log:
+
 ```text
 execute sample success
 ```
