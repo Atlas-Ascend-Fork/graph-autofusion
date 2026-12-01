@@ -370,7 +370,13 @@ af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodeP
   // evaluator_chain：当前形态下真正进入标量求值器的节点集，用于可发射性判定。
   NodeSet output_chain;
   NodeSet evaluator_chain;
-  bool chain_ready = CollectSimtBackwardRegion({analysis.output_store}, indirect_load, output_chain);
+  NodePath output_terminals{analysis.output_store};
+  if (analysis.post_reduce == nullptr) {
+    // All output branches enter the evaluator, regardless of which Store was visited first.
+    output_terminals.clear();
+    indirect_load_detail::CollectSimtOutputStoreTerminals(indirect_load, output_terminals);
+  }
+  bool chain_ready = CollectSimtBackwardRegion(output_terminals, indirect_load, output_chain);
   if (chain_ready) {
     if (analysis.post_reduce == nullptr) {
       evaluator_chain = output_chain;

@@ -1022,7 +1022,8 @@ TEST_F(ConcatScheduleCaseGeneratorTest, ConcatBackwardFusion_WithSameLoad) {
   std::vector<af::AscGraph> generated_graphs;
   std::vector<std::string> score_functions;
   EXPECT_EQ(generator.Generate(graph, generated_graphs, score_functions), af::SUCCESS);
-  ASSERT_EQ(generated_graphs.size(), 3UL);
+  // The split-store template is skipped because load3 has a statically unaligned 1-element width.
+  ASSERT_EQ(generated_graphs.size(), 2UL);
   bool checked_store_offset = false;
   bool checked_segment_offset = false;
   for (const auto &generated_graph : generated_graphs) {
@@ -1067,7 +1068,9 @@ TEST_F(ConcatScheduleCaseGeneratorTest, ConcatBackwardFusion_WithSameLoad) {
     }
   }
   EXPECT_TRUE(checked_store_offset);
-  EXPECT_TRUE(checked_segment_offset);
+  // The split-store template is skipped for the statically unaligned 1-element input, so this
+  // graph only has the base/small-tail output stores and no split segment stores.
+  EXPECT_FALSE(checked_segment_offset);
 }
 
 TEST_F(ConcatScheduleCaseGeneratorTest, AlignedEqualSlicesUseModeledScores) {
@@ -1220,6 +1223,33 @@ TEST_F(ConcatScheduleCaseGeneratorTest, UseSmallTailConcatApi_NonTailDim_Aligned
   store_node->outputs[0].attr.strides = {af::Symbol(20), af::Symbol(2), af::ops::One};
   EXPECT_TRUE(::ascir::utils::UseSmallTailConcatApi(*concat_node, &output_need_align));
   EXPECT_FALSE(output_need_align);
+}
+
+TEST_F(ConcatScheduleCaseGeneratorTest, ShouldSkipSplitStoreWhenLastDimInputsUnaligned) {
+  af::AscGraph graph("concat_last_dim_unaligned");
+  CreateConcatAscGraph(graph, {"s0"}, {"1", "1", "1", "1", "1"}, {});
+  auto concat_node = graph.FindNode("concat");
+  ASSERT_TRUE(concat_node != nullptr);
+  EXPECT_TRUE(ConcatFusionCaseGenerator::ShouldSkipSplitStore(concat_node, 1UL, false));
+  // A successfully split concat uses ReplaceWithConcat, not the split-store path.
+  EXPECT_FALSE(ConcatFusionCaseGenerator::ShouldSkipSplitStore(concat_node, 1UL, true));
+}
+
+TEST_F(ConcatScheduleCaseGeneratorTest, DoesNotSkipSplitStoreForSymbolicLastDim) {
+  af::AscGraph graph("concat_last_dim_symbolic");
+  CreateConcatAscGraph(graph, {"s0"}, {"s1", "s2", "s1", "s2", "s1"}, {});
+  auto concat_node = graph.FindNode("concat");
+  ASSERT_TRUE(concat_node != nullptr);
+  // Symbolic width is not statically known to be unaligned; keep the template for runtime scoring.
+  EXPECT_FALSE(ConcatFusionCaseGenerator::ShouldSkipSplitStore(concat_node, 1UL, false));
+}
+
+TEST_F(ConcatScheduleCaseGeneratorTest, ShouldNotSkipSplitStoreWhenLastDimInputsAligned) {
+  af::AscGraph graph("concat_last_dim_aligned");
+  CreateConcatAscGraph(graph, {"s0"}, {"16", "16", "16", "16", "16"}, {});
+  auto concat_node = graph.FindNode("concat");
+  ASSERT_TRUE(concat_node != nullptr);
+  EXPECT_FALSE(ConcatFusionCaseGenerator::ShouldSkipSplitStore(concat_node, 1UL, false));
 }
 
 TEST_F(ConcatScheduleCaseGeneratorTest, RecomputeNode) {
@@ -1463,8 +1493,9 @@ TEST_F(ConcatScheduleCaseGeneratorTest, BackwardFusionAndRecompute) {
   std::vector<af::AscGraph> generated_graphs;
   std::vector<std::string> score_functions;
   EXPECT_EQ(generator.Generate(graph, generated_graphs, score_functions), af::SUCCESS);
-  EXPECT_EQ(generated_graphs.size(), 2);
-  const auto &converted_graph = generated_graphs[1];
+  // load2 has a statically <32B last dim, so the split-store template is skipped.
+  EXPECT_EQ(generated_graphs.size(), 1);
+  const auto &converted_graph = generated_graphs[0];
   for (const auto &node : converted_graph.GetAllNodes()) {
     if (node->GetType() == "Load") {
       EXPECT_NE(node->GetOutDataNodesSize(), 0);

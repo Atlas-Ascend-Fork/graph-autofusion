@@ -38,6 +38,10 @@ class ConcatFusionCaseGenerator : public FusionCaseGenerator {
   [[nodiscard]] bool HasLoadStoreConversion() const override {
     return true;
   }
+  // Split-concat store reuses a compact 1-element source with a strided destination.
+  // DataCopyPad reads the compact source with a 32B block stride, so skip the store
+  // template for unaligned last-dim concat inputs and keep the aligned/small-tail cases.
+  static bool ShouldSkipSplitStore(const af::AscNodePtr &concat_node, size_t concat_dim, bool split_concat);
 
  private:
   Status AddTemplatesForFirstDimConcat(const af::AscNodePtr &concat_node, ascir::HintGraph &graph,
