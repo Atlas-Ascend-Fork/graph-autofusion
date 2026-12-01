@@ -72,6 +72,7 @@
 #include "target/Ascend/Capability/ImplementationRegistry.h"
 #include "target/Ascend/Capability/ImplementationSelection.h"
 
+#include <climits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -117,7 +118,7 @@ using elementwise::kUI8;
 // 的 `Duplicate(dst, v, n, tmp)`（`broadcast_api_call.cpp:246`），不是这条路的标准调用，
 // 补齐前由 `kKnownNarrower` 钉住。
 constexpr uint32_t kDuplicateElementTypes = kF16 | kF32 | kI16 | kI32 | kUI16 | kBF16;
-constexpr unsigned kUInt8BitWidth = 8;
+constexpr unsigned kEightBitIntegerWidth = 8;
 
 // 这个 op 上有两档 implementation，判据互斥（见 `analyzeSegmentedBroadcast`），
 // 但前面那一长串 feature / 支持表 / dtype / tmp buffer 的检查两档逐字相同。
@@ -203,28 +204,37 @@ afir::TensorDescAttr firstDescriptor(Operation *op, llvm::StringRef name) {
   return dyn_cast<afir::TensorDescAttr>(descriptors[0]);
 }
 
-constexpr int64_t kDataBlockBits = 32 * 8;
+constexpr int64_t kDataBlockBytes = 32;
+constexpr int64_t kDataBlockBits = kDataBlockBytes * CHAR_BIT;
 constexpr size_t kMinimumDuplicateSegments = 2;
 constexpr size_t kBroadcastWindowSegmentCount = 2;
+constexpr size_t kSingleRowSegmentCount = 1;
+constexpr size_t kWindowWithRowSegmentCount = kBroadcastWindowSegmentCount + kSingleRowSegmentCount;
+constexpr size_t kBroadcastCopyTensorCount = 2;
 
 // Duplicate consumes a scalar, so only the destination participates in its row loops.
 FailureOr<afir::VectorPlan> duplicateRows(Operation *op) {
   afir::VectorTensor dst{afir::VectorTensor::Side::Destination, 0,
                          firstDescriptor(op, afir::kDestinationDescsAttrName)};
   auto rows = afir::collapseVectorizedAxes(op, {dst});
-  if (failed(rows) || rows->segments.size() < kMinimumDuplicateSegments ||
-      !afir::provablyOne(rows->segments.back().strides.front())) {
+  if (failed(rows) || rows->segments.empty()) {
     return failure();
   }
   auto type = cast<ShapedType>(cast<afir::BroadcastOp>(op).getDestination().getType());
+  const int64_t blockElements = kDataBlockBits / type.getElementTypeBitWidth();
+  auto innerStride = rows->segments.back().strides.front();
+  StringRef strideText = innerStride.getValue().getValue();
+  const bool paddedSingleton = afir::ProveExpressionsEqual(strideText, std::to_string(blockElements));
+  if (!paddedSingleton && (rows->segments.size() < kMinimumDuplicateSegments || !afir::provablyOne(innerStride))) {
+    return failure();
+  }
   // The mem-based ui8 wrapper uses GetSize() rather than count: it cannot fill a subrow.
-  if (type.getElementType().isUnsignedInteger(kUInt8BitWidth)) {
+  if (type.getElementType().isUnsignedInteger(kEightBitIntegerWidth)) {
     return failure();
   }
   for (const auto &segment : llvm::drop_end(rows->segments)) {
     auto stride = segment.strides.front();
-    if (!afir::ProveExpressionMultipleOf(stride.getValue().getValue(),
-                                         kDataBlockBits / type.getElementTypeBitWidth())) {
+    if (!afir::ProveExpressionMultipleOf(stride.getValue().getValue(), blockElements)) {
       return failure();
     }
   }
@@ -271,6 +281,8 @@ struct BroadcastSegmentation {
   // `[brc][normal]`。在 `classifySegments` 里定，因为那里才是按它查过源 stride 形态的地方
   // ——下降侧再按下标算一遍的话，两处的判据就得各对一次。
   bool broadcastIsInner = false;
+  // Adjacent broadcast axes with padding form one physical row per source element.
+  bool broadcastsBothWindowAxes = false;
   // 窗口里一行到下一行的目的地步长。空表示它与行长相等（稠密布局），非空表示尾轴真有
   // 填充、窗口调用要按它传而不是按行长传。与 reg 侧 `BroadcastExtendShape::pitch` 同一个量、
   // 同一个取法（`classifyExtendSegments`），两处各算一遍。
@@ -316,7 +328,7 @@ FailureOr<BroadcastSegmentation> identifyBroadcastSegments(const afir::VectorPla
   shape.destination = *destination;
 
   const size_t count = plan.segments.size();
-  if (count < 2) {
+  if (count < kBroadcastWindowSegmentCount) {
     return failure();
   }
   for (auto [index, segment] : llvm::enumerate(plan.segments)) {
@@ -346,7 +358,7 @@ FailureOr<BroadcastSegmentation> identifyBroadcastSegments(const afir::VectorPla
   // 为什么分解是对的：内侧那一趟生成两段窗口，外侧每一趟按本段在目的地上的 stride 整块
   // 复制（`materializeVectorizedSegments` 取的是 `segment.strides[destination]`，不是段长
   // 之积），所以两段之间有填充也走对地址；填充位一起复制，那些位置本来就是 don't care。
-  shape.windowStart = std::min(shape.broadcastSegments.front(), count - 2);
+  shape.windowStart = std::min(shape.broadcastSegments.front(), count - kBroadcastWindowSegmentCount);
 
   return shape;
 }
@@ -354,22 +366,28 @@ FailureOr<BroadcastSegmentation> identifyBroadcastSegments(const afir::VectorPla
 FailureOr<BroadcastSegmentation> classifyPhysicalSuffix(const afir::VectorPlan &plan, BroadcastSegmentation shape,
                                                         int64_t blockElements) {
   const size_t count = plan.segments.size();
-  const afir::VectorSegment &outer = plan.segments[count - 2];
-  const afir::VectorSegment &inner = plan.segments[count - 1];
+  const afir::VectorSegment &outer = plan.segments[count - kBroadcastWindowSegmentCount];
+  const afir::VectorSegment &inner = plan.segments.back();
   const size_t lastBroadcast = shape.broadcastSegments.back();
   // Treat the non-broadcast suffix as one physical row only when both sides
   // have the same layout, including the aligned padding after the last axis.
   auto *context = inner.extent.getContext();
-  auto aligned = afir::alignUpExpr(context, inner.extent, blockElements);
-  if (failed(aligned) || !afir::provablyOne(inner.strides[shape.destination]) ||
-      !provablyEqual(outer.strides[shape.destination], *aligned)) {
+  auto innerStride = inner.strides[shape.destination];
+  const bool unitStride = afir::provablyOne(innerStride);
+  if (unitStride) {
+    auto aligned = afir::alignUpExpr(context, inner.extent, blockElements);
+    if (failed(aligned) || !provablyEqual(outer.strides[shape.destination], *aligned)) {
+      return failure();
+    }
+  } else if (!provablyLiteral(innerStride, std::to_string(blockElements))) {
     return failure();
   }
   for (size_t i = count - 1; i > lastBroadcast; --i) {
     const auto &segment = plan.segments[i];
     if (!provablyEqual(segment.strides[shape.source], segment.strides[shape.destination]) ||
-        (i < count - 1 && !afir::provablyContiguous(context, plan.segments[i - 1].strides[shape.destination],
-                                                    segment.strides[shape.destination], segment.extent))) {
+        ((!unitStride || i < count - 1) &&
+         !afir::provablyContiguous(context, plan.segments[i - 1].strides[shape.destination],
+                                   segment.strides[shape.destination], segment.extent))) {
       return failure();
     }
   }
@@ -377,10 +395,56 @@ FailureOr<BroadcastSegmentation> classifyPhysicalSuffix(const afir::VectorPlan &
   return shape;
 }
 
-FailureOr<BroadcastSegmentation> classifyBroadcastWindow(const afir::VectorPlan &plan, BroadcastSegmentation shape) {
+FailureOr<BroadcastSegmentation> classifyInnerBroadcastWindow(const afir::VectorPlan &plan, BroadcastSegmentation shape,
+                                                              int64_t blockElements) {
   const size_t count = plan.segments.size();
-  const afir::VectorSegment &outer = plan.segments[count - 2];
-  const afir::VectorSegment &inner = plan.segments[count - 1];
+  const size_t outerSegment = count - kBroadcastWindowSegmentCount;
+  const auto &outer = plan.segments[outerSegment];
+  const auto &inner = plan.segments.back();
+  // 一行之内必须逐元素连续：形态 B 的内段就是广播段，`AscendC::Broadcast<T, 2, 1>` 与
+  // `BroadcastWithStride` 写的都是连续的一行。
+  if (!provablyLiteral(inner.strides[shape.source], "0")) {
+    return failure();
+  }
+  if (!provablyLiteral(inner.strides[shape.destination], "1")) {
+    // A removed trailing singleton can leave one aligned block per element.
+    // In this case the last broadcast segment spans a contiguous physical row.
+    auto stride = inner.strides[shape.destination];
+    if (!afir::ProveExpressionMultipleOf(stride.getValue().getValue(), blockElements) || provablyLiteral(stride, "0") ||
+        llvm::is_contained(shape.broadcastSegments, outerSegment) ||
+        !afir::provablyContiguous(inner.extent.getContext(), outer.strides[shape.destination], stride, inner.extent)) {
+      return failure();
+    }
+    shape.pitch = outer.strides[shape.destination];
+  }
+  if (llvm::is_contained(shape.broadcastSegments, outerSegment)) {
+    if (count < kWindowWithRowSegmentCount ||
+        llvm::is_contained(shape.broadcastSegments, count - kWindowWithRowSegmentCount)) {
+      return failure();
+    }
+    const size_t rowSegment = count - kWindowWithRowSegmentCount;
+    const auto &rows = plan.segments[rowSegment];
+    auto aligned = afir::alignUpExpr(inner.extent.getContext(), inner.extent, blockElements);
+    if (failed(aligned) || !provablyEqual(outer.strides[shape.destination], *aligned) ||
+        !afir::provablyContiguous(inner.extent.getContext(), rows.strides[shape.destination], *aligned, outer.extent)) {
+      return failure();
+    }
+    shape.windowStart = std::min(shape.windowStart, rowSegment);
+    shape.sourcePitch = rows.strides[shape.source];
+    shape.broadcastsBothWindowAxes = true;
+    return shape;
+  }
+  if (!provablyLiteral(outer.strides[shape.source], "1")) {
+    shape.sourcePitch = outer.strides[shape.source];
+  }
+  return shape;
+}
+
+FailureOr<BroadcastSegmentation> classifyBroadcastWindow(const afir::VectorPlan &plan, BroadcastSegmentation shape,
+                                                         int64_t blockElements) {
+  const size_t count = plan.segments.size();
+  const afir::VectorSegment &outer = plan.segments[count - kBroadcastWindowSegmentCount];
+  const afir::VectorSegment &inner = plan.segments.back();
   shape.broadcastIsInner = shape.broadcastSegments.back() == count - 1;
   // 行距就是次内那一位在目的地上的 stride。**此前这里要求它等于行长（稠密），不等就整个
   // 形状拒收**，而片上 tile 的尾轴行距是被补到 32B 的（f32 → 8 个元素，f16 → 16 个），
@@ -419,21 +483,9 @@ FailureOr<BroadcastSegmentation> classifyBroadcastWindow(const afir::VectorPlan 
   // BroadcastGetLastDimStride 一致。src_k 必须保持为 1，才能选择 BroadcastWithStride 分支；
   // 目的地行距仍由 pitch 表示，两者独立。
   //
-  // 最内广播段必须位于窗口内。形态 B 还要求窗口外段不是广播段，避免将其零步长当作源行距。
-  // broadcastSegments 已按源步长可证为 0 的条件构造，可直接用于判断。
+  // 两个窗口轴均广播时，将连续的物理目标切片视为一行，按非广播轴批量写入。
   if (shape.broadcastIsInner) {
-    if (llvm::is_contained(shape.broadcastSegments, count - 2)) {
-      return failure();
-    }
-    // 一行之内必须逐元素连续：形态 B 的内段就是广播段，`AscendC::Broadcast<T, 2, 1>` 与
-    // `BroadcastWithStride` 写的都是连续的一行。
-    if (!provablyLiteral(inner.strides[shape.destination], "1") || !provablyLiteral(inner.strides[shape.source], "0")) {
-      return failure();
-    }
-    if (!provablyLiteral(outer.strides[shape.source], "1")) {
-      shape.sourcePitch = outer.strides[shape.source];
-    }
-    return shape;
+    return classifyInnerBroadcastWindow(plan, std::move(shape), blockElements);
   }
   if (!provablyLiteral(outer.strides[shape.source], "0") ||
       !provablyEqual(inner.strides[shape.source], inner.strides[shape.destination])) {
@@ -455,7 +507,7 @@ FailureOr<BroadcastSegmentation> classifySegments(const afir::VectorPlan &plan, 
   if (shape->broadcastSegments.back() < plan.segments.size() - kBroadcastWindowSegmentCount) {
     return classifyPhysicalSuffix(plan, *shape, blockElements);
   }
-  return classifyBroadcastWindow(plan, *shape);
+  return classifyBroadcastWindow(plan, *shape, blockElements);
 }
 
 // 把分段形态落成调用。
@@ -512,14 +564,18 @@ class SegmentedBroadcastEmitter {
     const size_t segment = shape_.broadcastSegments[level];
     Value innerSource = source;
     Value innerDestination = destination;
+    const size_t windowBroadcasts =
+        shape_.broadcastsBothWindowAxes ? kBroadcastWindowSegmentCount : kSingleRowSegmentCount;
+    const bool emitWindow = level + windowBroadcasts == shape_.broadcastSegments.size();
     if (level > 0) {
       // 本层循环覆盖上一个广播段与本段之间的普通段。第 0 层没有——它之外的段已经由
       // `materializeVectorizedSegments` 建成循环了。
-      if (failed(buildLoops(shape_.broadcastSegments[level - 1] + 1, segment, innerSource, innerDestination))) {
+      const size_t loopEnd = emitWindow && shape_.broadcastsBothWindowAxes ? segment - 1 : segment;
+      if (failed(buildLoops(shape_.broadcastSegments[level - 1] + 1, loopEnd, innerSource, innerDestination))) {
         return failure();
       }
     }
-    if (level + 1 == shape_.broadcastSegments.size()) {
+    if (emitWindow) {
       return emitWindowCall(innerSource, innerDestination);
     }
 
@@ -542,7 +598,18 @@ class SegmentedBroadcastEmitter {
   // 最内那个广播段与其物理行构成 API 窗口。
   LogicalResult emitWindowCall(Value source, Value destination) {
     const size_t count = plan_.segments.size();
-    Value outer = extentOf(std::min(count - 2, shape_.broadcastSegments.back()));
+    if (shape_.broadcastsBothWindowAxes) {
+      const size_t rowSegment = count - kWindowWithRowSegmentCount;
+      auto rowWidth =
+          afir::materializeStrideValue(op_, rewriter_, plan_.segments[rowSegment].strides[shape_.destination]);
+      auto sourcePitch = afir::materializeStrideValue(op_, rewriter_, shape_.sourcePitch);
+      if (failed(rowWidth) || failed(sourcePitch)) {
+        return failure();
+      }
+      Value rows = extentOf(rowSegment);
+      return call(destination, source, rows, one_, rows, *rowWidth, *sourcePitch);
+    }
+    Value outer = extentOf(std::min(count - kBroadcastWindowSegmentCount, shape_.broadcastSegments.back()));
     Value inner = extentOf(count - 1);
     //   形态 A `[brc K][normal Z]` → `Broadcast(dst, src, 1, Z, 0, K, Z, 0, tmp)` → `BroadcastFirstDim`
     //   形态 B `[normal M][brc K]` → `Broadcast(dst, src, M, 1, 0, M, K, 0, tmp)` → 原生 `Broadcast<T,2,1>`
@@ -659,6 +726,45 @@ FailureOr<BroadcastSegmentation> analyzeSegmentedBroadcast(Operation *op, afir::
   plan = std::move(*collapsed);
   auto type = cast<ShapedType>(op->getOperand(0).getType());
   return classifySegments(plan, kDataBlockBits / type.getElementTypeBitWidth());
+}
+
+// Legacy copies the local slice when all broadcast axes are outside the tile.
+// Padded rows can be copied individually if both local layouts agree.
+FailureOr<afir::VectorPlan> analyzeBroadcastCopy(Operation *op, const TransferPlan &transfer) {
+  if (transfer.kind != TransferPlanKind::Scheduled ||
+      isConstantOnVectorizedAxes(firstDescriptor(op, afir::kOperandDescsAttrName))) {
+    return failure();
+  }
+  auto plan = afir::collapseVectorizedAxes(op);
+  if (failed(plan) || plan->tensors.size() != kBroadcastCopyTensorCount || plan->segments.empty()) {
+    return failure();
+  }
+  auto input = firstDescriptor(op, afir::kOperandDescsAttrName);
+  auto output = firstDescriptor(op, afir::kDestinationDescsAttrName);
+  for (int64_t axis : output.getVectorizedAxis()) {
+    auto sourceAxis = afir::axisPosition(input, axis);
+    auto destAxis = afir::axisPosition(output, axis);
+    if (failed(sourceAxis) || failed(destAxis) ||
+        !provablyEqual(input.getRepeats()[*sourceAxis], output.getRepeats()[*destAxis])) {
+      return failure();
+    }
+  }
+  auto type = cast<ShapedType>(op->getOperand(0).getType());
+  const auto blockElements = kDataBlockBits / type.getElementTypeBitWidth();
+  for (const auto &segment : plan->segments) {
+    if (!provablyEqual(segment.strides.front(), segment.strides.back())) {
+      return failure();
+    }
+    if (&segment != &plan->segments.back() &&
+        (provablyLiteral(segment.strides.front(), "0") ||
+         !afir::ProveExpressionMultipleOf(segment.strides.front().getValue().getValue(), blockElements))) {
+      return failure();
+    }
+  }
+  if (!afir::provablyOne(plan->segments.back().strides.front())) {
+    return failure();
+  }
+  return plan;
 }
 
 //===----------------------------------------------------------------------===//
@@ -987,7 +1093,7 @@ class BroadcastCapabilityProvider final : public ascend::instruction::Capability
       }
       return CapabilitySupport::supported();
     }
-    if (failed(analyzeSegmentedBroadcast(operation, vectorPlan))) {
+    if (failed(analyzeBroadcastCopy(operation, plan)) && failed(analyzeSegmentedBroadcast(operation, vectorPlan))) {
       return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
     }
     return CapabilitySupport::supported();
@@ -1053,21 +1159,14 @@ class BroadcastDuplicateConversionPattern final : public OpConversionPattern<afi
       return failure();
     }
 
-    if (rowWise) {
-      auto rows = duplicateRows(op);
-      if (failed(rows)) {
-        return failure();
-      }
-      auto window = materializeVectorizedSegments(op, rewriter, *rows, ExtentSource::Actual, {destination}, 1);
-      if (failed(window)) {
-        return failure();
-      }
-      destination = window->tiles.front();
-      count = window->extents.front();
+    if (rowWise && failed(materializeDuplicateRows(op, rewriter, destination, count))) {
+      return failure();
     }
     Operation *targetOp;
-    if (scalar->getType().isUnsignedInteger(kUInt8BitWidth)) {
+    if (scalar->getType().isUnsignedInteger(kEightBitIntegerWidth)) {
       targetOp = rewriter.create<ascendc::DuplicateU8Op>(op.getLoc(), destination, *scalar, count);
+    } else if (scalar->getType().isSignlessInteger(kEightBitIntegerWidth)) {
+      targetOp = rewriter.create<ascendc::DuplicateI8Op>(op.getLoc(), destination, *scalar, count);
     } else {
       targetOp = rewriter.create<ascendc::DuplicateL2Op>(op.getLoc(), destination, *scalar, count);
     }
@@ -1079,6 +1178,45 @@ class BroadcastDuplicateConversionPattern final : public OpConversionPattern<afi
   }
 
  private:
+  LogicalResult materializeDuplicateRows(afir::BroadcastOp op, ConversionPatternRewriter &rewriter, Value &destination,
+                                         Value &count) const {
+    auto rows = duplicateRows(op);
+    if (failed(rows)) {
+      return failure();
+    }
+    SmallVector<int64_t> nominalFallbackAxes;
+    auto sched = op->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
+    if (sched && sched.getExecCondition() != afir::ExecCondition::NoCache) {
+      for (const auto &segment : rows->segments) {
+        llvm::append_range(nominalFallbackAxes, segment.axes);
+      }
+    }
+    auto window =
+        materializeVectorizedSegments(op, rewriter, *rows, ExtentSource::Actual, {destination}, kSingleRowSegmentCount,
+                                      /*physicalSpan=*/false, nominalFallbackAxes);
+    if (failed(window)) {
+      return failure();
+    }
+    destination = window->tiles.front();
+    count = window->extents.front();
+    auto innerStride = rows->segments.back().strides.front();
+    if (!afir::provablyOne(innerStride)) {
+      auto stride = afir::materializeStrideValue(op, rewriter, innerStride);
+      if (failed(stride)) {
+        return failure();
+      }
+      Value zero = rewriter.create<arith::ConstantIndexOp>(op.getLoc(), 0);
+      Value one = rewriter.create<arith::ConstantIndexOp>(op.getLoc(), 1);
+      auto loop = rewriter.create<scf::ForOp>(op.getLoc(), zero, count, one);
+      rewriter.setInsertionPoint(loop.getBody()->getTerminator());
+      Value offset = rewriter.create<arith::MulIOp>(op.getLoc(), loop.getInductionVar(), *stride);
+      destination =
+          rewriter.create<ascendc::LocalTensorSubIndexOp>(op.getLoc(), destination.getType(), destination, offset);
+      count = one;
+    }
+    return success();
+  }
+
   LogicalResult materializeContiguousView(afir::BroadcastOp op, ConversionPatternRewriter &rewriter,
                                           const TransferPlan &plan, bool scalarSource, bool rowWise, Value &source,
                                           Value &destination, Value &count) const {
@@ -1151,6 +1289,9 @@ class BroadcastSegmentedConversionPattern final : public OpConversionPattern<afi
     if (failed(plan)) {
       return rewriter.notifyMatchFailure(op, "cannot build a supported AFIR transfer plan");
     }
+    if (auto copyPlan = analyzeBroadcastCopy(op, *plan); succeeded(copyPlan)) {
+      return emitBroadcastCopy(op, adaptor, rewriter, *copyPlan);
+    }
     afir::VectorPlan vectorPlan;
     FailureOr<BroadcastSegmentation> shape = analyzeSegmentedBroadcast(op, vectorPlan);
     if (failed(shape)) {
@@ -1194,6 +1335,29 @@ class BroadcastSegmentedConversionPattern final : public OpConversionPattern<afi
   }
 
  private:
+  LogicalResult emitBroadcastCopy(afir::BroadcastOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter,
+                                  const afir::VectorPlan &copyPlan) const {
+    auto ordered = orderTilesForPlan(copyPlan, {adaptor.getInput()}, adaptor.getDestination());
+    if (failed(ordered)) {
+      return failure();
+    }
+    auto window =
+        materializeVectorizedSegments(op, rewriter, copyPlan, ExtentSource::Actual, *ordered, kSingleRowSegmentCount);
+    if (failed(window)) {
+      return rewriter.notifyMatchFailure(op, "cannot materialize the broadcast copy rows");
+    }
+    const bool destinationFirst = copyPlan.tensors.front().side == afir::VectorTensor::Side::Destination;
+    Value destination = destinationFirst ? window->tiles.front() : window->tiles.back();
+    Value source = destinationFirst ? window->tiles.back() : window->tiles.front();
+    auto copy =
+        rewriter.create<ascendc::DataCopyBlkAlignedOp>(op.getLoc(), destination, source, window->extents.front());
+    if (failed(setExecutionSpec(copy, mapping_->executionSpec))) {
+      return rewriter.notifyMatchFailure(op, "invalid AscendC execution spec mapping");
+    }
+    rewriter.replaceOp(op, adaptor.getDestination());
+    return success();
+  }
+
   ImplementationKey key_;
   std::shared_ptr<const BroadcastMapping> mapping_;
 };
@@ -1329,17 +1493,16 @@ LogicalResult registerDuplicate(ImplementationRegistry &registry, llvm::StringRe
   // reg 侧的 stock Duplicate 按字节宽收实参（SupportBytes<1,2,4,8>），i64 / ui32 / ui64
   // 跟着这一侧走；mem 侧对 int64 / uint64 发的是带 tmp 尾参的调用（broadcast_api_call.cpp
   // 的 `BroadcastScalar` 只在这两个 dtype 拼 tmp 尾参），见 kDuplicateElementTypes 上的注释。
-  // i8 两侧都不进本档：duplicate.h 给 int8 / uint8 摆的是包装重载，本档发的是标准
-  // `AscendC::Duplicate`，i8 上的广播由 segmented / extend 档（broadcast.h 的包装分发）
-  // 覆盖。
+  // mem 侧的 8 位整数走 duplicate.h 的包装重载。
   if (family == ApiFamily::RegBased) {
     elementTypes |= kI64 | kUI32 | kUI64;
   }
   if (family == ApiFamily::MemBased) {
-    if (failed(elementwise::checkFamilyMatchesHeader<ascendc::DuplicateU8Op>(family))) {
+    if (failed(elementwise::checkFamilyMatchesHeader<ascendc::DuplicateU8Op>(family)) ||
+        failed(elementwise::checkFamilyMatchesHeader<ascendc::DuplicateI8Op>(family))) {
       return failure();
     }
-    elementTypes |= kUI8 | kUI32;
+    elementTypes |= kI8 | kUI8 | kUI32;
   }
   elementwise::recordRegisteredFamily(afir::BroadcastOp::getOperationName(), id, family, elementTypes);
   return registry.registerImplementation<afir::BroadcastOp, BroadcastMapping, BroadcastCapabilityProvider>(

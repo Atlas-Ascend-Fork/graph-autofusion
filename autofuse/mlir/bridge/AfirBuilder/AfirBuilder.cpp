@@ -1097,7 +1097,7 @@ Value buildFloatConstant(OpBuilder &builder, Location loc, const NodeInfo &node,
     return {};
   }
   // 特殊值只走 `buildTypedConstant` 里的显式分支。这里还能解析出 inf/nan，说明写法是
-  // `+inf`、`-nan`、`infinity` 这类 legacy 拼进 C++ 也不认的文本，按非法字面量拒绝，
+  // `-nan`、`infinity` 这类 legacy 拼进 C++ 也不认的文本，按非法字面量拒绝，
   // 不能因为 APFloat 收得下就比 legacy 宽松。
   if (value.isInfinity() || value.isNaN()) {
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
@@ -1192,10 +1192,10 @@ Value buildTypedConstant(OpBuilder &builder, Location loc, const NodeInfo &node,
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' has an empty value";
     return {};
   }
-  // legacy 的 `ScalarValuePreProcess` 专门支持 `inf` / `-inf` / `nan`（nan / NaN / NAN 三种写法），
-  // 但只在 float / half 上生成对应常量，bfloat16 等其它 dtype 直接失败。这里按同一份白名单先
-  // 接住这五种写法，其余文本仍走下面的数字守卫和 `buildFloatConstant`。
-  const bool isSpecialFloatLiteral = text == "inf" || text == "-inf" || text == "nan" || text == "NaN" || text == "NAN";
+  // AFIR 显式接受 `+inf`，与 `inf` 一样只为 float / half 生成常量。
+  // 其它特殊值沿用 legacy 的拼写和类型限制，剩余文本走下面的数字守卫和 `buildFloatConstant`。
+  const bool isSpecialFloatLiteral =
+      text == "inf" || text == "+inf" || text == "-inf" || text == "nan" || text == "NaN" || text == "NAN";
   if (isSpecialFloatLiteral) {
     auto floatType = dyn_cast<FloatType>(elementType);
     if (!floatType || !(floatType.isF16() || floatType.isF32())) {

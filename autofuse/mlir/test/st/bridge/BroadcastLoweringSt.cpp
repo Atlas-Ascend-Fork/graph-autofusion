@@ -100,7 +100,8 @@ TEST_P(BroadcastLoweringSt, PreservesLayoutAndEliminatesBroadcast) {
 
 INSTANTIATE_TEST_SUITE_P(
     Layouts, BroadcastLoweringSt,
-    testing::Values(BroadcastCase{"afir-broadcast-duplicate-rows.mlir", true, "ascendc.duplicate_l2"},
+    testing::Values(BroadcastCase{"afir-broadcast-adjacent-inner.mlir", false, "ascendc.broadcast_dim3"},
+                    BroadcastCase{"afir-broadcast-duplicate-rows.mlir", true, "ascendc.duplicate_l2"},
                     BroadcastCase{"afir-broadcast-duplicate.mlir", true, "ascendc.duplicate_l2"},
                     BroadcastCase{"afir-broadcast-duplicate-scalar.mlir", true, "ascendc.duplicate_l2"},
                     BroadcastCase{"afir-broadcast-padded-suffix.mlir", false, "ascendc.broadcast_dim3"},
@@ -108,6 +109,48 @@ INSTANTIATE_TEST_SUITE_P(
                     BroadcastCase{"afir-broadcast-source-pitch.mlir", false, "ascendc.broadcast_dim3"},
                     BroadcastCase{"afir-broadcast-inner-pitch.mlir", false, "ascendc.broadcast_dim3"},
                     BroadcastCase{"afir-broadcast-tail-pitch-inner-brc.mlir", false, "ascendc.broadcast_dim3"}));
+
+TEST(BroadcastLoweringVariants, Int8DuplicateUsesOneElementPerAlignedRow) {
+  auto input =
+      llvm::MemoryBuffer::getFile(std::string(AF_BROADCAST_FIXTURE_DIR) + "/afir-broadcast-duplicate-scalar.mlir");
+  ASSERT_TRUE(input);
+  std::string source = (*input)->getBuffer().str();
+  auto replaceAll = [&source](StringRef before, StringRef after) {
+    size_t position = 0;
+    while ((position = source.find(before.str(), position)) != std::string::npos) {
+      source.replace(position, before.size(), after.str());
+      position += after.size();
+    }
+  };
+  replaceAll("f32", "i8");
+  replaceAll("2.000000e+00", "2");
+  replaceAll("size_bytes_expr = <\"512\">", "size_bytes_expr = <\"128\">");
+  replaceAll("vectorized_strides = [#afir.expr<\"1\">]", "vectorized_strides = [#afir.expr<\"32\">]");
+
+  MLIRContext context;
+  LoadDialects(context);
+  auto module = parseSourceString<ModuleOp>(source, &context);
+  ASSERT_TRUE(module);
+  ASSERT_TRUE(succeeded(Lower(*module, true)));
+  unsigned duplicates = 0;
+  module->walk([&](ascendc::DuplicateI8Op duplicate) {
+    ++duplicates;
+    auto count = duplicate->getOperand(2).getDefiningOp<arith::ConstantIndexOp>();
+    ASSERT_TRUE(count);
+    EXPECT_EQ(count.value(), 1);
+    auto loop = duplicate->getParentOfType<scf::ForOp>();
+    ASSERT_TRUE(loop);
+    auto destination = duplicate->getOperand(0).getDefiningOp<ascendc::LocalTensorSubIndexOp>();
+    ASSERT_TRUE(destination);
+    auto offset = destination->getOperand(1).getDefiningOp<arith::MulIOp>();
+    ASSERT_TRUE(offset);
+    EXPECT_EQ(offset.getLhs(), loop.getInductionVar());
+    auto pitch = offset.getRhs().getDefiningOp<arith::ConstantIndexOp>();
+    ASSERT_TRUE(pitch);
+    EXPECT_EQ(pitch.value(), 32);
+  });
+  EXPECT_EQ(duplicates, 1U);
+}
 
 TEST(BroadcastRejectionSt, RejectsUnsafeDuplicateRows) {
   auto input =

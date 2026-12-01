@@ -222,17 +222,15 @@ constexpr KnownNarrowerRow kKnownNarrower[] = {
     // 只在 int64 / uint64 时拼那个尾巴），而这一档发的是不带尾巴的标准
     // `AscendC::Duplicate`——把 i64 注册上就会发出一条实参个数对不上的调用。补齐 =
     // ascendc 方言补带 tmp 尾参的形态、pattern 按 dtype 分派，然后删本行。
-    // ui8 不在此列：mem 侧已用 DuplicateU8Op 接入 duplicate.h 的包装。
-    {"broadcast.tensor.duplicate", kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kBF16 | kUI32,
+    // mem 侧的 i8 和 ui8 都已接入 duplicate.h 的包装。
+    {"broadcast.tensor.duplicate", kF16 | kF32 | kI16 | kI32 | kI8 | kUI8 | kUI16 | kBF16 | kUI32,
      kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kI64 | kI8 | kUI32 | kUI64,
-     "i64 / ui64 在 legacy mem 侧走带 tmp 尾参的四参 Duplicate，不是这一档发的三参标准调用；"
-     "i8 走 duplicate.h 的 int8 重载（ui8 已用 DuplicateU8Op 单独接入，int8 未接）"},
+     "i64 / ui64 在 legacy mem 侧走带 tmp 尾参的四参 Duplicate，与这一档的三参调用不同"},
     // 标量源那一档与上面一行同一个理由、同一条收窄（legacy `BroadcastScalar` 的
     // `in.is_constant` 一支对 int64 同样拼 tmp 尾参）。两行一起删或一起留。
-    {"broadcast.scalar.duplicate", kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kBF16 | kUI32,
+    {"broadcast.scalar.duplicate", kF16 | kF32 | kI16 | kI32 | kI8 | kUI8 | kUI16 | kBF16 | kUI32,
      kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kI64 | kI8 | kUI32 | kUI64,
-     "i64 / ui64 在 legacy mem 侧走带 tmp 尾参的四参 Duplicate，不是这一档发的三参标准调用；"
-     "i8 走 duplicate.h 的 int8 重载（ui8 已用 DuplicateU8Op 单独接入，int8 未接）"},
+     "i64 / ui64 在 legacy mem 侧走带 tmp 尾参的四参 Duplicate，与这一档的三参调用不同"},
     // reg 侧的 Duplicate 只窄 ui8 一位：legacy 的 `BroadcastScalar` 生成的是不带限定的
     // `Duplicate(dst, v, n)`，而 `duplicate.h` 在全局作用域给 int8 / uint8 各摆了一条
     // 非模板重载，`ui8` 绑的是包装（先 `ReinterpretCast<uint16_t>` 再发一条半宽的
@@ -693,9 +691,8 @@ constexpr FormCoverageGap kFormCoverageGaps[] = {
      "AscendC::Fma 仅 half/float（adv_api/math/fma.h static_assert）；legacy 走 GetConversionDtype "
      "先 cast 再调，AFIR 无输入转换机制"},
     {"afir.floor_div", "reg", "tensor", kUI8 | kI8, "FloorDivExtend 分派无 uint8/int8 分支"},
-    {"afir.broadcast", "mem", "scalar", kI64 | kI8 | kUI64,
-     "i64/ui64 是四参带 tmp 尾参调用、i8 走 duplicate.h 重载，三参 duplicate 档发不出；"
-     "segmented 档只收 tile 源"},
+    {"afir.broadcast", "mem", "scalar", kI64 | kUI64,
+     "i64/ui64 是四参带 tmp 尾参调用，三参 duplicate 档发不出；segmented 档只收 tile 源"},
     {"afir.broadcast", "reg", "scalar", kUI8 | kI8, "duplicate.h 的 1 字节重载未接进这档"},
     {"afir.transpose", "mem", "tensor", kI32 | kUI32,
      "v1 布局（非 float 折 8 元素）与 ConfusionTranspose 公式（写死 16 元素）错位，数值必错；"
