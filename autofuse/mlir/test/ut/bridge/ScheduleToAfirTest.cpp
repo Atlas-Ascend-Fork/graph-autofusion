@@ -1585,7 +1585,7 @@ TEST(ScheduleToAfirTest, PreservesUnsignedScalarConstants) {
   }
 }
 
-// legacy 的 `ScalarValuePreProcess` 支持 inf / -inf / nan（nan / NaN / NAN 三种写法），且只在
+// legacy 的 `ScalarValuePreProcess` 支持 inf / +inf / -inf / nan（nan / NaN / NAN 三种写法），且只在
 // float / half 上生成常量。这三种特殊值的位型按目标浮点格式给出，所以还要核对常量的类型。
 TEST(ScheduleToAfirTest, AcceptsSpecialFloatScalars) {
   struct Accepted {
@@ -1595,9 +1595,9 @@ TEST(ScheduleToAfirTest, AcceptsSpecialFloatScalars) {
     bool nan;
   };
   constexpr Accepted kAccepted[] = {
-      {"inf", "float32", false, false}, {"-inf", "float32", true, false}, {"inf", "float16", false, false},
-      {"-inf", "float16", true, false}, {"nan", "float32", false, true},  {"NaN", "float32", false, true},
-      {"NAN", "float16", false, true},
+      {"inf", "float32", false, false}, {"-inf", "float32", true, false},  {"inf", "float16", false, false},
+      {"-inf", "float16", true, false}, {"nan", "float32", false, true},   {"NaN", "float32", false, true},
+      {"NAN", "float16", false, true},  {"+inf", "float16", false, false}, {"+inf", "float32", false, false},
   };
   for (const Accepted &accepted : kAccepted) {
     mlir::MLIRContext context;
@@ -1626,11 +1626,11 @@ TEST(ScheduleToAfirTest, AcceptsSpecialFloatScalars) {
 }
 
 // legacy 拼进 C++ 后编不过的写法不能被 bridge 收下：bfloat16 没有 AfInfinity/NumericLimits
-// 实现，`-nan`、`+inf`、`infinity` 也不在 `ScalarValuePreProcess` 的白名单里。
+// 实现，`-nan`、`infinity` 也不在 `ScalarValuePreProcess` 的白名单里。
 TEST(ScheduleToAfirTest, RejectsSpecialFloatScalarsOutsideLegacySupport) {
   constexpr std::pair<const char *, const char *> kRejected[] = {
-      {"inf", "bfloat16"}, {"-inf", "bfloat16"}, {"nan", "bfloat16"},     {"-nan", "float32"},
-      {"+inf", "float32"}, {"+nan", "float32"},  {"infinity", "float32"},
+      {"inf", "bfloat16"},  {"-inf", "bfloat16"}, {"nan", "bfloat16"},     {"-nan", "float32"},
+      {"+inf", "bfloat16"}, {"+nan", "float32"},  {"infinity", "float32"},
   };
   for (const auto &[literal, dtype] : kRejected) {
     mlir::MLIRContext context;

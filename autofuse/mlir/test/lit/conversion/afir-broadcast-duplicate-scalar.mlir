@@ -33,6 +33,12 @@
 // RUN:   | FileCheck %s --check-prefix=STRIDED
 // STRIDED: 'afir.broadcast' op has no supported Ascend implementation
 
+// A block-aligned singleton row can be filled without writing the gaps.
+// RUN: sed 's/vectorized_strides = \[#afir.expr<"1">\]/vectorized_strides = [#afir.expr<"8">]/' %s > %t.block_rows.mlir
+// RUN: af-opt --afir-plan-candidate-lowering-pipeline --target=Ascend910B1 %t.block_rows.mlir | FileCheck %s --check-prefix=BLOCK-ROWS
+// BLOCK-ROWS: scf.for
+// BLOCK-ROWS: ascendc.duplicate_l2
+
 #gm_out = #afir.tensor_desc<axis = [0], repeats = [#afir.expr<"128">], strides = [#afir.expr<"1">], role = <output>>
 // 标量源在描述子列表里占一格，但不描述任何事实——它没有轴、没有缓冲、没有地址空间
 // （`verifyDescriptorList` 的 `allowsScalars` 一支）。占位是必须的，否则描述子下标就与
