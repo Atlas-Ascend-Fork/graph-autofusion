@@ -59,11 +59,15 @@ Run these commands from this example directory.
 2. Build the shared custom operator package:
 
    ```bash
-   cmake -S ../custom_op -B ../build/operator -DASCEND_COMPUTE_UNIT=Ascendxxx
+   cmake -S ../custom_op -B ../build/operator -DASCEND_SOC_SERIES=Ascendxxx
    cmake --build ../build/operator --target binary package -j8
    ```
 
-   Replace `Ascendxxx` with the actual AI processor series. The project enables Kernel Spec through `KERNEL_SPEC_MODE Normal`; the package includes the Kernel binary, compilation resources, and source. For operator project build configuration, see the asc-devkit operator development documentation.
+   Replace `Ascendxxx` with the actual AI processor series. For supported values, see the `soc_series` column in [Product Model Description](https://www.hiascend.com/document/detail/zh/AscendFAQ/ProduTech/productform/hardwaredesc_0001.html). `ASCEND_SOC_SERIES` is case-insensitive.
+
+   If you change the target series or encounter a CMake cache conflict, run `rm -rf ../build/operator` to clear the example build directory before running the build commands above.
+
+   The project enables Kernel Spec through `KERNEL_SPEC_MODE Normal`; the package includes the Kernel binary, compilation resources, and source. For operator project build configuration, see the [asc-devkit operator development documentation](https://gitcode.com/cann/asc-devkit/blob/master/docs/zh/guide/programming_guide/advanced_programming/aclnn_operator_development/compilation_and_deployment/basic_process.md#compile-configuration).
 
 3. Install the package into the example build directory:
 
@@ -83,7 +87,7 @@ Run these commands from this example directory.
    cmake --build build/host -j8
    ```
 
-   For a non-default model library location, append `-DMODEL_SPECIALIZATION_LIBRARY=/path/to/libmodel_specialization.so` to the configure command. For another operator installation, set `-DOPP_VENDOR_PATH=/path/to/vendors/customize`.
+   For a non-default model library location, append `-DMODEL_SPECIALIZATION_LIBRARY=/path/to/libmodel_specialization.so` to the configure command and provide the installed model library path. Ensure that the directory containing the library also contains an executable `aclrtc_compile_worker`. For another operator installation, append `-DOPP_VENDOR_PATH=/path/to/vendors/customize`.
 
 5. Run on the NPU:
 
