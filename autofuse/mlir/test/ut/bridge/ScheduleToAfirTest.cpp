@@ -1557,7 +1557,7 @@ void ExpectKernelBodyExpressibleInAfir(mlir::ModuleOp module) {
 
 TEST(ScheduleToAfirTest, PreservesUnsignedScalarConstants) {
   for (const auto &[literal, dtype, width, expected] :
-       {std::tuple{"65535", "uint16", 16U, uint64_t{65535}},
+       {std::tuple{"255", "uint8", 8U, uint64_t{255}}, std::tuple{"65535", "uint16", 16U, uint64_t{65535}},
         std::tuple{"4294967295", "uint32", 32U, uint64_t{4294967295}}}) {
     mlir::MLIRContext context;
     auto module = BuildScalarPlan(context, literal, dtype);
@@ -1577,10 +1577,65 @@ TEST(ScheduleToAfirTest, PreservesUnsignedScalarConstants) {
     ExpectKernelBodyExpressibleInAfir(*module);
   }
   for (const auto &[literal, dtype] :
-       {std::pair{"-1", "uint32"}, std::pair{"65536", "uint16"}, std::pair{"4294967296", "uint32"}}) {
+       {std::pair{"-1", "uint32"}, std::pair{"65536", "uint16"}, std::pair{"4294967296", "uint32"},
+        std::pair{"256", "uint8"}, std::pair{"1", "uint64"}}) {
     mlir::MLIRContext context;
     context.getDiagEngine().registerHandler([](mlir::Diagnostic &) { return mlir::success(); });
     EXPECT_FALSE(BuildScalarPlan(context, literal, dtype));
+  }
+}
+
+// legacy 的 `ScalarValuePreProcess` 支持 inf / -inf / nan（nan / NaN / NAN 三种写法），且只在
+// float / half 上生成常量。这三种特殊值的位型按目标浮点格式给出，所以还要核对常量的类型。
+TEST(ScheduleToAfirTest, AcceptsSpecialFloatScalars) {
+  struct Accepted {
+    llvm::StringLiteral literal;
+    llvm::StringLiteral dtype;
+    bool negative;
+    bool nan;
+  };
+  constexpr Accepted kAccepted[] = {
+      {"inf", "float32", false, false}, {"-inf", "float32", true, false}, {"inf", "float16", false, false},
+      {"-inf", "float16", true, false}, {"nan", "float32", false, true},  {"NaN", "float32", false, true},
+      {"NAN", "float16", false, true},
+  };
+  for (const Accepted &accepted : kAccepted) {
+    mlir::MLIRContext context;
+    auto module = BuildScalarPlan(context, accepted.literal, accepted.dtype);
+    ASSERT_TRUE(module) << accepted.literal.str() << " " << accepted.dtype.str();
+    ASSERT_TRUE(succeeded(mlir::verify(*module)));
+    bool found = false;
+    module->walk([&](mlir::arith::ConstantOp constant) {
+      auto attr = mlir::dyn_cast<mlir::FloatAttr>(constant.getValue());
+      if (!attr) {
+        return;
+      }
+      EXPECT_EQ(attr.getType().isF32(), accepted.dtype == "float32");
+      const llvm::APFloat &value = attr.getValue();
+      if (accepted.nan) {
+        EXPECT_TRUE(value.isNaN());
+      } else {
+        EXPECT_TRUE(value.isInfinity());
+        EXPECT_EQ(value.isNegative(), accepted.negative);
+      }
+      found = true;
+    });
+    EXPECT_TRUE(found) << accepted.literal.str();
+    ExpectKernelBodyExpressibleInAfir(*module);
+  }
+}
+
+// legacy 拼进 C++ 后编不过的写法不能被 bridge 收下：bfloat16 没有 AfInfinity/NumericLimits
+// 实现，`-nan`、`+inf`、`infinity` 也不在 `ScalarValuePreProcess` 的白名单里。
+TEST(ScheduleToAfirTest, RejectsSpecialFloatScalarsOutsideLegacySupport) {
+  constexpr std::pair<const char *, const char *> kRejected[] = {
+      {"inf", "bfloat16"}, {"-inf", "bfloat16"}, {"nan", "bfloat16"},     {"-nan", "float32"},
+      {"+inf", "float32"}, {"+nan", "float32"},  {"infinity", "float32"},
+  };
+  for (const auto &[literal, dtype] : kRejected) {
+    mlir::MLIRContext context;
+    context.getDiagEngine().registerHandler([](mlir::Diagnostic &) { return mlir::success(); });
+    EXPECT_FALSE(BuildScalarPlan(context, literal, dtype)) << literal << " " << dtype;
   }
 }
 
@@ -1624,15 +1679,16 @@ TEST(ScheduleToAfirTest, RejectsScalarLiteralsItCannotRepresent) {
     llvm::StringLiteral value;
     llvm::StringLiteral dtype;
   };
+  // `inf` / `nan` 与 uint8 由 `AcceptsSpecialFloatScalars` / `PreservesUnsignedScalarConstants`
+  // 覆盖，这里只留仍然表达不了的写法。
   constexpr Rejected kRejected[] = {
-      {"", "float32"},                                                // 空
-      {"  ", "float32"},                                              // 只有空白
-      {"inf", "float32"},                                             // legacy 拼进 C++ 也编不过
-      {"nan", "float32"},   {"MY_MACRO", "float32"},                  // 宏名：legacy 能拼，这里不认
-      {"1e39", "float32"},                                            // 溢出，不能悄悄变成 +Inf
-      {"70000", "float16"}, {"2.5", "int32"},                         // 整数类型收不下小数
-      {"32768", "int16"},                                             // 越界，不能截断
-      {"-32769", "int16"},  {"100000", "int16"},     {"2", "uint8"},  // arith.constant 只收 signless
+      {"", "float32"},                               // 空
+      {"  ", "float32"},                             // 只有空白
+      {"MY_MACRO", "float32"},                       // 宏名：legacy 能拼，这里不认
+      {"1e39", "float32"},                           // 溢出，不能悄悄变成 +Inf
+      {"70000", "float16"},    {"2.5", "int32"},     // 整数类型收不下小数
+      {"32768", "int16"},                            // 越界，不能截断
+      {"-32769", "int16"},     {"100000", "int16"},  // 越界
   };
   for (const Rejected &rejected : kRejected) {
     SCOPED_TRACE((rejected.value + ":" + rejected.dtype).str());

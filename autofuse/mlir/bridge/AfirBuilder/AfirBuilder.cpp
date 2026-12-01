@@ -1096,6 +1096,14 @@ Value buildFloatConstant(OpBuilder &builder, Location loc, const NodeInfo &node,
                    << "' is not a floating-point literal";
     return {};
   }
+  // 特殊值只走 `buildTypedConstant` 里的显式分支。这里还能解析出 inf/nan，说明写法是
+  // `+inf`、`-nan`、`infinity` 这类 legacy 拼进 C++ 也不认的文本，按非法字面量拒绝，
+  // 不能因为 APFloat 收得下就比 legacy 宽松。
+  if (value.isInfinity() || value.isNaN()) {
+    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                   << "' is not a finite literal; special values are written as inf, -inf or nan";
+    return {};
+  }
   // 溢出要报，不能悄悄变成 ±Inf——那是把一个具体的值换成了另一个值。舍入（Inexact）
   // 是正常的，浮点字面量本来就大多不能精确表示。
   if ((*status & llvm::APFloat::opOverflow) != 0) {
@@ -1106,14 +1114,15 @@ Value buildFloatConstant(OpBuilder &builder, Location loc, const NodeInfo &node,
   return builder.create<arith::ConstantOp>(loc, floatType, builder.getFloatAttr(floatType, value));
 }
 
+constexpr unsigned kUint8Width = 8U;
 constexpr unsigned kUint16Width = 16U;
 constexpr unsigned kUint32Width = 32U;
 
-// bridge 建成 `afir.scalar` 的带符号性整数字面量只放开 ui16 / ui32：这两种宽度有消费它们的实现
-// （reg 侧 ui16 / ui32 的标量算术），也过了用例。ui8 / ui64 字面量在方言和下降那一侧都表达
-// 得了，但没有接过用例，不在放开范围里——判据写在这里，下面的报错按它说。
+// bridge 建成 `afir.scalar` 的带符号性整数字面量放开 ui8 / ui16 / ui32：这三种宽度在 reg 侧
+// 都有消费它们的标量算术实现，也都接过用例。ui64 字面量在方言和下降那一侧同样表达得了，
+// 但还没有用例，继续挡在范围外——等有真实需求再放开。判据写在这里，下面的报错按它说。
 bool isBuiltUnsignedLiteralWidth(unsigned width) {
-  return width == kUint16Width || width == kUint32Width;
+  return width == kUint8Width || width == kUint16Width || width == kUint32Width;
 }
 
 // 调度器写下来的整数字面量是十进制。值先按 64 位无符号读进来，再按目标的位宽判装不装得下。
@@ -1142,11 +1151,11 @@ Value buildIntegerConstant(OpBuilder &builder, Location loc, const NodeInfo &nod
   }
   // `arith.constant` 只收无符号性中立（signless）的整数。`parseDtype` 对 `uintN` 给的是
   // `ui8` 这类带符号性的类型，到 `arith.constant` 那里会以一句与 Scalar 无关的
-  // verifier 报错收场——在这里说清楚是哪个节点。走到这里的只有没放开的 ui8 / ui64。
+  // verifier 报错收场——在这里说清楚是哪个节点。走到这里的只有没放开的 ui64。
   if (!integerType.isSignless()) {
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' dtype '"
                    << node.output.tensor.dtype
-                   << "' unsigned scalar literal is not modeled by the bridge (only uint16 and uint32 are)";
+                   << "' unsigned scalar literal is not modeled by the bridge (only uint8, uint16 and uint32 are)";
     return {};
   }
   int64_t value = 0;
@@ -1183,8 +1192,24 @@ Value buildTypedConstant(OpBuilder &builder, Location loc, const NodeInfo &node,
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' has an empty value";
     return {};
   }
-  // 字面量必须以数字、正负号或小数点开头。挡的是 `inf` / `nan` / 宏名这类
-  // `APFloat::convertFromString` 会收下、而 legacy 拼进 C++ 后编译不过的写法。
+  // legacy 的 `ScalarValuePreProcess` 专门支持 `inf` / `-inf` / `nan`（nan / NaN / NAN 三种写法），
+  // 但只在 float / half 上生成对应常量，bfloat16 等其它 dtype 直接失败。这里按同一份白名单先
+  // 接住这五种写法，其余文本仍走下面的数字守卫和 `buildFloatConstant`。
+  const bool isSpecialFloatLiteral = text == "inf" || text == "-inf" || text == "nan" || text == "NaN" || text == "NAN";
+  if (isSpecialFloatLiteral) {
+    auto floatType = dyn_cast<FloatType>(elementType);
+    if (!floatType || !(floatType.isF16() || floatType.isF32())) {
+      emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                     << "' is not supported for dtype '" << node.output.tensor.dtype << "'";
+      return {};
+    }
+    const bool negative = text.starts_with("-");
+    const llvm::APFloat value = text.contains("inf") ? llvm::APFloat::getInf(floatType.getFloatSemantics(), negative)
+                                                     : llvm::APFloat::getQNaN(floatType.getFloatSemantics());
+    return builder.create<arith::ConstantOp>(loc, floatType, builder.getFloatAttr(floatType, value));
+  }
+  // 字面量必须以数字、正负号或小数点开头。挡的是宏名和其它 `APFloat::convertFromString`
+  // 会收下、而 legacy 拼进 C++ 后编译不过的写法。
   if (!llvm::isDigit(text.front()) && text.front() != '-' && text.front() != '+' && text.front() != '.') {
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
                    << "' is not a numeric literal";
