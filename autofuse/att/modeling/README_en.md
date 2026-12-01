@@ -14,7 +14,8 @@ modeling/
     ├── common/op_head_cost/
     ├── mte2/{load,nddma}/
     ├── mte3/store/          # A5
-    └── vector/
+    ├── vector/
+    └── simt/gather/
 ```
 
 Load collection archives map A3 to [v1/mte2/load](v1/mte2/load/README_en.md) and A5 to [v35/mte2/load](v35/mte2/load/README_en.md). A3/A5 paths in the original collection repository remain unchanged as evidence references.

@@ -14,7 +14,8 @@ modeling/
     ├── common/op_head_cost/
     ├── mte2/{load,nddma}/
     ├── mte3/store/          # A5
-    └── vector/
+    ├── vector/
+    └── simt/gather/
 ```
 
 Load 采集资料按 A3 → [v1/mte2/load](v1/mte2/load/README.md)、A5 → [v35/mte2/load](v35/mte2/load/README.md) 归档。原始采集仓中的 A3/A5 路径保留作为证据索引。

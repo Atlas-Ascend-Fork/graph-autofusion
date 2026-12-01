@@ -27,7 +27,8 @@ modeling/v35/
 │   ├── transpose/
 │   └── vf/
 └── simt/                   # 按实际执行路径增加子模型
-    └── README.md
+    ├── README.md
+    └── gather/
 ```
 
 各分类 README 用于补充本类模型的建模方法。共享归档约定放在本文件中。
