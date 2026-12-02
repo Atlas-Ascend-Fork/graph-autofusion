@@ -2212,7 +2212,8 @@ static void AppendCubeFusionCommonCode(std::stringstream &ss, const std::string 
   ss << "    return ge::GRAPH_FAILED;" << std::endl;
   ss << "  }" << std::endl;
   ss << "  const bool aiv_only = is_cv_safety_aiv_only_mode(cube_tiling_key);" << std::endl;
-  ss << "  const uint32_t launch_block_dim = aiv_only ? block_dim : std::max(cube_block_dim, (block_dim + kCvTaskRatio "
+  ss << "  const uint32_t launch_block_dim = aiv_only ? std::max(cube_block_dim, block_dim) : "
+        "std::max(cube_block_dim, (block_dim + kCvTaskRatio "
         "- 1U) / kCvTaskRatio);"
      << std::endl;
   ss << "  context->SetBlockDim(launch_block_dim);" << std::endl;

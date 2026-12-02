@@ -415,7 +415,10 @@ MatMulAttrs ReadMatMulAttrs(const std::vector<AttrInfo> &attrs, bool is_batch) {
       result.has_optional_input_markers = true;
     }
   }
-  result.enable_hf32 = result.enable_hf32 || result.op_impl_mode != 0;
+  constexpr int64_t kHf32EnableBit = 0x40;
+  if (!is_batch) {
+    result.enable_hf32 = (result.op_impl_mode & kHf32EnableBit) != 0;
+  }
   return result;
 }
 
@@ -937,6 +940,17 @@ void FillBatchTilingMeta(TilingResult &result, const size_t tiling_data_len) {
 }
 
 void FillMatMulTilingMeta(TilingResult &result, const size_t tiling_data_len) {
+  constexpr int64_t kMatMulTransposeBits = 0xF0;
+  constexpr int64_t kMatMulFmaKey = 0x4001;
+  if ((result.tiling_key & ~kMatMulTransposeBits) == kMatMulFmaKey) {
+    MatMulFmaTilingData fma_tiling_data = {};
+    if (CopyExactTilingData(result, tiling_data_len, fma_tiling_data)) {
+      result.cube_used_core_num = std::max(fma_tiling_data.usedCoreNum, 1U);
+      result.cube_base_m = fma_tiling_data.baseM;
+      result.cube_base_n = fma_tiling_data.baseN;
+    }
+    return;
+  }
   MatMulV3BasicTilingData basic_tiling_data = {};
   if (CopyExactTilingData(result, tiling_data_len, basic_tiling_data)) {
     FillMetaFromBasicTiling(result, basic_tiling_data);
