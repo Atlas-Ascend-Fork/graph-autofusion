@@ -99,6 +99,111 @@ static ascir::FusedScheduledResult MakeFusedScheduledResultWithGraphs(std::vecto
   return fused_result;
 }
 
+TEST_F(BufQueAllocatorUT, CachedIntermediateSurvivesCachedConsumer) {
+  for (const auto condition : {af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis,
+                               af::ExecuteCondition::kCacheBlockSplitOriginBroadcastAxis}) {
+    af::AscGraph graph("cached_chain_lifetime");
+    const auto size = graph.CreateSizeVar(20);
+    const auto axis = graph.CreateAxis("axis", size);
+    af::ascir_op::Data input("input", graph);
+    af::ascir_op::Cast cast("cast");
+    cast.x = input.y;
+    cast.y.dtype = af::DT_FLOAT;
+    *cast.y.axis = {axis.id};
+    *cast.y.repeats = {size};
+    *cast.y.strides = {af::ops::One};
+    af::ascir_op::Abs consumer("consumer");
+    consumer.x = cast.y;
+    const auto producer_node = graph.FindNode("cast");
+    const auto consumer_node = graph.FindNode("consumer");
+    ASSERT_NE(producer_node, nullptr);
+    ASSERT_NE(consumer_node, nullptr);
+    producer_node->attr.sched.exec_condition = condition;
+    consumer_node->attr.sched.exec_condition = condition;
+    auto &output = producer_node->outputs[0];
+    output.attr.mem.position = af::Position::kPositionVecCalc;
+
+    TensorInfoMap tensor_infos;
+    auto &info = tensor_infos[&output.attr];
+    info.mem_position = af::Position::kPositionVecCalc;
+    BufQueAllocator allocator;
+    allocator.InitTensorReuseInfoAndLifeTime(producer_node, &output, info, true, false);
+
+    EXPECT_FALSE(info.is_reusable);
+    EXPECT_FALSE(info.is_can_reuse_others);
+    EXPECT_EQ(info.life_end, std::numeric_limits<int64_t>::max());
+    // The cached source must not become an in-place destination even when its
+    // direct consumer carries the same static cache annotation.
+    TensorInfo consumer_info;
+    EXPECT_EQ(BufQueAllocator::FindBestInplaceSource(consumer_node, consumer_info, tensor_infos), nullptr);
+  }
+}
+
+TEST_F(BufQueAllocatorUT, UncachedIntermediateRetainsInplaceReuse) {
+  af::AscGraph graph("uncached_chain_reuse");
+  const auto size = graph.CreateSizeVar(20);
+  const auto axis = graph.CreateAxis("axis", size);
+  af::ascir_op::Data input("input", graph);
+  af::ascir_op::Cast cast("cast");
+  cast.x = input.y;
+  cast.y.dtype = af::DT_FLOAT;
+  *cast.y.axis = {axis.id};
+  *cast.y.repeats = {size};
+  *cast.y.strides = {af::ops::One};
+  af::ascir_op::Abs consumer("consumer");
+  consumer.x = cast.y;
+  const auto producer_node = graph.FindNode("cast");
+  const auto consumer_node = graph.FindNode("consumer");
+  ASSERT_NE(producer_node, nullptr);
+  ASSERT_NE(consumer_node, nullptr);
+  producer_node->attr.sched.exec_condition = af::ExecuteCondition::kNoCache;
+  auto &output = producer_node->outputs[0];
+  output.attr.mem.position = af::Position::kPositionVecCalc;
+
+  TensorInfoMap tensor_infos;
+  auto &info = tensor_infos[&output.attr];
+  info.mem_position = af::Position::kPositionVecCalc;
+  BufQueAllocator allocator;
+  allocator.InitTensorReuseInfoAndLifeTime(producer_node, &output, info, true, false);
+
+  EXPECT_TRUE(info.is_reusable);
+  EXPECT_TRUE(info.is_can_reuse_others);
+  EXPECT_EQ(info.life_end, consumer_node->GetOpDescBarePtr()->GetId());
+  TensorInfo consumer_info;
+  EXPECT_EQ(BufQueAllocator::FindBestInplaceSource(consumer_node, consumer_info, tensor_infos), &info);
+}
+
+TEST_F(BufQueAllocatorUT, CachedQueueLifetimeKeepsSingleBuffer) {
+  for (const auto position : {af::Position::kPositionVecIn, af::Position::kPositionVecOut}) {
+    for (const bool cached : {false, true}) {
+      af::AscGraph graph("cache_queue_lifetime");
+      const auto size = graph.CreateSizeVar(20);
+      const auto axis = graph.CreateAxis("axis", size);
+      af::ascir_op::Data input("input", graph);
+      af::ascir_op::Load load("load");
+      load.x = input.y;
+      *load.y.axis = {axis.id};
+      *load.y.repeats = {size};
+      *load.y.strides = {af::ops::One};
+      const auto node = graph.FindNode("load");
+      ASSERT_NE(node, nullptr);
+      node->attr.sched.exec_condition =
+          cached ? af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis : af::ExecuteCondition::kNoCache;
+      auto &output = node->outputs[0];
+      output.attr.mem.position = position;
+      TensorInfo info;
+      BufQueAllocator allocator;
+      allocator.InitTensorReuseInfoAndLifeTime(node, &output, info, true, false);
+      EXPECT_EQ(info.buf_num, cached ? 1 : kDbBufNum);
+      EXPECT_EQ(info.is_reusable, !cached);
+      EXPECT_EQ(info.is_can_reuse_others, !cached);
+      if (cached) {
+        EXPECT_EQ(info.life_end, std::numeric_limits<int64_t>::max());
+      }
+    }
+  }
+}
+
 TEST_F(BufQueAllocatorUT, ArangeOutputUsesNormalUbBufferAllocation) {
   ge::PlatformContext::GetInstance().SetPlatform("3510");
   af::AscGraph graph("arange_ub_allocation");
