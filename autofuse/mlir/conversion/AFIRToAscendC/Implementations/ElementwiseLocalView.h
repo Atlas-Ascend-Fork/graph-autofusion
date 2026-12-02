@@ -79,5 +79,10 @@ bool hasSameLocalLayout(Operation *op, unsigned inputIndex);
 LocalViewCompatibility checkElementwiseLocalViews(Operation *op, bool *wholeTensor = nullptr,
                                                   bool allowStridedElements = false);
 
+// 广播源这个视图，在 op 所在的循环里是否每轮都被无条件重写。
+// 语义与边界见实现处注释：看 destination-style 写入者，要求写入的就是该视图、支配 op、
+// 所在区域包住 op，且同一轮 op 之后没有其他读者。
+bool isSourceViewRewrittenEachIteration(Operation *op, Value value);
+
 }  // namespace mlir::ascend::kernel::elementwise
 #endif
