@@ -33,20 +33,6 @@ module {
 
 // CHECK: error: 'afir.symbolic_eval' op contains a rational that is not a ceiling/floor scaling factor
 
-// -----
-
-// 提供 overflow_checked 排除乘法溢出检查的影响，仅验证分子必须非负这一条件。
-module {
-  func.func @unsafe_rational_scaling(%value: index) -> index {
-    %result = afir.symbolic_eval %value {
-      expr = #afir.expr<"Ceiling((Rational(-1 , 8) * __arg0))">,
-      overflow_checked
-    } : (index) -> index
-    return %result : index
-  }
-}
-
-// CHECK: error: 'afir.symbolic_eval' op contains an unsafe rational scaling factor
 
 // -----
 

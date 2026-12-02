@@ -1261,7 +1261,8 @@ Value buildIndexExprValue(OpBuilder &builder, Location loc, const NodeInfo &node
   if (failed(expressionAttr)) {
     return {};
   }
-  FailureOr<Value> size = afir::materializeRuntimeSize(*entry, loc, *expressionAttr);
+  // IndexExpr 是模板配置算出的标量，符号语义未知：不打非负声明，含减法时由门禁给出诊断。
+  FailureOr<Value> size = afir::materializeRuntimeValue(*entry, loc, *expressionAttr);
   if (failed(size)) {
     return {};
   }

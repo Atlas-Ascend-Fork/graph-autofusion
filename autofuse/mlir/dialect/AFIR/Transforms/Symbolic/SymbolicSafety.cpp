@@ -10,6 +10,7 @@
 
 #include "dialect/AFIR/Transforms/Symbolic/SymbolicTransformDetail.h"
 
+#include <limits>
 #include <string>
 
 #include "dialect/AFIR/Support/SymbolicExpression.h"
@@ -89,7 +90,10 @@ LogicalResult verifyRationalSafety(const ExpressionNode &node, SymbolicEvalOp op
   }
   FailureOr<int64_t> numerator = parseInteger(node.arguments[0]);
   FailureOr<int64_t> denominator = parseInteger(node.arguments[1]);
-  if (failed(numerator) || failed(denominator) || *numerator < 0 || *denominator <= 0) {
+  // 负分子是合法的：下降时会把系数按 |分子| 折叠，并在除法之后用减法引入负号
+  // （floor(-y) = -ceil(y)）。只有分母必须为正，且分子不能是 INT64_MIN（取绝对量会溢出）。
+  if (failed(numerator) || failed(denominator) || *denominator <= 0 ||
+      *numerator == std::numeric_limits<int64_t>::min()) {
     return op.emitOpError("contains an unsafe rational scaling factor");
   }
   return success();

@@ -46,8 +46,9 @@ using PrintableOpTypes = std::tuple<
     // Arithmetic ops
     arith::AddUIExtendedOp, arith::MulSIExtendedOp,
     // Index ops
-    index::AddOp, index::MulOp, index::MaxUOp, index::MinUOp, index::RemUOp, index::CeilDivUOp, index::DivUOp,
-    index::CmpOp,
+    index::ConstantOp,
+    index::AddOp, index::SubOp, index::MulOp, index::MaxUOp, index::MinUOp, index::RemUOp, index::CeilDivUOp,
+    index::DivUOp, index::CmpOp,
     // Activation operations
     ascendc::GeluOp, ascendc::SigmoidOp, ascendc::SigmoidExtendOp,
     // Data copy operations

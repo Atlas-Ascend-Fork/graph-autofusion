@@ -16,10 +16,19 @@
 
 namespace mlir {
 
+// `index.constant` 由 `index.sub(0, c)` 等形态折叠而来（符号表达式下降含减法时出现）；
+// 数值打印与 arith 常量共用同一条通路。
+inline LogicalResult printOperation(CodeEmitter& emitter, index::ConstantOp op)
+{
+    // `index::ConstantOp::getValue()` 返回 `APInt`（不是 Attribute），转成 IntegerAttr 复用
+    // 通用常量打印。
+    return printConstantOp(emitter, op.getOperation(), IntegerAttr::get(op.getType(), op.getValue()));
+}
+
 template <typename BinaryOpType>
 auto printOperation(CodeEmitter& emitter, BinaryOpType op) -> LogicalResultForT<
-    BinaryOpType, index::AddOp, index::MulOp, index::MaxUOp, index::MinUOp, index::RemUOp, index::CeilDivUOp,
-    index::DivUOp>
+    BinaryOpType, index::AddOp, index::SubOp, index::MulOp, index::MaxUOp, index::MinUOp, index::RemUOp,
+    index::CeilDivUOp, index::DivUOp>
 {
     if (failed(isScalarOperation(op)) || failed(emitter.emitAssignPrefix(*op.getOperation()))) {
         return failure();
@@ -40,6 +49,8 @@ auto printOperation(CodeEmitter& emitter, BinaryOpType op) -> LogicalResultForT<
     os << lhs;
     if constexpr (std::is_same_v<BinaryOpType, index::AddOp>) {
         os << " + ";
+    } else if constexpr (std::is_same_v<BinaryOpType, index::SubOp>) {
+        os << " - ";
     } else if constexpr (std::is_same_v<BinaryOpType, index::MulOp>) {
         os << " * ";
     } else if constexpr (std::is_same_v<BinaryOpType, index::DivUOp>) {
