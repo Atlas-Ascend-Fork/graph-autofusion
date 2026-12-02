@@ -319,8 +319,8 @@ af::Status AnnotateSimtScheduleRoles(af::AscGraph &graph, const af::AscNodePtr &
 }
 
 // [边界化降级收缩] 把融合区域收缩为 index 链（与多 gather 组员计划同构）：
-// - 有 post-Reduce：从 index_region 擦除输出链闭包（含汇入链中的 side-input），
-//   Reduce 及其后置链一并退出，均转普通调度执行——既有语义。
+// - 有 post-Reduce：从 index_region 擦除输出链闭包（含汇入链中的 side-input）与
+//   Reduce 之前的 producer 链，Reduce 及其后置链一并退出，均转普通调度执行。
 // - 无 post-Reduce：全链折叠形态的区域还含其余 Store 终态分支与共享 side-input 外部
 //   store 链（CollectSimtFusedRegionMembers 的扩展），只擦首个 Store 闭包会留下持
 //   skip 角色但 lowering（边界化只收 index 链 store）不建链的成员——目标 buffer 永不
@@ -363,6 +363,59 @@ bool ShrinkSimtRegionForBoundaryFusion(af::AscGraph &graph, const af::AscNodePtr
 // AnnotateSimtTemplateRoles/AnnotateSimtFanoutBranches 在收缩后的区域上工作（输出链
 // 不再获得求值器角色）。候选被拒绝时置 is_candidate_legal=false，boundary_fusion 仅在
 // 降级成立时置 true。
+// 第二个降级原因：post Reduce 尾链直接消费 IndirectLoad value。求值器只有一个 UB 目标
+// 且留给归约输入，归约后的普通向量代码读不到 value；边界化后 value 写入局部目标。
+void LogSimtBoundaryFusionFallback(const af::AscNodePtr &unemittable, const af::AscNodePtr &indirect_load,
+                                   const af::AscNodePtr &post_reduce) {
+  if (unemittable != nullptr) {
+    GELOGI(
+        "[IndirectLoad] SIMT evaluator chain node[%s] has no scalar emission; fall back to boundary fusion "
+        "(gather-only SIMT), post_reduce[%s], node[%s].",
+        unemittable->GetNamePtr(), post_reduce == nullptr ? "none" : post_reduce->GetNamePtr(),
+        indirect_load->GetNamePtr());
+    return;
+  }
+  GELOGI(
+      "[IndirectLoad] post Reduce tail consumes the IndirectLoad value; fall back to boundary fusion "
+      "(gather-only SIMT), reduce[%s], node[%s].",
+      post_reduce->GetNamePtr(), indirect_load->GetNamePtr());
+}
+
+// 归约尾链直接消费 IL value，且经典 post-Reduce 的输出重定向会把尾链改读到别的 tensor
+// （归约输入链不是 IL value 本身）——此时尾链读到的是归约输入而非 value。归约直接消费
+// IL value 时重定向为空操作，且该 value 有归约之外的读者、不会被原地复用，经典形态正确。
+bool IsTailRedirectedFromValue(const af::AscNodePtr &indirect_load) {
+  return ascgen_utils::indirect_load::IsSimtValueConsumedByPostReduceTail(indirect_load) &&
+         ascgen_utils::indirect_load::GetSimtPostReduceLocalProducer(indirect_load) != indirect_load;
+}
+
+// 上述形态下唯一能供出 value 的是边界化；两处未验证的组合不走边界化，直接拒绝候选
+// （回退其他模板），不生成可能静默错值的 kernel：
+// - 非 AR 归约：逐 tile 局部目标布局仅与 AR（尾轴连续归约段）的归约布局同构；
+// - 形状保持 Norm（Softmax）：因布局约束不降级。
+bool RejectUnsupportedValueTail(const af::AscNodePtr &indirect_load, const RewrittenGraphAnalysis &analysis,
+                                bool is_shape_preserving_norm, bool &is_candidate_legal) {
+  if (!IsTailRedirectedFromValue(indirect_load)) {
+    return false;
+  }
+  const char *reason = nullptr;
+  if (is_shape_preserving_norm) {
+    reason = "the shape-preserving Norm input differs from the IndirectLoad value";
+  } else {
+    bool reduce_is_ar = false;
+    if (IsSimtArPostReduce(analysis.post_reduce, reduce_is_ar) != af::SUCCESS || !reduce_is_ar) {
+      reason = "the reduce is not AR";
+    }
+  }
+  if (reason == nullptr) {
+    return false;
+  }
+  is_candidate_legal = false;
+  GELOGI("[IndirectLoad] Reject SIMT candidate: post Reduce tail consumes the IndirectLoad value while %s, node[%s].",
+         reason, indirect_load->GetNamePtr());
+  return true;
+}
+
 af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                          RewrittenGraphAnalysis &analysis, bool &boundary_fusion,
                                          bool &is_candidate_legal) {
@@ -390,7 +443,11 @@ af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodeP
     return af::SUCCESS;
   }
   const auto unemittable = FindUnemittableSimtEvaluatorNode(graph, evaluator_chain);
-  if (unemittable == nullptr) {
+  // post Reduce 尾链由普通向量代码发射，只能读 UB 中的值。输出重定向会把尾链改读到归约
+  // 输入链的 UB 目标时，标量求值器无法经唯一的 UB 目标同时给出 value 与归约输入，同样
+  // 降级边界化。
+  const bool value_consumed_by_tail = analysis.post_reduce != nullptr && IsTailRedirectedFromValue(indirect_load);
+  if (unemittable == nullptr && !value_consumed_by_tail) {
     return af::SUCCESS;
   }
   const size_t output_rank = indirect_load->outputs()[0]->attr.axis.size();
@@ -406,11 +463,12 @@ af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodeP
     return af::SUCCESS;
   }
   boundary_fusion = true;
-  GELOGI(
-      "[IndirectLoad] SIMT evaluator chain node[%s] has no scalar emission; fall back to boundary fusion "
-      "(gather-only SIMT), post_reduce[%s], node[%s].",
-      unemittable->GetNamePtr(), analysis.post_reduce == nullptr ? "none" : analysis.post_reduce->GetNamePtr(),
-      indirect_load->GetNamePtr());
+  LogSimtBoundaryFusionFallback(unemittable, indirect_load, analysis.post_reduce);
+  if (analysis.post_reduce != nullptr) {
+    // Reduce 之前的 producer 链不再由求值器折叠：首个访问到的 Store 直连 IL 时，
+    // 从该 Store 回溯的闭包不含这条链，需并入待擦除集合，否则它保留 SIMT 角色而无人发射。
+    output_chain.insert(evaluator_chain.begin(), evaluator_chain.end());
+  }
   (void)ShrinkSimtRegionForBoundaryFusion(graph, indirect_load, output_chain, analysis, is_candidate_legal);
   return af::SUCCESS;
 }
@@ -450,10 +508,15 @@ af::Status ApplyGraphPass(af::AscGraph &graph, const af::AscNodePtr &indirect_lo
   GE_ASSERT_SUCCESS(CompleteInputDataTensorAttrs(analysis));
 
   // [边界化两阶段判定]（机制与收缩语义见 TrySimtBoundaryFusionFallback）：形状保持
-  // Norm（Softmax）与 SK 分段重定向形态维持既有路径不参与本判定。
+  // Norm（Softmax）与 SK 分段重定向形态维持既有路径不参与本判定；但归约尾链直接消费
+  // IL value 且无法供出 value 的组合（非 AR 归约 / Norm 输入非 IL value）先拒绝候选。
   const bool is_shape_preserving_norm =
       analysis.post_reduce != nullptr && af::ops::IsOps<af::ascir_op::Softmax>(analysis.post_reduce);
   bool boundary_fusion = false;
+  if (template_id == ascir::TemplateId::kIndirectLoadSimt && !ascir::IsSkSegmentedSimt(*indirect_load) &&
+      RejectUnsupportedValueTail(indirect_load, analysis, is_shape_preserving_norm, is_candidate_legal)) {
+    return af::SUCCESS;
+  }
   if (template_id == ascir::TemplateId::kIndirectLoadSimt && !is_shape_preserving_norm &&
       !ascir::IsSkSegmentedSimt(*indirect_load) && analysis.output_store != nullptr) {
     GE_ASSERT_SUCCESS(

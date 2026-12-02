@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -447,4 +448,255 @@ TEST(IndirectLoadCodegenBoundaryFusionTest, GeneratesBoundaryFusedSimtKernelWith
       << "boundary fusion must keep the SIMT gather invocation.";
   // Fmod 链以普通 VF 代码发射（SIMT 折叠路径不发射 VF 算子调用）。
   EXPECT_NE(result.kernel.find("Fmod"), std::string::npos) << "the fmod chain must be emitted as ordinary vector code.";
+}
+
+// [post-Reduce 尾链直接消费 IL value·全管线] T5 RMSNorm 片段复刻（fp32/int64，表
+// [32128,4096]、输出 [11,4096]、权重 [4096]）：IL → Store(输出0)；IL → Mul(IL,IL) →
+// Sum(尾轴) → /4096 → +eps → Rsqrt → Mul1(IL, rsqrt) → Mul2(权重广播) → Store1(输出1)。
+// 修复前：经典 post-Reduce 把 IL 输出 id 重定向到 square 输出 buffer，尾链读到
+// value²（且该 buffer 被原地 AR 归约踩写）——T5 精度回归。修复后：边界化形态，
+// SIMT 只写 value，square/归约/尾链全部为普通向量代码。
+struct ValueTailViews {
+  std::vector<af::AxisId> table_axes;
+  std::vector<af::AxisId> out_axes;
+  std::vector<af::Expression> table_repeats;
+  std::vector<af::Expression> table_strides;
+  std::vector<af::Expression> out_repeats;
+  std::vector<af::Expression> out_strides;
+  std::vector<af::Expression> row_repeats;
+  std::vector<af::Expression> row_strides;
+  std::vector<af::Expression> weight_repeats;
+  std::vector<af::Expression> weight_strides;
+  af::Expression table_rows;
+};
+
+ValueTailViews CreateValueTailViews(af::AscGraph &graph) {
+  ValueTailViews views;
+  views.table_rows = graph.CreateSizeVar(32128L);
+  const af::Expression table_width = graph.CreateSizeVar(4096L);
+  const af::Expression out_rows = graph.CreateSizeVar(11L);
+  const af::Expression out_width = graph.CreateSizeVar(4096L);
+  const af::Expression weight_width = graph.CreateSizeVar(4096L);
+  const auto t0 = graph.CreateAxis("t0", views.table_rows);
+  const auto t1 = graph.CreateAxis("t1", table_width);
+  const auto o0 = graph.CreateAxis("o0", out_rows);
+  const auto o1 = graph.CreateAxis("o1", out_width);
+  (void)graph.CreateAxis("w1", weight_width);
+  views.table_axes = {t0.id, t1.id};
+  views.out_axes = {o0.id, o1.id};
+  views.table_repeats = {views.table_rows, table_width};
+  views.table_strides = {table_width, af::ops::One};
+  views.out_repeats = {out_rows, out_width};
+  views.out_strides = {out_width, af::ops::One};
+  views.row_repeats = {out_rows, af::ops::One};
+  views.row_strides = {af::ops::One, af::ops::Zero};
+  views.weight_repeats = {af::ops::One, weight_width};
+  views.weight_strides = {af::ops::Zero, af::ops::One};
+  return views;
+}
+
+// 索引链与 gather 主体。indirect_load 由调用方声明保活（AscOpOutput 不可跨作用域返回）。
+void AddValueTailGather(af::AscGraph &graph, const ValueTailViews &views, af::ascir_op::IndirectLoad &indirect_load) {
+  af::ascir_op::Data x("x", graph);
+  x.ir_attr.SetIndex(0);
+  x.y.dtype = ge::DT_FLOAT;
+  SetView(x, views.table_axes, views.table_repeats, views.table_strides);
+  af::ascir_op::Load input_load("input_load");
+  graph.AddNode(input_load);
+  input_load.x = x.y;
+  input_load.y.dtype = ge::DT_FLOAT;
+  SetView(input_load, views.table_axes, views.table_repeats, views.table_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  index.y.dtype = ge::DT_INT64;
+  SetView(index, views.out_axes, views.row_repeats, views.row_strides);
+  af::ascir_op::Load index_load("index_load");
+  graph.AddNode(index_load);
+  index_load.x = index.y;
+  index_load.y.dtype = ge::DT_INT64;
+  SetView(index_load, views.out_axes, views.row_repeats, views.row_strides);
+  af::ascir_op::Broadcast index_brc("index_brc");
+  graph.AddNode(index_brc);
+  index_brc.x = index_load.y;
+  index_brc.y.dtype = ge::DT_INT64;
+  SetView(index_brc, views.out_axes, views.out_repeats, views.out_strides);
+  graph.AddNode(indirect_load);
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_brc.y;
+  indirect_load.ir_attr.SetAxis(0L);
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(views.table_rows);
+  indirect_load.y.dtype = ge::DT_FLOAT;
+  SetView(indirect_load, views.out_axes, views.out_repeats, views.out_strides);
+}
+
+// IL value 的直接物化输出：Store(输出0)。
+void AddValueTailValueStore(af::AscGraph &graph, const ValueTailViews &views,
+                            af::ascir_op::IndirectLoad &indirect_load) {
+  af::ascir_op::Store il_store("il_store");
+  graph.AddNode(il_store);
+  il_store.x = indirect_load.y;
+  il_store.y.dtype = ge::DT_FLOAT;
+  SetView(il_store, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Output il_output("output0");
+  graph.AddNode(il_output);
+  il_output.x = il_store.y;
+  il_output.ir_attr.SetIndex(0);
+  il_output.y.dtype = ge::DT_FLOAT;
+}
+
+// 常量标量沿行/满秩两级广播展开（复刻前端物化形态）。
+void AddValueTailScalarBroadcast(af::AscGraph &graph, const ValueTailViews &views, const char *name, const char *value,
+                                 af::ascir_op::Broadcast &full) {
+  af::ascir_op::Scalar scalar(name, graph);
+  scalar.ir_attr.SetValue(value);
+  scalar.y.dtype = ge::DT_FLOAT;
+  const std::string row_name = std::string(name) + "_row";
+  af::ascir_op::Broadcast row(row_name.c_str());
+  graph.AddNode(row);
+  row.x = scalar.y;
+  row.y.dtype = ge::DT_FLOAT;
+  SetView(row, views.out_axes, views.row_repeats, views.row_strides);
+  graph.AddNode(full);
+  full.x = row.y;
+  full.y.dtype = ge::DT_FLOAT;
+  SetView(full, views.out_axes, views.out_repeats, views.out_strides);
+}
+
+// 归约统计与归一化 scale：Mul(IL,IL) → Sum(尾轴) → /4096 → +eps → Rsqrt。
+void AddValueTailReduceScale(af::AscGraph &graph, const ValueTailViews &views,
+                             af::ascir_op::IndirectLoad &indirect_load, af::ascir_op::Rsqrt &scale_rsqrt) {
+  af::ascir_op::Mul square("square");
+  graph.AddNode(square);
+  square.x1 = indirect_load.y;
+  square.x2 = indirect_load.y;
+  square.y.dtype = ge::DT_FLOAT;
+  SetView(square, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Sum sum("sum");
+  graph.AddNode(sum);
+  sum.x = square.y;
+  sum.y.dtype = ge::DT_FLOAT;
+  SetView(sum, views.out_axes, views.row_repeats, views.row_strides);
+  af::ascir_op::Broadcast sum_brc("sum_brc");
+  graph.AddNode(sum_brc);
+  sum_brc.x = sum.y;
+  sum_brc.y.dtype = ge::DT_FLOAT;
+  SetView(sum_brc, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Broadcast width_brc("width_brc");
+  AddValueTailScalarBroadcast(graph, views, "mean_width", "4096.0", width_brc);
+  af::ascir_op::TrueDiv mean_div("mean_div");
+  graph.AddNode(mean_div);
+  mean_div.x1 = sum_brc.y;
+  mean_div.x2 = width_brc.y;
+  mean_div.y.dtype = ge::DT_FLOAT;
+  SetView(mean_div, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Broadcast eps_brc("eps_brc");
+  AddValueTailScalarBroadcast(graph, views, "eps", "1e-06", eps_brc);
+  af::ascir_op::Add mean_add("mean_add");
+  graph.AddNode(mean_add);
+  mean_add.x1 = mean_div.y;
+  mean_add.x2 = eps_brc.y;
+  mean_add.y.dtype = ge::DT_FLOAT;
+  SetView(mean_add, views.out_axes, views.out_repeats, views.out_strides);
+  graph.AddNode(scale_rsqrt);
+  scale_rsqrt.x = mean_add.y;
+  scale_rsqrt.y.dtype = ge::DT_FLOAT;
+  SetView(scale_rsqrt, views.out_axes, views.out_repeats, views.out_strides);
+}
+
+// 归一化尾链：Mul1(IL value, scale) → Mul2(权重广播) → Store(输出1)。
+void AddValueTailWeightedOutput(af::AscGraph &graph, const ValueTailViews &views,
+                                af::ascir_op::IndirectLoad &indirect_load, af::ascir_op::Rsqrt &scale_rsqrt) {
+  af::ascir_op::Data weight("weight", graph);
+  weight.ir_attr.SetIndex(2);
+  weight.y.dtype = ge::DT_FLOAT;
+  SetView(weight, views.out_axes, views.weight_repeats, views.weight_strides);
+  af::ascir_op::Load weight_load("weight_load");
+  graph.AddNode(weight_load);
+  weight_load.x = weight.y;
+  weight_load.y.dtype = ge::DT_FLOAT;
+  SetView(weight_load, views.out_axes, views.weight_repeats, views.weight_strides);
+  af::ascir_op::Broadcast weight_brc("weight_brc");
+  graph.AddNode(weight_brc);
+  weight_brc.x = weight_load.y;
+  weight_brc.y.dtype = ge::DT_FLOAT;
+  SetView(weight_brc, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Mul tail_mul("tail_mul");
+  graph.AddNode(tail_mul);
+  tail_mul.x1 = indirect_load.y;
+  tail_mul.x2 = scale_rsqrt.y;
+  tail_mul.y.dtype = ge::DT_FLOAT;
+  SetView(tail_mul, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Mul weighted("weighted");
+  graph.AddNode(weighted);
+  weighted.x1 = weight_brc.y;
+  weighted.x2 = tail_mul.y;
+  weighted.y.dtype = ge::DT_FLOAT;
+  SetView(weighted, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Store store1("store1");
+  graph.AddNode(store1);
+  store1.x = weighted.y;
+  store1.y.dtype = ge::DT_FLOAT;
+  SetView(store1, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Output tail_output("output1");
+  graph.AddNode(tail_output);
+  tail_output.x = store1.y;
+  tail_output.ir_attr.SetIndex(1);
+  tail_output.y.dtype = ge::DT_FLOAT;
+}
+
+std::shared_ptr<af::AscGraph> BuildPostReduceValueTailGraph() {
+  auto graph = std::make_shared<af::AscGraph>("boundary_fusion_value_tail_ut_graph");
+  const auto views = CreateValueTailViews(*graph);
+  // 跨链连接的算子由本函数声明并保活（AscOpOutput 不可跨作用域返回）。
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  af::ascir_op::Rsqrt scale_rsqrt("scale_rsqrt");
+  AddValueTailGather(*graph, views, indirect_load);
+  AddValueTailValueStore(*graph, views, indirect_load);
+  AddValueTailReduceScale(*graph, views, indirect_load, scale_rsqrt);
+  AddValueTailWeightedOutput(*graph, views, indirect_load, scale_rsqrt);
+  return graph;
+}
+
+TEST(IndirectLoadCodegenBoundaryFusionTest, GeneratesBoundaryFusedSimtKernelForPostReduceValueTail) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  AscBackendGraph backend("boundary_fusion_value_tail_host", {ge::DT_FLOAT, ge::DT_INT64, ge::DT_FLOAT},
+                          {ge::DT_FLOAT, ge::DT_FLOAT});
+  const auto graph = backend.Finalize(BuildPostReduceValueTailGraph());
+  ASSERT_NE(graph, nullptr);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  ASSERT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+  ASSERT_TRUE(HasBoundaryFusionSimtCandidate(scheduled_result))
+      << "post-Reduce value-tail graphs must demote to boundary fusion.";
+
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+
+  // SIMT body 只写 value（局部目标），不再折叠 value*value。
+  EXPECT_NE(result.kernel.find("outputs.output0 = value;"), std::string::npos)
+      << "the SIMT evaluator must write the raw value to the UB local target.";
+  EXPECT_EQ(result.kernel.find("value * value"), std::string::npos)
+      << "the square must not be folded into the SIMT evaluator.";
+  // 归约输入由普通向量代码产出：square 以同一 UB buffer 为双源的向量调用发射。
+  const std::regex square_call(R"(\w+\((local_\d+)\[[0-9]+\], (local_\d+)\[[0-9]+\], \2\[[0-9]+\])");
+  EXPECT_TRUE(std::regex_search(result.kernel, square_call))
+      << "the square must be emitted as a vector op reading the value buffer twice.";
+  EXPECT_NE(result.kernel.find("ReduceSum"), std::string::npos) << "the reduce must stay in the kernel.";
+  // SIMT 调用目标为 UB 局部目标（value tensor），无 GM 直写目标。
+  const auto call_pos = result.kernel.find("AscendC::IndirectLoadSimt<");
+  ASSERT_NE(call_pos, std::string::npos);
+  const auto call_end = result.kernel.find(");", call_pos);
+  const std::string call_text = result.kernel.substr(call_pos, call_end - call_pos);
+  EXPECT_NE(call_text.find("(__ubuf__ "), std::string::npos);
+  EXPECT_EQ(call_text.find("(__gm__ "), std::string::npos);
 }
