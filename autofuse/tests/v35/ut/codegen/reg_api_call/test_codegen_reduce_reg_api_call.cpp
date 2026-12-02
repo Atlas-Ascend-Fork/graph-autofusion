@@ -1477,3 +1477,136 @@ TEST_F(RegReduceApicallTest, ReduceProdUsesReuseSourceWhenSourceIsExclusive) {
   ASSERT_NE(api_param, nullptr);
   EXPECT_EQ(api_param->semantic_feature, "AR/ReuseSrc/MultiRound");
 }
+
+namespace {
+
+// fp32 RA 多轮 Sum（Kahan 补偿累加）用例的分段搭建上下文：TPipe 持有 Tiler 引用、
+// graph 节点与 Data/Sum 算子对象须存活到 Generate 完成，统一由本上下文持有
+struct ReduceKahanTestEnv {
+  af::Axis z0;
+  af::Axis z1;
+  af::Axis z2;
+  std::vector<ascir::AxisId> current_axis;
+  codegen::Tiler tiler;
+  std::unique_ptr<codegen::TPipe> tpipe;
+  std::unique_ptr<af::AscGraph> graph;
+  std::unique_ptr<af::ascir_op::Data> x;
+  std::unique_ptr<af::ascir_op::Sum> sum;
+  af::AscNodePtr sum_node;
+  af::AscNodePtr node_x;
+};
+
+// 搭建 fp32 RA 多轮 Sum 图：z1(tile 外轴)为多轮循环轴，x 沿首个向量化轴 z0 被减（RA）
+static void BuildReduceKahanGraph(ReduceKahanTestEnv &env) {
+  af::SizeVar s0(af::Symbol("s0"));
+  af::SizeVar s1(af::Symbol("s1"));
+  af::SizeVar s2(af::Symbol("s2"));
+  env.z0 = {.id = 0, .name = "z0", .type = af::Axis::Type::kAxisTypeTileInner, .size = s0.expr};
+  env.z1 = {.id = 1, .name = "z1", .type = af::Axis::Type::kAxisTypeTileOuter, .size = s1.expr};
+  env.z2 = {.id = 2, .name = "z2", .type = af::Axis::Type::kAxisTypeTileInner, .size = s2.expr};
+  env.tiler.AddSizeVar(af::SizeVar(s0));
+  env.tiler.AddSizeVar(af::SizeVar(s1));
+  env.tiler.AddSizeVar(af::SizeVar(s2));
+  env.tiler.AddAxis(env.z0);
+  env.tiler.AddAxis(env.z1);
+  env.tiler.AddAxis(env.z2);
+  env.current_axis.push_back(env.z1.id);
+  env.tpipe = std::make_unique<codegen::TPipe>("tpipe", env.tiler);
+  env.graph = std::make_unique<af::AscGraph>("reduce_sum_fp32_kahan");
+  env.x = std::make_unique<af::ascir_op::Data>("x", *env.graph);
+  env.x->y.dtype = af::DT_FLOAT;
+  env.sum = std::make_unique<af::ascir_op::Sum>("sum");
+  env.sum->x = env.x->y;
+  env.sum->y.dtype = af::DT_FLOAT;
+  env.sum_node = env.graph->FindNode("sum");
+  ASSERT_NE(env.sum_node, nullptr);
+  env.node_x = env.graph->FindNode("x");
+}
+
+// 设置 x/y 张量布局：y 仅沿 z2 保留（repeats/z2 stride），被减轴 z0 与多轮循环轴 z1 的
+// stride 置 Zero 标记——IsNeedMultiReduce 以 y 在循环轴上 stride==0 判定 MultiRound，
+// 与 AR 用例（ReduceProd）中 repeat-1 轴置 Zero 的口径一致
+static void SetReduceKahanTensorLayout(ReduceKahanTestEnv &env) {
+  af::AscTensor tensor_x = env.node_x->outputs[0];
+  tensor_x.attr.axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_x.attr.vectorized_axis = {env.z0.id, env.z2.id};
+  tensor_x.attr.repeats = {env.z0.size, env.z1.size, env.z2.size};
+  tensor_x.attr.strides = {env.z1.size * env.z2.size, env.z2.size, One};
+  tensor_x.attr.mem.tensor_id = 1;
+  tensor_x.attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  tensor_x.attr.mem.position = af::Position::kPositionVecIn;
+  tensor_x.attr.opt.merge_scope = af::kIdNone;
+  tensor_x.attr.buf.id = 2;
+  tensor_x.attr.dtype = af::DT_FLOAT;
+  tensor_x.attr.vectorized_strides = {One, One};
+
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  tensor_y.attr.axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_y.attr.vectorized_axis = {env.z0.id, env.z2.id};
+  tensor_y.attr.repeats = {One, One, env.z2.size};
+  tensor_y.attr.strides = {Zero, Zero, One};
+  tensor_y.attr.mem.tensor_id = 3;
+  tensor_y.attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  tensor_y.attr.mem.position = af::Position::kPositionVecOut;
+  tensor_y.attr.opt.merge_scope = af::kIdNone;
+  tensor_y.attr.buf.id = 4;
+  tensor_y.attr.dtype = af::DT_FLOAT;
+  // RA：y 尾 vectorized 轴 stride 非 0（保留），首轴为被减轴
+  tensor_y.attr.vectorized_strides = {af::Symbol(0), One};
+}
+
+// 接线 RegReduceApiCall 并发射 kernel 源文本（attr 经 AscTensor 引用写入节点，此处重新取视图）
+static void EmitReduceKahanSum(const ReduceKahanTestEnv &env, std::string &result) {
+  af::AscTensor tensor_x = env.node_x->outputs[0];
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  std::string dtype_name;
+  Tensor::DtypeName(tensor_y.attr.dtype, dtype_name);
+  std::vector<std::reference_wrapper<const Tensor>> inputs;
+  std::vector<std::reference_wrapper<const Tensor>> outputs;
+  Tensor input_tensor(tensor_x, dtype_name);
+  Tensor output_tensor(tensor_y, dtype_name);
+  inputs.push_back(std::ref(input_tensor));
+  outputs.push_back(std::ref(output_tensor));
+
+  codegen::ApiTensor x_tensor;
+  codegen::ApiTensor y_tensor;
+  x_tensor.id = tensor_x.attr.mem.tensor_id;
+  y_tensor.id = tensor_y.attr.mem.tensor_id;
+  y_tensor.reuse_id = tensor_y.attr.mem.reuse_id;
+
+  EXPECT_EQ(env.tpipe->AddTensor(input_tensor), 0);
+  EXPECT_EQ(env.tpipe->AddTensor(output_tensor), 0);
+
+  RegReduceApiCall call("ReduceSum");
+  ASSERT_EQ(call.CallParseAttr(env.sum_node), af::SUCCESS);
+  call.unit = af::ComputeUnit::kUnitVector;
+  call.type = "Sum";
+  call.node = env.sum_node;
+  call.node_name = env.sum_node->GetName();
+  y_tensor.write = &call;
+  call.inputs.push_back(&x_tensor);
+  call.outputs.push_back(y_tensor);
+
+  call.tmp_buf_id[-1] = 0;
+  call.tmp_buf_id[0] = 1;
+  ASSERT_EQ(call.Generate(*env.tpipe, env.current_axis, result), af::SUCCESS) << result;
+}
+}  // namespace
+
+// fp32 RA 多轮 Sum 触发 Kahan 补偿累加发射：tmp_kahan 行声明 + 缓冲运行时守卫 + 串行回退分支
+TEST_F(RegReduceApicallTest, ReduceSumFp32RaMultiRoundEmitsKahanAccumulation) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+  std::string result;
+  EmitReduceKahanSum(env, result);
+  EXPECT_NE(result.find("tmp_kahan_c = tmp_reduce[last]"), std::string::npos);
+  EXPECT_NE(result.find("tmp_kahan_t = tmp_reduce[2 * last]"), std::string::npos);
+  // ATT 模式下 tiling 的 round 缓冲不保证跟随 desc 的 3 行申请，须带运行时守卫
+  EXPECT_NE(result.find("3ULL * static_cast<uint64_t>(last) * sizeof(float)"), std::string::npos);
+  // 缓冲不足时回退原串行 Add
+  EXPECT_NE(result.find("AscendC::Add("), std::string::npos);
+  const auto api_param = CodegenApiParam::GetNodeApiParam(env.sum_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_EQ(api_param->semantic_feature, "RA/ReuseSrc/MultiRound");
+}

@@ -26,7 +26,8 @@ modeling/v35/
 │   ├── reduce/
 │   └── transpose/
 └── simt/                   # Add models for actual execution paths
-    └── README.md
+    ├── README.md
+    └── gather/
 ```
 
 Each category README describes its modeling methods. Shared archive conventions belong in this file.

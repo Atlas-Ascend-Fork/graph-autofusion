@@ -1,0 +1,26 @@
+{
+  "environment": {
+    "platform": "Ascend 950 / dav-3510",
+    "harness_modes": ["wrapper", "real_entry"],
+    "metric": "aiv_total_cycles"
+  },
+  "model": {
+    "name": "GatherSimt aiv_total_cycles",
+    "formula": "K_pre(CASE,V) + ceil(ub_actual_size / 2048) * (a(V) + b_case(y))",
+    "api_source": "autofuse/v35/ascendc/api_regbase/gather.h",
+    "path_scope": "GatherExtend -> GatherExtendDefault -> GatherSimt"
+  },
+  "validation": {
+    "case_file": "../../cases.csv",
+    "sample_file": "samples.csv",
+    "case_count": 100,
+    "measured_sample_count": 80,
+    "round": "round4",
+    "groups": ["V1", "V2", "V3", "V4"]
+  },
+  "source_material": {
+    "repository": "SIMT/Modeling",
+    "commit": "80e3df646a67dcac198724f702e1b793f448da51",
+    "measurement_file": "SIMT/Modeling/Data_collection/round4/profiling_with_parameter.csv"
+  }
+}

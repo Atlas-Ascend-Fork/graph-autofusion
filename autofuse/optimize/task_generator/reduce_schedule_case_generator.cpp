@@ -626,7 +626,14 @@ Status ReducePartitionCaseGenerator::GenerateNormRecomputeScoreFunc(ascir::ImplG
 
 // 沿 node 输入方向逐层向上(BFS)查找多输出节点:
 // multi_output_node 为找到的多输出节点, from_node 为发现它的节点;
-// from_node 到 reduce 方向的输出边保留在原节点上, 其余输出边改接重计算副本
+// from_node 到 reduce 方向的输出边保留在原节点上, 其余输出边改接重计算副本。
+// 多输出按"唯一消费者节点数 > 1"判定, 不能按出边数判定: GetOutDataNodes 逐边返回不去重,
+// pow 被 lowering 成 mul(x, x) 后, x 的生产者有两条出边, 但都落在同一个 mul 的两个输入口上,
+// 消费者只有一个。若按出边数判定, BFS 会在这种单消费者节点上提前终止, 上游真正的多输出
+// 节点(分叉点)找不到, 重计算切分失效:
+//   Q(真正多输出) ──► A ──0──► mul ──► reduce     A 出边数为 2, 消费者只有 {mul}, 不是多输出
+//        │              └──1───┘
+//        └─────────────► Z(另一分支)               Q 消费者为 {A, Z}, 才是需要复制的分叉点
 void ReducePartitionCaseGenerator::FindInputMultiOutputNode(const af::AscNodePtr &node,
                                                             af::AscNodePtr &multi_output_node,
                                                             af::AscNodePtr &from_node) {
@@ -642,7 +649,11 @@ void ReducePartitionCaseGenerator::FindInputMultiOutputNode(const af::AscNodePtr
       if (in_asc_node == nullptr || !visited.insert(in_asc_node.get()).second) {
         continue;
       }
-      if (in_asc_node->GetOutDataNodes().size() > 1UL) {
+      std::set<af::Node *> consumers;
+      for (const auto &out_node : in_asc_node->GetOutDataNodes()) {
+        consumers.insert(out_node.get());
+      }
+      if (consumers.size() > 1UL) {
         multi_output_node = in_asc_node;
         from_node = cur_node;
         break;
@@ -710,6 +721,15 @@ Status ReducePartitionCaseGenerator::PartitionNormByRecompute(ascir::ImplGraph &
     }
     GELOGI("PartitionNormByRecompute: reduce=%s, multi output node=%s (found from=%s), recompute other output edges.",
            reduce_node->GetName().c_str(), multi_output_node->GetName().c_str(), from_node->GetName().c_str());
+    // 按消费者节点聚合非发现侧的边(消费者 -> [(输出口索引, 消费者输入锚点)]): 同一消费者只复制
+    // 一份重计算链, 其全部输入边改接到同一副本。pow lowering 出的 mul(x, x) 对分叉点有两个输入口
+    // 的引用, 当发现侧是另一分支时 mul 的两条边都属于非发现侧, 逐边复制会得到两条等价的重计算链,
+    // 既重复计算又虚增新增节点数(可能撞 kNormRecomputeMaxAddedNodes 丢弃模板):
+    //   Q ──0──► mul(x, x) ──► ...      mul 的两条边共用同一份 Q 的副本
+    //     │ └──1───┘
+    //     └─────► Z ──► reduce           发现侧(from_node = Z)边保留在原节点上
+    // 先收集全部边再统一改接, 避免遍历输出口 peer 锚点的过程中删边
+    std::map<af::Node *, std::vector<std::pair<int32_t, af::InDataAnchorPtr>>> consumer_edges;
     for (const auto &out_anchor : multi_output_node->GetAllOutDataAnchors()) {
       GE_CHECK_NOTNULL(out_anchor, "Out data anchor is null, node:%s.", multi_output_node->GetNamePtr());
       for (const auto &peer_in_anchor : out_anchor->GetPeerInDataAnchors()) {
@@ -719,13 +739,17 @@ Status ReducePartitionCaseGenerator::PartitionNormByRecompute(ascir::ImplGraph &
         if (peer_in_anchor->GetOwnerNodeBarePtr() == from_node.get()) {
           continue;  // 发现侧边保留在原节点上(归约路径原始计算)
         }
-        std::map<af::Node *, af::AscNodePtr> origin_to_copy;
-        af::AscNodePtr recompute_root;
-        GE_CHK_STATUS_RET(CopyRecomputeChain(multi_output_node, impl_graph, origin_to_copy, recompute_root));
-        GE_CHK_STATUS_RET(
-            af::GraphUtils::RemoveEdge(multi_output_node->GetOutAnchor(out_anchor->GetIdx()), peer_in_anchor),
-            "Remove edge failed for node [%s].", multi_output_node->GetNamePtr());
-        GE_CHK_STATUS_RET(af::GraphUtils::AddEdge(recompute_root->GetOutAnchor(out_anchor->GetIdx()), peer_in_anchor),
+        consumer_edges[peer_in_anchor->GetOwnerNodeBarePtr()].emplace_back(out_anchor->GetIdx(), peer_in_anchor);
+      }
+    }
+    for (const auto &consumer_edge_group : consumer_edges) {
+      std::map<af::Node *, af::AscNodePtr> origin_to_copy;
+      af::AscNodePtr recompute_root;
+      GE_CHK_STATUS_RET(CopyRecomputeChain(multi_output_node, impl_graph, origin_to_copy, recompute_root));
+      for (const auto &edge : consumer_edge_group.second) {
+        GE_CHK_STATUS_RET(af::GraphUtils::RemoveEdge(multi_output_node->GetOutAnchor(edge.first), edge.second),
+                          "Remove edge failed for node [%s].", multi_output_node->GetNamePtr());
+        GE_CHK_STATUS_RET(af::GraphUtils::AddEdge(recompute_root->GetOutAnchor(edge.first), edge.second),
                           "Add edge failed for recompute node [%s].", recompute_root->GetNamePtr());
       }
     }
