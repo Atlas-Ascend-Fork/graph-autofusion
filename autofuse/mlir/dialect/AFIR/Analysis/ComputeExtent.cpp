@@ -93,6 +93,19 @@ static bool axisCanHaveTail(AxisAttr axis) {
   return isSplitInner && axis.getSplitPairOtherId() >= 0;
 }
 
+// 实际 SSA 循环绑定优先于调度前缀，避免在尾块循环内回退到整块长度。
+static bool isInsidePairedLoop(func::FuncOp func, Operation *op, int64_t pairedAxis) {
+  if (findAxisValue(func, op, pairedAxis, AxisValueRole::AxisIndex)) {
+    return true;
+  }
+  for (Operation *parent = op->getParentOp(); parent != func.getOperation(); parent = parent->getParentOp()) {
+    if (hasAxisBinding(parent, pairedAxis, AxisValueRole::Loop)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // 调度前缀里的派生轴也激活其来源轴（如 BlockInner -> TileOuter）。
 // 前缀之外的配对循环尚未进入或已经退出，读取的是整块，而不是某次迭代的尾块。
 static FailureOr<llvm::SmallDenseSet<int64_t>> collectActiveAxes(Operation *op, AscGraphAttrGroupsAttr graph) {
@@ -141,23 +154,18 @@ FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *
       continue;
     }
     const StringRef symbol = axis.getSize().getValue().getValue();
-    if (axisCanHaveTail(axis)) {
+    const bool canHaveTail = axisCanHaveTail(axis);
+    const bool insidePairedLoop = canHaveTail && isInsidePairedLoop(func, op, axis.getSplitPairOtherId());
+    if (canHaveTail) {
       // A caller may cover the full tile on a broadcast axis outside its split loop.
       // Inside the loop a missing tail binding is still an error.
-      bool requiresActual = true;
-      if (llvm::is_contained(nominalFallbackAxes, axis.getId())) {
-        requiresActual = findAxisValue(func, op, axis.getSplitPairOtherId(), AxisValueRole::AxisIndex) != nullptr;
-        for (Operation *parent = op->getParentOp(); !requiresActual && parent != func.getOperation();
-             parent = parent->getParentOp()) {
-          requiresActual = hasAxisBinding(parent, axis.getSplitPairOtherId(), AxisValueRole::Loop);
-        }
-      }
+      const bool requiresActual = !llvm::is_contained(nominalFallbackAxes, axis.getId()) || insidePairedLoop;
       if (requiresActual) {
         needsActual.insert(symbol);
       }
     }
     Value actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::ActualSize);
-    if (!actual && axisCanHaveTail(axis) && succeeded(activeAxes) &&
+    if (!actual && canHaveTail && !insidePairedLoop && succeeded(activeAxes) &&
         !activeAxes->contains(axis.getSplitPairOtherId())) {
       actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::AxisSize);
     }

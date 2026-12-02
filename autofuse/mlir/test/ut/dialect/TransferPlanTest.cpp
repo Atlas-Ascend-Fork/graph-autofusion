@@ -1635,6 +1635,52 @@ TEST_F(TransferPlanTest, VectorSegmentOutsidePairedLoopUsesWholeTile) {
     auto extent = materializeActualSegmentExtent(load, builder, segments->segments[1]);
     ASSERT_TRUE(succeeded(extent));
     EXPECT_EQ(*extent, nominal);
+    auto withFallback = materializeActualSegmentExtent(load, builder, segments->segments[1], {7});
+    ASSERT_TRUE(succeeded(withFallback));
+    EXPECT_EQ(*withFallback, nominal);
+  }
+}
+
+// Physical loop/index bindings must veto whole-tile fallback even when the
+// schedule prefix omits the paired axis. Test both caller fallback policies.
+TEST_F(TransferPlanTest, PairedLoopBindingsRejectNominalExtentWithConflictingSchedule) {
+  for (bool useAxisIndex : {false, true}) {
+    SCOPED_TRACE(useAxisIndex ? "AxisIndex" : "Loop");
+    auto module = ParseLowered(OuterLoopShape(2));
+    ASSERT_TRUE(module);
+    Operation *load = FindLoad(*module);
+    ASSERT_NE(load, nullptr);
+    auto func = load->getParentOfType<func::FuncOp>();
+    auto segments = collapseVectorizedAxes(load);
+    ASSERT_TRUE(succeeded(segments));
+    ASSERT_EQ(segments->segments.size(), 2U);
+    Value actual = FindBoundValue(func, 7, AxisValueRole::ActualSize);
+    ASSERT_TRUE(actual);
+    Value nominal = actual.getDefiningOp()->getOperand(0);
+    addAxisBinding(nominal.getDefiningOp(), AxisBindingAttr::get(&context, 7, AxisValueRole::AxisSize));
+    if (useAxisIndex) {
+      Value index = FindBoundValue(func, 3, AxisValueRole::AxisIndex);
+      ASSERT_TRUE(index);
+      addAxisBinding(index.getDefiningOp(), AxisBindingAttr::get(&context, 6, AxisValueRole::AxisIndex));
+    } else {
+      auto loop = load->getParentOfType<scf::ForOp>();
+      ASSERT_TRUE(loop);
+      addAxisBinding(loop, AxisBindingAttr::get(&context, 6, AxisValueRole::Loop));
+    }
+    OpBuilder builder(load);
+    // A valid ActualSize remains preferred over the available AxisSize.
+    for (bool allowNominal : {false, true}) {
+      SmallVector<int64_t> fallbackAxes;
+      if (allowNominal) {
+        fallbackAxes.push_back(7);
+      }
+      auto extent = materializeActualSegmentExtent(load, builder, segments->segments[1], fallbackAxes);
+      ASSERT_TRUE(succeeded(extent));
+      EXPECT_EQ(*extent, actual);
+    }
+    actual.getDefiningOp()->removeAttr(kAxisBindingAttrName);
+    EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[1])));
+    EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[1], {7})));
   }
 }
 
