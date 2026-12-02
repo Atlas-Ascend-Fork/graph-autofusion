@@ -690,6 +690,19 @@ class TestAscir:
             indirect_load.attr.ir_attr.max = "invalid"
 
     @staticmethod
+    def test_indirect_load_negative_index_support_attr():
+        indirect_load = ascir.ops.IndirectLoad("indirect_load")
+
+        # [负索引支持] 缺省 false（零行为变化，属性缺失等价关闭）。
+        assert indirect_load.attr.ir_attr.negative_index_support is False
+        indirect_load.attr.ir_attr.negative_index_support = True
+        assert indirect_load.attr.ir_attr.negative_index_support is True
+        indirect_load.attr.ir_attr.negative_index_support = False
+        assert indirect_load.attr.ir_attr.negative_index_support is False
+        with pytest.raises(TypeError):
+            indirect_load.attr.ir_attr.negative_index_support = "invalid"
+
+    @staticmethod
     def test_graph_create_node_with_indirect_load_api():
         import pyautofuse
 
@@ -733,6 +746,18 @@ class TestAscir:
             debug_str = ascir_mod.utils.debug_str(graph)
             assert "IndirectLoad" in debug_str
             assert "axis" in debug_str
+            # [负索引支持] API 参数落地：true 经 ir_attr 属性写至节点，可读回。
+            y_neg = source_ascir_api.IndirectLoad(
+                graph,
+                x,
+                index,
+                axis=1,
+                sched_axis=[z0, z1, z2],
+                negative_index_support=True,
+            )
+            assert y_neg.dtype == ascir_mod.dtypes.float32
+            neg_op = source_ascir_api._get_metadata(graph).ops[-1]
+            assert neg_op.attr.ir_attr.negative_index_support is True
         finally:
             ascir_mod.utils.set_platform("2201", 1, 245760)
 
