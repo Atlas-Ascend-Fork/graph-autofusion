@@ -70,6 +70,17 @@ bool HasGatherNode(const std::vector<std::vector<af::AscGraph>> &schedule_groups
   return false;
 }
 
+// 判断图中是否存在 IndirectLoad 节点。ATT 解析器会跳过 direct-GM（SIMT）形态的 IndirectLoad
+// 并丢弃其 NodeInfo，因此门控必须按图节点判定，不能只看 tuning_space->node_infos。
+bool GraphContainsIndirectLoad(const af::AscGraph &graph) {
+  for (const auto &node : graph.GetAllNodes()) {
+    if (node != nullptr && node->GetType() == ascgen_utils::template_semantic::kIndirectLoad) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void FilterOutputAliasWorkspace(ModelInfo &model_info) {
   for (const auto &output_node : model_info.output_nodes) {
     if (output_node == nullptr || !af::ops::IsOps<af::ascir_op::Output>(output_node)) {
@@ -201,6 +212,7 @@ static af::Status GenerateSingleModelInfoWithContext(const af::AscGraph &graph, 
   GE_ASSERT_NOTNULL(tuning_space, "Create tuning space failed.");
   att::AscendGraphParser ascend_graph_parser(tuning_space);
   GE_ASSERT_SUCCESS(ascend_graph_parser.GraphParser(graph), "Get tuning space failed.");
+  model_info.has_indirect_load = GraphContainsIndirectLoad(graph);
   for (auto &node_info : tuning_space->node_infos) {
     node_info.is_cv_ub_fusion = is_cv_ub_fusion;
   }
@@ -547,12 +559,7 @@ bool GroupGraphContainsIndirectLoad(const std::vector<af::AscGraph> &graphs, con
     if (graph.GetName() != graph_name) {
       continue;
     }
-    for (const auto &node : graph.GetAllNodes()) {
-      if (node != nullptr && node->GetType() == ascgen_utils::template_semantic::kIndirectLoad) {
-        return true;
-      }
-    }
-    return false;
+    return GraphContainsIndirectLoad(graph);
   }
   return false;
 }

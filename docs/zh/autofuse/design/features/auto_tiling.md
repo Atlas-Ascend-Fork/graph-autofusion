@@ -302,7 +302,7 @@ flowchart TD
 
 除 DFX 开关外，生成代码中还有两个内部算法门控（不对用户开放）：
 
-- `enable_core_search`：`AxesReorder` 生成器在静态 shape 时置 `true`，任一输入 size 含自由符号（动态 shape）时置 `false`，此时 `Run` 只做 `WorkloadBalance`；PGO 重求解调用只传 4 个参数，默认仍为 `true`。
+- `enable_core_search`：`AxesReorder` 生成器在静态 shape 且候选图中不含 `IndirectLoad` 节点时置 `true`；任一输入 size 含自由符号（动态 shape）或候选图中含 `IndirectLoad` 节点时置 `false`。关闭后 `Run` 只做 `WorkloadBalance`，同门控的局部核数细化、均衡核/单次迭代探针与 packed store 对齐探针也不再生成。含 `IndirectLoad` 的候选使用无法区分核数的成本（占位 VEC 成本；direct-GM（SIMT）形态甚至不进入 tiling 模型），额外核数搜索会按失真目标函数排序，故跳过。PGO 重求解调用只传 4 个参数，默认仍为 `true`。
 - `preserve_reduce_store_penalty_seed`：仅在 Reduce 分核 Store 地址冲突惩罚配置（`is_penalty_config`）、未开启 multicore UB tradeoff/group parallel，且没有待执行的 PGO search 配置时置 `true`。当双阈值初解成功且 `corenum_threshold < 1.0` 时，跳过额外核数探测，保留带惩罚的初解种子，避免探测重置阈值。
 
 这些门控由 solver 生成器写入 `AxesReorderSolverInput` 或 `Run` 调用参数，不是运行时环境变量；如需调整，应修改对应的 solver 生成条件并补充 UT。

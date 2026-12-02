@@ -257,7 +257,10 @@ void SolverPassManager::InitSolverGen(AxesReorderSolverGen &solver_gen) {
   solver_gen.SetIsInductorScene(is_inductor_scene_);
   solver_gen.SetAutofusePGOStepMax(pgo_step_max_);
   solver_gen.SetHighPerfTiling(enable_high_perf_);
-  solver_gen.SetEnableCoreSearch(!args_manager_.HasDynamicInputShape());
+  // IndirectLoad cost cannot rank core counts: it is a placeholder VEC cost, or is dropped from the model
+  // for direct-GM (SIMT) nodes.
+  solver_gen.SetEnableCoreSearch(!args_manager_.HasDynamicInputShape() &&
+                                 !args_manager_.GetModelInfo().has_indirect_load);
   solver_gen.SetEnableEqualOrder(enable_equal_order_);
   solver_gen.Arrange();
   solver_gen.SetInputOutputDef(GetInputOutputDef());

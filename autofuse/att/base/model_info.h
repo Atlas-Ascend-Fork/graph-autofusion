@@ -319,6 +319,8 @@ struct ModelInfo {
   std::string score_func;
   std::string semantic_name;
   bool enable_workspace_alignment{false};
+  // 候选图是否含 IndirectLoad 节点；direct-GM（SIMT）节点不进入 tiling 模型，故按图节点判定。
+  bool has_indirect_load{false};
   std::string sub_case_tag;                    // Reduce切R，优先切R轴的模板
   std::map<int64_t, Expr> workspace_size_map;  // 用于描述每个tensor_id的workspace大小
   std::map<HardwareDef, Expr> hardware_cons;   // 用于描述硬件约束
