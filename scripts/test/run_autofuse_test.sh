@@ -1199,6 +1199,7 @@ build_backend() {
                       copysign_bf16_test_e2e_v2 \
                       erfcx_test_e2e_v2 \
                       expm1_test_e2e_v2 \
+                      elu_float_test_e2e_v2 \
                       rand_store_test_e2e_v2 \
                       randn_store_test_e2e_v2 \
                       randint_store_test_e2e_v2 \

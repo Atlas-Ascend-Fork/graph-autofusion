@@ -198,6 +198,7 @@ static const std::map<std::string, af::ComputeType> kOpTypeToComputeType = {
     {Atanh::Type, af::ComputeType::kComputeElewise},
     {Ln::Type, af::ComputeType::kComputeElewise},
     {Expm1::Type, af::ComputeType::kComputeElewise},
+    {Elu::Type, af::ComputeType::kComputeElewise},
     {LogicalNot::Type, af::ComputeType::kComputeElewise},
 
     {Add::Type, af::ComputeType::kComputeElewise},

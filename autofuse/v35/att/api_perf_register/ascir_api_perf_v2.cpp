@@ -1800,6 +1800,8 @@ ApiPerfRegister<ApiPerf> log1p_api_perf_v2(ApiPerfRegisterV2(kLog1p, kLog1p + "V
                                                              &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> expm1_api_perf_v2(ApiPerfRegisterV2(kExpm1, kExpm1 + "V2", nullptr, &perf_param_table_v2,
                                                              &tiling_schedule_config_table_v2));
+ApiPerfRegister<ApiPerf> elu_api_perf_v2(ApiPerfRegisterV2(kElu, kElu + "V2", nullptr, &perf_param_table_v2,
+                                                           &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> log2_api_perf_v2(ApiPerfRegisterV2(kLog2, kLog2 + "V2", nullptr, &perf_param_table_v2,
                                                             &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> lShift_api_perf_v2(ApiPerfRegisterV2(kLShift, kLShift + "V2", nullptr, &perf_param_table_v2,

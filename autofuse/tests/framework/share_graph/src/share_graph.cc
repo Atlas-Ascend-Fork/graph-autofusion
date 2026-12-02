@@ -14762,6 +14762,71 @@ af::ComputeGraphPtr ShareGraph::Expm1Bf16FusedGraph(size_t dims_size) {
   af::AttrUtils::SetStr(ascbc_node->GetOpDescBarePtr(), "ascgraph", sub_graph_str);
   return compute_graph;
 }
+
+/**
+ *         data0
+ *           |
+ *         load0
+ *           |
+ *          Elu
+ *           |
+ *        store
+ *           |
+ *        output
+ */
+static void CreateLoadEluStoreAscGraph(af::AscGraph &graph, size_t dims_size) {
+  af::ascir_op::Data x1("data0", graph);
+  x1.ir_attr.SetIndex(0);
+
+  af::ascir_op::Load x1Local("load0");
+  x1Local.x = x1.y;
+
+  af::ascir_op::Elu elu0("elu0");
+  elu0.x = x1Local.y;
+  elu0.ir_attr.SetAlpha(1.0);
+  elu0.ir_attr.SetScale(1.0);
+  elu0.ir_attr.SetInput_scale(1.0);
+
+  af::ascir_op::Store elu0_store("store");
+  elu0_store.x = elu0.y;
+
+  af::ascir_op::Output y("output");
+  y.x = elu0_store.y;
+  y.ir_attr.SetIndex(0);
+
+  ConstructVVAscGraphAxisInfo(graph, dims_size);
+}
+
+/**
+ *      NetOutput
+ *         |
+ *       AscBc
+ *      /     \
+ *   data0
+ */
+af::ComputeGraphPtr ShareGraph::EluFloatStoreFusedGraph(size_t dims_size) {
+  auto builder = GraphBuilder("elu_float_test");
+  auto data = builder.AddNode("data", "Data", 0, 1);
+  af::AttrUtils::SetInt(data->GetOpDescBarePtr(), "_parent_node_index", 0);
+
+  auto ascbc = builder.AddNode("ascbc", "AscGraph", 1, 1);
+  auto netoutput = builder.AddNode("netoutput1", af::NETOUTPUT, 1, 0);
+
+  builder.AddDataEdge(data, 0, ascbc, 0);
+  builder.AddDataEdge(ascbc, 0, netoutput, 0);
+  ComputeGraphPtr compute_graph = builder.GetGraph();
+  if (compute_graph == nullptr) {
+    return nullptr;
+  }
+  auto ascbc_node = compute_graph->FindNode("ascbc");
+  af::AscGraph sub_graph("elu_float_test");
+  CreateLoadEluStoreAscGraph(sub_graph, dims_size);
+
+  std::string sub_graph_str;
+  af::AscGraphUtils::SerializeToReadable(sub_graph, sub_graph_str);
+  af::AttrUtils::SetStr(ascbc_node->GetOpDescBarePtr(), "ascgraph", sub_graph_str);
+  return compute_graph;
+}
 static void CreateRoundToIntFloatToInt32AscGraph(af::AscGraph &graph, size_t dims_size) {
   af::ascir_op::Data x("data", graph);
   x.y.dtype = af::DataType::DT_FLOAT;
