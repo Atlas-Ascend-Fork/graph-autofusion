@@ -6190,6 +6190,12 @@ class RandIntAscIrCodegenImplV2 : public AscIrCodegenV2 {
                       "Node %s[%s] check shape consistency failed", node.GetTypePtr(), node.GetNamePtr());
     return true;
   }
+  // ScalarBroadcastOptimizationPass 据此删除 x1/x3/x4 的 Broadcast：
+  // x1(seed)/x3(low)/x4(high) 支持标量输入，x2(counter) 必须是张量。
+  [[nodiscard]] bool IsScalarInputSupported(const std::vector<bool> &is_scalar_list) const override {
+    GE_ASSERT_EQ(is_scalar_list.size(), 4UL);
+    return !is_scalar_list[1];
+  }
 };
 
 /*********************************************************************************/
