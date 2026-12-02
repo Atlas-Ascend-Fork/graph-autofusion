@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <algorithm>
 #include <memory>
 
 #include "perf_scenario_utils.h"
@@ -15,6 +16,10 @@
 #include "api_perf_register/utils/api_perf_utils.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "common/platform_context.h"
+#include "common_utils.h"
+#include "gen_model_info.h"
+#include "l2_cache_hint_manager.h"
+#include "attr_utils.h"
 #include "graph_construct_utils.h"
 #include "tests/common/att/soc_perf_test_config.h"
 #include "tests/ut/att/testcase/gen_model_info/api_perf_register/runtime_stub.h"
@@ -802,6 +807,111 @@ TEST_F(CalibratedAscirPerfV2, TestNarrowLoopLoadDescriptorDomain) {
                   .GetConstValue(cycles));
   EXPECT_NEAR(cycles, 1303.6138, 0.01);
   CheckNarrowLoopLoadDescriptorDomainFallbacks(shape, node, calibrated);
+}
+
+void ExpectSplitDenseInt64WorkingSet() {
+  const Expr block_rows = CreateExpr("workset_block_rows");
+  const Expr tile_rows = CreateExpr("workset_tile_rows");
+  EXPECT_TRUE(ascendcapi_v2::HasStreamingDmaWorkingSet(
+      {CreateExpr(131072) / (block_rows * tile_rows), block_rows, tile_rows, CreateExpr(16), CreateExpr(16)},
+      {CreateExpr(256) * block_rows * tile_rows, CreateExpr(256) * tile_rows, CreateExpr(256), CreateExpr(16),
+       CreateExpr(1)},
+      CreateExpr(8)));
+}
+
+void CheckDenseInt64LoadCachePolicyAndFallbacks(NodeDetail node, const Expr &calibrated,
+                                                const std::vector<std::pair<Expr, Expr>> &bindings) {
+  node.bypass_input_l2 = true;
+  PerfOutputInfo bypass;
+  ASSERT_EQ(ascendcapi_v2::LoadPerf(node, bypass), af::SUCCESS);
+  const Expr bypass_key = CreateExpr("LoadAlignedDenseInt64BypassL2Payload_small_dma_node");
+  ASSERT_EQ(bypass.ternary_ops.count(bypass_key), 1U);
+  EXPECT_EQ(bypass.ternary_ops.count(calibrated), 0U);
+  constexpr double kBypassHoldoutCycles = 7395.34;
+  EXPECT_NEAR(EvaluatePipeCycles(bypass, PipeType::AIV_MTE2, bindings), kBypassHoldoutCycles,
+              kBypassHoldoutCycles * 0.01);
+  node.bypass_input_l2.reset();
+  PerfOutputInfo unknown;
+  ASSERT_EQ(ascendcapi_v2::LoadPerf(node, unknown), af::SUCCESS);
+  EXPECT_EQ(unknown.ternary_ops.count(calibrated), 0U);
+  EXPECT_EQ(unknown.ternary_ops.count(bypass_key), 0U);
+  node.bypass_input_l2 = false;
+  node.input_dtype = {"float32"};
+  node.output_dtype = {"float32"};
+  PerfOutputInfo other;
+  ASSERT_EQ(ascendcapi_v2::LoadPerf(node, other), af::SUCCESS);
+  EXPECT_EQ(other.ternary_ops.count(calibrated), 0U);
+  node.input_dtype = {"int64"};
+  node.output_dtype = {"int64"};
+  node.origin_repeats = {CreateExpr(65536), CreateExpr(256)};
+  node.streaming_input =
+      ascendcapi_v2::HasStreamingDmaWorkingSet(node.origin_repeats, {CreateExpr(256), CreateExpr(1)}, CreateExpr(8));
+  EXPECT_FALSE(node.streaming_input);
+  PerfOutputInfo resident;
+  ASSERT_EQ(ascendcapi_v2::LoadPerf(node, resident), af::SUCCESS);
+  EXPECT_EQ(resident.ternary_ops.count(calibrated), 0U);
+  node.origin_repeats = {CreateExpr("dynamic_extent"), CreateExpr(256)};
+  node.streaming_input =
+      ascendcapi_v2::HasStreamingDmaWorkingSet(node.origin_repeats, {CreateExpr(256), CreateExpr(1)}, CreateExpr(8));
+  EXPECT_FALSE(node.streaming_input);
+  PerfOutputInfo dynamic;
+  ASSERT_EQ(ascendcapi_v2::LoadPerf(node, dynamic), af::SUCCESS);
+  EXPECT_EQ(dynamic.ternary_ops.count(calibrated), 0U);
+  node.origin_repeats = {CreateExpr(2), CreateExpr(65536), CreateExpr(256)};
+  node.streaming_input = ascendcapi_v2::HasStreamingDmaWorkingSet(
+      node.origin_repeats, {CreateExpr(0), CreateExpr(256), CreateExpr(1)}, CreateExpr(8));
+  EXPECT_FALSE(node.streaming_input);
+  PerfOutputInfo broadcast;
+  ASSERT_EQ(ascendcapi_v2::LoadPerf(node, broadcast), af::SUCCESS);
+  EXPECT_EQ(broadcast.ternary_ops.count(calibrated), 0U);
+}
+
+TEST_F(CalibratedAscirPerfV2, TestAlignedDenseInt64LoadMatchesHoldoutAndDomain) {
+  ge::PlatformInfo platform;
+  platform.soc_ver = soc_perf_test::kV35NpuArch;
+  platform.aiv_num = 64;
+  platform.ub_size = 253952;
+  platform.l2_size = 128 * 1024 * 1024;
+  ASSERT_EQ(ge::PlatformContext::GetInstance().SetPlatformTarget(platform, soc_perf_test::kSocEmpty), af::SUCCESS);
+  const Expr rows = CreateExpr("dense_int64_rows");
+  const Expr width = CreateExpr("dense_int64_width");
+  const Expr cores = CreateExpr("block_dim");
+  const Expr gm_gap = CreateExpr("dense_int64_gm_gap");
+  const Expr ub_gap = CreateExpr("dense_int64_ub_gap");
+  NodeDetail node;
+  node.name = "Load";
+  node.optype = kLoad;
+  node.input_dtype = {"int64"};
+  node.output_dtype = {"int64"};
+  node.input_dims = {rows, width};
+  node.origin_repeats = {CreateExpr(131072), CreateExpr(256)};
+  node.streaming_input =
+      ascendcapi_v2::HasStreamingDmaWorkingSet(node.origin_repeats, {CreateExpr(256), CreateExpr(1)}, CreateExpr(8));
+  ASSERT_TRUE(node.streaming_input);
+  node.bypass_input_l2 = false;
+  ExpectSplitDenseInt64WorkingSet();
+  node.gm_stride = gm_gap;
+  node.ub_stride = ub_gap;
+  PerfOutputInfo perf;
+  ASSERT_EQ(ascendcapi_v2::LoadPerf(node, perf), af::SUCCESS);
+  const Expr calibrated = CreateExpr("LoadAlignedDenseInt64Payload_small_dma_node");
+  const auto it = perf.ternary_ops.find(calibrated);
+  ASSERT_NE(it, perf.ternary_ops.end());
+  const auto guard = it->second.DeepCopyIfCase();
+  ExpectDmaDomain(guard->GetCondLeft(), {rows, width, cores, gm_gap, ub_gap},
+                  {{56, 256, 64, 0, 0}, {32, 256, 56, 0, 0}}, af::TriBool::kTrue);
+  ExpectDmaDomain(
+      guard->GetCondLeft(), {rows, width, cores, gm_gap, ub_gap},
+      {{56, 256, 47, 0, 0}, {56, 256, 65, 0, 0}, {56, 256, 64, 4, 0}, {56, 256, 64, 0, 4}, {56, 258, 64, 0, 0}},
+      af::TriBool::kFalse);
+  const auto bindings = std::vector<std::pair<Expr, Expr>>{{rows, CreateExpr(56)},
+                                                           {width, CreateExpr(256)},
+                                                           {cores, CreateExpr(64)},
+                                                           {gm_gap, CreateExpr(0)},
+                                                           {ub_gap, CreateExpr(0)}};
+  constexpr double kHoldoutCycles = 7390.5;
+  EXPECT_NEAR(EvaluatePipeCycles(perf, PipeType::AIV_MTE2, bindings), kHoldoutCycles, kHoldoutCycles * 0.05);
+  CheckDenseInt64LoadCachePolicyAndFallbacks(node, calibrated, bindings);
 }
 
 TEST_F(CalibratedAscirPerfV2, TestAlignedDenseBulkLoadKeepsPhysicalDescriptorDomain) {

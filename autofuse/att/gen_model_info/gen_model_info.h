@@ -44,7 +44,8 @@ af::Status GenerateModelInfo(const std::vector<af::AscGraph> &graph_list, std::v
                              bool enable_gather_reduce_penalty);
 af::Status GetModelInfoMap(const ascir::FusedScheduledResult &schedule_results,
                            const std::map<std::string, std::string> &options,
-                           std::map<size_t, std::map<size_t, ParsedScheduleResult>> &out_all_model_infos);
+                           std::map<size_t, std::map<size_t, ParsedScheduleResult>> &out_all_model_infos,
+                           bool is_inductor_scene = false);
 af::Status GetAllSubImplGraphs(const ascir::FusedScheduledResult &schedule_results,
                                std::vector<std::vector<std::vector<std::vector<af::AscGraph>>>> &all_graphs,
                                std::map<std::string, std::string> &all_graph_score_funcs);

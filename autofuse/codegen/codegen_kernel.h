@@ -752,6 +752,7 @@ class Kernel {
   const ascir::GmTensorSizes *gm_tensor_sizes_{};
   std::set<size_t> skip_l2_cache_hint_input_indices_;
   int64_t l2_size_ = 0;
+  bool l2_hint_always_enabled_ = false;
 };
 }  // namespace codegen
 

@@ -50,6 +50,9 @@ class PlatformContext {
 
   af::Status GetPlatformInfo(PlatformInfo &platform_info);
 
+  // A zero capacity means neither the target nor a matching local runtime provided L2 information.
+  af::Status GetL2Size(int64_t &l2_size);
+
   bool TryGetInitializedPlatformInfo(PlatformInfo &platform_info);
 
   bool TryGetUbSizeOverride(int64_t &ub_size) const;

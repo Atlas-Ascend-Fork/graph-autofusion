@@ -19,6 +19,8 @@ namespace ascendcapi_v2 {
 af::Status LoadPerf(const NodeDetail &node_info, PerfOutputInfo &perf);
 af::Status StorePerf(const NodeDetail &node_info, PerfOutputInfo &perf);
 af::Status NddmaPerf(const NodeDetail &node_info, PerfOutputInfo &perf);
+bool HasStreamingDmaWorkingSet(const std::vector<Expr> &repeats, const std::vector<Expr> &strides,
+                               const Expr &dtype_size);
 
 }  // namespace ascendcapi_v2
 }  // namespace att

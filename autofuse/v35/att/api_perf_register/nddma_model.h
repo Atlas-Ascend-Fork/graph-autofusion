@@ -120,7 +120,7 @@ NddmaFallbackReason BuildNddmaDescriptor(const TensorShapeInfo &shape_info, cons
 NddmaFallbackReason NormalizeNddmaDescriptor(const NddmaDescriptorInfo &descriptor, NddmaNormalizedDesc &normalized);
 
 af::Status EvaluateNddmaModel(const NddmaDescriptorInfo &descriptor, const std::string &dtype, const Expr &block_dim,
-                              NddmaModelResult &result, bool direct_store = false);
+                              NddmaModelResult &result, bool direct_store = false, bool streaming_input = false);
 
 void LogNddmaFallback(const std::string &node_name, const std::string &dtype, const NddmaDescriptorInfo *descriptor,
                       const NddmaModelResult &result);

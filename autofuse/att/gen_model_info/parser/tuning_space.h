@@ -14,6 +14,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <optional>
 #include <iostream>
 #include <sstream>
 #include "graph/node.h"
@@ -193,6 +194,7 @@ struct NodeInfo {
   af::ExecuteCondition exec_condition{af::ExecuteCondition::kNoCache};
   // schedule 级 Codegen 路径门禁。kUBFuse 将 NDDMA 描述固定为 2D，因此 raw 1D 必须使用 legacy 模型。
   bool is_cv_ub_fusion{false};
+  std::optional<bool> bypass_input_l2{};
   std::vector<ascir_param::CacheExecutionParams> cache_executions;
   std::string DebugString() const {
     std::stringstream ss;
@@ -204,6 +206,7 @@ struct NodeInfo {
     }
     ss << "sub_nodes_infos size=" << sub_nodes_infos.size();
     ss << ", exec_condition = " << static_cast<int32_t>(exec_condition);
+    ss << ", bypass_input_l2=" << (bypass_input_l2 ? (*bypass_input_l2 ? "true" : "false") : "unknown");
     ss << " }";
     return ss.str();
   }

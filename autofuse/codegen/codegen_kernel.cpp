@@ -3258,7 +3258,7 @@ Status Kernel::AppendOutputGlobalTensorInit(std::stringstream &ss) const {
 Status Kernel::GenL2CacheHintCode(std::stringstream &ss) const {
   GE_CHK_BOOL_RET_SPECIAL_STATUS(gm_tensor_sizes_ == nullptr, af::SUCCESS, "no need to  gen code for L2 cache hint");
   ss << "const int64_t kL2CacheSize = " << l2_size_ << ";" << std::endl;
-  if (gm_tensor_sizes_->min_total_size > l2_size_) {
+  if (l2_hint_always_enabled_) {
     ss << "constexpr bool enable_l2_cache_hint = true;" << std::endl;
   } else {
     ss << "const int64_t total_gm_size = " << this->tiler.Size(gm_tensor_sizes_->total_size) << ";" << std::endl;
@@ -5668,17 +5668,12 @@ Status Kernel::InitL2CacheHintInfo(const ascir::FusedScheduledResult &fused_sche
     return af::SUCCESS;
   }
   GE_ASSERT_SUCCESS(optimize::L2CacheHintManager::GetL2Size(l2_size_), "Get l2_size failed");
-  if (sizes.total_size.IsConstExpr()) {
-    int64_t total_size_value = 0;
-    GE_ASSERT_TRUE(sizes.total_size.GetConstValue(total_size_value));
-    GE_CHK_BOOL_RET_SPECIAL_STATUS(total_size_value <= l2_size_, af::SUCCESS,
-                                   "InitL2CacheHintInfo skip: total_size[%lld] <= l2_size[%lld].", total_size_value,
-                                   l2_size_);
+  using CacheHints = optimize::L2CacheHintManager;
+  const auto hint_mode = CacheHints::ResolveHintMode(sizes, graph, l2_size_);
+  if (hint_mode == CacheHints::HintMode::kOmit) {
+    return af::SUCCESS;
   }
-  const auto symbol_absent = !optimize::L2CacheHintManager::AllExprSymbolsInGraph(sizes, graph);
-  GE_CHK_BOOL_RET_SPECIAL_STATUS(symbol_absent, af::SUCCESS,
-                                 "InitL2CacheHintInfo skip: expressions contain symbols not in current graph: %s.",
-                                 graph.GetName().c_str());
+  l2_hint_always_enabled_ = hint_mode == CacheHints::HintMode::kAlways;
   gm_tensor_sizes_ = &fused_scheduled_result.gm_tensor_sizes;
   skip_l2_cache_hint_input_indices_ = optimize::L2CacheHintManager::CollectSkipL2CacheHintIndices(graph);
   GELOGD("InitL2CacheHintInfo success");

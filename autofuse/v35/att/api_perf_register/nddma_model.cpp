@@ -621,6 +621,52 @@ Expr OutsideRange(const Expr &value, int32_t lower, int32_t upper) {
   return af::sym::Max(af::sym::kSymbolZero, af::sym::Max(CreateExpr(lower) - value, value - CreateExpr(upper)));
 }
 
+bool ApplyDenseInt64Nddma(const NddmaNormalizedDesc &desc, const Expr &block_dim, Expr &high_core,
+                          NddmaModelResult &result) {
+  using namespace dma_calibration_v2;
+  if (desc.effective_rank != 2U) {
+    return false;
+  }
+  const auto &zero = af::sym::kSymbolZero;
+  const auto &one = af::sym::kSymbolOne;
+  const auto &width = desc.output_dims[0];
+  const auto &rows = desc.output_dims[1];
+  const Expr bytes = rows * width * CreateExpr(kDenseInt64Bytes);
+  const auto &domain = kDenseInt64PayloadDomain;
+  Expr violation = zero;
+  for (const auto &part : {OutsideRange(rows, kDenseInt64Rows.lower, kDenseInt64Rows.upper),
+                           OutsideRange(width, kDenseInt64Width.lower, kDenseInt64Width.upper),
+                           OutsideRange(bytes, domain.bytes.lower, domain.bytes.upper),
+                           OutsideRange(block_dim, domain.cores.lower, domain.cores.upper),
+                           AbsExpr(af::sym::Mod(width, CreateExpr(kDenseInt64DmaBlockElements))),
+                           AbsExpr(desc.input_strides[0] - one), AbsExpr(desc.output_strides[0] - one),
+                           AbsExpr(desc.input_strides[1] - width), AbsExpr(desc.output_strides[1] - width)}) {
+    if (af::SymbolicUtils::StaticCheckGt(part, zero) == af::TriBool::kTrue) {
+      return false;
+    }
+    violation = violation + part;
+  }
+  const auto supported = af::SymbolicUtils::StaticCheckEq(violation, zero);
+  if (supported == af::TriBool::kFalse) {
+    return false;
+  }
+  const Expr fitted =
+      bytes * (CreateExpr(kNddmaDenseInt64PayloadCycles) + CreateExpr(kNddmaDenseInt64PayloadCoreCycles) * block_dim) +
+      CreateExpr(kNddmaDenseInt64StartupCycles);
+  if (supported == af::TriBool::kTrue) {
+    high_core = fitted;
+    return true;
+  }
+  Expr guarded;
+  GetPerfVar("nddma_dense_int64", guarded, result.ternary_ops);
+  TernaryOp guard(CondType::K_EQ, violation, zero, std::make_shared<IfCase>(fitted),
+                  std::make_shared<IfCase>(high_core));
+  guard.SetVariable(guarded);
+  result.ternary_ops[guarded] = std::move(guard);
+  high_core = guarded;
+  return true;
+}
+
 bool ApplyFp32UnitBroadcastRowCost(const NddmaNormalizedDesc &desc, const Expr &block_dim, Expr &high_core,
                                    NddmaModelResult &result) {
   const auto &one = af::sym::kSymbolOne;
@@ -1592,7 +1638,7 @@ NddmaFallbackReason NormalizeNddmaDescriptor(const NddmaDescriptorInfo &descript
 }
 
 af::Status EvaluateNddmaModel(const NddmaDescriptorInfo &descriptor, const std::string &dtype, const Expr &block_dim,
-                              NddmaModelResult &result, bool direct_store) {
+                              NddmaModelResult &result, bool direct_store, bool streaming_input) {
   result = NddmaModelResult{};
   NddmaNormalizedDesc normalized;
   result.fallback_reason = NormalizeNddmaDescriptor(descriptor, normalized);
@@ -1795,6 +1841,10 @@ af::Status EvaluateNddmaModel(const NddmaDescriptorInfo &descriptor, const std::
   if (direct_store && dtype == "float32") {
     (void)track_fit("NDDMA_ND_MULTICORE_DIRECT_STORE_V1",
                     [&] { return ApplyDirectStoreContention(normalized, block_dim, high_core, result); });
+  }
+  if (dtype == "int64" && streaming_input) {
+    (void)track_fit("NDDMA_ND_MULTICORE_DENSE_INT64_V1",
+                    [&] { return ApplyDenseInt64Nddma(normalized, block_dim, high_core, result); });
   }
   GE_ASSERT_SUCCESS(SelectCoreBranch(block_dim, low_core, high_core, low_model, high_model, result));
   // Fitted residual terms can become non-positive outside their measured

@@ -20,8 +20,9 @@ class RuntimeStubV2 : public RuntimeStub {
   }
 
   rtError_t rtGetSocSpec(const char *label, const char *key, char *val, const uint32_t maxLen) override {
-    (void)label;
-    (void)key;
+    if (std::strcmp(key, "l2_size") == 0) {
+      return RuntimeStub::rtGetSocSpec(label, key, val, maxLen);
+    }
     (void)strcpy_s(val, maxLen, "3510");
     return RT_ERROR_NONE;
   }

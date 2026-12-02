@@ -720,12 +720,20 @@ def _set_platform_from_compile_target(codegen_context):
         soc_version = get_soc_spec("SOC_VERSION") or ""
 
     ub_size = int(get_soc_spec("ub_size"))
-    ascir.utils.set_platform(
+    target = (
         npu_arch,
         codegen_context.static_compile_vector_core_num,
         ub_size,
         soc_version,
     )
+    if requires_full_soc_version:
+        try:
+            l2_size = int(get_soc_spec("L2_SIZE"))
+        except (RuntimeError, TypeError, ValueError):
+            l2_size = 0
+        if l2_size > 0:
+            target += (l2_size,)
+    ascir.utils.set_platform(*target)
     return npu_arch
 
 
