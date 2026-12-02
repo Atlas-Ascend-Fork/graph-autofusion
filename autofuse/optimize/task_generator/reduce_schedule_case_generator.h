@@ -62,7 +62,8 @@ class ReducePartitionCaseGenerator : public FusionCaseGenerator {
   Status PartitionNorm(ascir::ImplGraph &impl_graph,
                        std::vector<std::pair<af::AscNodePtr, af::AscNodePtr>> &loop_start_end);
   // norm 环重计算切分: 遍历 reduce 节点, 沿其输入方向找多输出节点, 将该节点连同其全部上游
-  // 输入链(重计算部分)复制到每条非发现侧输出边上, 原节点保留发现侧边接 reduce, 代替切 workspace
+  // 输入链(重计算部分)按非发现侧的消费者各复制一份(同一消费者的多条输入边共用同一副本),
+  // 原节点保留发现侧边接 reduce, 代替切 workspace
   Status PartitionNormByRecompute(ascir::ImplGraph &impl_graph);
   static void FindInputMultiOutputNode(const af::AscNodePtr &node, af::AscNodePtr &multi_output_node,
                                        af::AscNodePtr &from_node);
