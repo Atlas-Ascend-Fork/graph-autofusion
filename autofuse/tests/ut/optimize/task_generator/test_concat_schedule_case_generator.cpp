@@ -15,7 +15,9 @@
 #include "ascir_utils.h"
 #include "asc_graph_utils.h"
 #include "graph_utils.h"
+#define private public
 #include "task_generator/concat_schedule_case_generator.h"
+#undef private
 #include "task_generator/concat_group_partitioner.h"
 #include "task_generator/concat_score_function_generator.h"
 
@@ -1103,6 +1105,43 @@ TEST_F(ConcatScheduleCaseGeneratorTest, AlignedEqualSlicesUseModeledScores) {
       EXPECT_NE(scores.front().find("return 1;"), std::string::npos);
     }
   }
+}
+
+TEST_F(ConcatScheduleCaseGeneratorTest, DynamicSmallTailScoreEntersUnderRecompute) {
+  af::AscGraph graph("dynamic_concat_score");
+  CreateConcatAscGraph(graph, "s5", {"s0", "s1", "s2", "s3", "s4"}, {"s6"});
+
+  std::vector<ascir::ImplGraph> dyn_graphs;
+  for (uint32_t i = 0; i < 3; ++i) {  // 3 == kTemplateSizeAll: dynamic small-tail template exists
+    dyn_graphs.emplace_back(("concat_result" + std::to_string(i)).c_str());
+    ASSERT_TRUE(dyn_graphs.back().CopyFrom(graph));
+  }
+  for (const bool has_recompute : {false, true}) {
+    SCOPED_TRACE(has_recompute);
+    optimize::ConcatFusionCaseGenerator generator;
+    generator.support_small_tail_ = true;
+    generator.has_recompute_ = has_recompute;
+    std::vector<std::string> scores;
+    ASSERT_EQ(generator.GenerateScoreFunctions(dyn_graphs, 1, scores), af::SUCCESS);
+    ASSERT_EQ(scores.size(), dyn_graphs.size());
+    EXPECT_FALSE(scores.front().empty());
+    EXPECT_FALSE(scores.back().empty());
+    EXPECT_NE(scores.back().find("dst_cols > 96"), std::string::npos);
+    EXPECT_NE(scores.back().find(" > 64) { return -1; }"), std::string::npos);
+  }
+
+  // No dynamic small-tail template: recompute still skips score generation.
+  std::vector<ascir::ImplGraph> static_graphs;
+  for (uint32_t i = 0; i < 2; ++i) {
+    static_graphs.emplace_back(("concat_result" + std::to_string(i)).c_str());
+    ASSERT_TRUE(static_graphs.back().CopyFrom(graph));
+  }
+  optimize::ConcatFusionCaseGenerator generator;
+  generator.support_small_tail_ = true;
+  generator.has_recompute_ = true;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.GenerateScoreFunctions(static_graphs, 1, scores), af::SUCCESS);
+  EXPECT_TRUE(scores.empty());
 }
 
 TEST_F(ConcatScheduleCaseGeneratorTest, ConcatScoreFunc) {
