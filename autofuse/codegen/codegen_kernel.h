@@ -431,6 +431,9 @@ class TPipe : public Variable {
   Status BlkTensorAllocAndInit(std::string &result) const;
   std::string Int64DupScratchAlloc() const;
   void SetUsingAttCalcQBTSizeConfig(bool using_att_calc_qbt_size);
+  bool UsingAttCalcQbtSize() const {
+    return using_att_calc_qbt_size_;
+  }
   void SetUsingGlobalTpipe(bool using_global_tpipe);
   Status GetCVFusionCubeOutputUBTensorIdAndQueId(const ascir::ImplGraph &graph);
   Status LocalTensorDefine(std::string &result) const;
