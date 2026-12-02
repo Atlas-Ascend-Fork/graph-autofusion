@@ -24,6 +24,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -75,6 +76,8 @@ void LoadDialects(MLIRContext &context) {
   context.getOrLoadDialect<afir::AFIRDialect>();
   context.getOrLoadDialect<ascendc::AscendCDialect>();
   context.getOrLoadDialect<func::FuncDialect>();
+  context.getOrLoadDialect<scf::SCFDialect>();
+  context.getOrLoadDialect<arith::ArithDialect>();
 }
 
 OwningOpRef<ModuleOp> ParseBufferizedBinary(MLIRContext &context, llvm::StringRef operationName,
@@ -502,6 +505,38 @@ TEST(BinaryElementwiseL2CapabilityTest, ProductRegistrationRejectsMutationAfterF
   ASSERT_TRUE(succeeded(registerAscendCImplementations(registry)));
   ASSERT_TRUE(succeeded(registry.freeze()));
   EXPECT_TRUE(failed(registerAscendCImplementations(registry)));
+}
+
+// 调度视图下，广播源若来自函数参数（块参数），不属于“循环内每轮重新产生”的值，
+// 仍应按循环不变量处理。这里把 maximum 放进一个 scf.for，源是块参数，确认能力查询
+// 仍能选中 mem 的 tensor-tensor 实现，且新判据不会把块参数误判成循环内刷新。
+TEST(BinaryElementwiseL2CapabilityTest, BlockArgumentBroadcastStaysLoopInvariant) {
+  MLIRContext context;
+  LoadDialects(context);
+  auto registry = CreateRegistry(context);
+  ASSERT_TRUE(registry);
+  ascend::instruction::CapabilityQuery query(*registry);
+  ascend::TargetProfile target = CreateMemBasedTargetProfile();
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%p: !ascendc.local_tensor<1x1x32xf32>, %c: !ascendc.local_tensor<1x2x32xf32>, %dst: !ascendc.local_tensor<1x2x32xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %m = afir.maximum %p, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto candidates =
+      query.queryLowering(FindOperation(*module, "afir.maximum"), ascend::instruction::QueryContext{target});
+  ASSERT_TRUE(succeeded(candidates));
+  const auto *tensorTensor = FindCandidate(*candidates, "maximum.tensor_tensor");
+  ASSERT_NE(tensorTensor, nullptr);
+  EXPECT_EQ(tensorTensor->support.getState(), ascend::instruction::SupportState::Supported);
 }
 
 TEST(BinaryElementwiseL2CapabilityTest, SingletonScalarCannotAliasOutput) {

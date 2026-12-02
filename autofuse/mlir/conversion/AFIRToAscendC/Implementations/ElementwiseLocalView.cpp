@@ -11,6 +11,7 @@
 #include "conversion/AFIRToAscendC/Implementations/ElementwiseLocalView.h"
 
 #include "conversion/AFIRToAscendC/Implementations/ElementwiseApiFamily.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "dialect/AFIR/IR/AFIR.h"
 #include "dialect/AFIR/IR/SymbolicBuilder.h"
 #include "dialect/AFIR/Support/SymbolicExpression.h"
@@ -586,6 +587,34 @@ LocalViewCompatibility checkWholeTensorShapes(Operation *op, const OperandPartit
   return LocalViewCompatibility::Compatible;
 }
 
+// 广播源是否在 op 所在的同一个循环体内每轮重新产生（例如循环内的 load / remove_pad）。
+// 只有“源是循环不变量、跨迭代复用”时，才要求目的 buffer 与源分开：那种形态下原地写会把
+// 后一轮还要读的源冲掉。源在循环体内每轮重算时，本轮写完就不再需要它，逐元素算子先读后写，
+// 原地复用是安全的。
+bool sourceRefreshedInSameLoop(Operation *op, Value value) {
+  if (!op || !value) {
+    return false;
+  }
+  auto loop = op->getParentOfType<scf::ForOp>();
+  if (!loop) {
+    return false;
+  }
+  if (isa<BlockArgument>(value)) {
+    // 归纳变量/块参数不是“每轮重新产生”的值，按循环不变量处理。
+    return false;
+  }
+  Operation *definer = value.getDefiningOp();
+  if (!definer) {
+    return false;
+  }
+  for (Operation *parent = definer->getParentOp(); parent != nullptr; parent = parent->getParentOp()) {
+    if (parent == loop.getOperation()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 LocalViewCompatibility checkLocalTensorAliasing(Value value, Value destinationValue, TensorDescAttr desc,
                                                 TensorDescAttr destination, bool requireDistinctStorage = false);
 
@@ -631,7 +660,8 @@ LocalViewCompatibility collectCompatibleLocalTensors(Operation *op, const Operan
       // broadcast with identical local vector lanes can reuse the loaded tile.
       const bool scheduledOuterBroadcast =
           !broadcastInline && op->hasAttr(kSchedAttrName) && broadcastDomain && sameStrides(desc, destinationDesc) &&
-          checkLocalTensorAliasing(value, destination, desc, destinationDesc, /*requireDistinctStorage=*/true) ==
+          checkLocalTensorAliasing(value, destination, desc, destinationDesc,
+                                   /*requireDistinctStorage=*/!sourceRefreshedInSameLoop(op, value)) ==
               LocalViewCompatibility::Compatible;
       if (tensor.side == VectorTensor::Side::Destination ||
           !(broadcastInline ? broadcastDomain
