@@ -32,6 +32,7 @@
 #include "schedule_result.h"
 #include "task_generator/indirect_load_schedule_case_generator.h"
 #include "task_generator/indirect_load/indirect_load_simt_emission.h"
+#include "task_generator/indirect_load/indirect_load_view_layout.h"
 
 namespace {
 constexpr int64_t kSimtDcacheSize = 32 * 1024;
@@ -2119,6 +2120,31 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkBuildsInputInnerAxisFromInputBound
             ascgen_utils::indirect_load::TemplateRole::kSkInputBoundary);
   ExpectAxisNames(sk_graph, input_boundary->outputs()[0]->attr.axis, {"z0", "z1", "z2", "z3"});
   ExpectAxisNames(sk_graph, input_inner_axis->from, {"z2", "z3"});
+}
+
+// SK 模板 boundary 随输出视图连续性取值：axis=0 且输出视图行主序连续时取输出 rank（outer=
+// 完整输出，避免合成单轴使 IL 全量驻留被 UB filter 淘汰）；首轴尺寸为 1、stride 为 0 的不连续
+// 视图（torchair embedding 产物 [1, N]/[0, 1]）调度期无法合并到模板 outer 轴，保持 gather 轴位置。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkBoundaryFollowsOutputViewContinuity) {
+  af::AscGraph graph("sk_boundary_view_ut_graph");
+  const auto rows = graph.CreateSizeVar(1L);
+  const auto width = graph.CreateSizeVar(64L);
+  const auto out_axis0 = graph.CreateAxis("out0", rows);
+  const auto out_axis1 = graph.CreateAxis("out1", width);
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  const auto il_node = graph.AddNode(indirect_load);
+  ASSERT_NE(il_node, nullptr);
+  SetNodeView(indirect_load, af::DT_FLOAT, {out_axis0.id, out_axis1.id}, {rows, width}, {af::ops::Zero, af::ops::One});
+
+  EXPECT_FALSE(optimize::indirect_load_detail::IsOutputViewContinuous(il_node));
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
+
+  // 尺寸为 1 的首轴 stride 须等于后续轴跨度（repeats[a1] * strides[a1]）才视为连续。
+  il_node->outputs[0].attr.strides = {width, af::ops::One};
+  EXPECT_TRUE(optimize::indirect_load_detail::IsOutputViewContinuous(il_node));
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 2UL);
+  // gather 轴不在首维时 boundary 始终取 gather 轴位置。
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 1UL), 1UL);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, GeneratorTaskKeepsSkPartitionOrder) {

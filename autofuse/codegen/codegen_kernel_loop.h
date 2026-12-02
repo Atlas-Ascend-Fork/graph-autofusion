@@ -167,6 +167,9 @@ struct Loop {
   struct Loop *parent;
   std::vector<LoopBody> bodys;
   std::set<const ApiCall *> used_calls = {};
+  // 本循环体作用域内已按张量向量化视图发射 actual_size/loop_size 的 IsInner 轴：
+  // 子循环的 IndirectLoad 内轴发射据此去重，同一作用域内不重复定义 loop_size。
+  std::set<ascir::AxisId> emitted_inner_axes = {};
   bool is_graph_has_reduce_node = false;  // 当前图上是否有reduce节点
   bool is_ar = false;                     // 如果图上有reduce节点  是否为AR
   explicit Loop(const ascir::AxisId axis);

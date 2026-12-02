@@ -68,6 +68,22 @@ ApiCall *FindIndirectLoadOpCall(Loop *loop, bool require_direct_gm) {
   return nullptr;
 }
 
+// IsInner 轴的 actual_size/loop_size 发射点有两处：循环体顶部按张量向量化视图统一发射
+// （下方 EmitInnerLoopSizeAndActualSize），以及含 IndirectLoad 的 TileInner 子循环在循环头之前
+// 发射。后者落在父循环体作用域内，父循环已为同一轴发射过时不再重复定义（否则设备侧
+// redefinition）。
+void EmitInnerLoopSizeAndActualSize(Loop &loop, const Tiler &tiler, ascir::AxisId axis_id, std::stringstream &ss) {
+  const std::string loop_size_code = tiler.GenInnerLoopSizeAndActualSize(axis_id, loop.axis_id);
+  if (!loop_size_code.empty()) {
+    loop.emitted_inner_axes.insert(axis_id);
+  }
+  ss << loop_size_code;
+}
+
+bool IsLoopSizeEmittedByParent(const Loop &loop, ascir::AxisId axis_id) {
+  return loop.parent != nullptr && loop.parent->emitted_inner_axes.count(axis_id) != 0UL;
+}
+
 // [SIMT 融合组·hoist 点 primary 优先] FindIndirectLoadOpCall 返回循环树 DFS 序中第一个
 // 行为合格的 IndirectLoad 调用，不校验其是否融合组 primary。设计假设“成员按拓扑序位于
 // primary 之后”在多 gather 水平融合场景下不成立（成员可在 DFS 序中先于 primary）：
@@ -1136,12 +1152,14 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
 
   const auto &axis = tiler.GetAxis(this->axis_id);
   current_axis.push_back(this->axis_id);
+  emitted_inner_axes.clear();
   if (axis.type == Axis::Type::kAxisTypeBlockOuter) {
     CreateInnerLoopSizeAndActualSize(tpipe, tiler, axis, ss);
     GE_CHK_STATUS_RET(this->GenerateBody(tiler, tpipe, current_axis, ss, cache_context),
                       "Codegen generate body failed when axis type is block outer");
   } else {
-    if (axis.type == Axis::Type::kAxisTypeTileInner && FindIndirectLoadOpCall(this, false) != nullptr) {
+    if (axis.type == Axis::Type::kAxisTypeTileInner && FindIndirectLoadOpCall(this, false) != nullptr &&
+        !IsLoopSizeEmittedByParent(*this, axis.id)) {
       ss << tiler.GenInnerLoopSizeAndActualSize(axis.id, axis.split_pair_other_id);
     }
     if (axis.type != Axis::Type::kAxisTypeBlockInner && this->is_graph_has_reduce_node) {
@@ -1277,7 +1295,7 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
       for (const auto &tensor : tpipe.tensors) {
         for (auto axis_id : tensor.second.vectorized_axis) {
           if (vectorized_axis.find(axis_id) == vectorized_axis.end()) {
-            ss << tpipe.tiler.GenInnerLoopSizeAndActualSize(axis_id, this->axis_id);
+            EmitInnerLoopSizeAndActualSize(*this, tiler, axis_id, ss);
             vectorized_axis.insert(axis_id);
           }
         }
