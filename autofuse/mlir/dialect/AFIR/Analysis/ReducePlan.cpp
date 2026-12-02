@@ -44,16 +44,6 @@ LogicalResult failWithReason(std::string *diagnostic, llvm::StringRef reason) {
   return failure();
 }
 
-// 检查 stride 是否为字面量 0。bridge 将调度器零 stride 固定序列化为 "0"，
-// 因此可按文本判断，不必为此引入 SymEngine。
-// 无法确认时按非零处理，使不确定输入被拒绝，而不是误判归约后生成错误结果。
-bool isZeroExpr(ExprAttr expr) {
-  if (!expr) {
-    return false;
-  }
-  return expr.getValue().getValue().trim() == "0";
-}
-
 // 被归约的维：destination 在这一维不前进（stride 0），而 input 前进。
 // 两侧都为 0 的维是广播维，不是归约维——`CalcReduceTmpSize` 的 `r_in_ub_exp`
 // 用的也是这条判据（`ascir/reg_func/reduce.cpp:66-70`）。
@@ -69,7 +59,7 @@ LogicalResult collectReducedAxes(TensorDescAttr input, TensorDescAttr destinatio
     return failWithReason(diagnostic, "stride list length does not match the axis list");
   }
   for (auto [index, axisId] : llvm::enumerate(axis)) {
-    if (isZeroExpr(destinationStrides[index]) && !isZeroExpr(inputStrides[index])) {
+    if (mlir::afir::isZeroExpr(destinationStrides[index]) && !mlir::afir::isZeroExpr(inputStrides[index])) {
       reducedAxes.insert(axisId);
     }
   }
@@ -136,6 +126,16 @@ FailureOr<ReduceDescriptors> getReduceDescriptors(Operation *op, std::string *di
 }
 
 }  // namespace
+
+// 检查 stride 是否为字面量 0。bridge 将调度器零 stride 固定序列化为 "0"，
+// 因此可按文本判断，不必为此引入 SymEngine。
+// 无法确认时按非零处理，使不确定输入被拒绝，而不是误判归约后生成错误结果。
+bool isZeroExpr(ExprAttr expr) {
+  if (!expr) {
+    return false;
+  }
+  return expr.getValue().getValue().trim() == "0";
+}
 
 FailureOr<ReduceAccumulationInfo> analyzeReduceAccumulation(Operation *op, std::string *diagnostic) {
   if (diagnostic != nullptr) {
