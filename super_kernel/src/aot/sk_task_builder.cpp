@@ -778,16 +778,24 @@ void SkTaskBuilder::RemoveRedundantCrossSync(const std::vector<SkTaskDesc> &task
   const size_t invalid = std::numeric_limits<size_t>::max();
   size_t lastAic = invalid;
   size_t lastAiv = invalid;
+  bool aicSetFlag = false;
+  bool aivSetFlag = false;
   for (size_t i = 0; i < tasks.size(); ++i) {
     if (tasks[i].kind == SkTaskKind::KERNEL) {
       if (UsesAic(tasks[i].queueType)) {
         lastAic = i;
+        aicSetFlag = false;
       }
       if (UsesAiv(tasks[i].queueType)) {
         lastAiv = i;
+        aivSetFlag = false;
       }
-      continue;
     }
+    // Track SETs from the last kernel through intervening events on each queue.
+    // A WAIT cannot replace the kernel cross sync if a SET has already been emitted.
+    aicSetFlag |= !context.syncInfos[i].cubSendInfo.empty();
+    aivSetFlag |= !context.syncInfos[i].vecSendInfo.empty();
+
     if (tasks[i].kind != SkTaskKind::WAIT) {
       continue;
     }
@@ -800,10 +808,10 @@ void SkTaskBuilder::RemoveRedundantCrossSync(const std::vector<SkTaskDesc> &task
     if (candidate == invalid) {
       continue;
     }
-    if (tasks[i].queueType == SkQueueType::AIC && context.syncInfos[candidate].cubSendInfo.empty()) {
+    if (tasks[i].queueType == SkQueueType::AIC && !aicSetFlag) {
       context.syncInfos[candidate].crossSyncInfo.erase(static_cast<size_t>(SkQueueType::AIC));
       SK_LOGI("Remove redundant cross sync: task[%zu] -> task[%zu], remove CUB_TO_CUB hint", candidate, i);
-    } else if (tasks[i].queueType == SkQueueType::AIV && context.syncInfos[candidate].vecSendInfo.empty()) {
+    } else if (tasks[i].queueType == SkQueueType::AIV && !aivSetFlag) {
       context.syncInfos[candidate].crossSyncInfo.erase(static_cast<size_t>(SkQueueType::AIV));
       SK_LOGI("Remove redundant cross sync: task[%zu] -> task[%zu], remove VEC_TO_VEC hint", candidate, i);
     } else {
