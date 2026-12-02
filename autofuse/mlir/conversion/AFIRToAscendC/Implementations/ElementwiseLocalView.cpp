@@ -11,7 +11,6 @@
 #include "conversion/AFIRToAscendC/Implementations/ElementwiseLocalView.h"
 
 #include "conversion/AFIRToAscendC/Implementations/ElementwiseApiFamily.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "dialect/AFIR/IR/AFIR.h"
 #include "dialect/AFIR/IR/SymbolicBuilder.h"
 #include "dialect/AFIR/Support/SymbolicExpression.h"
@@ -24,6 +23,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/DenseSet.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include <limits>
 
@@ -572,6 +573,118 @@ LocalViewCompatibility analyzeElementwiseLocalView(Operation *op, ArrayRef<unsig
 
 namespace {
 
+// 找循环体内“写的就是源这个视图”、且支配 op 的最近一次 destination-style 写入者。
+// 同一块存储的其它视图（另一段子区域、或无法证明覆盖的别名视图）都不算；没有 AscendC
+// 视图的区间覆盖分析，保守按“未覆盖”处理。
+Operation *FindLastWriterOfSourceView(Operation *op, scf::ForOp loop, Value value, const DominanceInfo &dominance) {
+  Operation *lastWriter = nullptr;
+  loop.getBody()->walk([&](Operation *candidate) {
+    if (candidate == op) {
+      return;
+    }
+    auto partition = getOperandPartition(candidate);
+    if (failed(partition)) {
+      return;
+    }
+    const bool writesSource =
+        llvm::any_of(partition->destinations(candidate), [&](Value destination) { return destination == value; });
+    if (!writesSource || !dominance.dominates(candidate, op)) {
+      return;
+    }
+    if (lastWriter == nullptr || dominance.dominates(lastWriter, candidate)) {
+      lastWriter = candidate;
+    }
+  });
+  return lastWriter;
+}
+
+// 写入者的调度是否允许每轮都重算。`exec_condition` 是缓存型标记：只在部分迭代执行，
+// 其余迭代沿用上一轮结果。主流水线里这类算子会先被 ExecConditionPass 包进 `scf.if`，
+// 属性检查主要给 `afir.vector_func` 内下不插守卫的形态兜底。
+bool WriterRunsEveryIteration(Operation *writer) {
+  auto sched = writer->getAttrOfType<afir::ScheduleAttr>(kSchedAttrName);
+  return !sched || sched.getExecCondition() == afir::ExecCondition::NoCache;
+}
+
+// 写入者所在区域是否是 op 的祖先区域（或同一区域）：这样它的执行次数不少于 op。
+// 写入者嵌得比 op 更深时，支配关系已经把它排除了。
+// 注意：多数形态下本条被支配关系蕴含（MLIR 跨区域支配会把 op 归一到写入者所在区域，归不
+// 进去直接为假）。保留它是为覆盖 `enclosingOpOk` 那一支——写入者恰好是 op 的祖先 op 时
+// `dominates` 也返回真，本条同样返回真。属冗余防御，不是独立判据。
+bool WriterRegionEnclosesOp(Operation *op, scf::ForOp loop, Operation *writer) {
+  for (Operation *ancestor = op->getParentOp(); ancestor != nullptr; ancestor = ancestor->getParentOp()) {
+    if (ancestor == writer->getParentOp()) {
+      return true;
+    }
+    if (ancestor == loop.getOperation()) {
+      break;
+    }
+  }
+  return false;
+}
+
+// 这个使用是否在读 value。destination-style 的 op 看 inputs；其余（入队、对源建子视图等）
+// 没有 inputs 可查，任何 operand 出现 value 都按读处理。
+bool IsReadOfValue(Operation *user, Value value) {
+  auto partition = getOperandPartition(user);
+  if (succeeded(partition)) {
+    return llvm::is_contained(partition->inputs(user), value);
+  }
+  return llvm::is_contained(user->getOperands(), value);
+}
+
+// 同一轮里 op 之后是否还有读者：op 把结果写进与源相同的存储后，源的内容已经没了。
+// 读者按支配关系判定——op 支配的任何使用都在 op 之后执行，嵌套循环、条件区域一并覆盖；
+// 循环之后的读者依赖“分配器按活跃区间复用”这一外部不变量，此处不查。
+// 已知限制：读者集合只来自源视图的 SSA 使用者。同存储的兄弟视图（另一个
+// reinterpret_cast/subindex）在 op 之前建好、op 之后才读，或经队列（enque/deque）把同一
+// 块存储交出后再读，都不会出现在 value.getUsers() 里。正确区分“读源那段字节”还是“读目的
+// 那段字节”依赖 reuse_id/slot_count 的槽位语义（后续项 2），因此这里不做“同根即读者”的
+// 粗判：真实 IR 里结果正是经队列交出、再用 reinterpret_cast 读的，粗判会把正常消费一并拒掉。
+bool HasLaterReader(Operation *op, Operation *writer, Value value, const DominanceInfo &dominance) {
+  for (Operation *user : value.getUsers()) {
+    if (user == op || user == writer || !dominance.dominates(op, user)) {
+      continue;
+    }
+    if (IsReadOfValue(user, value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+// 广播源这个视图，在 op 所在的循环里是否每轮都被无条件重写。
+// 判据看的是“往这个视图写数据的 op”（destination-style 的 writer），不是 SSA 视图
+// （reinterpret / subindex）由谁定义：视图的位置与数据新鲜度无关。要求写入的就是源这个
+// 视图本身、支配 op、所在区域包住 op、不带 `exec_condition`，且同一轮 op 之后没有别的
+// 读者——各条边界的理由见上面各 helper 的注释。
+bool isSourceViewRewrittenEachIteration(Operation *op, Value value) {
+  if (!op || !value) {
+    return false;
+  }
+  auto loop = op->getParentOfType<scf::ForOp>();
+  if (!loop) {
+    return false;
+  }
+  if (isa<BlockArgument>(value)) {
+    // 块参数（函数入参、循环携带值）没有循环体内的写入者。
+    return false;
+  }
+  DominanceInfo dominance(loop.getOperation());
+  Operation *lastWriter = FindLastWriterOfSourceView(op, loop, value, dominance);
+  if (lastWriter == nullptr || !WriterRunsEveryIteration(lastWriter)) {
+    return false;
+  }
+  if (!WriterRegionEnclosesOp(op, loop, lastWriter)) {
+    return false;
+  }
+  return !HasLaterReader(op, lastWriter, value, dominance);
+}
+
+namespace {
+
 LocalViewCompatibility checkWholeTensorShapes(Operation *op, const OperandPartition &partition,
                                               ArrayRef<unsigned> scalarInputs) {
   // GetSize counts the whole destination; every tensor input must have the same shape.
@@ -585,34 +698,6 @@ LocalViewCompatibility checkWholeTensorShapes(Operation *op, const OperandPartit
     }
   }
   return LocalViewCompatibility::Compatible;
-}
-
-// 广播源是否在 op 所在的同一个循环体内每轮重新产生（例如循环内的 load / remove_pad）。
-// 只有“源是循环不变量、跨迭代复用”时，才要求目的 buffer 与源分开：那种形态下原地写会把
-// 后一轮还要读的源冲掉。源在循环体内每轮重算时，本轮写完就不再需要它，逐元素算子先读后写，
-// 原地复用是安全的。
-bool sourceRefreshedInSameLoop(Operation *op, Value value) {
-  if (!op || !value) {
-    return false;
-  }
-  auto loop = op->getParentOfType<scf::ForOp>();
-  if (!loop) {
-    return false;
-  }
-  if (isa<BlockArgument>(value)) {
-    // 归纳变量/块参数不是“每轮重新产生”的值，按循环不变量处理。
-    return false;
-  }
-  Operation *definer = value.getDefiningOp();
-  if (!definer) {
-    return false;
-  }
-  for (Operation *parent = definer->getParentOp(); parent != nullptr; parent = parent->getParentOp()) {
-    if (parent == loop.getOperation()) {
-      return true;
-    }
-  }
-  return false;
 }
 
 LocalViewCompatibility checkLocalTensorAliasing(Value value, Value destinationValue, TensorDescAttr desc,
@@ -660,9 +745,9 @@ LocalViewCompatibility collectCompatibleLocalTensors(Operation *op, const Operan
       // broadcast with identical local vector lanes can reuse the loaded tile.
       const bool scheduledOuterBroadcast =
           !broadcastInline && op->hasAttr(kSchedAttrName) && broadcastDomain && sameStrides(desc, destinationDesc) &&
-          checkLocalTensorAliasing(value, destination, desc, destinationDesc,
-                                   /*requireDistinctStorage=*/!sourceRefreshedInSameLoop(op, value)) ==
-              LocalViewCompatibility::Compatible;
+          (checkLocalTensorAliasing(value, destination, desc, destinationDesc,
+                                    /*requireDistinctStorage=*/true) == LocalViewCompatibility::Compatible ||
+           isSourceViewRewrittenEachIteration(op, value));
       if (tensor.side == VectorTensor::Side::Destination ||
           !(broadcastInline ? broadcastDomain
                             : scheduledOuterBroadcast ||

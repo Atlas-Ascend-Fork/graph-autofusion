@@ -11,8 +11,8 @@
 // 判据要在“广播源是循环不变量”与“源在循环内每轮重算”之间区分，后者不能要求不同存储。
 // 这份 IR 取自真实失败现场（`afir.maximum` 的广播侧 repeats=1/stride=0 且与目的同 buffer），
 // 收敛后作为回归输入。
-// RUN: af-opt --afir-select-implementation --target=Ascend910B1 %s | FileCheck %s --check-prefix=SELECT
-// RUN: af-opt --afir-select-implementation --convert-afir-to-ascendc --afir-gen-tiling-data --afir-gen-kernel-entry --target=Ascend910B1 %s | FileCheck %s --check-prefix=LOWER
+// RUN: af-opt --afir-select-implementation --target=Ascend910_9362 %s | FileCheck %s --check-prefix=SELECT
+// RUN: af-opt --afir-select-implementation --convert-afir-to-ascendc --afir-gen-tiling-data --afir-gen-kernel-entry --target=Ascend910_9362 %s | FileCheck %s --check-prefix=LOWER
 #map = affine_map<(d0, d1, d2) -> ()>
 #map1 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
 #map2 = affine_map<(d0, d1, d2, d3) -> ()>
@@ -438,5 +438,12 @@ module @autofused_maximum_9812a64a50cfa670fe14fcdebac2ad22_subgraph0_plan0 attri
 
 // SELECT-LABEL: func.func private @stage0_template0
 // SELECT: id = "maximum.tensor_tensor
+// SELECT-LABEL: func.func private @stage0_template1
+// SELECT: maximum.row_broadcast_inline
 // LOWER-LABEL: func.func private @stage0_template0
 // LOWER: ascendc.max_l2
+// LOWER-LABEL: func.func private @stage0_template1
+// LOWER: ascendc.binary_brc_inline
+// 注：stage0_template1 的条件写 CHECK 记录的是这条形态的既有行为（!3404 前后一致），
+// 不能当作本 PR 新判据的端到端证据；新判据由 BinaryElementwiseL2CapabilityTest 里
+// 直接调用 isSourceViewRewrittenEachIteration 的单测覆盖。
