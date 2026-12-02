@@ -3705,6 +3705,14 @@ TEST_F(IndirectLoadConstructFromNodesTest, SimtFusedDualOffsetKeepsStridedStoreI
   const auto u32_store_pos = generated.find("t.out0[store_coord_0 * ", u32_body_pos);
   ASSERT_NE(u32_store_pos, std::string::npos) << "u32 variant store must address by target strides.";
   EXPECT_NE(generated.find("store_coord_1", u32_store_pos), std::string::npos);
+  // u32 变体 Store 坐标分解：被积元按 wide_type 提升，UintDiv 三实参同型——裸 output_index 为
+  // uint32，与 uint64 magic/shift 混参则生成 kernel 编译失败（deduced conflicting types）。
+  const std::string u32_store_body = generated.substr(u32_body_pos);
+  EXPECT_NE(u32_store_body.find("Simt::UintDiv(static_cast<uint64_t>(output_index), context.rt_div_magic_"),
+            std::string::npos)
+      << "u32 variant must promote the dividend before UintDiv.";
+  EXPECT_EQ(u32_store_body.find("Simt::UintDiv(output_index,"), std::string::npos)
+      << "u32 variant must not feed the raw uint32 output_index into the uint64 magic/shift fields.";
 }
 
 // [strided GM 目标寻址·检视意见] register_merge 的 Store 目标视图元数据缺失/秩不一致
@@ -4015,6 +4023,108 @@ TEST_F(IndirectLoadSimtFusedUbMergeTest, KeepsUbMergeStoreRowWidthConstInlineFor
   EXPECT_EQ(store_section.find("t->"), std::string::npos);
   EXPECT_EQ(generated.find("uint64_t rt_size_"), std::string::npos);
   EXPECT_EQ(generated.find("static_cast<uint64_t>(t->"), std::string::npos);
+}
+
+// [fused 双发·L3 UB 归并·对齐行局部目标] embedding 组（kEmbedding rank2/axis0）动态形态同时
+// 发射 u64/u32 两套 FusedBody；成员 value 写 UB 局部目标，目标视图为对齐行（行距 32 ≠ 符号
+// inner）时写回索引走乘移除法分支。FusedCtx 的 rt_div magic/shift 字段恒为 uint64，而 u32
+// 变体的 local_index 为 uint32：Simt::UintDiv 为单模板参数 T UintDiv(T, T, T)，被积元须按
+// wide_type 契约提升为 uint64 求值后截断回 offset_type（与 Load 侧同法），否则生成 kernel
+// 编译失败（deduced conflicting types for parameter 'T'）。单 gather 边界化形态被
+// SimtSupportsDualOffsetBody 排除双发，不覆盖该路径，须以 fused 组变体验证。
+TEST_F(IndirectLoadConstructFromNodesTest, DynamicAlignedUbTargetU32BodyKeepsUintDivArgsConsistent) {
+  ILTestGraph g("simt_fused_embedding_dynamic_ub_merge_aligned");
+  BuildSimtFusedEmbeddingGraph(g);
+  AnnotateSimtFusedUbMergeGroupTemplate(g);
+  const af::Expression One = af::sym::kSymbolOne;
+  // 成员 value（UB 目标）视图整体重置为逻辑 rank-2 对齐行视图（行距 32 ≠ 符号 inner s3），
+  // 模拟调度对齐推断产物（与单 gather RegisterBoundaryValueTensor 同法）。节点 wrapper 的
+  // 输出视图在 AddNode 时快照，须在 Init / AddTensor 之前直接补全。
+  for (const char *il_name : {"indirect_load0", "indirect_load1"}) {
+    const auto node = g.graph.FindNode(il_name);
+    ASSERT_NE(node, nullptr);
+    node->outputs[0].attr.axis = {g.z2.id, g.z3.id};
+    node->outputs[0].attr.repeats = {g.s2, g.s3};
+    node->outputs[0].attr.strides = {af::Symbol(32L), One};
+    node->outputs[0].attr.vectorized_axis = {g.z2.id, g.z3.id};
+    node->outputs[0].attr.vectorized_strides = {af::Symbol(32L), One};
+  }
+
+  auto il0 = g.graph.FindNode("indirect_load0");
+  ASSERT_NE(il0, nullptr);
+  Tiler tiler;
+  SetupTiler(g.graph, tiler);
+  TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(g.graph);
+  IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
+  ASSERT_EQ(call.Init(il0), af::SUCCESS);
+  ApiTensor x1, x2;
+  x1.id = il0->inputs[0].attr.mem.tensor_id;
+  x2.id = il0->inputs[1].attr.mem.tensor_id;
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  for (const char *tensor_name : {"x_load0", "idx_load0", "x_load1", "idx_load1", "indirect_load0", "indirect_load1"}) {
+    const auto node = g.graph.FindNode(tensor_name);
+    ASSERT_NE(node, nullptr);
+    tpipe.AddTensor(*node->outputs()[0]);
+  }
+  ascir::AxisId outer_tb = af::kIdNone;
+  for (const auto &axis : g.graph.GetAllAxis()) {
+    if (axis != nullptr && axis->name == "z2z3Tb") outer_tb = axis->id;
+  }
+  ASSERT_NE(outer_tb, af::kIdNone);
+  std::string generated;
+  ASSERT_EQ(call.Generate(tpipe, {outer_tb}, generated), af::SUCCESS);
+
+  // 双发基线：u64/u32 两套 FusedBody 均发射（L3 UB 归并不改变 fused 双发门控）。
+  const auto u64_pos = generated.find("struct FusedBody_u64 {");
+  const auto u32_pos = generated.find("struct FusedBody_u32 {");
+  ASSERT_NE(u64_pos, std::string::npos) << "dynamic embedding group must emit the uint64 fused body.";
+  ASSERT_NE(u32_pos, std::string::npos) << "dynamic embedding group must emit the uint32 fused body (dual gate).";
+  ASSERT_LT(u64_pos, u32_pos);
+  const std::string u32_body = generated.substr(u32_pos);
+  const std::string store_prefix = "t.val0[";
+  const auto store_pos = u32_body.find(store_prefix);
+  ASSERT_NE(store_pos, std::string::npos) << "u32 variant must write the member value to its UB local target.";
+  const auto index_begin = store_pos + store_prefix.size();
+  const auto store_end = u32_body.find("] = o.v0;", index_begin);
+  ASSERT_NE(store_end, std::string::npos);
+  const std::string store_index = u32_body.substr(index_begin, store_end - index_begin);
+  EXPECT_NE(store_index.find("UintDiv"), std::string::npos)
+      << "aligned-row UB target with symbolic inner must take the magic/shift division branch.";
+  EXPECT_EQ(store_index.find("Simt::UintDiv(local_index,"), std::string::npos)
+      << "uint32 local_index must not be fed into the uint64 FusedCtx magic/shift fields, store_index: " << store_index;
+  // [P3] fused u32 变体配 32 位 magic 对：三实参全 u32 的 32 位乘移（64 位 mulhi 在 AIV 上是
+  // 长序列且引发寄存器溢出），不再把被积元提升到 uint64。
+  EXPECT_NE(store_index.find("Simt::UintDiv(static_cast<uint32_t>(local_index), context.rt_div_magic32_"),
+            std::string::npos)
+      << "u32 variant must feed the uint32 dividend into the 32-bit magic pair, store_index: " << store_index;
+  EXPECT_EQ(store_index.find("static_cast<uint64_t>(local_index)"), std::string::npos)
+      << "u32 variant must not promote the dividend to uint64, store_index: " << store_index;
+  EXPECT_NE(generated.find("uint32_t rt_div_magic32_"), std::string::npos)
+      << "FusedCtx_u32 must declare the 32-bit magic fields.";
+  // 预算须带除零/32 位域保护（<uint32_t> 公式内部有 / divisor，u64 版本为比较/减法实现）：
+  // 与 post-Reduce 口径一致——为 0 以 1 代除、≥ 2^32 不预算。FusedCtx 初始化在 use_u32 守卫
+  // 之前无条件执行，空张量（rt_size=0）场景下不得在 kernel 入口除 0。
+  EXPECT_NE(generated.find("!= 0U ? fctx_u32.rt_size_0 : 1U;"), std::string::npos)
+      << "zero runtime size must be substituted by 1 before the 32-bit magic precompute.";
+  EXPECT_NE(generated.find("if ((div_size >> 32U) == 0U) {"), std::string::npos)
+      << "32-bit magic must only be precomputed when the divisor fits the 32-bit domain.";
+  EXPECT_NE(generated.find("IndirectLoadGetUintDivMagicAndShift<uint32_t>(magic32, shift32, static_cast<uint32_t>("
+                           "div_size));"),
+            std::string::npos)
+      << "FusedCtx_u32 must precompute the 32-bit magic with the guarded 32-bit formula.";
+  EXPECT_EQ(generated.find("GetUintDivMagicAndShift<uint32_t>(fctx_u32."), std::string::npos)
+      << "the unguarded 32-bit magic precompute must be gone.";
+  EXPECT_EQ(store_index.rfind("static_cast<uint32_t>(", 0UL), 0UL)
+      << "write store_index must be truncated back to the 32-bit offset type.";
+  // u64 变体不受影响：仍按 wide_type（空操作）形态使用 64 位 magic 字段，不引用 32 位 magic 对。
+  const auto u64_end = generated.find("\n  };\n", u64_pos);
+  ASSERT_NE(u64_end, std::string::npos);
+  const std::string u64_body = generated.substr(u64_pos, u64_end - u64_pos);
+  EXPECT_NE(u64_body.find("Simt::UintDiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"), std::string::npos)
+      << "u64 variant must keep the uint64 magic form.";
+  EXPECT_EQ(u64_body.find("magic32"), std::string::npos) << "u64 variant must not reference the 32-bit magic pair.";
 }
 
 TEST_F(IndirectLoadConstructFromNodesTest, DeclaresSimtFusedUbMergeGroupPerTileInLoopBeforeFusedTargets) {
@@ -4970,8 +5080,9 @@ TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionRejectsNonInnerVectorize
 TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionDynamicRowWidthUsesMagicDiv) {
   std::string definition;
   EmitBoundaryFusionLocalRowBody(BoundaryRowView::kVectorizedDynamic, definition);
-  EXPECT_NE(definition.find("Simt::UintDiv(local_index, context.rt_div_magic_"), std::string::npos)
-      << "dynamic row width must use the magic/shift division sequence";
+  EXPECT_NE(definition.find("Simt::UintDiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"),
+            std::string::npos)
+      << "dynamic row width must use the magic/shift division sequence on the wide-type dividend";
   EXPECT_NE(definition.find("context.rt_size_"), std::string::npos)
       << "dynamic inner width must be carried via the Context runtime size field";
   EXPECT_EQ(definition.find("(local_index / ("), std::string::npos)

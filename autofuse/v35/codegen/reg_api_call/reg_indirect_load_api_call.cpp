@@ -118,6 +118,21 @@ class SimtRuntimeSizeRegistry {
   static std::string ShiftFieldRef(size_t index) {
     return "context." + ShiftFieldName(index);
   }
+  // [u32 变体 32 位 magic] 与 rt_size_N 配对的 32 位公式 magic/shift（仅 fused u32 变体的
+  // FusedCtx 发射并预算；单 gather Context 的 magic 字段已随偏移宽度声明，无需另配）。
+  // 32 位 body 的除法走 32 位乘移序列：64 位 mulhi 在 AIV 上是长序列且引发寄存器溢出。
+  static std::string Magic32FieldName(size_t index) {
+    return "rt_div_magic32_" + std::to_string(index);
+  }
+  static std::string Shift32FieldName(size_t index) {
+    return "rt_div_shift32_" + std::to_string(index);
+  }
+  static std::string Magic32FieldRef(size_t index) {
+    return "context." + Magic32FieldName(index);
+  }
+  static std::string Shift32FieldRef(size_t index) {
+    return "context." + Shift32FieldName(index);
+  }
 
   // 除数静态：字面量除法（aicc 折叠）；除数运行期：magic 乘移除法。返回值为商表
   // 达式；quotient_var 非空时改为「先声明商变量再引用」两段式（避免上层取模展开
@@ -128,16 +143,20 @@ class SimtRuntimeSizeRegistry {
     const std::string rendered = InlineOrContext(divisor, tpipe, offset_type);
     size_t index = 0UL;
     const bool is_runtime = TryGetContextIndex(divisor, tpipe, index);
+    // Context 带 32 位 magic 对且偏移类型为 uint32_t 时改走 32 位字段（三实参全 u32）。
+    const bool use_magic32 = with_magic32_ && offset_type == "uint32_t";
+    const std::string magic_ref = use_magic32 ? Magic32FieldRef(index) : MagicFieldRef(index);
+    const std::string shift_ref = use_magic32 ? Shift32FieldRef(index) : ShiftFieldRef(index);
     if (quotient_var != nullptr && is_runtime) {
       *quotient_var = "index_div_" + std::to_string(div_quotient_count_++);
       quotient_stmts_.push_back("    const " + offset_type + " " + *quotient_var + " = Simt::UintDiv(" + dividend +
-                                ", " + MagicFieldRef(index) + ", " + ShiftFieldRef(index) + ");");
+                                ", " + magic_ref + ", " + shift_ref + ");");
       return *quotient_var;
     }
     if (!is_runtime) {
       return "(" + dividend + ") / " + rendered;
     }
-    return "Simt::UintDiv(" + dividend + ", " + MagicFieldRef(index) + ", " + ShiftFieldRef(index) + ")";
+    return "Simt::UintDiv(" + dividend + ", " + magic_ref + ", " + shift_ref + ")";
   }
 
   // 取模展开为 x - div(x) * divisor（乘法廉价；div(x) 的除数与本层除数一致，直
@@ -150,8 +169,10 @@ class SimtRuntimeSizeRegistry {
     if (!TryGetContextIndex(divisor, tpipe, index)) {
       return "(" + value + ") % " + rendered;
     }
-    return "(" + value + " - Simt::UintDiv(" + value + ", " + MagicFieldRef(index) + ", " + ShiftFieldRef(index) +
-           ") * " + rendered + ")";
+    const bool use_magic32 = with_magic32_ && offset_type == "uint32_t";
+    const std::string magic_ref = use_magic32 ? Magic32FieldRef(index) : MagicFieldRef(index);
+    const std::string shift_ref = use_magic32 ? Shift32FieldRef(index) : ShiftFieldRef(index);
+    return "(" + value + " - Simt::UintDiv(" + value + ", " + magic_ref + ", " + shift_ref + ") * " + rendered + ")";
   }
 
   // 一次坐标分解内累积的商变量声明（发射坐标行前先落地，避免重复内联）。
@@ -162,6 +183,15 @@ class SimtRuntimeSizeRegistry {
 
   size_t div_quotient_count_ = 0UL;
   std::vector<std::string> quotient_stmts_;
+  // 变体发射开关：当前 Context 是否带 32 位 magic 对（见 Magic32FieldName）。开启且偏移类型为
+  // uint32_t 时 UintDiv 改走 32 位字段；u64 变体与单 gather 路径恒为关闭。
+  void SetMagic32(bool enabled) {
+    with_magic32_ = enabled;
+  }
+  bool HasMagic32() const {
+    return with_magic32_;
+  }
+  bool with_magic32_ = false;
   std::vector<std::string> TakeEntries() {
     return std::move(entries_);
   }
@@ -699,11 +729,11 @@ af::Status BuildSimtPerLoadIndexOffsetExpressions(const ascgen_utils::indirect_l
               // 同款（对齐 :647-653）。
               const bool unit_output_stride = af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[out_dim],
                                                                                af::ops::One) == af::TriBool::kTrue;
+              const std::string wide_output = "static_cast<" + wide_type + ">(" + output_index_expr + ")";
               const std::string dividend =
-                  unit_output_stride
-                      ? "static_cast<" + wide_type + ">(" + output_index_expr + ")"
-                      : runtime_sizes.MakeRuntimeDiv(output_index_expr, logical_view.output.strides[out_dim], tpipe,
-                                                     wide_type, &quotient_var);
+                  unit_output_stride ? wide_output
+                                     : runtime_sizes.MakeRuntimeDiv(wide_output, logical_view.output.strides[out_dim],
+                                                                    tpipe, wide_type, &quotient_var);
               const std::string mod_expr = runtime_sizes.MakeRuntimeMod(dividend, view.sizes[dim], tpipe, wide_type);
               std::vector<std::string> quotient_stmts;
               runtime_sizes.TakeQuotientStmts(quotient_stmts);
@@ -784,10 +814,11 @@ af::Status BuildSimtPerLoadIndexOffsetExpressions(const ascgen_utils::indirect_l
           const bool unit_output_stride =
               af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[dim], af::ops::One) == af::TriBool::kTrue;
           std::string quotient_var;
-          const std::string dividend =
-              unit_output_stride ? "static_cast<" + wide_type + ">(" + output_index_expr + ")"
-                                 : runtime_sizes.MakeRuntimeDiv(output_index_expr, logical_view.output.strides[dim],
-                                                                tpipe, wide_type, &quotient_var);
+          const std::string wide_output = "static_cast<" + wide_type + ">(" + output_index_expr + ")";
+          const std::string dividend = unit_output_stride
+                                           ? wide_output
+                                           : runtime_sizes.MakeRuntimeDiv(wide_output, logical_view.output.strides[dim],
+                                                                          tpipe, wide_type, &quotient_var);
           const std::string mod_expr = runtime_sizes.MakeRuntimeMod(dividend, view.sizes[dim], tpipe, wide_type);
           std::vector<std::string> quotient_stmts;
           runtime_sizes.TakeQuotientStmts(quotient_stmts);
@@ -1288,9 +1319,17 @@ af::Status BuildSimtLocalRowWriteIndex(const Tensor *target, const af::Expressio
     // [动态行宽乘移除法] AIV 无硬件除法器，运行期行宽直译软件除/模是逐元素固定开销；复
     // 用注册表 MakeRuntimeDiv/MakeRuntimeMod（Context 初始化处预算 magic/shift，热循环
     // UintDiv 乘移序列）；静态行宽保持字面量除模（aicc 折叠），与既有静态产物一致。
-    const std::string quotient = runtime_sizes.MakeRuntimeDiv("local_index", inner_size, tpipe, offset_type);
-    const std::string remainder = runtime_sizes.MakeRuntimeMod("local_index", inner_size, tpipe, offset_type);
-    write_index = "(" + quotient + ") * (" + stride_expr + ") + " + remainder;
+    // [类型契约] Simt::UintDiv 为单模板参数 T UintDiv(T, T, T)，三实参必须同型；双发 32
+    // 位 body 的 Context 与 FusedCtx 的 rt_div magic/shift 字段恒为 uint64，被积元须在宽类
+    // 型上求值后截断回 offset_type（与 Load 侧 / Store 目标偏移侧的 wide_type 同法）。
+    // Context 带 32 位 magic 对（fused u32 变体）时三实参全 u32 走 32 位乘移，不提升被积元；
+    // 否则按 wide_type 契约提升到 uint64 求值后截断回 offset_type。
+    const bool u32_magic = runtime_sizes.HasMagic32() && offset_type == "uint32_t";
+    const std::string wide_type = (offset_type == "uint32_t" && !u32_magic) ? "uint64_t" : offset_type;
+    const std::string wide_local = "static_cast<" + wide_type + ">(local_index)";
+    const std::string quotient = runtime_sizes.MakeRuntimeDiv(wide_local, inner_size, tpipe, wide_type);
+    const std::string remainder = runtime_sizes.MakeRuntimeMod(wide_local, inner_size, tpipe, wide_type);
+    write_index = "static_cast<" + offset_type + ">((" + quotient + ") * (" + stride_expr + ") + " + remainder + ")";
     return af::SUCCESS;
   }
   if (!prefer_aligned_fallback) {
@@ -1349,9 +1388,10 @@ std::string BuildSimtStoreTargetOffsetExpr(const SimtOutputChain &chain,
       const bool unit_logical_stride =
           af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[dim], af::ops::One) == af::TriBool::kTrue;
       std::string quotient_var;
+      const std::string wide_output = "static_cast<" + wide_type + ">(output_index)";
       const std::string dividend = unit_logical_stride
-                                       ? "static_cast<" + wide_type + ">(output_index)"
-                                       : runtime_sizes.MakeRuntimeDiv("output_index", logical_view.output.strides[dim],
+                                       ? wide_output
+                                       : runtime_sizes.MakeRuntimeDiv(wide_output, logical_view.output.strides[dim],
                                                                       tpipe, wide_type, &quotient_var);
       const std::string mod_expr = runtime_sizes.MakeRuntimeMod(dividend, chain.target_sizes[dim], tpipe, wide_type);
       std::vector<std::string> quotient_stmts;
@@ -3314,6 +3354,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     for (const auto &fused_variant : fused_variants) {
       const std::string &body_offset_type = fused_variant.first;
       const std::string &body_suffix = fused_variant.second;
+      fused_runtime_sizes.SetMagic32(body_offset_type == "uint32_t");
       // Phase 2：FusedCtx——N 路 input 指针 + 逐成员策略参数（常量驻留）+ context 张量。
       for (size_t k = 0UL; k < member_count; ++k) {
         ss << "  using FusedCase" << body_suffix << k << " = "
@@ -3350,6 +3391,15 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       for (size_t i = 0UL; i < fused_runtime_sizes.Entries().size(); ++i) {
         ss << "    uint64_t " << SimtRuntimeSizeRegistry::MagicFieldName(i) << ";\n";
         ss << "    uint64_t " << SimtRuntimeSizeRegistry::ShiftFieldName(i) << ";\n";
+      }
+      // [u32 变体 32 位 magic] 32 位 body 的局部目标行写回除法走 32 位公式 magic/shift（三
+      // 实参全 u32；64 位 mulhi 在 AIV 上是长序列且引发寄存器溢出）。仅 u32 变体发射，u64
+      // 变体产物不变；聚合初始化尾部零值，下方逐字段预算覆盖。
+      if (body_offset_type == "uint32_t") {
+        for (size_t i = 0UL; i < fused_runtime_sizes.Entries().size(); ++i) {
+          ss << "    uint32_t " << SimtRuntimeSizeRegistry::Magic32FieldName(i) << ";\n";
+          ss << "    uint32_t " << SimtRuntimeSizeRegistry::Shift32FieldName(i) << ";\n";
+        }
       }
       // Policy 对象存入 FusedCtx（向量侧每 tile 构造一次，热循环内只读）。
       for (size_t k = 0UL; k < member_count; ++k) {
@@ -3388,6 +3438,28 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
            << SimtRuntimeSizeRegistry::MagicFieldName(i) << ", fctx" << body_suffix << "."
            << SimtRuntimeSizeRegistry::ShiftFieldName(i) << ", static_cast<uint64_t>(fctx" << body_suffix << "."
            << SimtRuntimeSizeRegistry::FieldName(i) << "));\n";
+      }
+      // [u32 变体 32 位 magic] <uint32_t> 公式内部有 / divisor（u64 版本为比较/减法实现），
+      // 除数须非零且无损落入 32 位域——与 post-Reduce 写回的 output_inner_div 口径一致：为 0
+      // （空张量）以 1 代除，≥ 2^32 不预算（magic32/shift32 保持 0，此时 u32 body 被 guard
+      // 排除或 actual_size=0 循环不执行，值不被消费）。FusedCtx 初始化在 use_u32 守卫之前
+      // 无条件执行，保护不可省。
+      if (body_offset_type == "uint32_t") {
+        for (size_t i = 0UL; i < fused_runtime_sizes.Entries().size(); ++i) {
+          const std::string ctx = "fctx" + body_suffix;
+          ss << "  {\n";
+          ss << "    const uint64_t div_size = " << ctx << "." << SimtRuntimeSizeRegistry::FieldName(i) << " != 0U ? "
+             << ctx << "." << SimtRuntimeSizeRegistry::FieldName(i) << " : 1U;\n";
+          ss << "    uint32_t magic32 = 0U;\n";
+          ss << "    uint32_t shift32 = 0U;\n";
+          ss << "    if ((div_size >> 32U) == 0U) {\n";
+          ss << "      AscendC::Internal::IndirectLoadGetUintDivMagicAndShift<uint32_t>(magic32, shift32, "
+                "static_cast<uint32_t>(div_size));\n";
+          ss << "    }\n";
+          ss << "    " << ctx << "." << SimtRuntimeSizeRegistry::Magic32FieldName(i) << " = magic32;\n";
+          ss << "    " << ctx << "." << SimtRuntimeSizeRegistry::Shift32FieldName(i) << " = shift32;\n";
+          ss << "  }\n";
+        }
       }
       // Policy 每 tile 构造一次，热循环内 FusedEval 只读。
       for (size_t k = 0UL; k < member_count; ++k) {
