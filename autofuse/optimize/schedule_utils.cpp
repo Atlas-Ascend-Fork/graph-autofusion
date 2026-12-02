@@ -100,11 +100,10 @@ bool IsNeedFixTopo(const af::AscGraph &graph, bool use_rdfs_v2) {
   return false;
 }
 
-// BuildLoopGroups的扩散种子：记录节点、loop_axis与发现该种子的轮次（即当时正在填充的分组编号）
+// BuildLoopGroups的扩散种子：记录节点与loop_axis
 struct LoopGroupSeed {
   af::AscNode *node;
   int64_t loop_axis;
-  size_t round;
 };
 
 // 按当前拓扑序返回图中第一个reduce节点，不存在时返回nullptr
@@ -118,7 +117,7 @@ af::AscNode *FindFirstReduce(const af::AscGraph &graph) {
 }
 
 // 将一组邻接节点编入group_id分组：loop_axis与组轴相同或为-1的节点入组并入fill_queue继续扩散
-// （-1节点按当前组的loop_axis参与排序），不同轴有效节点作为新种子入seed_queue并记录发现轮次
+// （-1节点按当前组的loop_axis参与排序），不同轴有效节点作为新种子入seed_queue
 template <typename NodeContainer>
 Status SpreadLoopGroupNeighbors(const NodeContainer &neighbors, const int64_t group_axis, const size_t group_id,
                                 std::vector<LoopGroup> &loop_groups,
@@ -136,7 +135,7 @@ Status SpreadLoopGroupNeighbors(const NodeContainer &neighbors, const int64_t gr
       loop_groups[group_id].nodes.emplace_back(next_asc_node.get());
       fill_queue.emplace(next_asc_node.get());
     } else {
-      seed_queue.emplace(LoopGroupSeed{next_asc_node.get(), next_axis, group_id});  // 不同轴边界节点作为新组种子
+      seed_queue.emplace(LoopGroupSeed{next_asc_node.get(), next_axis});  // 不同轴边界节点作为新组种子
     }
   }
   return af::SUCCESS;
@@ -503,9 +502,14 @@ bool ScheduleUtils::IsNeedLoopGrouping(const af::AscGraph &graph) {
   return (reduce_cnt > 1U) && (GetUniqueLoopAxisCnt(graph) > 1U);
 }
 
-// 两级BFS编组：外层seed_queue按发现顺序处理边界种子，种子记录发现轮次（即当时正在填充的分组编号）
-// 与loop_axis；未编组种子出队时，若同轮次中已创建相同loop_axis的分组则并入该分组（不新增编号），
-// 否则开创一个新分组（编号即loop_groups下标）；内层FillLoopGroupFromSeed从种子沿输入/输出方向扩散，
+// 手工注释：取消同一轮发现的同轴不同节点的seed自动合并，因为这样可能会增加预期之外的连通性，比如：
+// sum->brc->sum，如果从brc开始扩散，那么两个sum会被合并到同一个seed里，导致成环。即使都是输出/输入方向，
+// 也可能存在这个问题，所以干脆BFS扩散到的每个边界节点都作为单独的seed，不再合并。这样的代价是失去了A->B,A->C, A->B1（其
+// 中B和B1是一套loopaxis，其它的都是独立的loopaxis）结构的for(B,B1)循环合并，考虑目前应该仅支持两个循环轴，评估无影响。
+// 两级BFS编组：外层seed_queue按发现顺序处理边界种子，每个未编组种子独立开创一个新分组
+// （编号即loop_groups下标），不并入已有同轴分组——合并会把经其他组相连的两个同轴区域焊成
+// 一组，在组级依赖上成环（如reduce->brc->reduce且brc所在组先被填充时，两侧reduce同轮同key
+// 被错误并入一组）；内层FillLoopGroupFromSeed从种子沿输入/输出方向扩散，
 // 吸收loop_axis与本组相同或为-1的邻接节点（-1节点并入当前组并继续扩散，不再阻断）。
 // 每个节点至多编组一次、每条边至多访问两次，整体复杂度O(V+E)。
 Status ScheduleUtils::BuildLoopGroups(const af::AscGraph &graph, std::vector<LoopGroup> &loop_groups,
@@ -517,25 +521,15 @@ Status ScheduleUtils::BuildLoopGroups(const af::AscGraph &graph, std::vector<Loo
   GE_ASSERT_TRUE(first_reduce->attr.sched.loop_axis != af::kIdNone, "The loop_axis of reduce node[%s] is not assigned.",
                  first_reduce->GetNamePtr());
 
-  // 同轮次同loop_axis的种子归入同一分组：(发现轮次, loop_axis) -> 分组编号
-  std::map<std::pair<size_t, int64_t>, size_t> seed_key_to_group;
-  std::queue<LoopGroupSeed> seed_queue{{LoopGroupSeed{first_reduce, first_reduce->attr.sched.loop_axis, 0U}}};
+  std::queue<LoopGroupSeed> seed_queue{{LoopGroupSeed{first_reduce, first_reduce->attr.sched.loop_axis}}};
   while (!seed_queue.empty()) {
     const LoopGroupSeed seed = seed_queue.front();
     seed_queue.pop();
     if (node_to_group.count(seed.node) > 0UL) {
       continue;  // 已编组的节点不再处理
     }
-    size_t group_id = loop_groups.size();
-    const auto seed_key = std::make_pair(seed.round, seed.loop_axis);
-    const auto existing_group = seed_key_to_group.find(seed_key);
-    if (existing_group == seed_key_to_group.cend()) {
-      loop_groups.emplace_back(LoopGroup{seed.loop_axis, {seed.node}});
-      seed_key_to_group.emplace(seed_key, group_id);
-    } else {
-      group_id = existing_group->second;  // 同轮次同轴的种子并入已建分组，不新增编号
-      loop_groups[group_id].nodes.emplace_back(seed.node);
-    }
+    const size_t group_id = loop_groups.size();  // 每个未编组种子独立成组，不与已有分组合并
+    loop_groups.emplace_back(LoopGroup{seed.loop_axis, {seed.node}});
     node_to_group.emplace(seed.node, group_id);
     GE_ASSERT_SUCCESS(FillLoopGroupFromSeed(seed, group_id, loop_groups, node_to_group, seed_queue));
     std::string group_members;

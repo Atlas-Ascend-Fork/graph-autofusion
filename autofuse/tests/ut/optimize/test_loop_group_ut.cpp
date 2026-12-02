@@ -323,6 +323,98 @@ af::AscGraph CreateSameRoundSameAxisSeeds(const char *name) {
   return graph;
 }
 
+// reduce->brc->reduce链且brc所在组先于两侧reduce编组：R0(W)链经add0连接brc的输出侧，
+// brc(B)填充时向输入/输出双向扩散，同时发现reduceA(B2)与reduceB(B2)两个同轴种子：
+// {data0 -> load0 -> abs0(W) -> r0(W,reduce) -> p0(W) -> add0(W) <- brc(B) <- loadA <- dataA,
+//  reduceA(B2,reduce) -> brc(B) -> reduceB(B2,reduce) -> storeB -> outputB,
+//  add0(W) -> storeP -> outputP}
+af::AscGraph CreateReduceBrcReduceChain(const char *name) {
+  af::AscGraph graph(name);
+  af::ascir_op::Data data0("data0", graph);
+  data0.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  data0.attr.api.type = af::ApiType::kAPITypeBuffer;
+
+  af::ascir_op::Load load0("load0");
+  load0.x = data0.y;
+  load0.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load0.attr.api.type = af::ApiType::kAPITypeCompute;
+
+  af::ascir_op::Abs abs0("abs0");
+  abs0.x = load0.y;
+  abs0.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  abs0.attr.api.type = af::ApiType::kAPITypeCompute;
+
+  af::ascir_op::Max r0("r0");
+  r0.x = abs0.y;
+  r0.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  r0.attr.api.type = af::ApiType::kAPITypeCompute;
+  r0.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Abs p0("p0");
+  p0.x = r0.y;
+  p0.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  p0.attr.api.type = af::ApiType::kAPITypeCompute;
+
+  af::ascir_op::Data dataA("dataA", graph);
+  dataA.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  dataA.attr.api.type = af::ApiType::kAPITypeBuffer;
+
+  af::ascir_op::Load loadA("loadA");
+  loadA.x = dataA.y;
+  loadA.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  loadA.attr.api.type = af::ApiType::kAPITypeCompute;
+
+  af::ascir_op::Max reduceA("reduceA");
+  reduceA.x = loadA.y;
+  reduceA.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  reduceA.attr.api.type = af::ApiType::kAPITypeCompute;
+  reduceA.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Broadcast brc("brc");
+  brc.x = reduceA.y;
+  brc.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  brc.attr.api.type = af::ApiType::kAPITypeCompute;
+  brc.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Add add0("add0");
+  add0.x1 = p0.y;
+  add0.x2 = brc.y;
+  add0.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  add0.attr.api.type = af::ApiType::kAPITypeCompute;
+  add0.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Max reduceB("reduceB");
+  reduceB.x = brc.y;
+  reduceB.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  reduceB.attr.api.type = af::ApiType::kAPITypeCompute;
+  reduceB.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Store storeB("storeB");
+  storeB.x = reduceB.y;
+  storeB.attr.api.compute_type = af::ComputeType::kComputeStore;
+  storeB.attr.api.type = af::ApiType::kAPITypeCompute;
+  storeB.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Output outputB("outputB");
+  outputB.x = storeB.y;
+  outputB.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  outputB.attr.api.type = af::ApiType::kAPITypeBuffer;
+  outputB.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Store storeP("storeP");
+  storeP.x = add0.y;
+  storeP.attr.api.compute_type = af::ComputeType::kComputeStore;
+  storeP.attr.api.type = af::ApiType::kAPITypeCompute;
+  storeP.y.dtype = ge::DT_FLOAT;
+
+  af::ascir_op::Output outputP("outputP");
+  outputP.x = storeP.y;
+  outputP.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  outputP.attr.api.type = af::ApiType::kAPITypeBuffer;
+  outputP.y.dtype = ge::DT_FLOAT;
+  return graph;
+}
+
 // 组级依赖环：abs0(A)与首个reduce add1(A)同组，exp0(B)独立成组，两组间存在双向数据边
 // （abs0->exp0 与 exp0->add1），RenumberLoopGroupsByDependency应检测成环并保持原分组：
 // data -> load -> abs0(A) -> exp0(B) -> add1(A,reduce,双输入abs0/exp0) -> store0 -> output0
@@ -492,7 +584,7 @@ TEST(LoopGroupTest, BuildLoopGroupsHorizontalFusionReduceSameGroup) {
   ASSERT_EQ(ScheduleUtils::BuildLoopGroups(graph, loop_groups, node_to_group), af::SUCCESS);
 
   // 组0（B轴）：两路reduce经共同输入load连通吸收进同一分组，data/load等-1节点随组扩散并入
-  ASSERT_EQ(loop_groups.size(), 2UL);
+  ASSERT_EQ(loop_groups.size(), 3UL);
   EXPECT_EQ(loop_groups[0].loop_axis, axes.axis_b);
   EXPECT_EQ(loop_groups[0].nodes.size(), 6UL);
   EXPECT_EQ(loop_groups[0].nodes[0], GetNodePtr(graph, "max1"));  // 首个reduce为种子
@@ -503,14 +595,19 @@ TEST(LoopGroupTest, BuildLoopGroupsHorizontalFusionReduceSameGroup) {
   EXPECT_EQ(node_to_group[GetNodePtr(graph, "load")], reduce_group);
   EXPECT_EQ(node_to_group[GetNodePtr(graph, "data")], reduce_group);
 
-  // 组1（A轴）：两路reduce后继同轮同轴种子合并为一组，不被拆成两个循环
+  // 组1/组2（A轴）：两路reduce后继种子不再合并，各自独立成组；两组同轴且相邻，
+  // 排序中仍连续排列，不会被其他轴节点穿插
   EXPECT_EQ(loop_groups[1].loop_axis, axes.axis_a);
-  EXPECT_EQ(loop_groups[1].nodes.size(), 6UL);
-  const size_t post_group = node_to_group[GetNodePtr(graph, "relu0")];
-  EXPECT_NE(post_group, reduce_group);
-  EXPECT_EQ(node_to_group[GetNodePtr(graph, "relu1")], post_group);
-  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store0")], post_group);
-  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store1")], post_group);
+  EXPECT_EQ(loop_groups[1].nodes.size(), 3UL);
+  EXPECT_EQ(loop_groups[2].loop_axis, axes.axis_a);
+  EXPECT_EQ(loop_groups[2].nodes.size(), 3UL);
+  const size_t post_group0 = node_to_group[GetNodePtr(graph, "relu0")];
+  const size_t post_group1 = node_to_group[GetNodePtr(graph, "relu1")];
+  EXPECT_NE(post_group0, post_group1);
+  EXPECT_NE(post_group0, reduce_group);
+  EXPECT_NE(post_group1, reduce_group);
+  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store0")], post_group0);
+  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store1")], post_group1);
 }
 
 TEST(LoopGroupTest, BuildLoopGroupsSameAxisDisconnectedSplitGroups) {
@@ -540,7 +637,7 @@ TEST(LoopGroupTest, BuildLoopGroupsSameAxisDisconnectedSplitGroups) {
   EXPECT_EQ(node_to_group[GetNodePtr(graph, "max2")], 2UL);
 }
 
-TEST(LoopGroupTest, BuildLoopGroupsSameRoundSameAxisSeedsMerged) {
+TEST(LoopGroupTest, BuildLoopGroupsSameRoundSameAxisSeedsSplit) {
   auto graph = CreateSameRoundSameAxisSeeds("same_round_same_axis_seeds");
   const auto axes = CreateLoopAxisIds(graph);
   const int64_t axis_c = graph.CreateAxis("z_c", af::Symbol(2)).id;
@@ -554,17 +651,53 @@ TEST(LoopGroupTest, BuildLoopGroupsSameRoundSameAxisSeedsMerged) {
   std::unordered_map<af::Node *, size_t> node_to_group;
   ASSERT_EQ(ScheduleUtils::BuildLoopGroups(graph, loop_groups, node_to_group), af::SUCCESS);
 
-  // 组0的一轮扩散发现exp0/abs1/exp1三个种子：同轮同轴的exp0与exp1归入同一分组，
-  // 不因abs1(C)分组创建在中间而被拆成两个B分组
-  ASSERT_EQ(loop_groups.size(), 3UL);
-  const size_t b_group = node_to_group[GetNodePtr(graph, "exp0")];
-  EXPECT_EQ(loop_groups[b_group].loop_axis, axes.axis_b);
-  EXPECT_EQ(loop_groups[b_group].nodes.size(), 6UL);
-  EXPECT_EQ(node_to_group[GetNodePtr(graph, "exp1")], b_group);
-  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store0")], b_group);
-  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store2")], b_group);
-  EXPECT_NE(node_to_group[GetNodePtr(graph, "abs1")], b_group);
+  // 组0的一轮扩散发现exp0/abs1/exp1三个种子：同轮同轴的exp0与exp1不再并入同一分组，
+  // 各自独立成组（避免经其他组相连的同轴区域合并后在组级依赖上成环）
+  ASSERT_EQ(loop_groups.size(), 4UL);
+  const size_t exp0_group = node_to_group[GetNodePtr(graph, "exp0")];
+  const size_t exp1_group = node_to_group[GetNodePtr(graph, "exp1")];
+  EXPECT_NE(exp0_group, exp1_group);
+  EXPECT_EQ(loop_groups[exp0_group].loop_axis, axes.axis_b);
+  EXPECT_EQ(loop_groups[exp1_group].loop_axis, axes.axis_b);
+  EXPECT_EQ(loop_groups[exp0_group].nodes.size(), 3UL);
+  EXPECT_EQ(loop_groups[exp1_group].nodes.size(), 3UL);
+  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store0")], exp0_group);
+  EXPECT_EQ(node_to_group[GetNodePtr(graph, "store2")], exp1_group);
+  EXPECT_NE(node_to_group[GetNodePtr(graph, "abs1")], exp0_group);
+  EXPECT_NE(node_to_group[GetNodePtr(graph, "abs1")], exp1_group);
   EXPECT_EQ(node_to_group[GetNodePtr(graph, "max1")], 0UL);
+}
+
+// reduce->brc->reduce链：brc所在组先于两侧reduce编组，其填充双向扩散同时发现reduceA/reduceB
+// 两个同轴种子——修复前两种子同轮同key被错误并入同一分组（两reduce同组且组级成环，
+// RenumberLoopGroupsByDependency返回false保序回退），修复后各自独立成组、组级无环
+TEST(LoopGroupTest, BuildLoopGroupsReduceBrcReduceSplitWhenBrcGroupedFirst) {
+  auto graph = CreateReduceBrcReduceChain("reduce_brc_reduce");
+  const auto axes = CreateLoopAxisIds(graph);
+  const int64_t axis_c = graph.CreateAxis("z_c", af::Symbol(2)).id;
+  SetNodeLoopAxis(graph, "abs0", axes.axis_a);
+  SetNodeLoopAxis(graph, "r0", axes.axis_a);
+  SetNodeLoopAxis(graph, "p0", axes.axis_a);
+  SetNodeLoopAxis(graph, "add0", axes.axis_a);
+  SetNodeLoopAxis(graph, "reduceA", axes.axis_b);
+  SetNodeLoopAxis(graph, "reduceB", axes.axis_b);
+  SetNodeLoopAxis(graph, "brc", axis_c);
+
+  std::vector<LoopGroup> loop_groups;
+  std::unordered_map<af::Node *, size_t> node_to_group;
+  ASSERT_EQ(ScheduleUtils::BuildLoopGroups(graph, loop_groups, node_to_group), af::SUCCESS);
+
+  const size_t reduce_a_group = node_to_group[GetNodePtr(graph, "reduceA")];
+  const size_t reduce_b_group = node_to_group[GetNodePtr(graph, "reduceB")];
+  EXPECT_NE(reduce_a_group, reduce_b_group);
+  EXPECT_EQ(loop_groups[reduce_a_group].loop_axis, axes.axis_b);
+  EXPECT_EQ(loop_groups[reduce_b_group].loop_axis, axes.axis_b);
+  const size_t brc_group = node_to_group[GetNodePtr(graph, "brc")];
+  EXPECT_NE(brc_group, reduce_a_group);
+  EXPECT_NE(brc_group, reduce_b_group);
+
+  // 组级依赖为链式（reduceA组 -> brc组 -> reduceB组），无环，重编号成功而非保序回退
+  EXPECT_TRUE(ScheduleUtils::RenumberLoopGroupsByDependency(graph, loop_groups, node_to_group));
 }
 
 TEST(LoopGroupTest, RenumberLoopGroupsDependencyAlignedKeepOrder) {
@@ -575,14 +708,16 @@ TEST(LoopGroupTest, RenumberLoopGroupsDependencyAlignedKeepOrder) {
   std::vector<LoopGroup> loop_groups;
   std::unordered_map<af::Node *, size_t> node_to_group;
   ASSERT_EQ(ScheduleUtils::BuildLoopGroups(graph, loop_groups, node_to_group), af::SUCCESS);
-  ASSERT_EQ(loop_groups.size(), 2UL);
+  ASSERT_EQ(loop_groups.size(), 3UL);
 
-  // 发现序与依赖方向一致（组0=B生产链 -> 组1=A后继），重编号为恒等映射
+  // 发现序与依赖方向一致（组0=B生产链 -> 组1/组2=A后继），重编号为恒等映射
   EXPECT_TRUE(ScheduleUtils::RenumberLoopGroupsByDependency(graph, loop_groups, node_to_group));
   EXPECT_EQ(loop_groups[0].loop_axis, axes.axis_b);
   EXPECT_EQ(loop_groups[1].loop_axis, axes.axis_a);
+  EXPECT_EQ(loop_groups[2].loop_axis, axes.axis_a);
   EXPECT_EQ(node_to_group[GetNodePtr(graph, "max1")], 0UL);
   EXPECT_EQ(node_to_group[GetNodePtr(graph, "relu0")], 1UL);
+  EXPECT_EQ(node_to_group[GetNodePtr(graph, "relu1")], 2UL);
 }
 
 TEST(LoopGroupTest, RenumberLoopGroupsProducerGroupFirst) {

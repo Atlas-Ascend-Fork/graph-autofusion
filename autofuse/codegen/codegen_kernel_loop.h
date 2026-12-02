@@ -184,8 +184,8 @@ struct Loop {
 
   Status Generate(const Tiler &tiler, const TPipe &tpipe, std::string &result,
                   ComputeStage stage = ComputeStage::kDefault);
-  const Tensor *GetReduceOutputTensor(const TPipe &tpipe) const;
-  const Tensor *GetReduceInputTensor(const TPipe &tpipe) const;
+  const Tensor *GetReduceOutputTensor(const TPipe &tpipe, const std::string &reduce_type) const;
+  const Tensor *GetReduceInputTensor(const TPipe &tpipe, const std::string &reduce_type) const;
   void CollectTensorCrossLoop(std::map<ascir::AxisId, std::map<Loop *, std::vector<ApiCall *>>> &api_calls);
   Status ActualSizeDefine(const Tiler &tiler, const TPipe &tpipe, std::string dtype_name, std::string &result);
 
