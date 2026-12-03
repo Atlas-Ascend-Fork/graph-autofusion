@@ -253,13 +253,17 @@ void BroadcastScalar(const TPipe &tpipe, const std::vector<ascir::AxisId> &curre
     ss << "Duplicate(" << out << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, out) << "], "
        << in.ub_scalar_name << ", " << out.actual_size << int64_tmp_buf << ");" << std::endl;
   } else {
-    if (in.position == af::Position::kPositionVecIn) {
+    // Native Cube-to-UB completion is waited on PIPE_V. A scalar read must
+    // wait for that pipeline even though the aliased tensor was a Load output.
+    const bool cv_cube_input =
+        tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse && in.id == tpipe.cube_output_tensor_id;
+    if (in.position == af::Position::kPositionVecIn && !cv_cube_input) {
       std::string event_id = in.name + "_to_" + out.name + "_event_id";
       ss << "event_t " << event_id << " = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_S));"
          << std::endl;
       ss << "SetFlag<HardEvent::MTE2_S>(" << event_id << ");" << std::endl;
       ss << "WaitFlag<HardEvent::MTE2_S>(" << event_id << ");" << std::endl;
-    } else if (in.position == af::Position::kPositionVecCalc) {
+    } else if (in.position == af::Position::kPositionVecCalc || cv_cube_input) {
       std::string event_id = in.name + "_to_" + out.name + "_event_id";
       ss << "event_t " << event_id << " = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));"
          << std::endl;

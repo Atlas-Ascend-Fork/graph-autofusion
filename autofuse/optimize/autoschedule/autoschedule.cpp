@@ -390,6 +390,43 @@ Status AutoSchedule::SelectLoopAxis(ascir::ImplGraph &impl_graph, bool is_reduce
   return af::SUCCESS;
 }
 
+namespace {
+bool TryGenCvTilingCases(const ascir::ImplGraph &graph, ascir::CubeTemplateType cube_template,
+                         const std::vector<af::AxisId> &y_axes, std::vector<TilingCase> &tiling_cases) {
+  if (cube_template == ascir::CubeTemplateType::kDefault) {
+    return false;
+  }
+  std::unordered_set<af::AxisId> batch_axes;
+  std::unordered_set<af::AxisId> batched_n_axes;
+  for (const auto &node : graph.GetAllNodes()) {
+    const auto node_batch_axes = ascir::GetCvBroadcastBatchAxes(*node);
+    if (!node_batch_axes.empty()) {
+      batch_axes.insert(node_batch_axes.begin(), node_batch_axes.end());
+      batched_n_axes.insert(ascir::GetCvBroadcastAxis(*node));
+    }
+  }
+  for (const auto &y_id : y_axes) {
+    if (std::any_of(batch_axes.begin(), batch_axes.end(), [&graph, y_id](af::AxisId batch_axis) {
+          return ascir::IsCvAxisDerivedFrom(graph, y_id, batch_axis);
+        })) {
+      continue;  // A native BMM callback processes exactly one batch.
+    }
+    if (!batched_n_axes.empty() &&
+        std::none_of(batched_n_axes.begin(), batched_n_axes.end(),
+                     [&graph, y_id](af::AxisId n_axis) { return ascir::IsCvAxisDerivedFrom(graph, y_id, n_axis); })) {
+      // The callback processes native Cube M fragments and tiles the Vector N domain.
+      continue;
+    }
+    TilingCase tiling_case;
+    if (y_id != kDefaultAxisId) {
+      tiling_case.ub_tiling_id_y = y_id;
+    }
+    tiling_cases.push_back(tiling_case);
+  }
+  return true;
+}
+}  // namespace
+
 void AutoSchedule::GenTilingCase(std::vector<TilingCase> &tiling_cases) {
   auto set_tiling_id = [](auto &field, auto tid) {
     if (tid != kDefaultAxisId) {
@@ -401,12 +438,7 @@ void AutoSchedule::GenTilingCase(std::vector<TilingCase> &tiling_cases) {
     return;
   }
 
-  if (cube_template_ != ascir::CubeTemplateType::kDefault) {
-    for (const auto &y_id : axes_group_.y_group) {
-      TilingCase tiling_case;
-      set_tiling_id(tiling_case.ub_tiling_id_y, y_id);
-      tiling_cases.push_back(tiling_case);
-    }
+  if (TryGenCvTilingCases(graph_, cube_template_, axes_group_.y_group, tiling_cases)) {
     return;
   }
   auto append_reduce_case = [&tiling_cases](const TilingCase &base_case) {

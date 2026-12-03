@@ -333,6 +333,25 @@ TEST(CodegenKernel, BroadcastApiCallScalar) {
                                 "SetFlag<HardEvent::MTE2_S>(local_0_to_local_1_event_id);\n"
                                 "WaitFlag<HardEvent::MTE2_S>(local_0_to_local_1_event_id);\n"
                                 "Duplicate(local_1[0], local_0.GetValue(0), local_1_actual_size, tmp_buf_0);\n"});
+  tpipe.cv_fusion_type = ascir::CubeTemplateType::kUBFuse;
+  tpipe.cube_output_tensor_id = 0;
+  result.clear();
+  ASSERT_EQ(call.Generate(tpipe, vector<af::AxisId>{}, result), af::SUCCESS);
+  EXPECT_NE(result.find("SetFlag<HardEvent::V_S>"), std::string::npos);
+  EXPECT_NE(result.find("WaitFlag<HardEvent::V_S>"), std::string::npos);
+  EXPECT_EQ(result.find("MTE2_S"), std::string::npos);
+  EXPECT_LT(result.find("WaitFlag<HardEvent::V_S>"), result.find(".GetValue(0)"));
+
+  // External GM Loads in the same CV callback still use their MTE2 producer.
+  tpipe.cube_output_tensor_id = 99;
+  result.clear();
+  ASSERT_EQ(call.Generate(tpipe, vector<af::AxisId>{}, result), af::SUCCESS);
+  EXPECT_NE(result.find("MTE2_S"), std::string::npos);
+  tpipe.cv_fusion_type = ascir::CubeTemplateType::kCommon;
+  tpipe.cube_output_tensor_id = 0;
+  result.clear();
+  ASSERT_EQ(call.Generate(tpipe, vector<af::AxisId>{}, result), af::SUCCESS);
+  EXPECT_NE(result.find("MTE2_S"), std::string::npos);
 }
 
 TEST(CodegenKernel, BroadcastApiCallVectorizedSizeInvalid) {

@@ -634,7 +634,50 @@ bool IsCvUbFuseFlatAliasSafe(const TPipe &tpipe, const Tensor &input, const Tens
   // A single-tensor reuse group starts at offset zero. Equal dense views then alias exactly.
   return is_single_tensor_group(input) && is_single_tensor_group(output);
 }
+bool IsCvFullQueue(const Tensor &tensor) {
+  return tensor.merge_scope == af::kIdNone && tensor.alloc_type == af::AllocType::kAllocTypeQueue &&
+         tensor.que_id != af::kIdNone;
+}
+
+bool IsCvPaddedBinaryInput(const TPipe &tpipe, const Tensor &tensor, const Tensor &output) {
+  // Static M/NM materialization may use a standalone VECCALC TBuf. Like a full
+  // queue tensor it owns a complete dtype-padded view; the output remains a
+  // queue, so this buffer cannot partially alias the output allocation.
+  const auto buffer = tpipe.bufs.find(tensor.buf_id);
+  const bool full_broadcast_buffer =
+      !tpipe.is_dynamic && tpipe.cv_output_broadcast && tpipe.cv_m_broadcast && tensor.merge_scope == af::kIdNone &&
+      tensor.alloc_type == af::AllocType::kAllocTypeBuffer && tensor.position == af::Position::kPositionVecCalc &&
+      buffer != tpipe.bufs.end() && buffer->second.not_merge_tensors.count(tensor.id) != 0U;
+  return !(tensor.IsAnyScalar() || tensor.id == tpipe.cube_output_tensor_id ||
+           (!IsCvFullQueue(tensor) && !full_broadcast_buffer) || !IsCvUbFuseDenseTensor(tensor, output) ||
+           tensor.axis != output.axis || tensor.vectorized_strides != output.vectorized_strides ||
+           tensor.vectorized_axis != output.vectorized_axis || !IsCvUbFuseFlatAliasSafe(tpipe, tensor, output));
+}
 }  // namespace
+
+std::string GenCvUbFusePaddedBinaryCount(const TPipe &tpipe,
+                                         const std::vector<std::reference_wrapper<const Tensor>> &inputs,
+                                         const Tensor &output) {
+  if (tpipe.cv_fusion_type != ascir::CubeTemplateType::kUBFuse || !tpipe.cv_output_broadcast || tpipe.is_conv2d ||
+      inputs.size() != 2U ||
+      (output.dtype != ge::DT_FLOAT && output.dtype != ge::DT_FLOAT16 && output.dtype != ge::DT_BF16) ||
+      output.id == tpipe.cube_output_tensor_id || output.axis_size.empty() || output.vectorized_axis.size() != 2U ||
+      output.vectorized_strides.size() != 2U || !IsCvUbFuseDenseTensor(output, output)) {
+    return "";
+  }
+  if (!IsCvFullQueue(output)) {
+    return "";
+  }
+  for (const auto &input : inputs) {
+    if (!IsCvPaddedBinaryInput(tpipe, input.get(), output)) {
+      return "";
+    }
+  }
+  // CV Load/Broadcast intermediates use this physical pitch, including the tail
+  // padding. These are lane-wise binary operations; padding cannot affect a
+  // valid lane, and CV Store copies only curAivN elements from each row.
+  return "curAivM * " + GenBlockAlignNExpr(output, "curAivN");
+}
 
 std::string GenCvUbFuseFlatApiCondition(const TPipe &tpipe,
                                         const std::vector<std::reference_wrapper<const Tensor>> &inputs,

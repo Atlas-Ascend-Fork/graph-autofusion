@@ -361,6 +361,26 @@ bool IsFrontendStaticSchedResult(const ascir::FusedScheduledResult &fused_schedu
 inline bool UseCvNRowBatch(const ascir::FusedScheduledResult &result) {
   return ascir::HasCvBroadcast(result) && !ascir::HasCvMBroadcast(result);
 }
+inline bool HasOnlyBmmNBroadcast(const ascir::FusedScheduledResult &result) {
+  if (!UseCvNRowBatch(result)) {
+    return false;
+  }
+  bool has_bmm_broadcast = false;
+  const bool has_non_bmm_broadcast = ascir::AnyCvUbGraph(result, [&has_bmm_broadcast](const ascir::ImplGraph &graph) {
+    for (const auto &node : graph.GetAllNodes()) {
+      if (ascir::GetCvBroadcastShape(*node).empty()) {
+        continue;
+      }
+      if (ascir::GetCvBroadcastBatchAxes(*node).empty()) {
+        return true;
+      }
+      has_bmm_broadcast = true;
+    }
+    return false;
+  });
+  return !has_non_bmm_broadcast && has_bmm_broadcast;
+}
+
 af::Status ScalarValuePreProcess(const std::string &ori_value, const std::string &dtype,
                                  std::string &after_pre_pro_value);
 void MergeBrcAxisRepeats(const std::vector<af::Expression> &input0_repeats,  // 输入0的vector_repeats, 带广播

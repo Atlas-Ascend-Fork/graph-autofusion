@@ -1301,12 +1301,69 @@ static inline void NormalizeMaterializedUnitNBmmInput(TensorInfo &b, std::vector
   transpose->value_bool = true;
 }
 
+// Equal dense batch prefixes can share a three-dimensional native descriptor.
+static inline bool NormalizeDenseBmmBatchPrefix(std::vector<TensorInfo> &inputs,
+                                                std::vector<TensorInfo> &outputs,
+                                                const std::vector<AttrInfo> &attrs) {
+  if (inputs.size() != 2U || outputs.size() != 1U) {
+    return false;
+  }
+  const auto rank = inputs[0].shape.size();
+  if (rank < 3U || inputs[1].shape.size() != rank || outputs[0].shape.size() != rank) {
+    return false;
+  }
+  for (const auto *tensor : {&inputs[0], &inputs[1], &outputs[0]}) {
+    if (tensor->format != "ND" || !tensor->strides.empty() ||
+        (!tensor->ori_shape.empty() && tensor->ori_shape != tensor->shape)) {
+      return false;
+    }
+    for (auto dim : tensor->shape) {
+      if (dim <= 0) { return false; }
+    }
+  }
+  int64_t batch = 1;
+  for (size_t i = 0U; i + 2U < rank; ++i) {
+    const auto dim = inputs[0].shape[i];
+    if (inputs[1].shape[i] != dim || outputs[0].shape[i] != dim || batch > INT64_MAX / dim) {
+      return false;
+    }
+    batch *= dim;
+  }
+  const auto matrix_attrs = ReadMatMulAttrs(attrs, true);
+  const auto m = inputs[0].shape[rank - (matrix_attrs.transpose_x1 ? 1U : 2U)];
+  const auto k1 = inputs[0].shape[rank - (matrix_attrs.transpose_x1 ? 2U : 1U)];
+  const auto k2 = inputs[1].shape[rank - (matrix_attrs.transpose_x2 ? 1U : 2U)];
+  const auto n = inputs[1].shape[rank - (matrix_attrs.transpose_x2 ? 2U : 1U)];
+  if (k1 != k2 || outputs[0].shape[rank - 2U] != m || outputs[0].shape.back() != n) {
+    return false;
+  }
+  for (auto *tensor : {&inputs[0], &inputs[1], &outputs[0]}) {
+    tensor->shape = {batch, tensor->shape[rank - 2U], tensor->shape.back()};
+    tensor->ori_shape = tensor->shape;
+  }
+  return true;
+}
+
 TilingResult CubeKernelTilingWrapper::DoMatMulTiling(const CompileInfo &compile_info,
                                                      const std::vector<TensorInfo> &inputs,
                                                      const std::vector<TensorInfo> &outputs,
                                                      const std::vector<AttrInfo> &attrs, bool is_batch) {
   TilingResult result;
+  // Keep all SDK-supported ranks unchanged; only fold the unsupported dense rank extension.
+  if (is_batch && inputs.size() == 2U && inputs[0].shape.size() > 6U) {
+    auto dense_inputs = inputs;
+    auto dense_outputs = outputs;
+    if (NormalizeDenseBmmBatchPrefix(dense_inputs, dense_outputs, attrs)) {
+      return DoMatMulTiling(compile_info, dense_inputs, dense_outputs, attrs, is_batch);
+    }
+  }
   if (is_batch && inputs.size() == 2U && !inputs[1].strides.empty()) {
+    // The existing materialization protocol is three-dimensional. Do not let its
+    // recursive dense query opt a higher-rank strided view into prefix flattening.
+    if (inputs[0].shape.size() > 6U || inputs[1].shape.size() > 6U) {
+      result.error_msg = "High-rank BMM prefix flattening requires dense input descriptors";
+      return result;
+    }
     // Preserve native priority: MergeBatch/StreamK still materialize the view.
     auto dense_inputs = inputs;
     dense_inputs[1].strides.clear();

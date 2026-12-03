@@ -910,10 +910,11 @@ void codegen::TilingData::AppendConstGenSceneBody(std::stringstream &global_pre_
   if (ge_cv_broadcast) {
     global_pre_def_ss
         << "static int64_t SelectCvBroadcastTiling(char *, int, int, AutofuseTilingData &, uint64_t &, uint32_t &, "
-           "bool &);\n";
+           "bool &, uint32_t &);\n";
     const_gen_ss << "  bool non_db = false;\n"
+                 << "  uint32_t selected_rows = 0U;\n"
                  << "  const auto selected_case = SelectCvBroadcastTiling(config_file, aiv_num, ub_size, "
-                 << tiling_data_struct_name << ", workspace_size, block_dim, non_db);\n"
+                 << tiling_data_struct_name << ", workspace_size, block_dim, non_db, selected_rows);\n"
                  << "  if (selected_case < 0) {return \"\";}\n";
   } else if (IsCubeFusedScheduled(fused_schedule_result)) {
     const_gen_ss << GenCVConstTilingData(tiling_data_struct_name, is_inductor_scene);
@@ -995,6 +996,10 @@ std::string codegen::TilingData::GenerateConst(const ascir::FusedScheduledResult
   if (ge_cv_broadcast) {
     const_gen_ss << "  tiling_data_const_gen_result += \"\\n#define CV_UB_CASE_ID \" + "
                     "std::to_string(selected_case) + \"\\n\";\n";
+    if (UseCvNRowBatch(fused_schedule_result)) {
+      const_gen_ss << "  tiling_data_const_gen_result += \"\\n#define CV_N_ROW_CAPACITY \" + "
+                      "std::to_string(selected_rows) + \"\\n\";\n";
+    }
   }
 
   // CV-specific const tiling data replacement

@@ -1369,8 +1369,7 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
       af::Expression actual_size = af::Symbol(tile_inner.actual_size.name.c_str());
       tpipe.tiler.actual_sizes.emplace_back(std::make_pair(tile_inner.size_expr, actual_size));
       if (tpipe.cv_output_broadcast) {
-        ss << tile_inner.actual_size.AsArg() << " = "
-           << (tiler.IsFrom(tile_inner.id, tpipe.cv_n_axis) ? "curAivN" : "curAivM") << ";\n";
+        ss << tile_inner.actual_size.AsArg() << " = " << tpipe.CvAxisActualSize(tile_inner.id) << ";\n";
       } else {
         ss << tile_inner.actual_size.AsArg() << " = stageSize;" << std::endl;
       }
@@ -1571,8 +1570,7 @@ Status Loop::Generate(const Tiler &tiler, const TPipe &tpipe, std::string &resul
     for (const auto &entry : tiler.axis_map) {
       const auto &axis = entry.second;
       if (axis.type == Axis::Type::kAxisTypeOriginal || axis.type == Axis::Type::kAxisTypeTileInner) {
-        ss << axis.actual_size.AsArg() << " = " << (tiler.IsFrom(axis.id, tpipe.cv_n_axis) ? "curAivN" : "curAivM")
-           << ";\n";
+        ss << axis.actual_size.AsArg() << " = " << tpipe.CvAxisActualSize(axis.id) << ";\n";
       }
     }
   }
@@ -1735,7 +1733,9 @@ Status ApiCall::PostProcess(const TPipe &tpipe, const std::vector<ascir::AxisId>
       // 生成ub_scalar的变量初始化定义
       if (ub.need_gen_get_value_of_ub_scalar) {
         if (first_gen_get_value) {
-          std::string sync_type = (this->type == Load::Type) ? "MTE2_S" : "V_S";
+          const bool cv_cube_input =
+              tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse && ub.id == tpipe.cube_output_tensor_id;
+          std::string sync_type = (this->type == Load::Type && !cv_cube_input) ? "MTE2_S" : "V_S";
           ss << "event_t eventID = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::";
           ss << sync_type;
           ss << "));" << std::endl;

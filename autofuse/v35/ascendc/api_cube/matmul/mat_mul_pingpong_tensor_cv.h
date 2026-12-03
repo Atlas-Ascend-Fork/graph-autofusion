@@ -358,4 +358,125 @@ __aicore__ inline void MatMulTensorCVKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR bi
 
 }  // namespace MatmulV3Advanced
 
+namespace Blaze {
+namespace Epilogue {
+namespace Block {
+
+// IterBatch routes complete tiles to alternating AIVs. Each tile contains
+// compact batch frames, rather than the split-M fragments of Basic matmul.
+template <typename DataType, typename FusionOp>
+class BlockEpilogueIterBatchCV {
+ public:
+  // ND_FIXPIPE_1_2 alternates complete tiles between two AIV consumers.
+  static constexpr uint16_t kSyncMode = 4;
+  static constexpr uint16_t kCubeReadyFlagId = 0;
+  static constexpr uint16_t kVectorReleaseFlagId = 2;
+  static constexpr uint64_t kAivConsumersPerCube = 2;
+
+  struct Params {
+    TileShape problemShape{};
+    uint64_t totalTiles{0};
+    typename FusionOp::Params fusionParams{};
+    int64_t baseM{0};
+    int64_t baseN{0};
+  };
+
+  __aicore__ inline void Init(const Params &params) {
+    m_ = asc::te::get<0>(params.problemShape);
+    n_ = asc::te::get<1>(params.problemShape);
+    totalTiles_ = params.totalTiles;
+    subBlockIdx_ = AscendC::GetSubBlockIdx() & 1;
+    if ASCEND_IS_AIV {
+      AscendC::LocalTensor<DataType> cubeLocal;
+      const int64_t alignedN = Gemm::CeilAlign(params.baseN, int64_t{32});
+      fusionOp_.Init(params.fusionParams, cubeLocal, params.baseM, alignedN, params.baseM * alignedN, cubeMStageRows_);
+    }
+  }
+
+  __aicore__ inline void operator()(int64_t offsetC, uint64_t baseM, uint64_t baseN, uint64_t curIterBatchL1,
+                                    uint64_t mainIterBatchL0, uint64_t innerBatch = 1) {
+    const uint64_t rowStride = innerBatch * n_;
+    const uint64_t batchStride = innerBatch == 1 ? m_ * n_ : n_;
+    const uint64_t mTiles = Gemm::CeilDiv(m_, baseM);
+    const uint64_t nTiles = Gemm::CeilDiv(n_, baseN);
+    const uint64_t batchTiles = Gemm::CeilDiv(curIterBatchL1, mainIterBatchL0);
+    for (uint64_t bi = 0; bi < batchTiles; ++bi) {
+      const uint64_t batches = bi + 1 == batchTiles ? curIterBatchL1 - bi * mainIterBatchL0 : mainIterBatchL0;
+      for (uint64_t ni = 0; ni < nTiles; ++ni) {
+        const uint64_t cols = ni + 1 == nTiles ? n_ - ni * baseN : baseN;
+        for (uint64_t mi = 0; mi < mTiles; ++mi) {
+          if ((tileEvent_ & 1) == subBlockIdx_) {
+            const uint64_t rows = mi + 1 == mTiles ? m_ - mi * baseM : baseM;
+            const uint64_t tileOffset =
+                offsetC + bi * mainIterBatchL0 * batchStride + mi * baseM * rowStride + ni * baseN;
+            ConsumeTile(tileOffset, rows, cols, rowStride, batchStride, batches);
+          }
+          ++tileEvent_;
+        }
+      }
+    }
+  }
+
+ private:
+  __aicore__ inline void ConsumeTile(uint64_t tileOffset, uint64_t rows, uint64_t cols, uint64_t rowStride,
+                                     uint64_t batchStride, uint64_t batches) {
+    const uint64_t alignedN = Gemm::CeilAlign(cols, uint64_t{16});
+    const uint64_t stageRows = Gemm::Min(rows, static_cast<uint64_t>(Gemm::Max(cubeMStageRows_, int64_t{1})));
+    Gemm::Sync::WaitForCube<kSyncMode, PIPE_V>(kCubeReadyFlagId);
+    for (uint64_t batch = 0; batch < batches; ++batch) {
+      const uint64_t batchOffset = tileOffset + batch * batchStride;
+      for (uint64_t row = 0; row < rows; row += stageRows) {
+        const uint64_t count = Gemm::Min(stageRows, rows - row);
+        // A single AIV owns this tile, including every compact batch frame.
+        fusionOp_(batchOffset + row * rowStride, count, cols, n_, m_, alignedN, count * alignedN,
+                  (batch * rows + row) * alignedN);
+      }
+    }
+    // Match the native lifetime, including each consumer's final unreleased tile.
+    if (tileEvent_ + kAivConsumersPerCube < totalTiles_) {
+      Gemm::Sync::NotifyCube<kSyncMode, PIPE_V>(kVectorReleaseFlagId);
+    }
+  }
+
+  FusionOp fusionOp_;
+  int64_t cubeMStageRows_{0};
+  uint64_t m_{0};
+  uint64_t n_{0};
+  uint64_t totalTiles_{0};
+  uint64_t subBlockIdx_{0};
+  uint64_t tileEvent_{0};
+};
+
+}  // namespace Block
+}  // namespace Epilogue
+}  // namespace Blaze
+
+namespace BatchMatMulV3Advanced {
+
+template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
+          typename FusionOp>
+__aicore__ inline void BatchMatMulIterBatchCVKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
+                                                    const BatchMatMulV3IterBatchBasicTilingData &tilingData,
+                                                    typename FusionOp::Params *fusionParams) {
+  using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
+  using BlockScheduler = Blaze::Gemm::Block::BlockSchedulerMatmulIterBatch<ProblemShape>;
+  using DispatchPolicy = Blaze::Gemm::MatmulIterBatch<Blaze::Gemm::MatMulL0C2Out::ND_FIXPIPE_1_2>;
+  using BlockMmad =
+      Blaze::Gemm::Block::BlockMmad<DispatchPolicy, AType, LayoutA, BType, LayoutB, CType, LayoutC, BiasType, LayoutC>;
+  using BlockEpilogue = Blaze::Epilogue::Block::BlockEpilogueIterBatchCV<CType, FusionOp>;
+  using MatmulKernel = Blaze::Gemm::Kernel::GemmUniversal<ProblemShape, BlockMmad, BlockEpilogue, BlockScheduler>;
+  // Retain the native key, payload, batch scheduler and Cube pipeline; only the UB consumer changes.
+  typename MatmulKernel::Params params = {
+      {tilingData.m, tilingData.n, tilingData.k, tilingData.b},
+      {aGM, bGM, cGM, biasGM, tilingData.m, tilingData.n, tilingData.k, tilingData.baseM, tilingData.baseN,
+       tilingData.baseK, tilingData.iterBatchL1, tilingData.iterBatchL0},
+      {{}, 0, *fusionParams, tilingData.baseM, tilingData.baseN},
+      {tilingData.baseM, tilingData.baseN, tilingData.baseK, tilingData.iterBatchL1, tilingData.iterBatchL0,
+       static_cast<uint8_t>(tilingData.mmadParam), static_cast<uint32_t>(tilingData.l2CacheDisable)}};
+  MatmulKernel mm;
+  mm(params);
+}
+
+}  // namespace BatchMatMulV3Advanced
+
 #endif  // MAT_MUL_PINGPONG_TENSOR_CV_H

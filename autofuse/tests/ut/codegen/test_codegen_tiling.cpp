@@ -21,6 +21,7 @@
 #include "codegen_tiling_data.h"
 #include "codegen_tiling_utils.h"
 #include "codegen_tiling_cube_wrapper.h"
+#include "ascendc_api_registry.h"
 #include "common_utils.h"
 #include "ascir_ops.h"
 #include "ascir_ops_utils.h"
@@ -1809,6 +1810,7 @@ int AutofuseTilingWithConfig(char *, AutofuseTilingData *, uint64_t *, uint32_t 
   ++solver_calls;
   return limit->ub_size < kMinVectorBytes ? -1 : 0;
 }
+
 )";
   const std::string check = R"(
 int main() {
@@ -1823,6 +1825,76 @@ int main() {
 }
 )";
   EXPECT_TRUE(CompileAndRunCode(fixture + this->GenCVTilingFunc({true, false}) + check));
+}
+
+namespace {
+std::string GenCvFullNSelectionFixture(int cube_elements) {
+  return std::string(R"(
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+struct ResLimit { int aiv_num; uint64_t ub_size; };
+struct AutofuseTilingData { uint32_t width = 0; } TilingDataValue;
+constexpr int basen_basem_align = )") +
+         std::to_string(cube_elements) + R"(;
+constexpr int basen_align = 32;
+constexpr int cube_output_type_size = 2;
+constexpr uint32_t full_width = basen_basem_align == 4096 ? 5568U : 96U;
+bool reject_larger_budget = false;
+uint64_t final_budget = 0;
+int32_t get_g_basen_basem_align();
+uint32_t GetCvUbStageSize(const AutofuseTilingData &data, uint32_t) { return data.width; }
+int AutofuseTilingWithConfig(char *, AutofuseTilingData *data, uint64_t *workspace, uint32_t *block,
+                             ResLimit *limit, uint32_t) {
+  if (reject_larger_budget && limit->ub_size > 1024U) { return -1; }
+  const auto alignment = static_cast<uint64_t>(get_g_basen_basem_align());
+  const uint32_t preferred = basen_basem_align != 4096 && alignment == 32U ? 32U : full_width;
+  data->width = std::min(uint64_t{preferred}, (limit->ub_size / 4U / alignment) * alignment);
+  *workspace = limit->ub_size + 1U;
+  *block = 32U;
+  final_budget = limit->ub_size;
+  return data->width == 0U ? -1 : 0;
+}
+)";
+}
+}  // namespace
+
+TEST_F(TestCodegenTiling, CvGeFullNSelectionPreservesCapacityAndFallback) {
+  for (const int cube_elements : {4096, 1024, 64}) {
+    SCOPED_TRACE(cube_elements);
+    const auto fixture = GenCvFullNSelectionFixture(cube_elements);
+    const std::string check = R"(
+int main() {
+  constexpr int reserve = 256 + basen_basem_align * cube_output_type_size;
+  const auto check = [&](uint32_t available, uint32_t expected_rows, uint32_t expected_width) {
+    AutofuseTilingData data;
+    uint64_t workspace = 0;
+    uint32_t block = 0, rows = 0;
+    bool non_db = false;
+    if (SelectCvBroadcastTiling(nullptr, 32, reserve + available, data, workspace, block, non_db, rows) != 0) {
+      return false;
+    }
+    return rows == expected_rows && data.width == expected_width &&
+           workspace == final_budget + 1U && block == 32U && non_db;
+  };
+  if (basen_basem_align == 4096) {
+    if (!check(65536, 2, full_width)) { return 1; }
+    if (!check(8192, 64, 32) || final_budget != 128U) { return 2; }
+    if (!check(64U * full_width * 4U, 64, full_width)) { return 3; }
+    reject_larger_budget = true;
+    return check(65536, 64, 256) && final_budget == 1024U ? 0 : 4;
+  }
+  const uint32_t capacity = basen_basem_align == 1024 ? 16U : 1U;
+  const uint32_t exact_budget = capacity * full_width * 4U;
+  if (!check(exact_budget, capacity, full_width) || final_budget != full_width * 4U) { return 5; }
+  if (capacity > 1U && (!check(exact_budget - 1U, capacity / 2U, full_width) ||
+                       final_budget != (exact_budget - 1U) / (capacity / 2U))) { return 6; }
+  return 0;
+}
+)";
+    EXPECT_TRUE(CompileAndRunCode(
+        fixture + this->GenCVTilingFunc({true}, true, true, cube_elements == 4096 ? 5555 : 65) + check));
+  }
 }
 
 TEST_F(TestCodegenTiling, CubeCommonWorkspaceOffsetExcludesSystemReserve) {
@@ -4739,6 +4811,73 @@ TEST_F(TestCodegenTiling, CvCommonOnlyAttInputExcludesCubeGroups) {
   EXPECT_NE(generated.kernel.find("class AutoFusionVectorDB;"), std::string::npos);
 }
 
+static void CreateBmmOutputWidthGraph(af::AscGraph &graph, bool dynamic) {
+  ascir::ShareGraph::CreateMatmulOutputBroadcastGraph(
+      graph, dynamic ? ascir::CvBroadcastShapeMode::kDynamicN : ascir::CvBroadcastShapeMode::kStatic);
+  const auto matmul = graph.FindNode("matmul");
+  auto matmul_attr = matmul->attr.ir_attr->DownCastTo<af::ascir_op::MatMul::AscMatMulIrAttrDef>();
+  int64_t transpose_a = 0, transpose_b = 0;
+  ASSERT_EQ(matmul_attr->GetTranspose_x1(transpose_a), af::SUCCESS);
+  ASSERT_EQ(matmul_attr->GetTranspose_x2(transpose_b), af::SUCCESS);
+  matmul->GetOpDesc()->SetType(af::ascir_op::BatchMatMul::Type);
+  auto bmm_attr = matmul->attr.ir_attr->DownCastTo<af::ascir_op::BatchMatMul::AscBatchMatMulIrAttrDef>();
+  ASSERT_EQ(bmm_attr->SetAdj_x1(transpose_a), af::SUCCESS);
+  ASSERT_EQ(bmm_attr->SetAdj_x2(transpose_b), af::SUCCESS);
+  const auto batch = graph.CreateAxis("batch", af::Symbol(2));
+  for (const auto &node : graph.GetAllNodes()) {
+    node->attr.sched.axis.insert(node->attr.sched.axis.begin(), batch.id);
+    for (auto &output : node->outputs()) {
+      auto &tensor = output->attr;
+      af::Expression stride = af::ops::One;
+      for (const auto &repeat : tensor.repeats) {
+        stride = stride * repeat;
+      }
+      tensor.axis.insert(tensor.axis.begin(), batch.id);
+      tensor.repeats.insert(tensor.repeats.begin(), batch.size);
+      tensor.strides.insert(tensor.strides.begin(), stride);
+    }
+  }
+  ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+}
+
+TEST_F(TestCodegenTiling, BmmRuntimeFullNRetryPreservesCapacityAndOriginalCandidate) {
+  for (bool use_att : {false, true}) {
+    SCOPED_TRACE(use_att);
+    codegen_func_ = use_att ? att::GenTilingImplAutoFuseV3 : nullptr;
+    for (bool dynamic : {false, true}) {
+      SCOPED_TRACE(dynamic);
+      af::AscGraph graph("bmm_full_n_retry");
+      ASSERT_NO_FATAL_FAILURE(CreateBmmOutputWidthGraph(graph, dynamic));
+      optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+      ascir::FusedScheduledResult fused;
+      ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+      ASSERT_TRUE(ascgen_utils::HasOnlyBmmNBroadcast(fused));
+      const auto files = this->GenerateForInductor(fused);
+      const auto &host = files.at(codegen::kTilingDefAndConstIdentify);
+      EXPECT_NE(host.find(" || (key == 258)"), std::string::npos);
+      EXPECT_NE(host.find("native->baseM) * native->iterBatchL0 + 1U"), std::string::npos);
+      const auto launch = codegen::Kernel::GenKernelFuncCallForInductor(fused);
+      EXPECT_NE(launch.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 1, BatchMatMulV3IterBatchBasicTilingData)"),
+                std::string::npos);
+      EXPECT_NE(launch.find(" || (key == 258)"), std::string::npos);
+      EXPECT_NE(launch.find("(key & ~0xF0LL) != 258 || mix_or_ub == 0"), std::string::npos);
+      EXPECT_NE(host.find("(cube_tiling_key & ~0xF0LL) == 258 && !non_db"), std::string::npos);
+      EXPECT_NE(host.find("wrapper.DoMatMulTiling(compile_info, inputs, outputs, attrs, true)"), std::string::npos);
+      EXPECT_NE(
+          host.find(std::string("optiling::") + (use_att ? "GetTilingCore" : "GetTiling") + "(candidate, ub_case)"),
+          std::string::npos);
+      EXPECT_NE(host.find("const int64_t cv_full_n = " + std::string(dynamic ? "n" : "256") + ";"), std::string::npos);
+      EXPECT_NE(host.find("tiling->cube_m_stage_size = cv_selected_rows;"), std::string::npos);
+      if (dynamic) {
+        const auto ge_files = this->Generate(fused, {{"n", "65"}}, "", "0");
+        EXPECT_NE(
+            ge_files.at(codegen::kTilingDefAndConstIdentify).find("tiling->cube_m_stage_size = cv_selected_rows;"),
+            std::string::npos);
+      }
+    }
+  }
+}
+
 TEST_F(TestCodegenTiling, CvNBroadcastThreeAxisGraphGeneratesKernelAndTiling) {
   for (const auto mode : {ascir::CvBroadcastShapeMode::kStatic, ascir::CvBroadcastShapeMode::kDynamicN,
                           ascir::CvBroadcastShapeMode::kDynamic}) {
@@ -4774,7 +4913,8 @@ TEST_F(TestCodegenTiling, CvNBroadcastThreeAxisGraphGeneratesKernelAndTiling) {
       EXPECT_NE(ge_generated.kernel.find("CV_UB_CASE_ID == 0"), std::string::npos);
       EXPECT_NE(ge_generated.kernel.find("CV_UB_CASE_ID == 1"), std::string::npos);
       EXPECT_NE(ge_generated.kernel.find("row += cv_m_size"), std::string::npos);
-      EXPECT_NE(ge_generated.kernel.find("stage_size_type * params.cv_n_tile"), std::string::npos);
+      EXPECT_NE(ge_generated.kernel.find("stage_size_type * KernelUtils::BlkAlign<uint8_t>(params.cv_n_tile)"),
+                std::string::npos);
       EXPECT_NE(ge_generated.tiling.find("#define CV_UB_CASE_ID "), std::string::npos);
       EXPECT_NE(ge_generated.tiling.find("SelectCvBroadcastTiling"), std::string::npos);
       EXPECT_NE(ge_generated.tiling.find("(ub_size - 256 - cube_reserve) / row_capacity"), std::string::npos);
@@ -8388,6 +8528,11 @@ TEST_F(TestCodegenTiling, InductorBatchMatmulDispatchShouldKeepReachableBasicFal
     optimize::Optimizer optimizer(optimize::OptimizerOptions{});
     ascir::FusedScheduledResult fused;
     ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+    ASSERT_FALSE(ascir::HasCvBroadcast(fused));
+    const auto host = this->GenerateForInductor(fused).at(codegen::kTilingDefAndConstIdentify);
+    EXPECT_EQ(host.find(" || (key == 258)"), std::string::npos);
+    EXPECT_EQ(host.find("native->iterBatchL0"), std::string::npos);
+    EXPECT_NE(host.find("wrapper.DoMatMulTiling(compile_info, inputs, outputs, attrs, true)"), std::string::npos);
     const auto launch = codegen::Kernel::GenKernelFuncCallForInductor(fused);
     ASSERT_FALSE(launch.empty());
 
@@ -9585,6 +9730,88 @@ int main() {
   EXPECT_TRUE(CompileAndRunCode(declarations + wrapper.substr(begin, end + 3U - begin) + checks));
 }
 
+namespace {
+std::string GenDenseBmmPrefixDeclarations() {
+  return R"(
+#include <cstdint>
+#include <string>
+#include <vector>
+struct TensorInfo { std::vector<int64_t> shape, ori_shape, strides; std::string format = "ND", name = "input", dtype = "float16"; };
+struct AttrInfo { std::string name; bool value_bool; };
+struct MatMulAttrs { bool transpose_x1 = false, transpose_x2 = false; };
+MatMulAttrs ReadMatMulAttrs(const std::vector<AttrInfo> &attrs, bool) {
+  MatMulAttrs result;
+  for (const auto &attr : attrs) {
+    if (attr.name == "adj_x1") { result.transpose_x1 = attr.value_bool; }
+    if (attr.name == "adj_x2") { result.transpose_x2 = attr.value_bool; }
+  }
+  return result;
+}
+)";
+}
+
+std::string GenDenseBmmPrefixCheckHelpers() {
+  return R"(
+std::vector<TensorInfo> MakeInputs(std::vector<int64_t> prefix, bool ta = false, bool tb = false) {
+  auto a = prefix, b = prefix;
+  a.push_back(ta ? 33 : 17); a.push_back(ta ? 17 : 33);
+  b.push_back(tb ? 1 : 33); b.push_back(tb ? 33 : 1);
+  return {{a, a, {}, "ND", "a", "float16"}, {b, b, {}, "ND", "b", "float16"}};
+}
+std::vector<TensorInfo> MakeOutput(std::vector<int64_t> prefix) {
+  prefix.push_back(17); prefix.push_back(1);
+  return {{prefix, prefix, {}, "ND", "c", "float16"}};
+}
+bool RejectUnchanged(std::vector<TensorInfo> inputs, std::vector<TensorInfo> outputs) {
+  auto original_in = inputs, original_out = outputs;
+  if (NormalizeDenseBmmBatchPrefix(inputs, outputs, {})) { return false; }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i].shape != original_in[i].shape || inputs[i].ori_shape != original_in[i].ori_shape) { return false; }
+  }
+  return outputs[0].shape == original_out[0].shape && outputs[0].ori_shape == original_out[0].ori_shape;
+}
+)";
+}
+}  // namespace
+
+TEST_F(TestCodegenTiling, HighRankDenseBmmPrefixNormalizationChecksShapeAndLayout) {
+  const auto &wrapper = kCubeKernelTilingWrapperCppValue;
+  const auto begin = wrapper.find("static inline bool NormalizeDenseBmmBatchPrefix(");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = wrapper.find("\n}\n", begin);
+  ASSERT_NE(end, std::string::npos);
+  const auto declarations = GenDenseBmmPrefixDeclarations();
+  const std::string checks = GenDenseBmmPrefixCheckHelpers() + R"(int main() {
+  for (auto prefix : {std::vector<int64_t>{2}, std::vector<int64_t>{2,1,3,1},
+                      std::vector<int64_t>{2,1,3,1,5,7}}) {
+    int64_t batch = 1;
+    for (auto d : prefix) { batch *= d; }
+    for (bool ta : {false, true}) { for (bool tb : {false, true}) {
+      auto inputs = MakeInputs(prefix, ta, tb), outputs = MakeOutput(prefix);
+      if (!NormalizeDenseBmmBatchPrefix(inputs, outputs, {{"adj_x1",ta},{"adj_x2",tb}})) { return 1; }
+      if (inputs[0].shape != std::vector<int64_t>({batch,ta ? 33 : 17,ta ? 17 : 33}) ||
+          inputs[1].shape != std::vector<int64_t>({batch,tb ? 1 : 33,tb ? 33 : 1}) ||
+          outputs[0].shape != std::vector<int64_t>({batch,17,1}) || inputs[0].ori_shape != inputs[0].shape ||
+          inputs[0].name != "a" || inputs[0].dtype != "float16") { return 2; }
+    }}
+  }
+  if (!RejectUnchanged(MakeInputs({}), MakeOutput({}))) { return 3; }
+  const std::vector<int64_t> prefix{2,1,3,1,5};
+  for (int mutation = 0; mutation < 3; ++mutation) {
+    auto inputs = MakeInputs(prefix), outputs = MakeOutput(prefix);
+    if (mutation == 0) { inputs[1].shape[0] = 1; inputs[1].ori_shape = inputs[1].shape; }
+    if (mutation == 1) { inputs[0].strides = {1}; }
+    if (mutation == 2) {
+      inputs = MakeInputs({INT64_MAX, 2}); outputs = MakeOutput({INT64_MAX, 2});
+    }
+    if (!RejectUnchanged(inputs, outputs)) { return 10 + mutation; }
+  }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(declarations + wrapper.substr(begin, end + 3U - begin) + checks));
+}
+
 TEST_F(TestCodegenTiling, DynamicBmmInputViewPreservesSymbolicStrides) {
   af::AscGraph graph("dynamic_bmm_input_view");
   CreateBatchMatmulElemwiseFusedGraph(graph);
@@ -9851,4 +10078,104 @@ TEST_F(TestCodegenTiling, InductorCvTilingPassesCoreLimitsBeforeAssigningWorkAnd
   EXPECT_NE(source.find("&workspace_size, &block_dim, &limit)"), std::string::npos);
   EXPECT_NE(source.find("return GenConstTilingDataWithCoreLimits(config_file, 0, aiv_num, ub_size);"),
             std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, NativeIterBatchUbReserveAccountsForEveryBatchFrame) {
+  std::stringstream reserve;
+  codegen::AppendCvIterBatchUbStageSize(reserve, "tiling", "return -1");
+  const std::string fixture = R"(
+#include <cstdint>
+#include <climits>
+#include <cstring>
+struct BatchMatMulV3IterBatchBasicTilingData { uint32_t baseM; uint32_t iterBatchL0; };
+struct CVAutofuseTilingData { alignas(8) uint8_t matmul_tiling_data[8]; };
+int64_t Stage(CVAutofuseTilingData *tiling, int64_t cube_tiling_key, int32_t basen_align) {
+  int32_t basen_basem_align = 9 * basen_align;
+)";
+  const std::string check = R"(
+  return basen_basem_align;
+}
+int main() {
+  CVAutofuseTilingData tiling{};
+  BatchMatMulV3IterBatchBasicTilingData native{16, 3};
+  std::memcpy(tiling.matmul_tiling_data, &native, sizeof(native));
+  if (Stage(&tiling, 258, 32) != 49 * 32 || Stage(&tiling, 274, 32) != 49 * 32) { return 1; }
+  if (Stage(&tiling, 2, 32) != 9 * 32) { return 2; }
+  native.iterBatchL0 = 0;
+  std::memcpy(tiling.matmul_tiling_data, &native, sizeof(native));
+  if (Stage(&tiling, 258, 32) != -1) { return 3; }
+  native = {UINT32_MAX, UINT32_MAX};
+  std::memcpy(tiling.matmul_tiling_data, &native, sizeof(native));
+  if (Stage(&tiling, 258, 32) != -1) { return 4; }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(fixture + reserve.str() + check));
+}
+
+TEST_F(TestCodegenTiling, NativeIterBatchStaticSelectorKeepsNonDbVectorCandidate) {
+  const std::string fixture = R"(
+#include <cstdint>
+#define CV_NATIVE_ITERBATCH_FUSION 1
+struct ResLimit { int aiv_num; uint64_t ub_size; };
+struct AutofuseTilingData {} TilingDataValue;
+constexpr int basen_basem_align = 256;
+constexpr int basen_align = 64;
+constexpr int cube_output_type_size = 2;
+int solver_calls = 0;
+int selected_case = -1;
+int AutofuseTilingWithConfig(char *, AutofuseTilingData *, uint64_t *, uint32_t *, ResLimit *, uint32_t index) {
+  ++solver_calls;
+  selected_case = index;
+  return 0;
+}
+)";
+  const std::string check = R"(
+int main() {
+  return GenCVFusionTilingKey(nullptr, 32, 65536) == 0 && solver_calls == 1 && selected_case == 1 ? 0 : 1;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(fixture + this->GenCVTilingFunc({false, true}) + check));
+}
+
+TEST_F(TestCodegenTiling, NativeIterBatchNonDbFusionEntryInvokesItsCvKernel) {
+  const auto &api = codegen::AscendCApiRegistry::GetInstance().GetFileContent("batch_matmul_dynamic.h");
+  const auto fusion_begin = api.find("void batch_mat_mul_v3_fusion(");
+  const auto db_begin = api.find("void batch_mat_mul_v3_fusion_db(");
+  ASSERT_NE(fusion_begin, std::string::npos);
+  ASSERT_NE(db_begin, std::string::npos);
+  ASSERT_LT(fusion_begin, db_begin);
+  const auto fusion = api.substr(fusion_begin, db_begin - fusion_begin);
+  const auto call = fusion.find("BatchMatMulIterBatchCVKernel<");
+  ASSERT_NE(call, std::string::npos);  // A dispatch branch alone must not yield an empty fusion kernel.
+  EXPECT_EQ(api.substr(0, fusion_begin).find("BatchMatMulIterBatchCVKernel<"), std::string::npos);
+  EXPECT_EQ(api.substr(db_begin).find("BatchMatMulIterBatchCVKernel<"), std::string::npos);
+  const auto branch_begin = fusion.rfind("} else if constexpr", call);
+  const auto branch_end = fusion.find(";", call);
+  ASSERT_NE(branch_begin, std::string::npos);
+  ASSERT_NE(branch_end, std::string::npos);
+  const auto branch = fusion.substr(branch_begin, branch_end + 1 - branch_begin);
+  const std::string fixture = R"(
+#include <cstdint>
+constexpr int BATCH_API_LEVEL = 2, BMODEL = 0, BATCH_FULL_LOAD = 0, BATCH_L0C2OUT_MODEL = 0, BATCH_ITER_MODEL = 1;
+constexpr int MAT_MUL_TENSOR_LEVEL = 2, MAT_MUL_BASIC = 0, MAT_MUL_NO_FULL_LOAD = 0;
+constexpr int MAT_MUL_ON_THE_FLY = 0, MAT_MUL_ITER_BATCH_SINGLE_BIAS = 1;
+using DTYPE_X1 = int; using DTYPE_X2 = int; using DTYPE_Y = int; using DTYPE_BIAS = int;
+struct layoutA {}; struct layoutB {}; struct layoutC {};
+struct BatchMatMulV3IterBatchBasicTilingData {};
+struct FusionOp { struct Params {}; };
+#define GET_TILING_DATA_WITH_STRUCT(Type, name, address) Type name{}
+bool called = false;
+namespace BatchMatMulV3Advanced {
+template<class A, class B, class C, class Bias, class LA, class LB, class LC, class Fusion>
+void BatchMatMulIterBatchCVKernel(void *, void *, void *, void *, const BatchMatMulV3IterBatchBasicTilingData &,
+                                  typename Fusion::Params *) { called = true; }
+}
+int main() {
+  void *aGM = nullptr, *bGM = nullptr, *biasGM = nullptr, *cGM = nullptr;
+  FusionOp::Params p;
+  FusionOp::Params *param = &p;
+  if constexpr (false) {
+)";
+  EXPECT_TRUE(CompileAndRunCode(fixture + branch + "\n}\nreturn called ? 0 : 1;\n}\n"));
 }

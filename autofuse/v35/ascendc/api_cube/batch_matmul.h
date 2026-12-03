@@ -278,10 +278,17 @@ __global__ __aicore__ void batch_mat_mul_v3(
                         BATCH_L0C2OUT_MODEL == MAT_MUL_1V2_ND_ALIG_FIXPIPE) &&
                        BATCH_ITER_MODEL == MAT_MUL_ITER_BATCH_SINGLE_BIAS) {
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3IterBatchBasicTilingData, tilingData, tilingGM);
+
+#ifdef CV_UB_FUSION
+    BatchMatMulV3Advanced::BatchMatMulIterBatchCVKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
+                                                        layoutC, AutoFusionVector>(aGM, bGM, biasGM, cGM, tilingData,
+                                                                                   param);
+#else
     BatchMatMulV3Advanced::BatchMatMulIterBatchKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
                                                       layoutC,
                                                       static_cast<Blaze::Gemm::MatMulL0C2Out>(BATCH_L0C2OUT_MODEL)>(
         aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
+#endif
   } else if constexpr (BATCH_API_LEVEL == MAT_MUL_TENSOR_LEVEL && BMODEL == MAT_MUL_STREAM_K &&
                        BATCH_FULL_LOAD == MAT_MUL_NO_FULL_LOAD && BATCH_ITER_MODEL == MAT_MUL_FOR_BATCH) {
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3BasicTilingData, tilingData, tilingGM);

@@ -1948,6 +1948,15 @@ std::string TPipe::CvColumns(const Tensor &tensor) const {
   return IsCvNarrowTensor(tensor) ? "1" : "curAivN";
 }
 
+std::string TPipe::CvAxisActualSize(ascir::AxisId axis) const {
+  if (std::any_of(cv_batch_axes.begin(), cv_batch_axes.end(),
+                  [this, axis](ascir::AxisId batch_axis) { return tiler.IsFrom(axis, batch_axis); })) {
+    // A native BMM callback owns one matrix across all leading batch dimensions.
+    return "1";
+  }
+  return tiler.IsFrom(axis, cv_n_axis) ? "curAivN" : "curAivM";
+}
+
 Status TPipe::AddTensor(const Tensor &tensor) {
   auto [ret, is_insert1] = this->tensors.emplace(tensor.id, tensor);
   GE_CHK_BOOL_RET_STATUS(is_insert1, af::FAILED, "Codegen tensor[%ld,%s] is already added", tensor.id,
@@ -3684,7 +3693,8 @@ Status Kernel::ParseGraph(const ascir::ImplGraph &graph, const ascir::FusedSched
   GE_CHK_STATUS_RET(kernel.InitL2CacheHintInfo(fused_schedule_result, graph));
   if (IsCVFusionUBGraph(graph, kernel.tpipe.cv_fusion_type)) {
     GE_CHK_STATUS_RET(kernel.tpipe.GetCVFusionCubeOutputUBTensorIdAndQueId(graph), "get cube output tensor id failed");
-    kernel.tpipe.cv_n_batch = (kernel.tpipe.is_inductor || IsFrontendStaticSchedResult(fused_schedule_result)) &&
+    kernel.tpipe.cv_n_batch = (kernel.tpipe.is_inductor || IsFrontendStaticSchedResult(fused_schedule_result) ||
+                               HasOnlyBmmNBroadcast(fused_schedule_result)) &&
                               kernel.tpipe.cv_output_broadcast && UseCvNRowBatch(fused_schedule_result);
   }
   // Parse for loop
@@ -5027,7 +5037,8 @@ Status Kernel::AppendCvKernelTilingPrologue(CvKernelContext &ctx) {
     GE_ASSERT_SUCCESS(ascgen_utils::GetCubeInfo(ctx.result, is_batch, is_conv, input_type, output_type, matmul_attr));
     AppendCvSafetyMixModeHelperDefs(ctx.definitions, is_batch, true);
     AppendCvUbSupportedKeyHelperDef(ctx.definitions,
-                                    is_batch ? "false" : "sizeof(" + output_type + ") == sizeof(float)", true);
+                                    is_batch ? "false" : "sizeof(" + output_type + ") == sizeof(float)", true,
+                                    is_batch && ascir::HasCvBroadcast(ctx.result));
     ctx.body << "constexpr int64_t cv_cube_tiling_key = API_LEVEL | (A_TRANS << 4) | (B_TRANS << 6) | "
                 "(BATCH_MODEL << 8) | (MODEL << 12) | (FULL_LOAD << 16) | (L0C2OUT_MODEL << 20);\n"
                 "constexpr int MIX_MODE = is_cv_safety_fusion_mode(cv_cube_tiling_key);\n";
@@ -5991,6 +6002,7 @@ Status TPipe::GetCVFusionCubeOutputUBTensorIdAndQueId(const ascir::ImplGraph &gr
             GE_ASSERT_NOTNULL(tensor);
             GE_ASSERT_TRUE(!tensor->axis.empty());
             cv_output_broadcast = true;
+            cv_batch_axes = ascir::GetCvBroadcastBatchAxes(*next_node);
             const auto source = ascir::GetCvBroadcastSourceShape(*next_node);
             cv_m_broadcast = ascir::IsCvMBroadcast(*next_node);
             cv_broadcast_n = source.size() == 2UL && source[1] != shape[1];
@@ -6456,13 +6468,23 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
              << std::endl;
       result << "stage_size_type = static_cast<int64_t>(params.cube_m_stage_size);" << std::endl;
     } else {
-      result << "GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tmpTilingData, tmpTilingGM);" << std::endl;
+      result << "#ifdef CV_NATIVE_ITERBATCH_FUSION\n"
+                "GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3IterBatchBasicTilingData, tmpTilingData, tmpTilingGM);\n"
+                "#else\n"
+                "GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tmpTilingData, tmpTilingGM);\n"
+                "#endif\n";
       result << "const int32_t ub_align_value = 32;" << std::endl;
       result
           << "const int32_t basen_align = (tmpTilingData.baseN + ub_align_value - 1) / ub_align_value * ub_align_value;"
           << std::endl;
-      result << "const int32_t basen_basem_align = (tmpTilingData.baseM * basen_align * sizeof(" << dtype_name
-             << ")) / 2 + basen_align * sizeof(" << dtype_name << ");" << std::endl;
+      result << "#ifdef CV_NATIVE_ITERBATCH_FUSION\n"
+                "const int32_t basen_basem_align = (tmpTilingData.baseM * tmpTilingData.iterBatchL0 + 1) * "
+                "basen_align * sizeof("
+             << dtype_name
+             << ");\n"
+                "#else\n"
+                "const int32_t basen_basem_align = (tmpTilingData.baseM * basen_align * sizeof("
+             << dtype_name << ")) / 2 + basen_align * sizeof(" << dtype_name << ");\n#endif\n";
       // 非inductor: ascbc静态流程在device头烧录kConstTilingData(求解器完整结果);
       // 动态shape时params携带cv_tiling_data指针读GM tiling; TF等前端在线GE编译的
       // 静态图两者皆无, 回退到autofuse_tiling_data.h中烧录的求解器结果
@@ -6476,9 +6498,21 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
         result << "const uint32_t stage_size_name = params.cv_tiling_data->stage_size_name;" << std::endl;
       } else if (!broadcast_guard.empty()) {
         // The epilogue consumes Cube fragment rows independently of the Vector tile budget.
-        result << "stage_size_type = static_cast<int64_t>(tmpTilingData.baseM) / 2 + 1;\n";
+        result << "#ifdef CV_N_ROW_CAPACITY\n"
+                  "stage_size_type = CV_N_ROW_CAPACITY;\n"
+                  "#else\n";
+        if (tpipe.cv_n_batch && !tpipe.cv_batch_axes.empty()) {
+          // Keep the static GE callback batch equal to the host solver capacity.
+          result << "stage_size_type = KernelUtils::Max(int64_t{1}, (static_cast<int64_t>(tmpTilingData.baseM) / 2 + "
+                    "1) / 2);\n";
+        } else {
+          result << "stage_size_type = static_cast<int64_t>(tmpTilingData.baseM) / 2 + 1;\n";
+        }
+        result << "#endif\n";
+        // An untiled short N remains a logical width (e.g. 2). Each UB row
+        // still has a 32-byte stride; reserve aligned storage for every dtype.
         result << "const uint32_t stage_size_name = " << (tpipe.cv_n_batch ? "stage_size_type" : "params.cv_m_size")
-               << " * params.cv_n_tile;\n";
+               << " * KernelUtils::BlkAlign<uint8_t>(params.cv_n_tile);\n";
       } else {
         result << "AutofuseTilingData autofuse_tiling_size;" << std::endl;
         result << "const uint32_t stage_size_name = " << (tpipe.cv_m_broadcast ? tpipe.cv_m_size_expr + " * " : "")
@@ -6644,6 +6678,13 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
     }
     result << ") {\n";
     result << "if (stage == 2 || curAivM <= 0 || curAivN <= 0 || cv_m_size <= 0 || cv_n_tile <= 0) { return; }\n";
+    if (!tpipe.cv_batch_axes.empty()) {
+      result << "if (offset < 0 || shapeN <= 0 || shapeM <= 0 || cv_n_size <= 0 || "
+                "cv_m_size > INT64_MAX / cv_n_size) { return; }\n";
+      result << "const int64_t source_batch = offset / shapeN / shapeM;\n";
+      result << "const int64_t vector_batch_stride = cv_m_size * cv_n_size;\n";
+      result << "if (source_batch > (INT64_MAX - (vector_batch_stride - 1)) / vector_batch_stride) { return; }\n";
+    }
     if (split_nm_columns) {
       result << "const int64_t split_column = KernelUtils::Min(cv_n_size, ((cv_n_size + 63) / 64) * 32);\n"
                 "const bool second = replicateScalar && AscendC::GetSubBlockIdx() == 1;\n"
@@ -6658,7 +6699,11 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
     result << "const int64_t width = KernelUtils::Min(cv_n_tile, column_count - column);\n";
     result << ub_tensor->name << " = cLocal_[stageOffset" << (tpipe.cv_broadcast_n ? "" : " + column")
            << "].template ReinterpretCast<" << dtype_name << ">();\n";
-    result << "const int64_t vector_offset = column_begin + column;\n";
+    if (!tpipe.cv_batch_axes.empty()) {
+      result << "const int64_t vector_offset = source_batch * vector_batch_stride + column_begin + column;\n";
+    } else {
+      result << "const int64_t vector_offset = column_begin + column;\n";
+    }
     result << "auto_fusion_vector_stage1(vector_offset, cv_m_size, width, cv_n_size, cv_m_size, curAlignN, cv_m_size * "
               "width);\n";
     result << "auto_fusion_vector_stage2(vector_offset, cv_m_size, width, cv_n_size, cv_m_size, curAlignN, cv_m_size * "
@@ -7374,7 +7419,7 @@ void AppendInductorCvDispatchChecks(std::stringstream &ss, bool is_batch, const 
                                     bool relu_fixpipe, bool is_static, const ascir::FusedScheduledResult &fused) {
   // Reuse host selection rules: a runtime branch must not instantiate an unreachable kernel mode.
   AppendCvSafetyMixModeHelperDefs(ss, is_batch);
-  AppendCvUbSupportedKeyHelperDef(ss, tensor_b_full_load);
+  AppendCvUbSupportedKeyHelperDef(ss, tensor_b_full_load, false, is_batch && ascir::HasCvBroadcast(fused));
   ss << "static inline constexpr bool is_cv_dispatch_supported(int64_t key, int fusion, int mix_or_ub) {\n";
   if (relu_fixpipe) {
     ss << "  const bool fixpipe_key = " << GenCvFixpipeReluKeyExpr(fused) << ";\n";
@@ -7385,6 +7430,9 @@ void AppendInductorCvDispatchChecks(std::stringstream &ss, bool is_batch, const 
     ss << "fusion == 2 ? fixpipe_key :\n          ";
   }
   ss << "fusion == 0 ? is_cv_ub_supported_key(key)";
+  if (is_batch && ascir::HasCvBroadcast(fused)) {
+    ss << " && ((key & ~0xF0LL) != 258 || mix_or_ub == 0)";
+  }
   if (relu_fixpipe && !is_static) {
     ss << " && (mix_or_ub != 0 || !fixpipe_key)";
   }

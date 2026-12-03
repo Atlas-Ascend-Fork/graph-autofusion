@@ -12,6 +12,7 @@
 #include "ascendc_ir.h"
 #include "ascir_ops_utils.h"
 #include "ascir_utils.h"
+#include "ascir/generator/ascir_common.h"
 #include "asc_graph_utils.h"
 #include "graph_utils.h"
 #include "ascir_ops.h"
@@ -20,6 +21,7 @@
 #include "task_generator/cube_schedule_case_generator.h"
 #include "autoschedule/tiling_group.h"
 #include "common_utils.h"
+#include "schedule_utils.h"
 
 namespace schedule {
 using namespace optimize;
@@ -93,8 +95,8 @@ void InitBinary2D(Op &op, const Lhs &lhs, const Rhs &rhs, const TwoDimGraphVars 
   SetTensor2D(op.y, af::DT_FLOAT, vars, {vars.s1, af::ops::One}, {vars.s0, vars.s1});
 }
 
-template <typename Lhs, typename Rhs>
-void InitMatMul2D(MatMul &matmul, const Lhs &lhs, const Rhs &rhs, const TwoDimGraphVars &vars) {
+template <typename MatMulOp, typename Lhs, typename Rhs>
+void InitMatMul2D(MatMulOp &matmul, const Lhs &lhs, const Rhs &rhs, const TwoDimGraphVars &vars) {
   InitBinary2D(matmul, lhs, rhs, vars);
   matmul.attr.api.compute_type = af::ComputeType::kComputeCube;
 }
@@ -181,6 +183,7 @@ void ConstructJustMatMul(af::AscGraph &graph) {
   output_op.ir_attr.SetIndex(0);
 }
 
+template <typename MatMulOp = MatMul>
 void ConstructMatMulAndAdd(af::AscGraph &graph) {
   const auto vars = CreateTwoDimGraphVars(graph, 64, 64);
 
@@ -199,7 +202,7 @@ void ConstructMatMulAndAdd(af::AscGraph &graph) {
   InitData2D(data2, af::DT_FLOAT, vars, {Zero, Zero}, {One, One}, 1);
   InitLoad2D(load2, data2.y, af::DT_FLOAT, vars, {vars.s1, af::ops::One}, {vars.s0, vars.s1});
 
-  MatMul matmul("matmul");
+  MatMulOp matmul("matmul");
   InitMatMul2D(matmul, load0.y, load1.y, vars);
 
   af::ascir_op::Add add_op("add");
@@ -533,10 +536,42 @@ void CheckCommonTradeoffScope(const std::vector<ScheduleTask> &tasks, bool broad
   }
 }
 
-void BuildOutputBroadcastGraph(af::AscGraph &graph, int mask) {
+void PrependBatchPrefixToBroadcastGraph(af::AscGraph &graph, const std::vector<int64_t> &batch_shape) {
+  std::vector<af::AxisId> batch_axes;
+  std::vector<af::Expression> batch_repeats;
+  for (size_t i = 0UL; i < batch_shape.size(); ++i) {
+    batch_axes.push_back(graph.CreateAxis("batch" + std::to_string(i), af::Symbol(batch_shape[i])).id);
+    batch_repeats.push_back(af::Symbol(batch_shape[i]));
+  }
+  for (const auto &node : graph.GetAllNodes()) {
+    node->attr.sched.axis.insert(node->attr.sched.axis.begin(), batch_axes.begin(), batch_axes.end());
+    for (auto &tensor : node->outputs()) {
+      auto &attr = tensor->attr;
+      af::Expression stride = af::Symbol(1);
+      for (const auto &repeat : attr.repeats) {
+        stride = stride * repeat;
+      }
+      std::vector<af::Expression> batch_strides(batch_shape.size());
+      for (size_t i = batch_shape.size(); i > 0UL; --i) {
+        // Frontend hints may use zero stride on a singleton batch axis.
+        batch_strides[i - 1UL] = batch_shape[i - 1UL] == 1 ? af::ops::Zero : stride;
+        stride = stride * batch_repeats[i - 1UL];
+      }
+      attr.axis.insert(attr.axis.begin(), batch_axes.begin(), batch_axes.end());
+      attr.repeats.insert(attr.repeats.begin(), batch_repeats.begin(), batch_repeats.end());
+      attr.strides.insert(attr.strides.begin(), batch_strides.begin(), batch_strides.end());
+    }
+  }
+}
+
+void BuildOutputBroadcastGraph(af::AscGraph &graph, int mask, const std::vector<int64_t> &batch_shape = {}) {
   const bool broadcast_m = (mask & 2) != 0;
   const bool broadcast_n = (mask & 1) != 0;
-  ConstructMatMulAndAdd(graph);
+  if (batch_shape.empty()) {
+    ConstructMatMulAndAdd(graph);
+  } else {
+    ConstructMatMulAndAdd<BatchMatMul>(graph);
+  }
   auto mm = graph.FindNode("matmul");
   auto add = graph.FindNode("add");
   ASSERT_NE(mm, nullptr);
@@ -558,7 +593,16 @@ void BuildOutputBroadcastGraph(af::AscGraph &graph, int mask) {
   if (mask == 3) {
     AddMBroadcastNode(graph, mm, broadcast, full_shape);
   }
+  if (!batch_shape.empty()) {
+    PrependBatchPrefixToBroadcastGraph(graph, batch_shape);
+  }
   ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+}
+
+void CheckOutputBroadcastBatchAxes(const af::AscNodePtr &brc, const std::vector<af::Expression> &full_shape) {
+  const auto &axes = brc->outputs[0].attr.axis;
+  ASSERT_EQ(axes.size(), full_shape.size());
+  EXPECT_EQ(ascir::GetCvBroadcastBatchAxes(*brc), std::vector<af::AxisId>(axes.begin(), axes.end() - 2));
 }
 
 void CheckOutputBroadcastTasks(const std::vector<ScheduleTask> &tasks, af::AscGraph &graph, int mask) {
@@ -568,9 +612,11 @@ void CheckOutputBroadcastTasks(const std::vector<ScheduleTask> &tasks, af::AscGr
   ASSERT_NE(mm, nullptr);
   ASSERT_NE(broadcast, nullptr);
   const auto full_shape = broadcast->outputs[0].attr.repeats;
+  const std::vector<af::Expression> matrix_shape(full_shape.end() - 2, full_shape.end());
   bool found_ub_broadcast = false;
   bool found_common_broadcast = false;
-  CheckCommonTradeoffScope(tasks, broadcast_m);
+  // The existing static MatMul tradeoff marker is specific to the non-batched graph.
+  CheckCommonTradeoffScope(tasks, broadcast_m && full_shape.size() == 2UL);
   for (const auto &task : tasks) {
     if (task.cube_type != ascir::CubeTemplateType::kUBFuse && task.cube_type != ascir::CubeTemplateType::kCommon) {
       continue;
@@ -584,7 +630,8 @@ void CheckOutputBroadcastTasks(const std::vector<ScheduleTask> &tasks, af::AscGr
       EXPECT_EQ(brc->outputs[0].attr.repeats, full_shape);
       if (task.cube_type == ascir::CubeTemplateType::kUBFuse) {
         found_ub_broadcast = true;
-        EXPECT_EQ(ascir::GetCvBroadcastShape(*brc), full_shape);
+        EXPECT_EQ(ascir::GetCvBroadcastShape(*brc), matrix_shape);
+        ASSERT_NO_FATAL_FAILURE(CheckOutputBroadcastBatchAxes(brc, full_shape));
         EXPECT_EQ(ascir::IsCvMBroadcast(*brc), broadcast_m);
         if (mask == 3) {
           EXPECT_EQ(subgraph.FindNode("cube_m_broadcast"), nullptr);
@@ -609,17 +656,223 @@ void CheckOutputBroadcastTasks(const std::vector<ScheduleTask> &tasks, af::AscGr
   EXPECT_TRUE(found_ub_broadcast);
   EXPECT_TRUE(found_common_broadcast);
   EXPECT_TRUE(ascir::GetCvBroadcastShape(*broadcast).empty());
-  EXPECT_EQ(mm->outputs[0].attr.repeats[broadcast_m ? 0 : 1], af::ops::One);
+  EXPECT_EQ(mm->outputs[0].attr.repeats[full_shape.size() - (broadcast_m ? 2 : 1)], af::ops::One);
 }
 
 TEST_F(CubeScheduleCaseGeneratorTest, OutputBroadcastKeepsExplicitBufferAndCommonCandidate) {
-  for (const int mask : {1, 2, 3}) {
-    af::AscGraph graph("matmul_n_broadcast");
-    BuildOutputBroadcastGraph(graph, mask);
+  for (const auto &batch_shape : {std::vector<int64_t>{}, std::vector<int64_t>{2}, std::vector<int64_t>{2, 3},
+                                  std::vector<int64_t>{2, 1, 3, 1}}) {
+    for (const int mask : {1, 2, 3}) {
+      SCOPED_TRACE(::testing::Message() << batch_shape.size() << ":" << mask);
+      af::AscGraph graph("matmul_output_broadcast");
+      BuildOutputBroadcastGraph(graph, mask, batch_shape);
+      std::vector<ScheduleTask> tasks;
+      optimize::CubeFusionCaseGenerator generator;
+      ASSERT_EQ(generator.GeneratorTask(graph, tasks, OptimizerOptions{}), af::SUCCESS);
+      CheckOutputBroadcastTasks(tasks, graph, mask);
+    }
+  }
+}
+
+TEST_F(CubeScheduleCaseGeneratorTest, ConsumerInsertedAxisDoesNotBecomeBmmBatchAxis) {
+  constexpr int64_t kFirstBatchExtent = 2;
+  constexpr int64_t kSecondBatchExtent = 3;
+  constexpr int kBroadcastNMask = 1;
+  for (const auto &batch_shape :
+       {std::vector<int64_t>{kFirstBatchExtent}, std::vector<int64_t>{kFirstBatchExtent, kSecondBatchExtent}}) {
+    SCOPED_TRACE(batch_shape.size());
+    af::AscGraph graph("bmm_consumer_inserted_axis");
+    BuildOutputBroadcastGraph(graph, kBroadcastNMask, batch_shape);
+    auto &native_output = graph.FindNode("matmul")->outputs[0].attr;
+    // The consumer has an extra trailing axis, not a native Cube batch/M/N axis.
+    native_output.axis.pop_back();
+    native_output.repeats.pop_back();
+    native_output.strides.pop_back();
     std::vector<ScheduleTask> tasks;
     optimize::CubeFusionCaseGenerator generator;
     ASSERT_EQ(generator.GeneratorTask(graph, tasks, OptimizerOptions{}), af::SUCCESS);
-    CheckOutputBroadcastTasks(tasks, graph, mask);
+    bool has_common = false;
+    for (const auto &task : tasks) {
+      has_common = has_common || task.cube_type == ascir::CubeTemplateType::kCommon;
+      for (const auto &subgraph : task.grouped_graphs) {
+        for (const auto &node : subgraph.GetAllNodes()) {
+          EXPECT_TRUE(ascir::GetCvBroadcastShape(*node).empty());
+        }
+      }
+    }
+    EXPECT_TRUE(has_common);
+  }
+}
+
+TEST_F(CubeScheduleCaseGeneratorTest, HighRankBatchExpansionDoesNotSelectUbBroadcastCandidate) {
+  af::AscGraph graph("highrank_batch_broadcast");
+  BuildOutputBroadcastGraph(graph, 1, {2, 3});
+  // Only the second batch axis grows in the epilogue. It must not be mistaken for N broadcast.
+  graph.FindNode("matmul")->outputs[0].attr.repeats[1] = af::Symbol(1);
+  std::vector<ScheduleTask> tasks;
+  optimize::CubeFusionCaseGenerator generator;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, OptimizerOptions{}), af::SUCCESS);
+  for (const auto &task : tasks) {
+    EXPECT_NE(task.cube_type, ascir::CubeTemplateType::kUBFuse);
+  }
+}
+
+void ConnectHalfBinaryOutput(Cast &cast_out, Abs &abs, Load &load2, Cast &cast_v, const TwoDimGraphVars &vars,
+                             int variant, bool single_mul) {
+  if (single_mul) {
+    Mul mul("mul");
+    InitBinary2D(mul, abs.y, variant == 2 ? load2.y : cast_v.y, vars);
+    cast_out.x = mul.y;
+  } else {
+    Sub sub("sub");
+    if (variant == 2) {
+      InitBinary2D(sub, abs.y, load2.y, vars);
+    } else if (variant == 1) {
+      Mul mul("mul");
+      InitBinary2D(mul, abs.y, cast_v.y, vars);
+      InitBinary2D(sub, mul.y, cast_v.y, vars);
+    } else {
+      InitBinary2D(sub, abs.y, cast_v.y, vars);
+    }
+    cast_out.x = sub.y;
+  }
+}
+
+void ConvertHalfBroadcastGraphToFloat(af::AscGraph &graph) {
+  // Reuse the matrix/epilogue topology with Float inputs and outputs.
+  for (const auto &node : graph.GetAllNodes()) {
+    for (auto &tensor : node->outputs()) {
+      tensor->attr.dtype = af::DT_FLOAT;
+    }
+    const auto desc = node->GetOpDesc();
+    for (uint32_t i = 0U; i < desc->GetAllInputsSize(); ++i) {
+      desc->MutableInputDesc(i)->SetDataType(af::DT_FLOAT);
+    }
+    for (uint32_t i = 0U; i < desc->GetAllOutputsDescSize(); ++i) {
+      desc->MutableOutputDesc(i)->SetDataType(af::DT_FLOAT);
+    }
+  }
+  for (const auto *name : {"cast_mm", "cast_out", "abs"}) {
+    const auto node = graph.FindNode(name);
+    ASSERT_NE(node, nullptr);
+    ASSERT_EQ(ScheduleUtils::RemoveNode(graph, node, node->GetInDataAnchor(0)->GetPeerOutAnchor()), af::SUCCESS);
+  }
+  ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+}
+
+void CheckHalfBinaryBroadcastTasks(const std::vector<ScheduleTask> &tasks,
+                                   const std::vector<af::Expression> &full_shape, bool multiply, int variant,
+                                   int mask) {
+  bool found_ub = false, found_common = false;
+  const bool half = variant == 0;
+  for (const auto &task : tasks) {
+    const bool ub = task.cube_type == ascir::CubeTemplateType::kUBFuse;
+    for (const auto &subgraph : task.grouped_graphs) {
+      const auto binary = subgraph.FindNode(multiply ? "mul" : "sub");
+      if (binary == nullptr) {
+        continue;
+      }
+      found_ub = found_ub || ub;
+      found_common = found_common || task.cube_type == ascir::CubeTemplateType::kCommon;
+      const bool folded_half = ub && half;
+      EXPECT_EQ(binary->outputs[0].attr.dtype, folded_half ? af::DT_FLOAT16 : af::DT_FLOAT);
+      EXPECT_EQ(subgraph.FindNode("cast_out") == nullptr, folded_half || variant == 3);
+      EXPECT_EQ(subgraph.FindNode("cast_mm") == nullptr, folded_half || variant == 3);
+      EXPECT_EQ(subgraph.FindNode("cast_v") == nullptr, folded_half || variant >= 2);
+      const bool inline_n = ub && mask == 1;
+      EXPECT_EQ(subgraph.FindNode("broadcast") == nullptr, inline_n);
+      if (!inline_n) {
+        const auto broadcast = subgraph.FindNode("broadcast");
+        ASSERT_NE(broadcast, nullptr);
+        EXPECT_EQ(broadcast->outputs[0].attr.repeats, full_shape);
+        EXPECT_EQ(broadcast->outputs[0].attr.dtype, folded_half ? af::DT_FLOAT16 : af::DT_FLOAT);
+        EXPECT_EQ(ascir::GetCvBroadcastShape(*broadcast).empty(), !ub);
+      }
+      if (half) {
+        EXPECT_EQ(subgraph.FindNode("abs")->outputs[0].attr.dtype, folded_half ? af::DT_FLOAT16 : af::DT_FLOAT);
+      } else if (variant == 1) {
+        EXPECT_EQ(subgraph.FindNode("mul")->outputs[0].attr.dtype, af::DT_FLOAT);
+      }
+    }
+  }
+  EXPECT_TRUE(found_ub);
+  EXPECT_TRUE(found_common);
+}
+
+void BuildHalfBinaryOutputBroadcastGraph(af::AscGraph &graph, int variant, bool single_mul = false,
+                                         int broadcast_mask = 1) {
+  const auto vars = CreateTwoDimGraphVars(graph, 64, 64);
+  const auto source_m = (broadcast_mask & 2) != 0 ? One : vars.s0;
+  const auto source_n = (broadcast_mask & 1) != 0 ? One : vars.s1;
+  const std::vector<af::Expression> source_shape{source_m, source_n};
+  const std::vector<af::Expression> source_strides{(broadcast_mask & 2) != 0 ? Zero : source_n,
+                                                   (broadcast_mask & 1) != 0 ? Zero : One};
+  Data data0("data0", graph), data1("data1", graph), data2("data2", graph);
+  Load load0("load0"), load1("load1"), load2("load2");
+  InitData2D(data0, af::DT_FLOAT16, vars, {vars.s1, One}, {source_m, vars.s1}, 0);
+  InitData2D(data1, af::DT_FLOAT16, vars, {source_n, One}, {vars.s1, source_n}, 1);
+  InitData2D(data2, variant == 2 ? af::DT_FLOAT : af::DT_FLOAT16, vars, {vars.s1, One}, {vars.s0, vars.s1}, 2);
+  InitLoad2D(load0, data0.y, af::DT_FLOAT16, vars, {vars.s1, One}, {source_m, vars.s1});
+  InitLoad2D(load1, data1.y, af::DT_FLOAT16, vars, {source_n, One}, {vars.s1, source_n});
+  InitLoad2D(load2, data2.y, variant == 2 ? af::DT_FLOAT : af::DT_FLOAT16, vars, {vars.s1, One}, {vars.s0, vars.s1});
+  MatMul mm("matmul");
+  InitMatMul2D(mm, load0.y, load1.y, vars);
+  SetTensor2D(mm.y, af::DT_FLOAT16, vars, source_strides, source_shape);
+  Cast cast_mm("cast_mm");
+  cast_mm.x = mm.y;
+  SetSchedAxis2D(cast_mm, vars);
+  SetTensor2D(cast_mm.y, af::DT_FLOAT, vars, source_strides, source_shape);
+  Broadcast brc("broadcast");
+  brc.x = cast_mm.y;
+  SetSchedAxis2D(brc, vars);
+  SetTensor2D(brc.y, af::DT_FLOAT, vars, {vars.s1, One}, {vars.s0, vars.s1});
+  Abs abs("abs");
+  abs.x = brc.y;
+  SetSchedAxis2D(abs, vars);
+  SetTensor2D(abs.y, af::DT_FLOAT, vars, {vars.s1, One}, {vars.s0, vars.s1});
+  Cast cast_v("cast_v");
+  if (variant != 2) {
+    cast_v.x = load2.y;
+    SetSchedAxis2D(cast_v, vars);
+    SetTensor2D(cast_v.y, af::DT_FLOAT, vars, {vars.s1, One}, {vars.s0, vars.s1});
+  }
+  Cast cast_out("cast_out");
+  ConnectHalfBinaryOutput(cast_out, abs, load2, cast_v, vars, variant, single_mul);
+  SetSchedAxis2D(cast_out, vars);
+  SetTensor2D(cast_out.y, af::DT_FLOAT16, vars, {vars.s1, One}, {vars.s0, vars.s1});
+  Store store("store");
+  Output output("output");
+  InitStoreOutput2D(store, output, cast_out.y, vars);
+  store.y.dtype = af::DT_FLOAT16;
+  output.y.dtype = af::DT_FLOAT16;
+  ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+}
+
+TEST_F(CubeScheduleCaseGeneratorTest, BroadcastPreservesArithmeticAndCandidateLayouts) {
+  for (bool multiply : {false, true}) {
+    for (int variant : {0, 1, 2, 3}) {
+      if (multiply && variant == 1) {
+        continue;
+      }  // Variant 1 is a Mul/Sub chain.
+      for (int mask : {1, 2, 3}) {
+        SCOPED_TRACE(::testing::Message() << multiply << ":" << variant << ":" << mask);
+        af::AscGraph graph("half_binary_broadcast");
+        BuildHalfBinaryOutputBroadcastGraph(graph, variant == 3 ? 2 : variant, multiply, mask);
+        if (variant == 3) {
+          ASSERT_NO_FATAL_FAILURE(ConvertHalfBroadcastGraphToFloat(graph));
+        }
+        const auto full_shape = graph.FindNode("broadcast")->outputs[0].attr.repeats;
+        const auto narrow_shape = graph.FindNode("matmul")->outputs[0].attr.repeats;
+        std::vector<ScheduleTask> tasks;
+        optimize::CubeFusionCaseGenerator generator;
+        ASSERT_EQ(generator.GeneratorTask(graph, tasks, OptimizerOptions{}), af::SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(CheckHalfBinaryBroadcastTasks(tasks, full_shape, multiply, variant, mask));
+        EXPECT_EQ(graph.FindNode("cast_out") == nullptr, variant == 3);
+        EXPECT_NE(graph.FindNode("broadcast"), nullptr);
+        EXPECT_EQ(graph.FindNode(multiply ? "mul" : "sub")->outputs[0].attr.dtype, af::DT_FLOAT);
+        EXPECT_EQ(graph.FindNode("matmul")->outputs[0].attr.repeats, narrow_shape);
+      }
+    }
   }
 }
 

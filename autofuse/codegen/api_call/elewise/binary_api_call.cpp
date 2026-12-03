@@ -107,6 +107,13 @@ Status BinaryApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
                    : GenBlockAlignNExpr(t, "curAivN");
       };
       ss << y.actual_size << " = curAivM * " << output_stride << ";" << std::endl;
+      const auto padded_count = GenCvUbFusePaddedBinaryCount(tpipe, inputs, y);
+      if (!padded_count.empty()) {
+        ss << this->api_name_ << "(" << y << "[0], " << x1 << "[0], " << x2 << "[0], ConvertToUint32(" << padded_count
+           << "));" << std::endl;
+        result = ss.str();
+        return af::SUCCESS;
+      }
       const auto flat_condition = GenCvUbFuseFlatApiCondition(tpipe, inputs, y);
       if (!flat_condition.empty()) {
         ss << "if (" << flat_condition << ") {" << std::endl;
