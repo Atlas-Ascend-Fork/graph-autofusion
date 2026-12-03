@@ -201,9 +201,19 @@ __aicore__ inline __attribute__((always_inline)) void mat_mul_v3(GM_ADDR aGM, GM
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
     constexpr uint64_t tensor_relu =
         MODEL == MAT_MUL_BASIC && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY ? OP_TYPE_RELU_VALUE : 0;
-    MatmulV3Advanced::MatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
-                                               MODEL, FULL_LOAD, L0C2OUT_MODEL, tensor_relu>(aGM, bGM, biasGM, cGM,
-                                                                                             workspaceGM, tilingData);
+#ifdef INDUCTOR_CV_FUSION
+    if constexpr (MODEL == MAT_MUL_STREAM_K && FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
+                  L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY && !aTran && bTran && AscendC::Std::is_same_v<DTYPE_X1, float> &&
+                  AscendC::Std::is_same_v<DTYPE_X2, float>) {
+      MatmulV3Advanced::MatMulStreamKCommonWithCacheHint<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB>(
+          aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
+    } else
+#endif
+    {
+      MatmulV3Advanced::MatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
+                                                 MODEL, FULL_LOAD, L0C2OUT_MODEL, tensor_relu>(aGM, bGM, biasGM, cGM,
+                                                                                               workspaceGM, tilingData);
+    }
   }
 #endif
 }
