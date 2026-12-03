@@ -17,6 +17,11 @@ class RegReduceApiCall : public ApiCall {
   using ApiCall::Generate;
   explicit RegReduceApiCall(const std::string &api_name) : ApiCall(api_name) {}
   ~RegReduceApiCall() final = default;
+  // [embedding-bag 规约直出] IL 段已写出紧凑规约结果时，Reduce 退化为整段搬运的参数构造。
+  bool IsEmbeddingBagReduceCopy() const;
+  Status BuildEmbeddingBagCopyApiParam(const TPipe &tpipe, const Tensor &x, const Tensor &y,
+                                       std::shared_ptr<CodegenApiParam> &api_param) const;
+
   Status BuildApiParam(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                        const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                        const std::vector<std::reference_wrapper<const Tensor>> &outputs) const override;

@@ -22,6 +22,7 @@
 #include "reg_api_call_utils.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "ascir/reg_func/reduce_reuse_utils.h"
+#include "indirect_load_utils.h"
 
 namespace codegen {
 namespace semantic = ascgen_utils::template_semantic;
@@ -215,9 +216,71 @@ Status RegReduceApiCall::ParseAttr(const ascir::NodeView &node) {
   return af::SUCCESS;
 }
 
+// [embedding-bag 规约直出] post-Reduce 的搬运参数：IL 段已把各组规约结果按块内输出对序紧凑写入
+// 局部目标（前 count 个 float 即本轮全部结果），这里整段搬入本节点输出缓冲（q2 生命周期语义
+// 不变，下游照常消费）。API 名无害化为纯类型转换（发射 static_cast<void>(cal_count); 合法
+// 空语句），语义在 pre_process。
+// [embedding-bag 规约直出] 本 Reduce 的输入生产者是行搬运形态的 IndirectLoad：IL 段已把规约结果
+// 紧凑写入局部目标，本节点退化为整段搬运。
+bool RegReduceApiCall::IsEmbeddingBagReduceCopy() const {
+  const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
+  if (asc_node == nullptr) {
+    return false;
+  }
+  const auto producer = ascgen_utils::indirect_load::GetInputProducer(asc_node, 0UL);
+  if (producer == nullptr || !af::ops::IsOps<af::ascir_op::IndirectLoad>(producer) ||
+      ::ascir::GetTemplateIdOrDefault(*producer) != ::ascir::TemplateId::kIndirectLoadSimt) {
+    return false;
+  }
+  ascgen_utils::indirect_load::Implementation implementation = ascgen_utils::indirect_load::Implementation::kDefault;
+  return ascgen_utils::indirect_load::GetImplementation(producer, implementation) == af::SUCCESS &&
+         implementation == ascgen_utils::indirect_load::Implementation::kEmbeddingBagReduce;
+}
+
+Status RegReduceApiCall::BuildEmbeddingBagCopyApiParam(const TPipe &tpipe, const Tensor &x, const Tensor &y,
+                                                       std::shared_ptr<CodegenApiParam> &api_param) const {
+  auto bag_param = af::ComGraphMakeShared<CodegenApiParam>();
+  GE_ASSERT_NOTNULL(bag_param);
+  bag_param->api_name = "(void)";
+  // 搬运元素数 = 局部目标的块内输出对数。局部目标的向量化轴为 [块内输出对, 尾轴]（生产
+  // 流程恒为两个），取除最后一个向量化轴以外的向量化轴尺寸之积；IL 侧行搬运发射使用的
+  // 块内元素数是全部向量化轴尺寸之积，两者出自同一个张量的同一组轴，不依赖
+  // IndirectLoad 节点名。32B 对齐部分走向量 DataCopy，尾部不足 32B 的部分逐元素
+  // 搬运；末尾全流水同步保证下游搬运可见。
+  GE_ASSERT_TRUE(!x.vectorized_axis_pos.empty(),
+                 "IndirectLoad embedding-bag reduce copy requires a vectorized value tensor.");
+  af::Expression bag_pair_count = af::ops::One;
+  for (size_t pos = 0UL; pos + 1UL < x.vectorized_axis_pos.size(); ++pos) {
+    GE_ASSERT_TRUE(x.vectorized_axis_pos[pos] < x.axis_size.size(), "Codegen vectorized axis position is invalid.");
+    bag_pair_count = af::sym::Mul(bag_pair_count, x.axis_size[x.vectorized_axis_pos[pos]]);
+  }
+  const std::string bag_count_expr = tpipe.tiler.ActualSize(bag_pair_count);
+  bag_param->api_pre_process.emplace_back("  const uint32_t bag_cp_aligned = " + bag_count_expr + " & ~7U;\n");
+  std::stringstream bag_cp_ss;
+  bag_cp_ss << "  if (bag_cp_aligned != 0U) {\n";
+  bag_cp_ss << "    AscendC::DataCopy(" << y.Str() << ", " << x.Str() << ", bag_cp_aligned);\n";
+  bag_cp_ss << "  }\n";
+  bag_cp_ss << "  for (uint32_t bag_cp_i = bag_cp_aligned; bag_cp_i < " << bag_count_expr << "; ++bag_cp_i) {\n";
+  bag_cp_ss << "    " << y.Str() << ".SetValue(bag_cp_i, " << x.Str() << ".GetValue(bag_cp_i));\n";
+  bag_cp_ss << "  }\n";
+  bag_cp_ss << "  AscendC::PipeBarrier<PIPE_ALL>();\n";
+  bag_param->api_pre_process.emplace_back(bag_cp_ss.str());
+  bag_param->cal_count = CombinedExprFactory::SymbolVar(bag_count_expr);
+  bag_param->semantic_feature = "reduce";
+  api_param = bag_param;
+  return af::SUCCESS;
+}
+
 Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                                        const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                                        const std::vector<std::reference_wrapper<const Tensor>> &outputs) const {
+  // [embedding-bag 规约直出] 同 GenerateApiCallString 特化：ApiParam 走基类注册，
+  // 发射内容由该特化覆盖（cal_count 与输出绑定保持一致）。
+  if (this->api_name_ == "ReduceSum" && IsEmbeddingBagReduceCopy()) {
+    std::shared_ptr<CodegenApiParam> bag_api_param;
+    GE_ASSERT_SUCCESS(BuildEmbeddingBagCopyApiParam(tpipe, inputs[0].get(), outputs[0].get(), bag_api_param));
+    return RegisterReduceApiParam(this->node, this->node_name, bag_api_param);
+  }
   auto iter = reduce_type_map.find(this->api_name_);
   GE_CHK_BOOL_RET_STATUS(iter != reduce_type_map.end(), af::FAILED, "Codegen unsupported reg reduce api::%s",
                          this->api_name_.c_str());

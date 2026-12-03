@@ -98,6 +98,10 @@ Status GenDataCopyDimParam(const CodegenApiParam &api_param, const Tiler &tiler,
                            std::string node_name, std::stringstream &ss);
 bool IsGraphHasTransposeNode(const af::AscNodePtr &node);
 
+// 张量向量化轴上的元素数（各向量化轴尺寸之积，无向量化轴时为 1）。IndirectLoad 的 SIMT 发射与
+// 其 post-Reduce 的搬运发射用它取同一份“块内输出对数”表达式，两侧必须同源。
+af::Status CalcVectorizedElementCount(const Tensor &tensor, af::Expression &element_count);
+
 }  // namespace codegen
 
 #endif

@@ -986,6 +986,73 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtEmbedding
   }
 }
 
+// [embedding-bag 规约直出·整行搬运] 一次调用搬完调用方给定的全部行：行 = (gather 轴组, 尾轴
+// lookup)，每行 payload 列，value 写 ub_window 行主 [行, payload]，供调用方按组做向量规约。
+// 每个 lane 做一次 16 字节向量读：SIMT 每轮的代价取决于每线程一次访存的延迟，与一次搬运
+// 的字节数无关，一条 128 位读让 lanes_per_row = payload/4 个 lane 一轮搬完整行；payload
+// 不足一个 warp 的行由同一 warp 的其余 lane 并行搬其它行。行号经 FusedBody::Index 按行
+// 求值（索引张量远小于表，常驻缓存；真机实测与从 UB 读无差别）。
+// payload 为 4 的倍数且不超过 128、value 为 32 位 float，均由形态门控保证。
+// [SIMT 栈约束] 关键尺寸全部以标量参数传入，禁止在 kernel 内构造 AddressPolicy 结构体——
+// SIMT 线程栈位于 UB 顶部保留区（AUTOFUSE_SIMT_RESERVED_UB_SIZE），2048 线程 × 大结构体
+// 按值构造会栈溢出踩坏 tpipe 数据。
+template <typename X, typename FusedBody, typename Context, bool NegativeSupport>
+__simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtEmbeddingBagRowsKernel(
+    __gm__ X *x, __ubuf__ X *ub_window, Context context, uint32_t group_begin, uint32_t groups, uint32_t tail_size,
+    uint32_t payload) {
+  static_assert(std::is_same<X, float>::value, "IndirectLoadSimtEmbeddingBagRows requires 32-bit float values.");
+  // 行宽须为 4 的倍数且不超过 128、尾轴长度非 0（形态门控保证）：否则每个 warp 的行数会
+  // 出现除零或零步长循环。这里作兜底，不满足时不做任何写入直接返回。
+  if (payload < 4U || payload > 128U || payload % 4U != 0U || tail_size == 0U) {
+    return;
+  }
+  const uint32_t lanes_per_row = payload / 4U;
+  const uint32_t rows_per_warp = 32U / lanes_per_row;
+  const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % 32U;
+  const uint32_t warp = static_cast<uint32_t>(threadIdx.x) / 32U;
+  const uint32_t warp_count = static_cast<uint32_t>(blockDim.x) / 32U;
+  const uint32_t column = (lane % lanes_per_row) * 4U;
+  const uint32_t total_rows = groups * tail_size;
+  for (uint32_t row = warp * rows_per_warp + lane / lanes_per_row; row < total_rows;
+       row += warp_count * rows_per_warp) {
+    const uint32_t group = group_begin + row / tail_size;
+    const uint32_t lookup = row % tail_size;
+    // 行首元素的输出逻辑序号（输出按 [gather 轴, payload, 尾轴] 稠密）与索引逻辑序号
+    // （索引视图 [gather 轴, 尾轴] 稠密、沿 payload 值不变），均为形态门控保证的布局。
+    const uint32_t row_head = group * (payload * tail_size) + lookup;
+    const uint32_t index_offset = group * tail_size + lookup;
+    // [负索引支持] Index() 返回索引的有符号类型：先在有符号域回绕（加表行数），再转无符号，
+    // 与通用 SIMT kernel 一致。NegativeSupport 关闭时不访问 context.input_axis_size。
+    const auto raw_index = FusedBody::Index(row_head, index_offset, context);
+    auto signed_index = raw_index;
+    if constexpr (NegativeSupport) {
+      signed_index = Internal::IndirectLoadSimtNormalizeNegativeIndex(
+          raw_index, static_cast<decltype(raw_index)>(context.input_axis_size));
+    }
+    const uint32_t input_row = static_cast<uint32_t>(signed_index);
+    const float4 value = *reinterpret_cast<__gm__ float4 *>(x + input_row * payload + column);
+    *reinterpret_cast<__ubuf__ float4 *>(ub_window + row * payload + column) = value;
+  }
+}
+
+template <typename X, typename FusedBody, typename Context, bool NegativeSupport = false>
+__aicore__ inline void IndirectLoadSimtEmbeddingBagRows(__gm__ X *x, __ubuf__ X *ub_window, Context context,
+                                                        uint32_t group_begin, uint32_t groups, uint32_t tail_size,
+                                                        uint32_t payload) {
+  Simt::VF_CALL<IndirectLoadSimtEmbeddingBagRowsKernel<X, FusedBody, Context, NegativeSupport>>(
+      Simt::Dim3(2048U), x, ub_window, context, group_begin, groups, tail_size, payload);
+}
+
+// [embedding-bag 规约直出·整行搬运] 节点开启负索引支持时的入口：Context 带 input_axis_size，
+// 行号先回绕再寻址。
+template <typename X, typename FusedBody, typename Context>
+__aicore__ inline void IndirectLoadSimtEmbeddingBagRowsNegative(__gm__ X *x, __ubuf__ X *ub_window, Context context,
+                                                                uint32_t group_begin, uint32_t groups,
+                                                                uint32_t tail_size, uint32_t payload) {
+  Simt::VF_CALL<IndirectLoadSimtEmbeddingBagRowsKernel<X, FusedBody, Context, true>>(
+      Simt::Dim3(2048U), x, ub_window, context, group_begin, groups, tail_size, payload);
+}
+
 template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
 __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename FusedBody::OutputTargets targets,
                                                         Context context, uint32_t actual_size,
@@ -1161,6 +1228,22 @@ __aicore__ inline void IndirectLoadSimtFused(typename FusedBody::OutputTargets t
     }
   }
   PipeBarrier<PIPE_V>();
+}
+
+template <typename X, typename FusedBody, typename Context>
+__aicore__ inline void IndirectLoadSimtEmbeddingBagRows(__gm__ X *x, __ubuf__ X *ub_window, Context context,
+                                                        uint32_t group_begin, uint32_t groups, uint32_t tail_size,
+                                                        uint32_t payload) {
+  Internal::IndirectLoadSimtEmbeddingBagRows<X, FusedBody, Context>(x, ub_window, context, group_begin, groups,
+                                                                    tail_size, payload);
+}
+
+template <typename X, typename FusedBody, typename Context>
+__aicore__ inline void IndirectLoadSimtEmbeddingBagRowsNegative(__gm__ X *x, __ubuf__ X *ub_window, Context context,
+                                                                uint32_t group_begin, uint32_t groups,
+                                                                uint32_t tail_size, uint32_t payload) {
+  Internal::IndirectLoadSimtEmbeddingBagRowsNegative<X, FusedBody, Context>(x, ub_window, context, group_begin, groups,
+                                                                            tail_size, payload);
 }
 
 }  // namespace AscendC

@@ -9,6 +9,7 @@
  */
 
 #include "reg_indirect_load_api_call.h"
+#include "reg_api_call_utils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1662,15 +1663,6 @@ af::Status GenAicoreIndexEvaluator(const std::string &index_dtype, const std::st
   return GenerateAicoreIndexEvaluatorBody(nodes, values, result_tensor_id, load_metadata, offsets, ss);
 }
 
-af::Status CalcVectorizedElementCount(const Tensor &tensor, af::Expression &element_count) {
-  element_count = af::ops::One;
-  for (uint32_t axis_pos : tensor.vectorized_axis_pos) {
-    GE_ASSERT_TRUE(axis_pos < tensor.axis_size.size(), "IndirectLoad SIMT output axis is invalid.");
-    element_count = af::sym::Mul(element_count, tensor.axis_size[axis_pos]);
-  }
-  return af::SUCCESS;
-}
-
 // [SIMT index 闭包预计算] 发射 pre-pass：按行（逻辑输出尾轴宽度）向量化重放 index
 // 链。值为 fp32 域（区间分析已证 int 值逐位精确；float→int 截断经 int32 槽往返，
 // 用向量 Cast 支持的 CAST_TRUNC（to-zero）模式），比较落 uint8 mask 槽，Select 回
@@ -2281,6 +2273,12 @@ std::string IndirectLoadRegApiCall::SimtDefinitionSuffix() const {
 }
 
 bool IndirectLoadRegApiCall::SimtSupportsDualOffsetBody(bool prepass_active) const {
+  // [embedding-bag 规约直出] 行搬运段只在单套 body 的分支里发射，而 post-Reduce 的搬运发射
+  // 仅凭实现标记切换——两侧必须一致，行搬运形态固定不按运行期偏移域双发（偏移域可静态
+  // 落入 32 位由形态判定保证）。
+  if (IsEmbeddingBagReduceEmission()) {
+    return false;
+  }
   // 仅动态（uint64）形态双发：静态 shape 已由常量求值直接判 uint32，双发只会
   // 产生一套冗余的同类型 body 与恒真的运行时判定。
   if (GetSimtOffsetType(simt_policy_) != "uint64_t") {
@@ -2332,6 +2330,36 @@ bool IndirectLoadRegApiCall::SimtSupportsDualOffsetBody(bool prepass_active) con
 // [双发判定唯一入口] 见头文件注释：缓存首答，定义侧与调用侧物理一致。首调用
 // 传参（use_prepass / prepass_plan 指针）即基准；后续调用即使 CanUseSimtIndexPrepass
 // 因图副本漂移返回不同值，仍以缓存为准（白定义 vs 编译失败的取舍）。
+bool IndirectLoadRegApiCall::IsEmbeddingBagReduceEmission() const {
+  const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
+  if (asc_node == nullptr || !af::ops::IsOps<af::ascir_op::IndirectLoad>(asc_node)) {
+    return false;
+  }
+  if (::ascir::GetTemplateIdOrDefault(*asc_node) != ::ascir::TemplateId::kIndirectLoadSimt) {
+    return false;
+  }
+  ascgen_utils::indirect_load::Implementation implementation = ascgen_utils::indirect_load::Implementation::kDefault;
+  if (ascgen_utils::indirect_load::GetImplementation(asc_node, implementation) != af::SUCCESS) {
+    return false;
+  }
+  return implementation == ascgen_utils::indirect_load::Implementation::kEmbeddingBagReduce;
+}
+
+Status IndirectLoadRegApiCall::ResolveBagReduceTargets(const TPipe &tpipe, std::string &ub_value) const {
+  ub_value.clear();
+  for (const auto &chain : output_chains_) {
+    if (chain.local_target) {
+      const Tensor *output_tensor = tpipe.GetTensor(chain.target_tensor_id);
+      GE_ASSERT_NOTNULL(output_tensor, "IndirectLoad embedding-bag value tensor[%ld] is missing.",
+                        chain.target_tensor_id);
+      ub_value = output_tensor->name;
+      break;
+    }
+  }
+  GE_ASSERT_TRUE(!ub_value.empty(), "IndirectLoad embedding-bag emission requires a local value target.");
+  return af::SUCCESS;
+}
+
 bool IndirectLoadRegApiCall::DecideDualOffsetBody(bool prepass_active) const {
   const bool current = SimtSupportsDualOffsetBody(prepass_active);
   if (dual_offset_body_ < 0) {
@@ -2639,6 +2667,139 @@ Status IndirectLoadRegApiCall::GenerateSimd(const TPipe &tpipe, const std::vecto
   return af::SUCCESS;
 }
 
+namespace {
+
+// [embedding-bag 规约直出] 组内所属列区间与输出落位：首组从块起点所在列开始，末组到块终点所在列
+// 结束。输出区按块内输出对序紧凑，第 bag_g 组的第 bag_c 列落在 (组序号 * payload + bag_c) - 块
+// 起点，搬运下标需减去组内起始列。整组且落位地址 32B 对齐（块起点对齐 payload 时恒成立）时
+// 规约结果直接写输出区。
+void EmitBagGroupGeometry(const std::string &indent, std::stringstream &ss) {
+  ss << indent << "const uint32_t bag_col_begin = bag_g == 0U ? bag_head_col : 0U;" << std::endl;
+  ss << indent << "const uint32_t bag_col_end = bag_g + 1U == bag_groups" << std::endl;
+  ss << indent << "    ? (bag_begin + bag_count - (bag_first_group + bag_g) * bag_group_size) / bag_tail : bag_payload;"
+     << std::endl;
+  ss << indent << "const uint32_t bag_out_base =" << std::endl;
+  ss << indent << "    (bag_first_group + bag_g) * bag_payload + bag_col_begin - (bag_begin / bag_tail);" << std::endl;
+  ss << indent
+     << "const bool bag_direct = bag_col_begin == 0U && bag_col_end == bag_payload && "
+        "bag_out_base % 8U == 0U;"
+     << std::endl;
+}
+
+}  // namespace
+
+// [embedding-bag 规约直出] 块内组几何（尺寸与偏移）：行宽、尾轴长度、组尺寸、块起点与块内
+// 元素数（均为 [输出对, 尾轴] 展开的元素单位）。本轮块内元素数为 0 时打开一个跳过整个 IL 段的
+// 分支（闭合括号由暂存搬运段发射）：组数由 (起点 + 元素数 - 1) 计算，元素数为 0 时在无符号域
+// 下溢。
+void IndirectLoadRegApiCall::EmitBagTileGeometryVars(const TPipe &tpipe, const std::string &output_offset_expr,
+                                                     const std::string &actual_size_expr, std::stringstream &ss) const {
+  const auto emit_size_expr = [&tpipe, &ss](const char *name, const af::Expression &expr) {
+    ss << "  const uint32_t " << name << " = static_cast<uint32_t>(" << tpipe.tiler.Size(expr) << ");" << std::endl;
+  };
+  emit_size_expr("bag_payload", logical_view_.output.sizes[1]);
+  emit_size_expr("bag_tail", logical_view_.output.sizes[2]);
+  ss << "  const uint32_t bag_group_size = bag_payload * bag_tail;" << std::endl;
+  ss << "  const uint32_t bag_begin = static_cast<uint32_t>(" << output_offset_expr << ");" << std::endl;
+  ss << "  const uint32_t bag_count = static_cast<uint32_t>(" << actual_size_expr << ");" << std::endl;
+  // 本轮无元素时直接跳过：组数由 (起点 + 元素数 - 1) 计算，元素数为 0 时在无符号域下溢。
+  ss << "  if (bag_count != 0U) {" << std::endl;
+}
+
+// [embedding-bag 规约直出] 块内组划分：首组序号、末组序号、组数、首组起始列与窗口行数。列号按
+// 输出对计，块起点与块内元素数须除以尾轴长度。
+void IndirectLoadRegApiCall::EmitBagGroupGeometryVars(std::stringstream &ss) const {
+  ss << "  const uint32_t bag_first_group = bag_begin / bag_group_size;" << std::endl;
+  ss << "  const uint32_t bag_last_group = (bag_begin + bag_count - 1U) / bag_group_size;" << std::endl;
+  ss << "  const uint32_t bag_groups = bag_last_group - bag_first_group + 1U;" << std::endl;
+  // 块起点/块内元素数以 [输出对, 尾轴] 展开后的元素为单位（已含尾轴长度）；列号按输出对
+  // 计，需除以尾轴长度。
+  ss << "  const uint32_t bag_head_col = (bag_begin - bag_first_group * bag_group_size) / bag_tail;" << std::endl;
+  ss << "  const uint32_t bag_rows = bag_groups * bag_tail;" << std::endl;
+}
+
+// [embedding-bag 规约直出] 行搬运调用：解析局部目标与行窗口 tmp，发射块内组几何与一次
+// IndirectLoadSimtEmbeddingBagRows 调用（节点开启负索引支持时走带回绕的入口）。本轮块内
+// 元素数为 0 时整段跳过：组数由 (起点 + 元素数 - 1) 计算，元素数为 0 时在无符号域下溢。
+Status IndirectLoadRegApiCall::EmitBagRowCopy(const TPipe &tpipe, const std::string &input_dtype,
+                                              const std::string &body_name, const std::string &output_offset_expr,
+                                              const std::string &actual_size_expr, std::string &ub_value,
+                                              std::stringstream &ss) const {
+  GE_ASSERT_SUCCESS(ResolveBagReduceTargets(tpipe, ub_value));
+  const auto bag_tmp_iter = tmp_buf_id.find(-1L);
+  GE_ASSERT_TRUE(bag_tmp_iter != tmp_buf_id.end(),
+                 "IndirectLoad embedding-bag row window requires an API-level tmp buffer.");
+  EmitBagTileGeometryVars(tpipe, output_offset_expr, actual_size_expr, ss);
+  EmitBagGroupGeometryVars(ss);
+  ss << "  const LocalTensor<" << input_dtype << "> bag_window = " << tpipe.tmp_buf.name << "_" << bag_tmp_iter->second
+     << ".ReinterpretCast<" << input_dtype << ">();" << std::endl;
+  // 节点开启负索引支持时走带回绕的入口（与通用 SIMT 调用的 negative_index_support_ 取值一致）。
+  ss << "  AscendC::IndirectLoadSimtEmbeddingBagRows" << (negative_index_support_ ? "Negative" : "") << "<"
+     << input_dtype << ", " << body_name << "<true>>(" << std::endl;
+  ss << "      input_ptr, (__ubuf__ " << input_dtype << " *)bag_window.GetPhyAddr(), context, bag_first_group, "
+     << "bag_groups, bag_tail, bag_payload);" << std::endl;
+  return af::SUCCESS;
+}
+
+// [embedding-bag 规约直出] 逐组向量 RA 规约：能直接落位的组把结果写进局部目标，其余组先规约到
+// 行窗口尾部的暂存槽（行窗口按“组数 × (尾轴长度 + 1) × 行宽”申请，每组一个行宽的槽位）。
+void IndirectLoadRegApiCall::EmitBagGroupReduce(const std::string &input_dtype, const std::string &ub_value,
+                                                std::stringstream &ss) const {
+  ss << "  uint32_t bag_reduce_shape[] = {bag_tail, bag_payload};" << std::endl;
+  ss << "  const LocalTensor<" << input_dtype << "> bag_out = " << ub_value << ";" << std::endl;
+  // 不完整组的规约暂存区放在行窗口尾部：行窗口按“组数 × (尾轴长度 + 1) × 行宽”申请，每组在
+  // 全部行之后留一行宽的槽位。暂存容量由此与行窗口一并进入 UB 模型，不依赖局部目标缓冲的
+  // 行对齐预留。
+  ss << "  const uint32_t bag_scratch_base = bag_rows * bag_payload;" << std::endl;
+  ss << "  for (uint32_t bag_g = 0U; bag_g < bag_groups; ++bag_g) {" << std::endl;
+  EmitBagGroupGeometry("    ", ss);
+  ss << "    if (bag_direct) {" << std::endl;
+  ss << "      ReduceSumExtend<" << input_dtype << ", AscendC::Pattern::Reduce::RA, true>(bag_out[bag_out_base], "
+     << "bag_window[bag_g * bag_group_size], bag_reduce_shape, true);" << std::endl;
+  ss << "    } else {" << std::endl;
+  ss << "      // RA 的 dst 需 32B 对齐：先规约到按组对齐的暂存区，再搬运到输出位置。" << std::endl;
+  ss << "      ReduceSumExtend<" << input_dtype << ", AscendC::Pattern::Reduce::RA, true>("
+     << "bag_window[bag_scratch_base + bag_g * bag_payload], bag_window[bag_g * bag_group_size], "
+     << "bag_reduce_shape, true);" << std::endl;
+  ss << "    }" << std::endl;
+  ss << "  }" << std::endl;
+}
+
+// [embedding-bag 规约直出] 暂存槽到输出位置的搬运：落位地址未 32B 对齐的组在此逐列标量搬运，
+// 随后全流水同步，保证下游 Reduce 段的整段搬运可见。
+void IndirectLoadRegApiCall::EmitBagStagingCopy(std::stringstream &ss) const {
+  ss << "  for (uint32_t bag_g = 0U; bag_g < bag_groups; ++bag_g) {" << std::endl;
+  EmitBagGroupGeometry("    ", ss);
+  ss << "    if (!bag_direct) {" << std::endl;
+  ss << "      for (uint32_t bag_c = bag_col_begin; bag_c < bag_col_end; ++bag_c) {" << std::endl;
+  ss << "        bag_out.SetValue(bag_out_base + bag_c - bag_col_begin," << std::endl;
+  ss << "                         bag_window.GetValue(bag_scratch_base + bag_g * bag_payload + bag_c));" << std::endl;
+  ss << "      }" << std::endl;
+  ss << "    }" << std::endl;
+  ss << "  }" << std::endl;
+  ss << "  }" << std::endl;
+}
+
+// [embedding-bag 规约直出] IL 段：一次调用搬完本轮全部行（行 = gather 轴组 × 尾轴 lookup，行内
+// payload 列，每 lane 一次 128 位读），随后逐组规约并落位。结果按块内输出对序紧凑落在局部
+// 目标 [0, count)，Reduce 段按同一 implementation 特化为整段搬运。块边界对齐到 payload
+// （调度侧 SetBagReduceTileAlign）时各组直接落位；未对齐或落位地址未对齐时先规约到暂存区
+// 再标量搬运，正确性不依赖对齐生效。
+Status IndirectLoadRegApiCall::EmitEmbeddingBagRowsInvocation(const TPipe &tpipe, const std::string &input_dtype,
+                                                              const std::string &body_name,
+                                                              const std::string &output_offset_expr,
+                                                              const std::string &actual_size_expr,
+                                                              std::stringstream &ss) const {
+  std::string ub_value;
+  GE_ASSERT_SUCCESS(EmitBagRowCopy(tpipe, input_dtype, body_name, output_offset_expr, actual_size_expr, ub_value, ss));
+  ss << "  AscendC::PipeBarrier<PIPE_ALL>();" << std::endl;
+  EmitBagGroupReduce(input_dtype, ub_value, ss);
+  ss << "  AscendC::PipeBarrier<PIPE_ALL>();" << std::endl;
+  EmitBagStagingCopy(ss);
+  ss << "  AscendC::PipeBarrier<PIPE_ALL>();" << std::endl;
+  return af::SUCCESS;
+}
+
 Status IndirectLoadRegApiCall::GenerateSimtInvocation(
     const TPipe &tpipe, const std::string &input_dtype, const std::string &outer_tb_var,
     const ascgen_utils::indirect_load::SimtIndexPrepassPlan *prepass_plan, std::stringstream &ss) const {
@@ -2836,6 +2997,11 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
   };
   if (!DecideDualOffsetBody(prepass_plan != nullptr)) {
     EmitSimtPolicyParams(tpipe, simt_policy_, rank, axis_, ss);
+    if (IsEmbeddingBagReduceEmission()) {
+      GE_ASSERT_SUCCESS(
+          EmitEmbeddingBagRowsInvocation(tpipe, input_dtype, body_name, output_offset_expr, actual_size_expr, ss));
+      return af::SUCCESS;
+    }
     emit_simt_call_by_row_align(body_name, "IndirectLoadSimtCase", "indirect_load_simt_params", output_offset_expr,
                                 "  ");
     return af::SUCCESS;
@@ -2912,6 +3078,11 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
 bool IndirectLoadRegApiCall::CanUseSimtIndexPrepass(const TPipe &tpipe,
                                                     ascgen_utils::indirect_load::SimtIndexPrepassPlan &plan) const {
   plan = ascgen_utils::indirect_load::SimtIndexPrepassPlan{};
+  // [embedding-bag 规约直出] 行窗口与索引预处理槽共用同一个 API 级 tmp，而 tmp 只按行窗口
+  // 申请，二者互斥：行搬运形态固定不走索引预处理（索引链在行搬运 kernel 内逐行求值）。
+  if (IsEmbeddingBagReduceEmission()) {
+    return false;
+  }
   if (template_id_ != ascir::TemplateId::kIndirectLoadSimt || !has_post_reduce_ || node == nullptr ||
       logical_view_.output.sizes.empty()) {
     return false;
@@ -3671,7 +3842,8 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       }
       ss << "      return out;\n";
       ss << "    }\n";
-      ss << "    __simt_callee__ __aicore__ inline static void Store(const OutputTargets& t, OffsetType output_index, "
+      ss << "    __simt_callee__ __aicore__ inline static void Store(const OutputTargets& t, OffsetType "
+            "output_index, "
             "OffsetType local_index, const FusedCtx"
          << body_suffix << "& context, const OutputPack& o) {\n";
       if (merge_info.register_merge) {

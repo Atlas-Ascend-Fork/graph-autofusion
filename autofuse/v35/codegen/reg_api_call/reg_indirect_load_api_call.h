@@ -80,6 +80,24 @@ class IndirectLoadRegApiCall final : public ApiCall {
   Status ResolveSimtMetadata(const ascir::NodeView &node,
                              const ascgen_utils::indirect_load::SimtLoweringMetadata &metadata,
                              const SimtGraphNodeMap &node_map);
+  // [embedding-bag 规约直出] 本节点实现为 kEmbeddingBagReduce（调度侧形态判定
+  // 标记）时，IL 段发射行槽 RA kernel，reduce 段由 RegReduce 发射侧同源特化。
+  bool IsEmbeddingBagReduceEmission() const;
+
+  // [embedding-bag 规约直出] IL 段发射，拆为行搬运调用、逐组规约、暂存搬运三步。
+  Status EmitEmbeddingBagRowsInvocation(const TPipe &tpipe, const std::string &input_dtype,
+                                        const std::string &body_name, const std::string &output_offset_expr,
+                                        const std::string &actual_size_expr, std::stringstream &ss) const;
+  Status EmitBagRowCopy(const TPipe &tpipe, const std::string &input_dtype, const std::string &body_name,
+                        const std::string &output_offset_expr, const std::string &actual_size_expr,
+                        std::string &ub_value, std::stringstream &ss) const;
+  void EmitBagTileGeometryVars(const TPipe &tpipe, const std::string &output_offset_expr,
+                               const std::string &actual_size_expr, std::stringstream &ss) const;
+  void EmitBagGroupGeometryVars(std::stringstream &ss) const;
+  void EmitBagGroupReduce(const std::string &input_dtype, const std::string &ub_value, std::stringstream &ss) const;
+  void EmitBagStagingCopy(std::stringstream &ss) const;
+  // 解析该实现的 local target value buffer（local target 链）。
+  Status ResolveBagReduceTargets(const TPipe &tpipe, std::string &ub_value) const;
   // [SIMT index 闭包预计算] 判定：链计划可行 + tmp scratch 已申请 + tile 整行对齐。
   // 函数级 Index()/Context 与调用点 pre-pass 发射共用同一位点，避免形态漂移。
   bool CanUseSimtIndexPrepass(const TPipe &tpipe, ascgen_utils::indirect_load::SimtIndexPrepassPlan &plan) const;

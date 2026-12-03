@@ -4128,6 +4128,124 @@ bool CalcIndirectLoadSkTmpSize(const AscNode &node, const Expression &offset_siz
   tmp_size = af::sym::Align(input_size, kUbBlockAlignBytes) + offset_size;
   return true;
 }
+
+// [embedding-bag 规约直出] 节点是否使用行窗口走 tmp 的专用实现。直接读扩展属性：本库不链接定义
+// GetImplementation 的库（否则头文件生成期 dlopen 报未定义符号）。
+bool IsEmbeddingBagReduceTmpOwner(const AscNode &node) {
+  const auto op_desc = node.GetOpDesc();
+  namespace indirect_load = ascgen_utils::indirect_load;
+  return op_desc != nullptr && op_desc->TryGetExtAttr(indirect_load::kImplementationAttr, -1L) ==
+                                   static_cast<int64_t>(indirect_load::Implementation::kEmbeddingBagReduce);
+}
+
+// [embedding-bag 规约直出] 行窗口的 tmp 尺寸：单次调用驻留块内输出对所跨全部 gather 轴组的行
+// （行主 [行, payload]）。跨组数上界 = Floor((pairs - 1) / payload) + 2（块起点任意、首尾各可能
+// 是不完整组）。pairs 为块内输出对数（gather 轴与 payload 轴的 tile 内轴尺寸积，跳过多核分块/
+// 每核轮次的串行循环轴，不含尾轴）。表达式进入 tiling 的 UB 模型，放不下的块尺寸被求解器排除；
+// 两组最小占用的可行性由形态门控（IsBagReduceWindowFeasible）提前保证。
+std::vector<std::unique_ptr<TmpBufDesc>> CalcEmbeddingBagWindowTmpSize(const AscNode &node) {
+  namespace indirect_load = ascgen_utils::indirect_load;
+  int64_t payload = 0L;
+  int64_t tail = 0L;
+  const auto view =
+      node.GetOpDesc()->TryGetExtAttr(indirect_load::kTemplateLogicalViewAttr, indirect_load::TemplateLogicalView{});
+  Expression pairs = af::Symbol(1L);
+  // 输出轴列表经可变引用读取：outputs() 没有 const 重载，与本文件其余取属性处同一惯例。
+  const auto output_axes = const_cast<AscNode &>(node).outputs[0].attr.axis;
+  bool axes_resolved = view.output.sizes.size() == 3UL && view.output.sizes[1].GetConstValue(payload) &&
+                       view.output.sizes[2].GetConstValue(tail);
+  // 只累计输出前两轴（gather 轴、payload 轴）：尾轴的 lookup 已计入每组的行数。
+  for (size_t dim = 0UL; dim + 1UL < output_axes.size(); ++dim) {
+    const auto *axis = FindNodeOwnerAxis(node, output_axes[dim]);
+    if (axis == nullptr) {
+      axes_resolved = false;
+      break;
+    }
+    const bool is_serial_loop_axis = axis->type == af::Axis::Type::kAxisTypeBlockOuter ||
+                                     axis->type == af::Axis::Type::kAxisTypeBlockInner ||
+                                     axis->type == af::Axis::Type::kAxisTypeTileOuter;
+    if (!is_serial_loop_axis) {
+      pairs = pairs * axis->size;
+    }
+  }
+  GE_ASSERT_TRUE(axes_resolved && payload > 0L && tail > 0L,
+                 "IndirectLoad embedding-bag tmp size: logical view or output axes of node[%s] are unavailable.",
+                 node.GetNamePtr());
+  const Expression groups = af::sym::Floor(af::sym::Div(pairs - af::Symbol(1L), af::Symbol(payload))) + af::Symbol(2L);
+  // 每组在全部尾轴行之后另留一个行宽的规约暂存槽（落位地址未对齐的组先规约到暂存槽）。
+  const Expression elems = groups * af::Symbol((tail + 1L) * payload);
+  std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_descs;
+  tmp_buf_descs.emplace_back(std::make_unique<TmpBufDesc>(
+      TmpBufDesc{af::sym::Align(elems * af::Symbol(static_cast<int64_t>(sizeof(float))), 32U), -1L}));
+  return tmp_buf_descs;
+}
+
+// 把单个 tmp 描述包装成列表（本文件各 tmp 尺寸函数的统一返回形式）。
+std::vector<std::unique_ptr<TmpBufDesc>> MakeTmpBufDescs(TmpBufDesc desc) {
+  std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_descs;
+  tmp_buf_descs.emplace_back(std::make_unique<TmpBufDesc>(desc));
+  return tmp_buf_descs;
+}
+
+// SIMT 的 tmp：行窗口（embedding-bag 规约直出）或 index 链闭包预计算的槽，二者互斥。
+std::vector<std::unique_ptr<TmpBufDesc>> CalcIndirectLoadSimtTmpSize(const AscNode &node) {
+  if (IsEmbeddingBagReduceTmpOwner(node)) {
+    return CalcEmbeddingBagWindowTmpSize(node);
+  }
+  // [SIMT index 闭包预计算] index 链可向量化时申请 fp32/int32 槽与 uint8 mask 槽
+  // scratch（槽宽 = Align(inner*4, 32B)，mask 槽按 4B 槽宽对齐覆盖）。表本体驻留
+  // value tensor 存储，不走 tmp。需求由调度期（FinalizeLoweringMetadata）经 ext
+  // attr 传递——本注册库不依赖 codegen 库符号；链不可行时无 attr，SIMT 保持 GM
+  // 直读形态。
+  const auto demand = ::ascgen_utils::indirect_load::GetSimtIndexPrepassTmpDemand(node);
+  if (!demand.eligible) {
+    return {};
+  }
+  return MakeTmpBufDescs(TmpBufDesc{demand.tmp_bytes, -1});
+}
+
+// SIMD 的 offsets 与 SK 的输入缓存 + offsets 的 tmp；尺寸不成立时返回空。
+std::vector<std::unique_ptr<TmpBufDesc>> CalcIndirectLoadStagingTmpSize(const AscNode &node,
+                                                                        ::ascir::TemplateId template_id) {
+  // dense/register-gather/gather-api 的 offsets 走寄存器寻址，不消费 API 级 tmp；
+  // 最终形态可证明非 strided 时不分配（判定见 SimdOffsetsTmpRequired，保守保留）。
+  // SK 的 tmp 含输入缓存，不受影响。
+  if (template_id == ::ascir::TemplateId::kIndirectLoadSimd &&
+      !::ascgen_utils::indirect_load::SimdOffsetsTmpRequired(node)) {
+    return {};
+  }
+  auto node_outputs = node.outputs;
+  const auto &y = node_outputs[0].attr;
+  ascgen_utils::indirect_load::TemplateLogicalView logical_view;
+  const auto op_desc = node.GetOpDesc();
+  if (op_desc != nullptr) {
+    logical_view = op_desc->TryGetExtAttr(ascgen_utils::indirect_load::kTemplateLogicalViewAttr,
+                                          ascgen_utils::indirect_load::TemplateLogicalView{});
+  }
+  // offsets 与 input staging 同块布局，同样按单次调用驻留：跳过窗口迭代轴及其派生的 block 切分轴
+  // （串行循环计数），保留原始 tile_inner 与窗口内输出维度。窗口语义仅由 SK 填充，按模板防御性
+  // 门控；无窗口语义时表达式与历史行为逐字节一致。
+  const bool has_window_iter_axes = template_id == ::ascir::TemplateId::kIndirectLoadSK &&
+                                    !logical_view.window_iter_axes.empty() && y.axis.size() == y.repeats.size();
+  Expression offset_size = Symbol(sizeof(uint32_t));
+  if (template_id == ::ascir::TemplateId::kIndirectLoadSimd && y.axis.size() == y.repeats.size() &&
+      TryCalcIndirectLoadSimdOffsetsSize(node, y.axis, offset_size)) {
+    // SIMD offsets 按单次调用驻留计算（见 TryCalcIndirectLoadSimdOffsetsSize 注释）；
+    // dense 与降级 strided 的单次调用元素集相同，公式对两形态一致成立。
+  } else {
+    for (size_t dim = 0UL; dim < y.repeats.size(); ++dim) {
+      if (has_window_iter_axes && IsWindowIterAxis(node, y.axis[dim], logical_view.window_iter_axes)) {
+        continue;
+      }
+      offset_size = offset_size * y.repeats[dim];
+    }
+  }
+  Expression tmp_size = offset_size;
+  if (template_id == ::ascir::TemplateId::kIndirectLoadSK && !CalcIndirectLoadSkTmpSize(node, offset_size, tmp_size)) {
+    return {};
+  }
+  return MakeTmpBufDescs(TmpBufDesc{af::sym::Align(tmp_size, 32), -1});
+}
 }  // namespace
 
 class IndirectLoadAscIrCodegenImplV2 : public AscIrCodegenV2 {
@@ -4135,66 +4253,13 @@ class IndirectLoadAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::unique_ptr<TmpBufDesc>> CalcTmpBufSize(const AscNode &node) override {
     const auto template_id = ::ascir::GetTemplateIdOrDefault(node);
     if (template_id == ::ascir::TemplateId::kIndirectLoadSimt) {
-      // [SIMT index 闭包预计算] index 链可向量化时申请 fp32/int32 槽与 uint8 mask 槽
-      // scratch（槽宽 = Align(inner*4, 32B)，mask 槽按 4B 槽宽对齐覆盖）。表本体驻留
-      // value tensor 存储，不走 tmp。需求由调度期（FinalizeLoweringMetadata）经 ext
-      // attr 传递——本注册库不依赖 codegen 库符号；链不可行时无 attr，SIMT 保持 GM
-      // 直读形态。
-      const auto demand = ::ascgen_utils::indirect_load::GetSimtIndexPrepassTmpDemand(node);
-      if (!demand.eligible) {
-        return {};
-      }
-      TmpBufDesc desc = {demand.tmp_bytes, -1};
-      std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_descs;
-      tmp_buf_descs.emplace_back(std::make_unique<TmpBufDesc>(desc));
-      return tmp_buf_descs;
+      return CalcIndirectLoadSimtTmpSize(node);
     }
-    if (template_id != ::ascir::TemplateId::kIndirectLoadSimd && template_id != ::ascir::TemplateId::kIndirectLoadSK) {
-      // SIMD uses an offsets buffer, SK uses an input cache and offsets buffer, while SIMT accesses GM directly.
-      return {};
+    if (template_id == ::ascir::TemplateId::kIndirectLoadSimd || template_id == ::ascir::TemplateId::kIndirectLoadSK) {
+      return CalcIndirectLoadStagingTmpSize(node, template_id);
     }
-    // dense/register-gather/gather-api 的 offsets 走寄存器寻址，不消费 API 级 tmp；
-    // 最终形态可证明非 strided 时不分配（判定见 SimdOffsetsTmpRequired，保守保留）。
-    // SK 的 tmp 含输入缓存，不受影响。
-    if (template_id == ::ascir::TemplateId::kIndirectLoadSimd &&
-        !::ascgen_utils::indirect_load::SimdOffsetsTmpRequired(node)) {
-      return {};
-    }
-    auto node_outputs = node.outputs;
-    const auto &y = node_outputs[0].attr;
-    ascgen_utils::indirect_load::TemplateLogicalView logical_view;
-    const auto op_desc = node.GetOpDesc();
-    if (op_desc != nullptr) {
-      logical_view = op_desc->TryGetExtAttr(ascgen_utils::indirect_load::kTemplateLogicalViewAttr,
-                                            ascgen_utils::indirect_load::TemplateLogicalView{});
-    }
-    // offsets 与 input staging 同块布局，同样按单次调用驻留：跳过窗口迭代轴及其派生的 block 切分轴
-    // （串行循环计数），保留原始 tile_inner 与窗口内输出维度。窗口语义仅由 SK 填充，按模板防御性
-    // 门控；无窗口语义时表达式与历史行为逐字节一致。
-    const bool has_window_iter_axes = template_id == ::ascir::TemplateId::kIndirectLoadSK &&
-                                      !logical_view.window_iter_axes.empty() && y.axis.size() == y.repeats.size();
-    Expression offset_size = Symbol(sizeof(uint32_t));
-    if (template_id == ::ascir::TemplateId::kIndirectLoadSimd && y.axis.size() == y.repeats.size() &&
-        TryCalcIndirectLoadSimdOffsetsSize(node, y.axis, offset_size)) {
-      // SIMD offsets 按单次调用驻留计算（见 TryCalcIndirectLoadSimdOffsetsSize 注释）；
-      // dense 与降级 strided 的单次调用元素集相同，公式对两形态一致成立。
-    } else {
-      for (size_t dim = 0UL; dim < y.repeats.size(); ++dim) {
-        if (has_window_iter_axes && IsWindowIterAxis(node, y.axis[dim], logical_view.window_iter_axes)) {
-          continue;
-        }
-        offset_size = offset_size * y.repeats[dim];
-      }
-    }
-    Expression tmp_size = offset_size;
-    if (template_id == ::ascir::TemplateId::kIndirectLoadSK &&
-        !CalcIndirectLoadSkTmpSize(node, offset_size, tmp_size)) {
-      return {};
-    }
-    TmpBufDesc desc = {af::sym::Align(tmp_size, 32), -1};
-    std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_descs;
-    tmp_buf_descs.emplace_back(std::make_unique<TmpBufDesc>(desc));
-    return tmp_buf_descs;
+    // 其余模板不消费 API 级 tmp。
+    return {};
   }
 
   [[nodiscard]] std::string GetApiCallName() const override {

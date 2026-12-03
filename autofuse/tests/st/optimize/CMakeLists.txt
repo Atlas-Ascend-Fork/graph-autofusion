@@ -20,6 +20,8 @@ add_executable(optimize_st
         # Loop group 分组/重编号/组排序契约由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖
         # BuildLoopGroups 种子独立编组（reduce->brc->reduce两侧reduce不合并）变更路径。
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_loop_group_ut.cpp
+        # embedding-bag 全管线 codegen 用例由 UT 维护，ST 复用以覆盖 IL/Reduce 的 bag 发射路径。
+        ${CODE_ROOT_DIR}/tests/ut/optimize/test_indirect_load_embedding_bag_pipeline.cpp
 )
 
 if (ENABLE_ASAN)
