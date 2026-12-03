@@ -165,12 +165,12 @@ bool NodeShapeTransUtils::UpdateFormatAndShape() {
     if (curr_format != map_ori_format_out_[i]) {
       REPORT_INNER_ERR_MSG("E18888",
                            "Node is %s, out tensor idx is %zu. format: %s, "
-                           "recorded origin format: %s is not same",
+                           "recorded origin format: %s does not match",
                            op_desc_->GetName().c_str(), i, TypeUtils::FormatToSerialString(curr_format).c_str(),
                            TypeUtils::FormatToSerialString(map_ori_format_out_[i]).c_str());
       GELOGE(GRAPH_FAILED,
              "[Check][Param] Node is %s, out tensor idx is %zu. format: %s, "
-             "recorded origin format: %s is not same",
+             "recorded origin format: %s does not match",
              op_desc_->GetName().c_str(), i, TypeUtils::FormatToSerialString(curr_format).c_str(),
              TypeUtils::FormatToSerialString(map_ori_format_out_[i]).c_str());
       return false;
