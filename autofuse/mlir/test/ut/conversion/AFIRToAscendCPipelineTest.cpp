@@ -30,6 +30,8 @@
 #include <utility>
 
 #include "ascir/Dialect/Asc/IR/Asc.h"
+#include "ascir/Target/Asc/Translation.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -467,6 +469,34 @@ TEST(AFIRToAscendCPipelineTest, SingletonTrueDivRejectsUnknownWriter) {
   ASSERT_TRUE(succeeded(addAFIRToAscendCPipeline(manager, *session)));
   ScopedDiagnosticHandler handler(&context, [](Diagnostic &) { return success(); });
   EXPECT_TRUE(failed(manager.run(*module)));
+}
+
+TEST(AFIRToAscendCConversionPassTest, RewritesNaNFloatConstantsToConstexprSafeBuiltins) {
+  MLIRContext context;
+  LoadPlanCandidateDialects(context);
+  context.getOrLoadDialect<arith::ArithDialect>();
+  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(R"MLIR(
+module {
+  func.func @kernel() {
+    %nan32 = arith.constant 0x7FC00000 : f32
+    %nan16 = arith.constant 0x7E00 : f16
+    return
+  }
+}
+)MLIR",
+                                                             &context);
+  ASSERT_TRUE(module);
+  auto registry = CreateFrozenRegistry(context);
+  ASSERT_TRUE(registry);
+  ASSERT_TRUE(succeeded(RunConversionPass(*module, registry, CreateTargetProfile())));
+
+  std::string source;
+  llvm::raw_string_ostream os(source);
+  ASSERT_TRUE(succeeded(translateToAscendC(module->getOperation(), os)));
+  EXPECT_NE(os.str().find("constexpr float"), std::string::npos) << os.str();
+  EXPECT_NE(os.str().find("__builtin_nanf(\"\")"), std::string::npos) << os.str();
+  EXPECT_EQ(os.str().find("constexpr half"), std::string::npos) << os.str();
+  EXPECT_EQ(os.str().find("static_cast<half>(__builtin_nanf(\"\"))"), std::string::npos) << os.str();
 }
 
 }  // namespace
