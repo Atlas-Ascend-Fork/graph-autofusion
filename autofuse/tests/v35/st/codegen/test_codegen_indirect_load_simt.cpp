@@ -687,9 +687,10 @@ void BuildStSimtFusedEmbeddingGraph(IndirectLoadSimtStGraph &g) {
   g.graph.FindNode("indirect_load1")->outputs[0].attr.dtype = ge::DT_FLOAT16;
 }
 
-// embedding 形态的 fused 组标注：per-member 逻辑视图、L2 角色与 merge_info
-// （register_merge + 单 store），镜像调度侧 PlanSimtFusedEmission 的产物。
-void AnnotateStSimtFusedEmbeddingTemplate(IndirectLoadSimtStGraph &g) {
+// embedding 形态的 fused 组标注：per-member 逻辑视图、角色与 merge_info，镜像调度侧
+// PlanSimtFusedEmission 的产物。ub_merge=false：L2（register_merge + 单 store）；ub_merge=true：
+// L3 UB 归并（归并链退化为向量扇出，成员 value 写各自 UB 局部目标，register_merge 缺省 false）。
+void AnnotateStSimtFusedEmbeddingTemplate(IndirectLoadSimtStGraph &g, const bool ub_merge = false) {
   af::AxisId outer_id = af::kIdNone;
   for (const auto &axis : g.graph.GetAllAxis()) {
     if (axis != nullptr && axis->name == "z2z3") outer_id = axis->id;
@@ -729,15 +730,45 @@ void AnnotateStSimtFusedEmbeddingTemplate(IndirectLoadSimtStGraph &g) {
     ASSERT_EQ(FinalizeLoweringMetadata(il, metadata_supported), af::SUCCESS);
     ASSERT_TRUE(metadata_supported);
   }
-  ASSERT_EQ(SetTemplateRole(g.graph.FindNode("merge_add"), TemplateRole::kSimtInlineTransform), af::SUCCESS);
-  ASSERT_EQ(SetTemplateRole(g.graph.FindNode("store"), TemplateRole::kSimtDirectGmBoundary), af::SUCCESS);
   auto primary = g.graph.FindNode("indirect_load0");
   ASSERT_EQ(SetSimtFusedPrimary(primary, {"indirect_load0", "indirect_load1"}), af::SUCCESS);
   SimtFusedMergeInfo merge_info;
-  merge_info.register_merge = true;
-  merge_info.merge_node_names = {"merge_add"};
-  merge_info.merge_store_names = {"store"};
+  if (ub_merge) {
+    merge_info.member_count = 2U;
+  } else {
+    ASSERT_EQ(SetTemplateRole(g.graph.FindNode("merge_add"), TemplateRole::kSimtInlineTransform), af::SUCCESS);
+    ASSERT_EQ(SetTemplateRole(g.graph.FindNode("store"), TemplateRole::kSimtDirectGmBoundary), af::SUCCESS);
+    merge_info.register_merge = true;
+    merge_info.merge_node_names = {"merge_add"};
+    merge_info.merge_store_names = {"store"};
+  }
   ASSERT_EQ(SetSimtFusedMergeInfo(primary, merge_info), af::SUCCESS);
+}
+
+// fused 组发射的公共装配：Init / 输入输出 tensor 注册 / Generate，返回完整生成文本。
+std::string GenerateStFusedEmbeddingCode(IndirectLoadSimtStGraph &g, std::string &generated) {
+  auto il0 = g.graph.FindNode("indirect_load0");
+  EXPECT_NE(il0, nullptr);
+  Tiler tiler;
+  SetupIndirectLoadStTiler(g.graph, tiler);
+  TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(g.graph);
+  IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
+  EXPECT_EQ(call.Init(il0), af::SUCCESS);
+  ApiTensor x1, x2;
+  x1.id = il0->inputs[0].attr.mem.tensor_id;
+  x2.id = il0->inputs[1].attr.mem.tensor_id;
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  for (const char *tensor_name : {"x_load0", "idx_load0", "x_load1", "idx_load1", "indirect_load0", "indirect_load1"}) {
+    const auto node = g.graph.FindNode(tensor_name);
+    EXPECT_NE(node, nullptr);
+    tpipe.AddTensor(*node->outputs()[0]);
+  }
+  const auto outer_tb = FindStOuterTbAxis(g.graph);
+  EXPECT_NE(outer_tb, af::kIdNone);
+  EXPECT_EQ(call.Generate(tpipe, {outer_tb}, generated), af::SUCCESS);
+  return generated;
 }
 
 // ==================== post-Reduce：IL(axis=0) → Add(广播 addend) → Sum → store ====================
@@ -1038,30 +1069,8 @@ TEST(CodegenIndirectLoadSimtSt, FusedEmbeddingGroupDualEmits) {
   BuildStSimtFusedEmbeddingGraph(g);
   AnnotateStSimtFusedEmbeddingTemplate(g);
 
-  auto il0 = g.graph.FindNode("indirect_load0");
-  ASSERT_NE(il0, nullptr);
-  Tiler tiler;
-  SetupIndirectLoadStTiler(g.graph, tiler);
-  TPipe tpipe("tpipe", tiler);
-  tpipe.CollectQues(g.graph);
-
-  IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
-  ASSERT_EQ(call.Init(il0), af::SUCCESS);
-  ApiTensor x1, x2;
-  x1.id = il0->inputs[0].attr.mem.tensor_id;
-  x2.id = il0->inputs[1].attr.mem.tensor_id;
-  call.inputs.push_back(&x1);
-  call.inputs.push_back(&x2);
-  for (const char *name : {"x_load0", "idx_load0", "x_load1", "idx_load1", "indirect_load0", "indirect_load1"}) {
-    const auto node = g.graph.FindNode(name);
-    ASSERT_NE(node, nullptr);
-    tpipe.AddTensor(*node->outputs()[0]);
-  }
-
-  const auto outer_tb = FindStOuterTbAxis(g.graph);
-  ASSERT_NE(outer_tb, af::kIdNone);
   std::string generated;
-  ASSERT_EQ(call.Generate(tpipe, {outer_tb}, generated), af::SUCCESS);
+  GenerateStFusedEmbeddingCode(g, generated);
 
   const std::string decl = "indirect_load_simt_fused_use_u32 = ";
   size_t guard_count = 0UL;
@@ -1079,6 +1088,100 @@ TEST(CodegenIndirectLoadSimtSt, FusedEmbeddingGroupDualEmits) {
       << "the uint64 fused instance must be instantiated.";
   EXPECT_NE(generated.find("<= 0x7FFFFFFFULL"), std::string::npos)
       << "the fused guard must bound every member view by INT32_MAX.";
+}
+
+// [ST 覆盖·fused 组 L3 UB 归并·对齐行局部目标] 成员 value 写 UB 局部目标且目标视图为对齐行
+// （行距 ≠ 符号 inner）时写回索引走乘移除法分支：u32 变体配 32 位 magic 对（三实参全 u32），
+// u64 变体按 wide_type 形态使用 64 位 magic。覆盖 BuildSimtLocalRowWriteIndex 动态分支与
+// magic32 字段的发射/预算/选择路径。
+TEST(CodegenIndirectLoadSimtSt, FusedEmbeddingGroupUbMergeAlignedTargetKeepsUintDivArgsConsistent) {
+  IndirectLoadSimtStContext context;
+  IndirectLoadSimtStGraph g("st_simt_fused_embedding_dynamic_ub_merge_aligned");
+  BuildStSimtFusedEmbeddingGraph(g);
+  AnnotateStSimtFusedEmbeddingTemplate(g, true);
+  const af::Expression One = af::sym::kSymbolOne;
+  for (const char *il_name : {"indirect_load0", "indirect_load1"}) {
+    const auto node = g.graph.FindNode(il_name);
+    ASSERT_NE(node, nullptr);
+    node->outputs[0].attr.axis = {g.z2.id, g.z3.id};
+    node->outputs[0].attr.repeats = {g.s2, g.s3};
+    node->outputs[0].attr.strides = {af::Symbol(32L), One};
+    node->outputs[0].attr.vectorized_axis = {g.z2.id, g.z3.id};
+    node->outputs[0].attr.vectorized_strides = {af::Symbol(32L), One};
+  }
+  std::string generated;
+  GenerateStFusedEmbeddingCode(g, generated);
+
+  const auto u64_pos = generated.find("struct FusedBody_u64 {");
+  const auto u32_pos = generated.find("struct FusedBody_u32 {");
+  ASSERT_NE(u64_pos, std::string::npos) << "dynamic embedding group must emit the uint64 fused body.";
+  ASSERT_NE(u32_pos, std::string::npos) << "dynamic embedding group must emit the uint32 fused body (dual gate).";
+  ASSERT_LT(u64_pos, u32_pos);
+  EXPECT_NE(generated.find("uint32_t rt_div_magic32_"), std::string::npos)
+      << "FusedCtx_u32 must declare the 32-bit magic fields.";
+  // 预算须带除零/32 位域保护（<uint32_t> 公式内部有 / divisor，u64 版本为比较/减法实现）：
+  // 与 post-Reduce 口径一致——为 0 以 1 代除、≥ 2^32 不预算。FusedCtx 初始化在 use_u32 守卫
+  // 之前无条件执行，空张量（rt_size=0）场景下不得在 kernel 入口除 0。
+  EXPECT_NE(generated.find("!= 0U ? fctx_u32.rt_size_0 : 1U;"), std::string::npos)
+      << "zero runtime size must be substituted by 1 before the 32-bit magic precompute.";
+  EXPECT_NE(generated.find("if ((div_size >> 32U) == 0U) {"), std::string::npos)
+      << "32-bit magic must only be precomputed when the divisor fits the 32-bit domain.";
+  EXPECT_NE(generated.find("IndirectLoadGetUintDivMagicAndShift<uint32_t>(magic32, shift32, static_cast<uint32_t>("
+                           "div_size));"),
+            std::string::npos)
+      << "FusedCtx_u32 must precompute the 32-bit magic with the guarded 32-bit formula.";
+  EXPECT_EQ(generated.find("GetUintDivMagicAndShift<uint32_t>(fctx_u32."), std::string::npos)
+      << "the unguarded 32-bit magic precompute must be gone.";
+  const std::string u32_body = generated.substr(u32_pos);
+  const std::string store_prefix = "t.val0[";
+  const auto store_pos = u32_body.find(store_prefix);
+  ASSERT_NE(store_pos, std::string::npos) << "u32 variant must write the member value to its UB local target.";
+  const auto index_begin = store_pos + store_prefix.size();
+  const auto store_end = u32_body.find("] = o.v0;", index_begin);
+  ASSERT_NE(store_end, std::string::npos);
+  const std::string store_index = u32_body.substr(index_begin, store_end - index_begin);
+  EXPECT_NE(store_index.find("Simt::UintDiv(static_cast<uint32_t>(local_index), context.rt_div_magic32_"),
+            std::string::npos)
+      << "store_index: " << store_index;
+  EXPECT_EQ(store_index.find("static_cast<uint64_t>(local_index)"), std::string::npos)
+      << "store_index: " << store_index;
+  const auto u64_end = generated.find("\n  };\n", u64_pos);
+  ASSERT_NE(u64_end, std::string::npos);
+  const std::string u64_body = generated.substr(u64_pos, u64_end - u64_pos);
+  EXPECT_NE(u64_body.find("Simt::UintDiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"), std::string::npos)
+      << "u64 variant must keep the uint64 magic form.";
+  EXPECT_EQ(u64_body.find("magic32"), std::string::npos) << "u64 variant must not reference the 32-bit magic pair.";
+}
+
+// [ST 覆盖·fused 组 strided GM 目标×双发] 非连续输出目标（目标行距 ≠ 逻辑行距、逻辑行距为
+// 运行期符号）触发 Store 目标偏移的坐标分解：u32 变体被积元须按 wide_type 提升，UintDiv 三实参
+// 同型（裸 output_index 为 uint32，与 uint64 magic/shift 混参则生成 kernel 编译失败）。
+TEST(CodegenIndirectLoadSimtSt, FusedEmbeddingGroupStridedStoreKeepsUintDivArgsConsistent) {
+  IndirectLoadSimtStContext context;
+  IndirectLoadSimtStGraph g("st_simt_fused_embedding_dynamic_strided");
+  BuildStSimtFusedEmbeddingGraph(g);
+  AnnotateStSimtFusedEmbeddingTemplate(g);
+  const af::Expression One = af::sym::kSymbolOne;
+  const auto store_node = g.graph.FindNode("store");
+  ASSERT_NE(store_node, nullptr);
+  store_node->outputs[0].attr.repeats = {g.s2, g.s3};
+  store_node->outputs[0].attr.strides = {g.s3 + g.s3, One};
+  std::string generated;
+  GenerateStFusedEmbeddingCode(g, generated);
+
+  const auto u64_pos = generated.find("struct FusedBody_u64 {");
+  const auto u32_pos = generated.find("struct FusedBody_u32 {");
+  ASSERT_NE(u64_pos, std::string::npos);
+  ASSERT_NE(u32_pos, std::string::npos);
+  ASSERT_LT(u64_pos, u32_pos);
+  const std::string u32_body = generated.substr(u32_pos);
+  const auto u32_store_pos = u32_body.find("t.out0[store_coord_0 * ");
+  ASSERT_NE(u32_store_pos, std::string::npos) << "u32 variant store must address by target strides.";
+  EXPECT_NE(u32_body.find("Simt::UintDiv(static_cast<uint64_t>(output_index), context.rt_div_magic_"),
+            std::string::npos)
+      << "u32 variant must promote the dividend before UintDiv.";
+  EXPECT_EQ(u32_body.find("Simt::UintDiv(output_index,"), std::string::npos)
+      << "u32 variant must not feed the raw uint32 output_index into the uint64 magic/shift fields.";
 }
 
 // [ST 覆盖·静态不双发] 静态 shape（常量求值直接判宽度）不产生双发：覆盖双发门控的
