@@ -161,6 +161,54 @@ TEST_F(AotSystemTest, ExternalEventSetBeforeWaitPreservesProducerCrossSync) {
   }
 }
 
+TEST_F(AotSystemTest, ConsecutiveWaitsKeepOnlyFinalSameCoreSync) {
+  for (const bool cubeQueue : {false, true}) {
+    for (const bool leadingWait : {false, true}) {
+      SCOPED_TRACE(cubeQueue);
+      SCOPED_TRACE(leadingWait);
+      SkUtResetTestControls();
+      KernelDumpDirectory directory;
+      sk::test::Model model;
+      const auto stream = model.AddStream();
+      uint64_t firstReady = 1;
+      uint64_t secondReady = 1;
+      const auto type = cubeQueue ? ACL_KERNEL_TYPE_CUBE : ACL_KERNEL_TYPE_VECTOR;
+      const auto peerType = cubeQueue ? ACL_KERNEL_TYPE_VECTOR : ACL_KERNEL_TYPE_CUBE;
+      // Start the scope with a kernel; the other queue can still begin with WAIT.
+      model.AddKernel(stream, "wait_chain_producer", {leadingWait ? peerType : type, 2});
+      for (auto *ready : {&firstReady, &secondReady}) {
+        aclmdlRITaskParams params{};
+        params.type = ACL_MODEL_RI_TASK_VALUE_WAIT;
+        params.valueWaitTaskParams = {ready, 1, 1};
+        model.AddTask(stream, params);
+      }
+      model.AddKernel(stream, "wait_chain_tail", {type, 2});
+      aclskOption option{};
+      option.optionType = aclskOptionType::AGGRESSIVE_OPT_STRATEGIES;
+      option.aggressiveOpts.valueBreakerBypass = ACLSK_VALUE_BREAKER_BYPASS_UNPAIRED_WAIT;
+      aclskOptions options{&option, 1};
+      ASSERT_EQ(aclskOptimize(model.Handle(), &options), ACL_SUCCESS);
+      const auto dump = directory.Queue();
+      ASSERT_EQ(dump.at("scopeCount"), 1);
+      const auto &queue =
+          dump.at("scopes").at(0).at("taskQueues").at(cubeQueue ? "aic" : "aiv").at("taskQue").at("taskInfos");
+      const uint32_t finalWait = 2;
+      size_t waitCount = 0;
+      size_t syncCount = 0;
+      for (const auto &task : queue) {
+        waitCount += task.at("type") == "EVENT_WAIT" ? 1U : 0U;
+        if (task.at("type") == "SYNC" && task.at("args") == (cubeQueue ? "0x1" : "0x2")) {
+          ++syncCount;
+          EXPECT_EQ(task.at("nodeIndex"), finalWait);
+          EXPECT_EQ(waitCount, 2U);
+        }
+      }
+      EXPECT_EQ(waitCount, 2U);
+      EXPECT_EQ(syncCount, 1U);
+    }
+  }
+}
+
 TEST_F(AotSystemTest, ScaleUpCapabilityAllowsDifferentScheModeBlockCounts) {
   for (uint64_t cap : {0ULL, 16ULL}) {
     SCOPED_TRACE(cap);

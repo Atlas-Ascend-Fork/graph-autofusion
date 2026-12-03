@@ -353,7 +353,7 @@ TEST_F(SkTaskBuilderTest, ExplicitSameCoreDependencyProducesFrameworkSyncAndSche
 
 TEST_F(SkTaskBuilderTest, EventSetBeforeConsecutiveWaitsPreservesKernelCrossSync) {
   for (const auto type : {SkKernelType::AIC_ONLY, SkKernelType::AIV_ONLY}) {
-    for (const auto kind : {SkTaskKind::NOTIFY, SkTaskKind::RESET, SkTaskKind::WAIT}) {
+    for (const auto kind : {SkTaskKind::NOTIFY, SkTaskKind::RESET}) {
       SCOPED_TRACE(static_cast<int>(type));
       SCOPED_TRACE(static_cast<int>(kind));
       const auto queueType = QueueFor(type);
@@ -374,11 +374,82 @@ TEST_F(SkTaskBuilderTest, EventSetBeforeConsecutiveWaitsPreservesKernelCrossSync
       const auto *eventSet = FindSyncForNode(queue, 1, set);
       ASSERT_NE(sync, nullptr);
       ASSERT_NE(eventSet, nullptr);
+      EXPECT_EQ(FindSyncForNode(queue, 2, cross), nullptr);
+      EXPECT_NE(FindSyncForNode(queue, 3, cross), nullptr);
       // WAIT also has its own cross sync; check the producer's sync and its position before SET.
       EXPECT_LT(FindTask(queue, SkTaskType::TYPE_FUNC), sync);
       EXPECT_LT(sync, eventSet);
-      EXPECT_LT(eventSet, FindTask(queue, SkTaskType::TYPE_EVENT_WAIT, kind == SkTaskKind::WAIT ? 1 : 0));
+      EXPECT_LT(eventSet, FindTask(queue, SkTaskType::TYPE_EVENT_WAIT));
     }
+  }
+}
+
+TEST_F(SkTaskBuilderTest, ConsecutiveWaitsRetainOnlyRequiredCrossSync) {
+  struct Case {
+    bool leadingWait;
+    bool waitHasSet;
+  };
+  const Case cases[] = {{false, false}, {false, true}, {true, false}, {true, true}};
+  for (const auto type : {SkKernelType::AIC_ONLY, SkKernelType::AIV_ONLY}) {
+    for (const auto &item : cases) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(item.leadingWait);
+      SCOPED_TRACE(item.waitHasSet);
+      const auto queueType = QueueFor(type);
+      const auto peer = type == SkKernelType::AIC_ONLY ? SkKernelType::AIV_ONLY : SkKernelType::AIC_ONLY;
+      const auto cross = type == SkKernelType::AIC_ONLY ? SkCoreSyncType::CROSS_SYNC_AIC_TO_AIC
+                                                        : SkCoreSyncType::CROSS_SYNC_AIV_TO_AIV;
+      const auto set = type == SkKernelType::AIC_ONLY ? SkCoreSyncType::INTER_SYNC_SET_AIC_TO_AIV
+                                                      : SkCoreSyncType::INTER_SYNC_SET_AIV_TO_AIC;
+      auto input = MakeInput(SkKernelType::MIX_AIC_1_1);
+      input.tasks.clear();
+      if (!item.leadingWait) {
+        input.tasks.push_back(MakeKernelTask(1, type));
+      }
+      const auto firstWait = static_cast<uint32_t>(input.tasks.size());
+      input.tasks.push_back(MakeEventTask(2, SkTaskKind::WAIT, queueType));
+      input.tasks.push_back(MakeEventTask(3, SkTaskKind::WAIT, queueType));
+      input.tasks.push_back(MakeKernelTask(4, peer));
+      if (item.waitHasSet) {
+        input.tasks[firstWait].successorIds = {4};
+      }
+      const auto result = builder.Build(input);
+      ASSERT_NE(result.launchInfo.devArgs.Get(), nullptr);
+      const auto *queue = GetQueue(result, queueType);
+      if (!item.leadingWait) {
+        EXPECT_EQ(FindSyncForNode(queue, 0, cross), nullptr);
+      }
+      const auto *waitSync = FindSyncForNode(queue, firstWait, cross);
+      EXPECT_EQ(waitSync != nullptr, item.waitHasSet);
+      EXPECT_NE(FindSyncForNode(queue, firstWait + 1, cross), nullptr);
+      if (item.waitHasSet) {
+        const auto *waitSet = FindSyncForNode(queue, firstWait, set);
+        ASSERT_NE(waitSync, nullptr);
+        ASSERT_NE(waitSet, nullptr);
+        EXPECT_LT(FindTask(queue, SkTaskType::TYPE_EVENT_WAIT), waitSync);
+        EXPECT_LT(waitSync, waitSet);
+      }
+    }
+  }
+}
+
+TEST_F(SkTaskBuilderTest, NotifySetAfterLeadingWaitPreservesWaitCrossSync) {
+  for (const auto type : {SkKernelType::AIC_ONLY, SkKernelType::AIV_ONLY}) {
+    const auto queueType = QueueFor(type);
+    const auto peer = type == SkKernelType::AIC_ONLY ? SkKernelType::AIV_ONLY : SkKernelType::AIC_ONLY;
+    const auto cross =
+        type == SkKernelType::AIC_ONLY ? SkCoreSyncType::CROSS_SYNC_AIC_TO_AIC : SkCoreSyncType::CROSS_SYNC_AIV_TO_AIV;
+    auto input = MakeInput(SkKernelType::MIX_AIC_1_1);
+    input.tasks = {MakeEventTask(1, SkTaskKind::WAIT, queueType), MakeEventTask(2, SkTaskKind::NOTIFY, queueType),
+                   MakeEventTask(3, SkTaskKind::WAIT, queueType), MakeEventTask(4, SkTaskKind::WAIT, queueType),
+                   MakeKernelTask(5, peer)};
+    input.tasks[1].successorIds = {5};
+    const auto result = builder.Build(input);
+    ASSERT_NE(result.launchInfo.devArgs.Get(), nullptr);
+    const auto *queue = GetQueue(result, queueType);
+    EXPECT_NE(FindSyncForNode(queue, 0, cross), nullptr);
+    EXPECT_EQ(FindSyncForNode(queue, 2, cross), nullptr);
+    EXPECT_NE(FindSyncForNode(queue, 3, cross), nullptr);
   }
 }
 
@@ -395,7 +466,8 @@ TEST_F(SkTaskBuilderTest, WaitWithoutInterveningSetStillRemovesKernelCrossSync) 
     ASSERT_NE(result.launchInfo.devArgs.Get(), nullptr);
     const auto *queue = GetQueue(result, queueType);
     EXPECT_EQ(FindSyncForNode(queue, 0, cross), nullptr);
-    EXPECT_NE(FindSyncForNode(queue, 2, cross), nullptr);
+    EXPECT_EQ(FindSyncForNode(queue, 2, cross), nullptr);
+    EXPECT_NE(FindSyncForNode(queue, 3, cross), nullptr);
   }
 }
 
