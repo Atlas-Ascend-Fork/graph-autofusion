@@ -2193,6 +2193,147 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsTransposedZeroStrideBroadcast
   EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
 }
 
+// 转置 + 切片间隙复合视图（rand_fuzz_0136 形态）：gather 轴（stride=1）位于逻辑 dim0，
+// 其余轴为非稠密切片（strides 为原张量 [100,100,39,71] 的维度乘积），行主序单调与倍数链
+// 证明均断裂。仅 allow_non_overlapping_permuted=true（SIMT）时按 stride 升序逐维跨度检查
+// （1→71→2769→276900）判 kStrided，物理重复等于逻辑 sizes（每个逻辑元素是独立物理地址）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesPermutedGappedLayoutForSimt) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1, 2, 3},
+      {af::Symbol(71), af::Symbol(51), af::Symbol(51), af::Symbol(20)},
+      {af::Symbol(1), af::Symbol(276900), af::Symbol(2769), af::Symbol(71)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  // 既有两个放行旗标不覆盖该布局。
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, true, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, false, false, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats, view.sizes);
+}
+
+// 升序跨度证明对物理重叠、互质混洗与非法维维持拒绝：某维 stride < 已覆盖跨度即断；
+// size<=0 / 负 stride 的维位于单调断裂点之外时同样拒绝。
+TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsOverlappingLayoutWithPermutedFlag) {
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  // 物理重叠：strides=[1,1] 时元素 (i,j)->i+j 交叠。
+  const ascgen_utils::indirect_load::LogicalTensorView overlapping = {
+      {0, 1}, {af::Symbol(2), af::Symbol(3)}, {af::Symbol(1), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(overlapping, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  // stride 互质混洗：[2,3] strides=[3,2]，stride=3 落在已覆盖跨度 [0,5) 内。
+  const ascgen_utils::indirect_load::LogicalTensorView coprime_shuffle = {
+      {0, 1}, {af::Symbol(2), af::Symbol(3)}, {af::Symbol(3), af::Symbol(2)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(coprime_shuffle, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  // 行间物理重叠：(2,3,4)/[10,4,1] 第二行起点 10 落在首行跨度 [0,12) 内。
+  const ascgen_utils::indirect_load::LogicalTensorView overlapping_rows = {
+      {0, 1, 2}, {af::Symbol(2), af::Symbol(3), af::Symbol(4)}, {af::Symbol(10), af::Symbol(4), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(overlapping_rows, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  // 非法维位于单调断裂点之外：dim0 size=0 / stride<0 在单调循环中未被检查，由升序跨度证明拒绝。
+  const ascgen_utils::indirect_load::LogicalTensorView empty_outer_dim = {
+      {0, 1, 2}, {af::Symbol(0), af::Symbol(3), af::Symbol(4)}, {af::Symbol(100), af::Symbol(2), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(empty_outer_dim, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  const ascgen_utils::indirect_load::LogicalTensorView negative_outer_stride = {
+      {0, 1, 2}, {af::Symbol(2), af::Symbol(3), af::Symbol(4)}, {af::Symbol(-100), af::Symbol(2), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(negative_outer_stride, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+}
+
+// 转置 + 间隙 + 零步长广播轴：倍数链断裂（13 != 12）但 13 >= 已覆盖跨度 12，升序跨度证明
+// 成立；零步长轴仍受 allow_transposed_zero_stride_broadcast 门控，physical_repeats 置 1。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesPermutedGappedZeroStrideLayoutForSimt) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1, 2, 3},
+      {af::Symbol(2), af::Symbol(3), af::Symbol(4), af::Symbol(5)},
+      {af::Symbol(13), af::Symbol(1), af::Symbol(3), af::Symbol(0)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, false, false, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, false, true, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats,
+            (std::vector<af::Expression>{af::Symbol(2), af::Symbol(3), af::Symbol(4), af::Symbol(1)}));
+}
+
+// rand_fuzz_0136 形态：gather 数据表视图 (71,51,51,20)/strides=[1,276900,2769,71]，gather 轴
+// （stride=1）位于逻辑 dim0，其余轴为非稠密切片（Inductor 把 slice/amin 折进 index_select）。
+af::AscGraph BuildPermutedGappedIndirectLoadGraph() {
+  af::AscGraph graph("indirect_load_permuted_gapped_ut_graph");
+  const std::vector<af::Expression> input_sizes = {af::Symbol(71L), af::Symbol(51L), af::Symbol(51L), af::Symbol(20L)};
+  const std::vector<af::Expression> input_strides = {af::Symbol(1L), af::Symbol(276900L), af::Symbol(2769L),
+                                                     af::Symbol(71L)};
+  const std::vector<af::Expression> output_sizes = {af::Symbol(4L), af::Symbol(51L), af::Symbol(51L), af::Symbol(20L)};
+  const std::vector<af::Expression> output_strides = {af::Symbol(52020L), af::Symbol(1020L), af::Symbol(20L),
+                                                      af::Symbol(1L)};
+  std::vector<af::AxisId> input_axes;
+  std::vector<af::AxisId> output_axes;
+  for (size_t dim = 0UL; dim < input_sizes.size(); ++dim) {
+    input_axes.push_back(graph.CreateAxis(("permuted_input" + std::to_string(dim)).c_str(), input_sizes[dim]).id);
+    output_axes.push_back(graph.CreateAxis(("permuted_output" + std::to_string(dim)).c_str(), output_sizes[dim]).id);
+  }
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetNodeView(data, af::DT_FLOAT, input_axes, input_sizes, input_strides);
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  SetNodeView(load, af::DT_FLOAT, input_axes, input_sizes, input_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, output_axes, output_sizes, output_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, output_axes, output_sizes, output_strides);
+  af::ascir_op::IndirectLoad il("indirect_load");
+  il.x1 = load.y;
+  il.x2 = index_load.y;
+  il.ir_attr.SetAxis(0L);
+  SetNodeView(il, af::DT_FLOAT, output_axes, output_sizes, output_strides);
+  af::ascir_op::Store store("store");
+  store.x = il.y;
+  SetNodeView(store, af::DT_FLOAT, output_axes, output_sizes, output_strides);
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, output_axes, output_sizes, output_strides);
+  return graph;
+}
+
+// [转置+切片复合视图] rand_fuzz_0136 图级回归：修复前 SIMD/SIMT/SK 候选全部因输入布局不支持
+// 被拒、图零候选显式失败。修复后仅 SIMT 候选生成（SIMD/SK 的批量搬运假设未验证，维持拒绝），
+// 候选保留原视图。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtAcceptsPermutedGappedInputLayout) {
+  auto graph = BuildPermutedGappedIndirectLoadGraph();
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  const auto simt = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt, graphs.end());
+  EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimd), graphs.end());
+  EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSK), graphs.end());
+  ascgen_utils::indirect_load::TemplateLogicalView logical_view;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(simt->FindNode("indirect_load"), logical_view),
+            af::SUCCESS);
+  EXPECT_EQ(logical_view.input.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(logical_view.input.strides,
+            (std::vector<af::Expression>{af::Symbol(1L), af::Symbol(276900L), af::Symbol(2769L), af::Symbol(71L)}));
+  EXPECT_EQ(logical_view.input.physical_repeats,
+            (std::vector<af::Expression>{af::Symbol(71L), af::Symbol(51L), af::Symbol(51L), af::Symbol(20L)}));
+}
+
 TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsInvalidLogicalLayout) {
   ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
   const ascgen_utils::indirect_load::LogicalTensorView rank_mismatch = {

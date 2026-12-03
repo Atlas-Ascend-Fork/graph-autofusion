@@ -556,9 +556,14 @@ af::Status AnalyzeIndirectLoadAccess(const af::AscNodePtr &node, const TemplateL
                                      IndirectLoadAccessInfo &info);
 af::Status SetImplementation(const af::AscNodePtr &node, Implementation implementation);
 af::Status GetImplementation(const af::AscNodePtr &node, Implementation &implementation);
+// allow_non_overlapping_permuted：行主序单调与转置稠密（倍数链）证明均失败后，是否再按
+// stride 升序逐维跨度检查证明非重叠（转置 + 切片间隙复合视图，如 gather 轴位于逻辑 dim0
+// 且其余轴为非稠密切片）。该布局仅 SIMT 直读 GM 逐元素按 strides 寻址可安全消费，SIMD 的
+// UB staging 与 SK workspace 的 store 段按行主序批量搬运，未验证前不得放行。
 af::Status ClassifyIndirectLoadLayout(const LogicalTensorView &logical, IndirectLoadTensorLayout &layout,
                                       bool allow_non_overlapping_zero_stride = false,
-                                      bool allow_transposed_zero_stride_broadcast = false);
+                                      bool allow_transposed_zero_stride_broadcast = false,
+                                      bool allow_non_overlapping_permuted = false);
 af::Status ValidateIndirectLoadOutputLayout(const LogicalTensorView &output);
 // 判断 load 的物理视图是否与输出逻辑视图覆盖同一 dense 连续区域（语义等价）：
 // 1) load 视图各有效轴（size!=1 且 stride!=0）的 stride 满足后缀乘积连续性；

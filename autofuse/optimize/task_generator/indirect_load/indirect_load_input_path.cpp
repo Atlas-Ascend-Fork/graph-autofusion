@@ -543,11 +543,15 @@ af::Status AnalyzeInputPath(const af::AscNodePtr &indirect_load, size_t input_id
     // （置换视图片 kStrided 寻址既有支持），零步长轴等价于重复读同一物理元素；SIMD 的
     // UB staging 与 SK workspace 的 store 段按行主序批量搬运，不接受该混合布局。
     // 既有"单调+零步长"容忍分支（allow_non_overlapping_zero_stride）语义不变，SK 照旧。
+    // 转置+切片间隙复合视图（单调与倍数链证明均断裂，按升序跨度证明非重叠）同样仅对
+    // SIMT 放行，不依赖 Broadcast 源：Inductor 把 slice 折进 gather 数据表视图时 x1 路径
+    // 上没有 Broadcast/Transpose 节点。
     GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(
         view, plan.layout,
         (template_id == ascir::TemplateId::kIndirectLoadSimt || template_id == ascir::TemplateId::kIndirectLoadSK) &&
             has_broadcast,
-        template_id == ascir::TemplateId::kIndirectLoadSimt && has_broadcast));
+        template_id == ascir::TemplateId::kIndirectLoadSimt && has_broadcast,
+        template_id == ascir::TemplateId::kIndirectLoadSimt));
     if (template_id == ascir::TemplateId::kIndirectLoadSK && has_broadcast &&
         plan.layout.kind == ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided) {
       plan.layout.physical_repeats = physical_attr.repeats;
