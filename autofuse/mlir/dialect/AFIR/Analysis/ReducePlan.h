@@ -51,6 +51,10 @@ struct ReduceAccumulationInfo {
   }
 };
 
+// 检查 stride 是否为字面量 0。bridge 将调度器零 stride 固定序列化为 "0"，
+// 无法确认时按非零处理，避免误判为循环不变维。
+bool isZeroExpr(ExprAttr expr);
+
 // 仅分析跨轮累加，不检查 AR/RA 布局或 scratch 数量。
 FailureOr<ReduceAccumulationInfo> analyzeReduceAccumulation(Operation *op, std::string *diagnostic = nullptr);
 
