@@ -2546,21 +2546,46 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkBuildsInputInnerAxisFromInputBound
   ExpectAxisNames(sk_graph, input_inner_axis->from, {"z2", "z3"});
 }
 
-// SK 模板 boundary 随输出视图连续性取值：axis=0 且输出视图行主序连续时取输出 rank（outer=
-// 完整输出，避免合成单轴使 IL 全量驻留被 UB filter 淘汰）；首轴尺寸为 1、stride 为 0 的不连续
-// 视图（torchair embedding 产物 [1, N]/[0, 1]）调度期无法合并到模板 outer 轴，保持 gather 轴位置。
+// SK 模板 boundary 随输出视图连续性与 index 形态取值：axis=0、输出视图行主序连续且 index 逻辑视图
+// 为纯标量广播（各轴 stride 全 0）时取输出 rank（outer=完整输出，避免合成单轴使 IL 全量驻留被 UB
+// filter 淘汰）；首轴尺寸为 1、stride 为 0 的不连续视图（torchair embedding 产物 [1, N]/[0, 1]）
+// 调度期无法合并到模板 outer 轴，保持 gather 轴位置。连续视图下 index 非标量广播（多行 embedding
+// 的 [rows, width]/[1, 0] 广播视图、稠密 index）同样保持 gather 轴位置：逐元素 outer 使 index
+// 边界 Load 的 GM 偏移随元素滑动，与 IndirectLoadSk 的 index 全量驻留契约冲突。
 TEST(IndirectLoadScheduleCaseGeneratorTest, SkBoundaryFollowsOutputViewContinuity) {
   af::AscGraph graph("sk_boundary_view_ut_graph");
   const auto rows = graph.CreateSizeVar(1L);
   const auto width = graph.CreateSizeVar(64L);
   const auto out_axis0 = graph.CreateAxis("out0", rows);
   const auto out_axis1 = graph.CreateAxis("out1", width);
+  const std::vector<af::AxisId> out_axes = {out_axis0.id, out_axis1.id};
+  const std::vector<af::Expression> out_repeats = {rows, width};
   af::ascir_op::IndirectLoad indirect_load("indirect_load");
   const auto il_node = graph.AddNode(indirect_load);
   ASSERT_NE(il_node, nullptr);
-  SetNodeView(indirect_load, af::DT_FLOAT, {out_axis0.id, out_axis1.id}, {rows, width}, {af::ops::Zero, af::ops::One});
+  SetNodeView(indirect_load, af::DT_FLOAT, out_axes, out_repeats, {af::ops::Zero, af::ops::One});
 
+  // index 逻辑视图与输出同形 [rows, width]，strides 按用例设置（input/output 取 dense 连续布局）。
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  view.input.axis_ids = out_axes;
+  view.input.sizes = out_repeats;
+  view.input.strides = {width, af::ops::One};
+  view.index.axis_ids = out_axes;
+  view.index.sizes = out_repeats;
+  view.output.axis_ids = out_axes;
+  view.output.sizes = out_repeats;
+  view.output.strides = {width, af::ops::One};
+  const auto set_index_strides = [&view, &il_node](const std::vector<af::Expression> &strides) {
+    view.index.strides = strides;
+    ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view.input, view.input), af::SUCCESS);
+    ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view.index, view.index), af::SUCCESS);
+    ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateLogicalView(il_node, view), af::SUCCESS);
+  };
+
+  // 标量广播 index + 不连续输出视图：保持 gather 轴位置。
+  set_index_strides({af::ops::Zero, af::ops::Zero});
   EXPECT_FALSE(optimize::indirect_load_detail::IsOutputViewContinuous(il_node));
+  EXPECT_TRUE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
   EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
 
   // 尺寸为 1 的首轴 stride 须等于后续轴跨度（repeats[a1] * strides[a1]）才视为连续。
@@ -2569,6 +2594,15 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkBoundaryFollowsOutputViewContinuit
   EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 2UL);
   // gather 轴不在首维时 boundary 始终取 gather 轴位置。
   EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 1UL), 1UL);
+
+  // 连续视图但 index 沿 a1 广播（多行 embedding 的 [rows, width]/[1, 0]）：保持 gather 轴位置。
+  set_index_strides({af::ops::One, af::ops::Zero});
+  EXPECT_FALSE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
+  // 稠密 index（[rows, width]/[width, 1]）同理。
+  set_index_strides({width, af::ops::One});
+  EXPECT_FALSE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, GeneratorTaskKeepsSkPartitionOrder) {

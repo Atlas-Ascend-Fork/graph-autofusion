@@ -324,8 +324,8 @@ af::Status RestoreSkTemplateAxes(std::vector<ascir::ImplGraph> &grouped_graphs) 
                    "IndirectLoad partitioned graph[%s] has unexpected template.", graph.GetName().c_str());
     ascir::AxisId input_inner_axis = af::kIdNone;
     GE_ASSERT_SUCCESS(BuildSkInputInnerAxis(graph, indirect_load, axis_index, input_inner_axis));
-    // 与候选生成保持一致（GetSkTemplateBoundary）：输出视图连续时以输出 rank 作 boundary，
-    // 避免 outer 退化为合成单轴导致 IL 全量驻留被 UB filter 淘汰。
+    // 与候选生成保持一致（GetSkTemplateBoundary）：输出视图连续且 index 为标量广播时以输出 rank
+    // 作 boundary，避免 outer 退化为合成单轴导致 IL 全量驻留被 UB filter 淘汰。
     const size_t sk_boundary = GetSkTemplateBoundary(indirect_load, axis_index);
     GE_ASSERT_SUCCESS(NormalizeAxesForTemplate(graph, indirect_load, sk_boundary, ascir::TemplateId::kIndirectLoadSK,
                                                input_inner_axis, af::kIdNone));

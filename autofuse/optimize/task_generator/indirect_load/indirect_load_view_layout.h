@@ -75,6 +75,11 @@ af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::Ax
 // 张量合轴的连续性判定同口径）：只有连续视图才能合并到模板 outer 轴上。
 bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load);
 
+// IndirectLoad 的 index 逻辑视图（TemplateLogicalView）为纯标量广播：沿输出各轴 stride 静态全 0
+// （唯一元素广播到整个输出）。只有该形态下 SK 的逐元素 outer 枚举才与 index 边界 Load 无关（任意
+// 位置加载同一元素、GM 偏移恒为 0），满足 IndirectLoadSk 对 index 的全量驻留寻址契约。
+bool IsIndexScalarBroadcast(const af::AscNodePtr &indirect_load);
+
 // SK 模板的 boundary：候选生成与分区后恢复共用，两处取值必须一致。
 size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_index);
 

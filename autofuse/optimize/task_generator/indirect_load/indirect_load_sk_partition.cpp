@@ -269,9 +269,10 @@ af::Status ApplySkGraphPass(af::AscGraph &graph, const af::AscNodePtr &indirect_
   const size_t axis_index = GetIndirectLoadAxisIndex(indirect_load);
   GE_ASSERT_TRUE(axis_index != kIndirectLoadInvalidAxisIndex, "IndirectLoad axis index of node[%s] is invalid.",
                  indirect_load->GetNamePtr());
-  // SK 模板 boundary 见 GetSkTemplateBoundary（与 RestoreSkTemplateAxes 共用）：axis=0 且输出视图
-  // 连续时以输出 rank 作 boundary，避免合成单轴使 IL 全量驻留被 UB filter 淘汰；不连续视图保持
-  // gather 轴位置。
+  // SK 模板 boundary 见 GetSkTemplateBoundary（与 RestoreSkTemplateAxes 共用）：axis=0、输出视图
+  // 连续且 index 为纯标量广播时以输出 rank 作 boundary，避免合成单轴使 IL 全量驻留被 UB filter
+  // 淘汰；非标量 index 下逐元素 outer 使 index 边界 Load 偏移随元素滑动、与 IndirectLoadSk 的
+  // index 驻留契约冲突，保持 gather 轴位置（单次调用覆盖整输出）。
   const size_t sk_boundary = GetSkTemplateBoundary(indirect_load, axis_index);
   ascir::AxisId input_inner_axis = af::kIdNone;
   GE_ASSERT_SUCCESS(BuildSkInputInnerAxis(graph, indirect_load, axis_index, input_inner_axis));
