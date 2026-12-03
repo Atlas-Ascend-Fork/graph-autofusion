@@ -75,7 +75,7 @@ class ReducePartitionCaseGenerator : public FusionCaseGenerator {
   // kGroupTilingDataPlaceholder 引用本组 tiling data 的运行期值, 常量轴发射期折叠为字面量
   Status GenerateNormRecomputeScoreFunc(ascir::ImplGraph &impl_graph, std::string &score_func);
   static bool HasReduce(const ascir::ImplGraph &impl_graph);
-  static bool HasArgReduce(const ScheduleTask &task);
+  static bool ShouldSkipRCoreTask(const ScheduleTask &task);
   static bool HasArgReduceMultiRAxisReduce(const ascir::ImplGraph &impl_graph);
   static bool HasMultiRAxisReduce(const ascir::ImplGraph &impl_graph);
   bool ShouldForceAllLoad(ascir::HintGraph &graph);
