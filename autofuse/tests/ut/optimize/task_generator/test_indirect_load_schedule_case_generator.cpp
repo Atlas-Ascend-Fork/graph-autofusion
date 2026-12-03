@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -2972,7 +2974,141 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, StaticDirectGmSimtPrebuildsWarpGroup
     EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(group_size)), af::TriBool::kTrue);
     EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(groups->size, af::Symbol((total + group_size - 1L) / group_size)),
               af::TriBool::kTrue);
+    EXPECT_EQ(axes.tile_group_elements, 0L);
   }
+}
+
+// [动态 shape 直出 SIMT 分组] 外层尺寸为运行期符号时无法取总长：tile 外层轴按 32 个元素一组计数
+// （tiling 据此求出块数），tile 内层保持 1 个元素使通用的「tile 不超过轴长」约束对任意运行期尺寸成立；
+// 分组大小记入 TemplateAxes，供调用生成层把块号换算成元素范围。
+TEST(IndirectLoadScheduleCaseGeneratorTest, RuntimeDirectGmSimtCountsWarpSizedGroups) {
+  af::AscGraph graph("simt_runtime_group_ut_graph");
+  const af::Expression rows = graph.CreateSizeVar("s0");
+  const auto a = graph.CreateAxis("a", rows);
+  const auto table = graph.CreateAxis("table", af::Symbol(1024L));
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetNodeView(data, af::DT_FLOAT, {table.id}, {table.size}, {af::ops::One});
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  SetNodeView(load, af::DT_FLOAT, {table.id}, {table.size}, {af::ops::One});
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::IndirectLoad il("indirect_load");
+  il.x1 = load.y;
+  il.x2 = index_load.y;
+  il.ir_attr.SetAxis(0L);
+  SetNodeView(il, af::DT_FLOAT, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::Store store("store");
+  store.x = il.y;
+  SetNodeView(store, af::DT_FLOAT, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, {a.id}, {a.size}, {af::ops::One});
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  const auto candidate = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(candidate, graphs.end());
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(candidate->FindNode("indirect_load"), axes), af::SUCCESS);
+  const auto *inner = candidate->FindAxis(axes.tile_inner_axis);
+  const auto *groups = candidate->FindAxis(axes.tile_outer_axis);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_NE(groups, nullptr);
+  EXPECT_EQ(axes.tile_group_elements, 32L);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(1L)), af::TriBool::kTrue);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(groups->size, af::sym::Ceiling(rows / af::Symbol(32L))),
+            af::TriBool::kTrue);
+}
+
+// 二维 gather 图：输出 `{行数, 行宽}`（行数为 0 时取运行期尺寸，否则为常量），索引视图与输出同形状，
+// gather 轴以外的维度零步长。
+af::AscGraph BuildRowGatherGraph(int64_t gather_axis, int64_t row_width, int64_t rows) {
+  af::AscGraph graph("simt_runtime_row_group_ut_graph");
+  const af::Expression row_count = rows > 0L ? af::Expression(af::Symbol(rows)) : graph.CreateSizeVar("s0");
+  const auto a = graph.CreateAxis("a", row_count);
+  const auto w = graph.CreateAxis("w", af::Symbol(row_width));
+  const auto table = graph.CreateAxis("table", af::Symbol(1024L));
+  const std::vector<af::Expression> index_strides = gather_axis == 0L
+                                                        ? std::vector<af::Expression>{af::ops::One, af::ops::Zero}
+                                                        : std::vector<af::Expression>{af::ops::Zero, af::ops::One};
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetNodeView(data, af::DT_FLOAT, {table.id, w.id}, {table.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  SetNodeView(load, af::DT_FLOAT, {table.id, w.id}, {table.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, {a.id, w.id}, {a.size, w.size}, index_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, {a.id, w.id}, {a.size, w.size}, index_strides);
+  af::ascir_op::IndirectLoad il("indirect_load");
+  il.x1 = load.y;
+  il.x2 = index_load.y;
+  il.ir_attr.SetAxis(gather_axis);
+  SetNodeView(il, af::DT_FLOAT, {a.id, w.id}, {a.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Store store("store");
+  store.x = il.y;
+  SetNodeView(store, af::DT_FLOAT, {a.id, w.id}, {a.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, {a.id, w.id}, {a.size, w.size}, {w.size, af::ops::One});
+  return graph;
+}
+
+// [动态 shape 直出 SIMT 分组·二维] 沿轴 0 gather 的二维输出按整行分组（至多 8 行，每组不超过 1024 个元素；
+// 单行超过 1024 个元素时不分组），
+// 块边界不切行；沿其他轴 gather 的输出不分组，保持逐元素 tile。
+TEST(IndirectLoadScheduleCaseGeneratorTest, RuntimeDirectGmSimtGroupsWholeRowsForAxis0Gather) {
+  // (gather 轴, 行宽, 期望的每组元素数)
+  for (const auto &[gather_axis, row_width, group_elements] :
+       std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
+           {0L, 1L, 32L}, {0L, 128L, 1024L}, {0L, 256L, 1024L}, {0L, 1024L, 1024L}, {0L, 4096L, 0L}, {1L, 128L, 0L}}) {
+    af::AscGraph graph = BuildRowGatherGraph(gather_axis, row_width, 0L);
+    optimize::IndirectLoadScheduleCaseGenerator generator;
+    std::vector<af::AscGraph> graphs;
+    std::vector<std::string> scores;
+    ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+    const auto candidate = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+    ASSERT_NE(candidate, graphs.end());
+    ascgen_utils::indirect_load::TemplateAxes axes;
+    ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(candidate->FindNode("indirect_load"), axes), af::SUCCESS);
+    const auto *inner = candidate->FindAxis(axes.tile_inner_axis);
+    ASSERT_NE(inner, nullptr);
+    EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(1L)), af::TriBool::kTrue);
+    EXPECT_EQ(axes.tile_group_elements, group_elements);
+  }
+}
+
+// [静态 shape 直出 SIMT 分组·二维] 行宽不超过 1024 的静态输出同样按整行分组：128 行 x 128 列分为 16 组，
+// 每块至少处理 8 整行，而不是固定每组 32 个元素。
+TEST(IndirectLoadScheduleCaseGeneratorTest, StaticDirectGmSimtGroupsWholeRows) {
+  af::AscGraph graph = BuildRowGatherGraph(0L, 128L, 128L);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  const auto candidate = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(candidate, graphs.end());
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(candidate->FindNode("indirect_load"), axes), af::SUCCESS);
+  const auto *inner = candidate->FindAxis(axes.tile_inner_axis);
+  const auto *groups = candidate->FindAxis(axes.tile_outer_axis);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_NE(groups, nullptr);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(8L * 128L)), af::TriBool::kTrue);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(groups->size, af::Symbol(16L)), af::TriBool::kTrue);
+  EXPECT_EQ(axes.tile_group_elements, 0L);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, SkRestoresWindowReuseInfoAfterPartition) {

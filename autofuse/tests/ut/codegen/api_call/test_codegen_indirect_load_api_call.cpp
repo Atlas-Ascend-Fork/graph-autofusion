@@ -1997,6 +1997,62 @@ TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionEmbeddingDynamicEmitsDualOff
       << "dual emission must define the uint32 body variant.";
 }
 
+// [kEmbedding 调用点·动态 shape 分组] tiling 按整行分组计数（如 8 行 = 1024 个元素）时，调用点用
+// 「块号 × 组大小」得到元素范围，块边界即行边界；未分组时仍按行数均分。
+TEST(IndirectLoadApiCallTest, GenerateSimtEmbeddingInvocationMapsGroupedBlockToWholeRows) {
+  for (const int64_t group_elements : {0L, 1024L}) {
+    ILTestGraph g("simt_embedding_dynamic_group");
+    BuildSimtEmbeddingGraph(g);
+    AnnotateSimtEmbeddingTemplate(g.graph);
+
+    auto il_node = g.graph.FindNode("indirect_load");
+    ASSERT_NE(il_node, nullptr);
+    TemplateAxes axes;
+    ASSERT_EQ(GetTemplateAxes(il_node, axes), af::SUCCESS);
+    for (const auto &axis : g.graph.GetAllAxis()) {
+      if (axis->type == af::Axis::kAxisTypeTileInner) {
+        axes.tile_inner_axis = axis->id;
+        axes.tile_outer_axis = axis->split_pair_other_id;
+      }
+    }
+    ASSERT_NE(axes.tile_inner_axis, af::kIdNone);
+    axes.tile_group_elements = group_elements;
+    ASSERT_EQ(SetTemplateAxes(il_node, axes), af::SUCCESS);
+
+    Tiler tiler;
+    SetupTiler(g.graph, tiler);
+    TPipe tpipe("tpipe", tiler);
+    tpipe.CollectQues(g.graph);
+    IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
+    ASSERT_EQ(call.Init(il_node), af::SUCCESS);
+    ApiTensor x1, x2;
+    x1.id = il_node->inputs[0].attr.mem.tensor_id;
+    x2.id = il_node->inputs[1].attr.mem.tensor_id;
+    call.inputs.push_back(&x1);
+    call.inputs.push_back(&x2);
+    tpipe.AddTensor(il_node->inputs[0]);
+    tpipe.AddTensor(il_node->inputs[1]);
+
+    ascir::AxisId outer_tb = af::kIdNone;
+    for (const auto &axis : g.graph.GetAllAxis()) {
+      if (axis != nullptr && axis->name == "z2z3Tb") outer_tb = axis->id;
+    }
+    ASSERT_NE(outer_tb, af::kIdNone);
+    std::string result;
+    ASSERT_EQ(call.Generate(tpipe, {outer_tb}, result), af::SUCCESS);
+    if (group_elements > 0L) {
+      EXPECT_NE(result.find("Tb_loop_size) * 1024ULL;"), std::string::npos);
+      EXPECT_NE(result.find("simt_element_offset = static_cast<uint64_t>(block_dim_offset) * 1024ULL;"),
+                std::string::npos);
+      EXPECT_EQ(result.find("embedding_rows_per_block"), std::string::npos);
+    } else {
+      EXPECT_NE(result.find("embedding_rows_per_block = ("), std::string::npos);
+      EXPECT_NE(result.find("embedding_actual_rows = embedding_row_offset <"), std::string::npos);
+      EXPECT_EQ(result.find("simt_tile"), std::string::npos);
+    }
+  }
+}
+
 // [kEmbedding 双发·调用点] GenerateSimtInvocation 侧运行期 guard 与两套 Case 实例：
 // use_u32 判定 + _u32/_u64 两个 IndirectLoadSimt 实例分支。
 TEST(IndirectLoadApiCallTest, GenerateSimtEmbeddingInvocationSelectsOffsetWidthAtRuntime) {
@@ -4569,6 +4625,42 @@ TEST_F(IndirectLoadConstructFromNodesTest, GroupedDirectGmCallConvertsGroupOffse
       EXPECT_EQ(generated.find("simt_element_offset"), std::string::npos);
     }
     EXPECT_EQ(generated.find("for (int z2z3Tb"), std::string::npos);
+  }
+}
+
+// [动态 shape 分组调用点] tile 外层按组计数（内层 1 个元素）时，调用点用「块号 × 组大小」得到元素范围，
+// 尾块按运行期总长裁剪；不再走按 block_dim_offset 换算的静态分组形式。
+TEST_F(IndirectLoadConstructFromNodesTest, RuntimeGroupedDirectGmCallMapsBlockIndexToElementRange) {
+  // 65 组、每块 2 组时最后一块只剩 1 组：块起点必须按固定的每块组数计算。
+  for (const int64_t groups : {1L, 2L, 65L}) {
+    ILTestGraph g("simt_runtime_grouped", 1L, groups, 1L, groups);
+    BuildSimtGraph(g);
+    AnnotateSimtTemplate(g.graph);
+    auto il = g.graph.FindNode("indirect_load");
+    ASSERT_NE(il, nullptr);
+    ASSERT_EQ(SetTemplateRole(il, TemplateRole::kSimtOp), af::SUCCESS);
+    TemplateAxes axes;
+    ASSERT_EQ(GetTemplateAxes(il, axes), af::SUCCESS);
+    for (const auto &axis : g.graph.GetAllAxis()) {
+      if (axis->type == af::Axis::kAxisTypeTileInner) {
+        axes.tile_inner_axis = axis->id;
+        axes.tile_outer_axis = axis->split_pair_other_id;
+      }
+    }
+    ASSERT_NE(axes.tile_inner_axis, af::kIdNone);
+    g.graph.FindAxis(axes.tile_inner_axis)->size = af::Symbol(1L);
+    g.graph.FindAxis(axes.tile_outer_axis)->size = af::Symbol(groups);
+    axes.tile_group_elements = 32L;
+    ASSERT_EQ(SetTemplateAxes(il, axes), af::SUCCESS);
+    Kernel kernel("simt_runtime_grouped");
+    std::string generated;
+    ASSERT_EQ(ParseGraphAndGenerateLoop(g, {"x", "idx"}, kernel, generated), af::SUCCESS);
+    EXPECT_NE(generated.find("Tb_loop_size) * 32ULL;"), std::string::npos);
+    EXPECT_NE(generated.find("simt_element_offset = static_cast<uint32_t>(block_dim_offset) * 32ULL;"),
+              std::string::npos);
+    EXPECT_NE(generated.find("simt_actual_elements = simt_element_offset <"), std::string::npos);
+    EXPECT_NE(generated.find("static_cast<uint32_t>(simt_actual_elements), simt_element_offset"), std::string::npos);
+    EXPECT_EQ(generated.find("simt_block_elements"), std::string::npos);
   }
 }
 

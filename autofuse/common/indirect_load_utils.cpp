@@ -35,6 +35,7 @@ constexpr char kTemplateTileOuterAxisAttr[] = "af.internal.indirect_load.tile_ou
 constexpr char kTemplateTileInnerAxisAttr[] = "af.internal.indirect_load.tile_inner_axis";
 constexpr char kTemplateVectorizedAxesAttr[] = "af.internal.indirect_load.vectorized_axes";
 constexpr char kTemplateSyntheticOuterAttr[] = "af.internal.indirect_load.synthetic_outer";
+constexpr char kTemplateTileGroupElementsAttr[] = "af.internal.indirect_load.tile_group_elements";
 constexpr char kImplementationAttr[] = "af.internal.indirect_load.implementation";
 constexpr char kSimdInputInnerAxisHintAttr[] = "af.internal.indirect_load.simd_input_inner_axis";
 constexpr char kSimtGroupMemberAttr[] = "af.internal.indirect_load.simt_group_member";
@@ -263,6 +264,7 @@ TemplateAxes ReadTemplateAxes(const af::AscNodePtr &node) {
   axes.tile_inner_axis = op_desc->TryGetExtAttr(kTemplateTileInnerAxisAttr, static_cast<int64_t>(af::kIdNone));
   axes.vectorized_axes = op_desc->TryGetExtAttr(kTemplateVectorizedAxesAttr, std::vector<af::AxisId>{});
   axes.synthetic_outer = op_desc->TryGetExtAttr(kTemplateSyntheticOuterAttr, false);
+  axes.tile_group_elements = op_desc->TryGetExtAttr(kTemplateTileGroupElementsAttr, static_cast<int64_t>(0));
   return axes;
 }
 
@@ -566,6 +568,8 @@ af::Status SetTemplateAxes(const af::AscNodePtr &node, const TemplateAxes &axes)
                  "Set IndirectLoad vectorized axes failed, node = %s", node->GetNamePtr());
   GE_ASSERT_TRUE(op_desc->SetExtAttr(kTemplateSyntheticOuterAttr, axes.synthetic_outer),
                  "Set IndirectLoad synthetic outer failed, node = %s", node->GetNamePtr());
+  GE_ASSERT_TRUE(op_desc->SetExtAttr(kTemplateTileGroupElementsAttr, axes.tile_group_elements),
+                 "Set IndirectLoad tile group elements failed, node = %s", node->GetNamePtr());
   return af::SUCCESS;
 }
 

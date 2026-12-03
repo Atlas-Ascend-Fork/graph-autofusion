@@ -2716,13 +2716,18 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
       group_size = fixed_size;
     }
   }
-  const bool grouped_direct_gm = !has_local_target && !has_post_reduce_ && group_size > 1L;
+  const bool standalone_direct_gm = !has_local_target && !has_post_reduce_;
+  const bool grouped_direct_gm = standalone_direct_gm && group_size > 1L;
+  const bool runtime_grouped = standalone_direct_gm && template_axes.tile_group_elements > 0L;
+  const bool row_aligned_embedding =
+      simt_policy_.policy == ascgen_utils::indirect_load::SimtAddressPolicy::kEmbedding && rank == 2UL && axis_ == 0L;
+  af::Expression output_total = af::sym::kSymbolOne;
+  for (const auto &size : logical_view_.output.sizes) {
+    output_total = output_total * size;
+  }
+  const auto total_expr_of = [&]() { return PromoteSizeExpr(tpipe.tiler.Size(output_total), offset_type); };
   if (grouped_direct_gm) {
-    af::Expression total = af::sym::kSymbolOne;
-    for (const auto &size : logical_view_.output.sizes) {
-      total = total * size;
-    }
-    const std::string total_expr = PromoteSizeExpr(tpipe.tiler.Size(total), offset_type);
+    const std::string total_expr = total_expr_of();
     ss << "  const " << offset_type << " simt_element_offset = static_cast<" << offset_type << ">(block_dim_offset) * "
        << group_size << "ULL;\n";
     ss << "  const " << offset_type << " simt_block_elements = static_cast<" << offset_type << ">(" << outer_tb_var
@@ -2732,9 +2737,23 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
        << " - simt_element_offset : simt_block_elements) : 0U;\n";
     actual_size_expr = "simt_actual_elements";
     output_offset_expr = "simt_element_offset";
+  } else if (runtime_grouped) {
+    // Runtime-sized region: tiling counts fixed element groups per block, while the tile axes above
+    // still count single elements. The block start uses the tiling's constant groups per block
+    // (block_dim_offset), as in the static grouped branch above; the per-block tile count only
+    // sizes the block, and the tail block is clipped against the runtime total.
+    const std::string total_expr = total_expr_of();
+    ss << "  const " << offset_type << " simt_tile = static_cast<" << offset_type << ">(" << outer_tb_var
+       << "_loop_size) * " << template_axes.tile_group_elements << "ULL;\n";
+    ss << "  const " << offset_type << " simt_element_offset = static_cast<" << offset_type << ">(block_dim_offset) * "
+       << template_axes.tile_group_elements << "ULL;\n";
+    ss << "  const " << offset_type << " simt_actual_elements = simt_element_offset < " << total_expr << " ? ("
+       << total_expr << " - simt_element_offset < simt_tile ? " << total_expr
+       << " - simt_element_offset : simt_tile) : 0U;\n";
+    actual_size_expr = "simt_actual_elements";
+    output_offset_expr = "simt_element_offset";
   }
-  if (!grouped_direct_gm && !has_local_target && !has_post_reduce_ &&
-      simt_policy_.policy == ascgen_utils::indirect_load::SimtAddressPolicy::kEmbedding && rank == 2UL && axis_ == 0L) {
+  if (!grouped_direct_gm && !runtime_grouped && standalone_direct_gm && row_aligned_embedding) {
     const std::string row_count_expr = PromoteSizeExpr(tpipe.tiler.Size(logical_view_.output.sizes[0]), offset_type);
     const std::string inner_size_expr = PromoteSizeExpr(tpipe.tiler.Size(logical_view_.output.sizes[1]), offset_type);
     ss << "  const " << offset_type << " embedding_rows_per_block = (" << row_count_expr << " + static_cast<"

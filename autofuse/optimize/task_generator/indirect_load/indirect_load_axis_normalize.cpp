@@ -147,13 +147,48 @@ af::Status FillSkWindowReuseInfo(af::AscGraph &graph, const af::AscNodePtr &indi
 // Only a standalone direct-GM SIMT region can change the scheduling unit
 // without changing a normal scheduled consumer's UB tile or reduction window.
 // Bound the grouped extent to the existing signed block-offset domain.
+constexpr int64_t kSimtWarpElements = 32L;
+constexpr int64_t kSimtEmbeddingRowsPerGroup = 8L;
+// Element budget of one group: a wider row means fewer rows per group, so a block never serializes
+// more than about one thread tier of elements and the block count does not collapse on wide rows.
+constexpr int64_t kSimtGroupElementBudget = 1024L;
+
+// Element count of the row-aligned group of a rank-2 output gathered along axis 0: whole rows, at
+// least a warp of elements, at most kSimtEmbeddingRowsPerGroup and within kSimtGroupElementBudget,
+// so a block never cuts a row
+// (the row-wise fast paths need aligned blocks). A row wider than the budget is left ungrouped.
+// Returns 0 when the output view is not row-structured.
+int64_t GetSimtRowGroupSize(const af::AscNodePtr &indirect_load) {
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  if (ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, view) != af::SUCCESS) {
+    return 0L;
+  }
+  const std::vector<af::Expression> &sizes = view.output.sizes;
+  int64_t axis = -1L;
+  int64_t row_width = 0L;
+  if (sizes.size() != 2UL || indirect_load->attr.ir_attr == nullptr ||
+      indirect_load->attr.ir_attr->GetAttrValue("axis", axis) != 0 || axis != 0L ||
+      !sizes[1].GetConstValue(row_width) || row_width <= 0L || row_width > kSimtGroupElementBudget ||
+      row_width > std::numeric_limits<int32_t>::max() / kSimtEmbeddingRowsPerGroup) {
+    return 0L;
+  }
+  // Narrow rows still fill a warp of elements per group; wide rows are limited by the budget.
+  const int64_t min_rows = (kSimtWarpElements + row_width - 1L) / row_width;
+  const int64_t budgeted_rows = std::max<int64_t>(1L, kSimtGroupElementBudget / row_width);
+  return std::max(min_rows, std::min(kSimtEmbeddingRowsPerGroup, budgeted_rows)) * row_width;
+}
+
+bool IsSingleAxisOutput(const af::AscNodePtr &indirect_load) {
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  return ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, view) == af::SUCCESS &&
+         view.output.sizes.size() == 1UL;
+}
+
 int64_t GetSimtGroupSize(const af::AscGraph &graph, const af::AscNodePtr &indirect_load, ascir::TemplateId template_id,
                          const af::Axis &outer) {
-  int64_t total = 0L;
   if (template_id != ascir::TemplateId::kIndirectLoadSimt ||
       ascgen_utils::indirect_load::GetAllIndirectLoadNodes(graph).size() != 1UL ||
-      ascgen_utils::indirect_load::GetPostReduceConsumer(indirect_load) != nullptr ||
-      !outer.size.GetConstValue(total) || total <= 0L || total > std::numeric_limits<int32_t>::max()) {
+      ascgen_utils::indirect_load::GetPostReduceConsumer(indirect_load) != nullptr) {
     return 1L;
   }
   for (const auto &node : graph.GetAllNodes()) {
@@ -162,8 +197,59 @@ int64_t GetSimtGroupSize(const af::AscGraph &graph, const af::AscNodePtr &indire
       return 1L;
     }
   }
-  constexpr int64_t kWarpElements = 32L;
-  return std::min(kWarpElements, total);
+  // Every block pays the SIMT launch, so a block needs a minimum amount of work: a single-axis
+  // output groups a warp of elements, a row-structured output groups whole rows, and other views
+  // keep per-element tiles (a static total keeps its prebuilt warp-sized groups).
+  const int64_t row_group = GetSimtRowGroupSize(indirect_load);
+  int64_t total = 0L;
+  if (!outer.size.GetConstValue(total)) {
+    return row_group > 0L ? row_group : (IsSingleAxisOutput(indirect_load) ? kSimtWarpElements : 1L);
+  }
+  if (total <= 0L || total > std::numeric_limits<int32_t>::max()) {
+    return 1L;
+  }
+  return std::min(row_group > 0L ? row_group : kSimtWarpElements, total);
+}
+
+// Tile split for a runtime-sized SIMT group: the outer tile axis counts fixed element groups,
+// so tiling solves block_dim = ceil(axis / group); the inner tile stays one element, which keeps
+// the generic "tile no larger than its axis" constraint valid for any runtime size. The SIMT call
+// site maps block index -> element range itself, so the kernel does not rely on outer * inner.
+af::Status CreateRuntimeGroupTileSplit(af::AscGraph &graph, af::AxisId axis_id, af::AxisId &outer_id,
+                                       af::AxisId &inner_id, int64_t group_size) {
+  const auto *axis = graph.FindAxis(axis_id);
+  GE_ASSERT_NOTNULL(axis, "IndirectLoad runtime group tile axis %ld is not found.", axis_id);
+  const af::Expression outer_size = af::sym::Ceiling(axis->size / af::Symbol(group_size));
+  outer_id =
+      graph.CreateAxis(axis->name + "T", ascir::Axis::Type::kAxisTypeTileOuter, outer_size, {axis_id}, af::kIdNone).id;
+  inner_id =
+      graph.CreateAxis(axis->name + "t", ascir::Axis::Type::kAxisTypeTileInner, af::Symbol(1L), {axis_id}, outer_id).id;
+  auto *outer_axis = graph.FindAxis(outer_id);
+  GE_ASSERT_NOTNULL(outer_axis, "IndirectLoad runtime group tile outer axis %ld is not found.", outer_id);
+  outer_axis->split_pair_other_id = inner_id;
+  return af::SUCCESS;
+}
+
+// Tile axes created for a template region, plus the element count of a runtime-sized group (0 when
+// the tile axes count single elements).
+struct TemplateTileSplit {
+  af::AxisId outer = af::kIdNone;
+  af::AxisId inner = af::kIdNone;
+  int64_t group_elements = 0L;
+};
+
+// A standalone direct-GM SIMT region changes its scheduling unit (see GetSimtGroupSize); every other
+// region keeps one-element tiles.
+af::Status CreateSimtGroupTileSplit(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                    ascir::TemplateId template_id, const af::Axis &outer, TemplateTileSplit &split) {
+  const int64_t group_size = GetSimtGroupSize(graph, indirect_load, template_id, outer);
+  int64_t outer_total = 0L;
+  if (group_size > 1L && !outer.size.GetConstValue(outer_total)) {
+    GE_ASSERT_SUCCESS(CreateRuntimeGroupTileSplit(graph, outer.id, split.outer, split.inner, group_size));
+    split.group_elements = group_size;
+    return af::SUCCESS;
+  }
+  return CreateFixedTileSplit(graph, outer.id, split.outer, split.inner, group_size);
 }
 
 af::Status NormalizeAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &indirect_load, size_t boundary,
@@ -183,15 +269,13 @@ af::Status NormalizeAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &i
   const bool synthetic_outer =
       outer->from.empty() && std::find(indirect_load->attr.sched.axis.begin(), indirect_load->attr.sched.axis.end(),
                                        outer_axis) == indirect_load->attr.sched.axis.end();
-  af::AxisId tile_outer_axis = af::kIdNone;
-  af::AxisId tile_inner_axis = af::kIdNone;
+  TemplateTileSplit tile_split;
   if (solve_tile_size) {
     // tile 行数不在图改写期固定：TemplateAxes 不注解 tile 轴，调度期 TileTiling 发现
     // prebuilt pair 为空后走通用 TileSplit，按 UB 容量求解 tile 内行数。
     GE_ASSERT_TRUE(inner_axis != af::kIdNone, "IndirectLoad solvable tile split requires a non-empty inner view.");
   } else {
-    GE_ASSERT_SUCCESS(CreateFixedTileSplit(graph, outer_axis, tile_outer_axis, tile_inner_axis,
-                                           GetSimtGroupSize(graph, indirect_load, template_id, *outer)));
+    GE_ASSERT_SUCCESS(CreateSimtGroupTileSplit(graph, indirect_load, template_id, *outer, tile_split));
   }
   std::vector<af::AxisId> vectorized_axes;
   if (inner_axis != af::kIdNone) {
@@ -204,21 +288,22 @@ af::Status NormalizeAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &i
     // the outer view.  The IndirectLoad/its fused direct-GM path intentionally
     // keeps an empty vectorized view, while ordinary fan-out branches still
     // need the tile-inner axis for alignment and vector-function partitioning.
-    GE_ASSERT_TRUE(tile_inner_axis != af::kIdNone, "IndirectLoad tile inner axis is missing.");
-    vectorized_axes.emplace_back(tile_inner_axis);
+    GE_ASSERT_TRUE(tile_split.inner != af::kIdNone, "IndirectLoad tile inner axis is missing.");
+    vectorized_axes.emplace_back(tile_split.inner);
   }
   ascgen_utils::indirect_load::TemplateAxes axes;
   axes.outer_axis = outer_axis;
   axes.inner_axis = inner_axis;
   axes.input_inner_axis = input_inner_axis;
   axes.index_inner_axis = index_inner_axis;
-  axes.tile_outer_axis = tile_outer_axis;
-  axes.tile_inner_axis = tile_inner_axis;
+  axes.tile_outer_axis = tile_split.outer;
+  axes.tile_inner_axis = tile_split.inner;
   axes.vectorized_axes = std::move(vectorized_axes);
   axes.synthetic_outer = synthetic_outer;
+  axes.tile_group_elements = tile_split.group_elements;
   GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetTemplateAxes(indirect_load, axes));
   if (template_id == ascir::TemplateId::kIndirectLoadSK) {
-    GE_ASSERT_SUCCESS(FillSkWindowReuseInfo(graph, indirect_load, boundary, outer_axis, tile_outer_axis));
+    GE_ASSERT_SUCCESS(FillSkWindowReuseInfo(graph, indirect_load, boundary, outer_axis, tile_split.outer));
   }
   return af::SUCCESS;
 }
