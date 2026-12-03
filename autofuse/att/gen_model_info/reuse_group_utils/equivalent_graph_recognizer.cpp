@@ -8,6 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "equivalent_graph_recognizer.h"
+#include "base/att_const_values.h"
+#include "l2_cache_hint_manager.h"
 #include "graph/ascendc_ir/utils/asc_tensor_utils.h"
 #include "graph_metadef/common/ge_common/util.h"
 #include "graph/symbolizer/symbolic_utils.h"
@@ -434,36 +436,20 @@ bool EquivalentGraphRecognizer::IsAscNodeAttrEquivalent(const af::AscNodeAttr &n
   return true;
 }
 
-bool EquivalentGraphRecognizer::IsEquivalent() {
-  std::vector<af::AscNodePtr> graph1_nodes = GetAllNodes(graph_to_);
-  std::vector<af::AscNodePtr> graph2_nodes = GetAllNodes(graph_from_);
-  auto graph1_nodes_size = graph1_nodes.size();
-  auto graph2_nodes_size = graph2_nodes.size();
-  if (graph1_nodes_size != graph2_nodes_size) {
-    GELOGD("Graph: [%s] and Graph: [%s] have different node size [%zu vs %zu]", graph_to_.GetName().c_str(),
-           graph_from_.GetName().c_str(), graph1_nodes_size, graph2_nodes_size);
-    return false;
-  }
-  if ((group_info_to_.reuse_input_axes.size() != group_info_from_.reuse_input_axes.size()) ||
-      (group_info_to_.reuse_search_axes.size() != group_info_from_.reuse_search_axes.size())) {
-    GELOGD("AscGraphs are not equivalent, input axes[%zu vs %zu], search axes[%zu vs %zu]",
-           group_info_to_.reuse_input_axes.size(), group_info_from_.reuse_input_axes.size(),
-           group_info_to_.reuse_search_axes.size(), group_info_from_.reuse_search_axes.size());
-    return false;
-  }
-  const auto &graph1_axes = GetCompareAxes(graph_to_.GetAllAxis());
-  const auto &graph2_axes = GetCompareAxes(graph_from_.GetAllAxis());
-  if (graph1_axes.size() != graph2_axes.size()) {
-    GELOGD("Graph: [%s] and Graph: [%s] have different axis size [%zu vs %zu]", graph_to_.GetName().c_str(),
-           graph_from_.GetName().c_str(), graph1_axes.size(), graph2_axes.size());
-    return false;
-  }
-  for (size_t i = 0; i < graph1_nodes_size; ++i) {
+bool EquivalentGraphRecognizer::AreGraphNodesEquivalent(const std::vector<af::AscNodePtr> &graph1_nodes,
+                                                        const std::vector<af::AscNodePtr> &graph2_nodes) {
+  for (size_t i = 0; i < graph1_nodes.size(); ++i) {
     const auto &graph1_node = graph1_nodes[i];
     const auto &graph2_node = graph2_nodes[i];
     GE_ASSERT_NOTNULL(graph1_node);
     GE_ASSERT_NOTNULL(graph2_node);
     if (!IsInputNodeSame(graph1_node, graph2_node)) {
+      return false;
+    }
+    if (graph1_node->GetType() == kData && graph2_node->GetType() == kData && !graph1_node->outputs().empty() &&
+        graph1_node->outputs[0].attr.dtype == ge::DT_INT64 &&
+        optimize::L2CacheHintManager::SkipsInputHint(*graph1_node) !=
+            optimize::L2CacheHintManager::SkipsInputHint(*graph2_node)) {
       return false;
     }
     GELOGD("Nodes input node [%s,%s] are same", graph1_node->GetNamePtr(), graph2_node->GetNamePtr());
@@ -480,7 +466,32 @@ bool EquivalentGraphRecognizer::IsEquivalent() {
     }
     GELOGD("Nodes [%s,%s] are same", graph1_node->GetNamePtr(), graph2_node->GetNamePtr());
   }
-  if (!IsInputAxesFromDuplicityMapped()) {
+  return true;
+}
+
+bool EquivalentGraphRecognizer::IsEquivalent() {
+  std::vector<af::AscNodePtr> graph1_nodes = GetAllNodes(graph_to_);
+  std::vector<af::AscNodePtr> graph2_nodes = GetAllNodes(graph_from_);
+  if (graph1_nodes.size() != graph2_nodes.size()) {
+    GELOGD("Graph: [%s] and Graph: [%s] have different node size [%zu vs %zu]", graph_to_.GetName().c_str(),
+           graph_from_.GetName().c_str(), graph1_nodes.size(), graph2_nodes.size());
+    return false;
+  }
+  if ((group_info_to_.reuse_input_axes.size() != group_info_from_.reuse_input_axes.size()) ||
+      (group_info_to_.reuse_search_axes.size() != group_info_from_.reuse_search_axes.size())) {
+    GELOGD("AscGraphs are not equivalent, input axes[%zu vs %zu], search axes[%zu vs %zu]",
+           group_info_to_.reuse_input_axes.size(), group_info_from_.reuse_input_axes.size(),
+           group_info_to_.reuse_search_axes.size(), group_info_from_.reuse_search_axes.size());
+    return false;
+  }
+  const auto &graph1_axes = GetCompareAxes(graph_to_.GetAllAxis());
+  const auto &graph2_axes = GetCompareAxes(graph_from_.GetAllAxis());
+  if (graph1_axes.size() != graph2_axes.size()) {
+    GELOGD("Graph: [%s] and Graph: [%s] have different axis size [%zu vs %zu]", graph_to_.GetName().c_str(),
+           graph_from_.GetName().c_str(), graph1_axes.size(), graph2_axes.size());
+    return false;
+  }
+  if (!AreGraphNodesEquivalent(graph1_nodes, graph2_nodes) || !IsInputAxesFromDuplicityMapped()) {
     return false;
   }
   return UpdateOrderedInputNames();

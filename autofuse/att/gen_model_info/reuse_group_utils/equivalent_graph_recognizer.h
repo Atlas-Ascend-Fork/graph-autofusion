@@ -34,6 +34,8 @@ class EquivalentGraphRecognizer {
   bool CompareAxis(const int64_t axis_id, const int64_t axis_id2) const;
   bool IsMemEquivalent(const af::AscTensorAttr &tensor1, const af::AscTensorAttr &tensor2) const;
   bool IsInputNodeSame(const af::AscNodePtr &asc_node1, const af::AscNodePtr &asc_node2);
+  bool AreGraphNodesEquivalent(const std::vector<af::AscNodePtr> &graph1_nodes,
+                               const std::vector<af::AscNodePtr> &graph2_nodes);
   bool IsInputVar(const Expr &expr1, const Expr &expr2) const;
   std::string ReplaceSearchVarStr(const std::string &str) const;
   bool UpdateOrderedInputNames();

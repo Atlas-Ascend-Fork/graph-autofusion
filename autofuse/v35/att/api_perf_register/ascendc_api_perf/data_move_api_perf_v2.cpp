@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 #include "common/checker.h"
+#include "common/platform_context.h"
 #include "v35/att/api_perf_register/perf_param_v2.h"
 #include "api_perf_register/ascendc_api_perf.h"
 #include "api_perf_register/api_perf_factory.h"
@@ -24,6 +25,10 @@ constexpr size_t kCodegenDmaMaxLen = 2U;
 constexpr size_t kCodegenLoopModeMaxLen = 2U;
 // Load单核独立参数生效的block_dim（AIV核数）边界值
 constexpr int32_t kSingleCoreBlockDim = 1;
+// Fresh-address calibration requires a working set larger than the cache.
+constexpr int64_t kStreamingL2WorkingSetFactor = 2;
+constexpr size_t kStreamingDmaMinRank = 2U;
+constexpr size_t kStreamingDmaMaxRank = 5U;
 }  // namespace
 // 获取 CacheLine 大小，与 TilingScheduleConfigTable 保持一致
 uint32_t GetCacheLineSize() {
@@ -85,6 +90,35 @@ Expr GetStaticBytes(const std::vector<Expr> &dims, const Expr &dtype_size) {
     symbolic_bytes = af::sym::Mul(symbolic_bytes, dim);
   }
   return af::sym::Mul(symbolic_bytes, dtype_size);
+}
+
+bool HasStreamingDmaWorkingSet(const std::vector<Expr> &repeats, const std::vector<Expr> &strides,
+                               const Expr &dtype_size) {
+  // Scheduling may split the original two dimensions into several axes.
+  // Require a provably packed layout so broadcasts and aliasing cannot make
+  // the product of the scheduled repeats overstate the source working set.
+  if (repeats.size() < kStreamingDmaMinRank || repeats.size() > kStreamingDmaMaxRank ||
+      repeats.size() != strides.size() ||
+      af::SymbolicUtils::StaticCheckEq(strides.back(), af::sym::kSymbolOne) != af::TriBool::kTrue) {
+    return false;
+  }
+  for (size_t i = repeats.size() - 1U; i > 0U; --i) {
+    Expr expected = strides[i] * repeats[i];
+    expected.Simplify();
+    if (af::SymbolicUtils::StaticCheckEq(strides[i - 1U], expected) != af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  int64_t l2_size = 0;
+  if (ge::PlatformContext::GetInstance().GetL2Size(l2_size) != af::SUCCESS || l2_size <= 0 ||
+      l2_size > std::numeric_limits<int64_t>::max() / kStreamingL2WorkingSetFactor) {
+    return false;
+  }
+  auto bytes = GetStaticBytes(repeats, dtype_size);
+  bytes.Simplify();
+  int64_t static_bytes = 0;
+  return bytes.IsConstExpr() && bytes.GetConstValue(static_bytes) &&
+         static_bytes >= l2_size * kStreamingL2WorkingSetFactor;
 }
 
 // 一个 tile 内的总字节数（合轴后各维乘积 * dtype 字节数）。它表达"单个 tile 至少覆盖一条 cache line"，
@@ -559,6 +593,9 @@ struct DenseLoadCalibration {
   PayloadDomain payload;
   Range rows{};
   Range width{};
+  const char *dtype{"float32"};
+  int32_t element_bytes{kFloat32Bytes};
+  bool require_streaming{false};
 };
 
 constexpr DenseLoadCalibration kDenseLoad{"LoadAlignedDensePayload", kLoadAlignedDensePayload};
@@ -566,12 +603,15 @@ constexpr DenseLoadCalibration kDenseBulkLoad{"LoadAlignedDenseBulkPayload", kLo
                                               kLoadDenseBulkRows, kLoadDenseBulkWidth};
 constexpr DenseLoadCalibration kDenseWideLoad{"LoadAlignedDenseWidePayload", kLoadAlignedDenseWidePayload,
                                               kLoadDenseWideRows, kLoadDenseWideWidth};
+constexpr DenseLoadCalibration kDenseInt64Load{"LoadAlignedDenseInt64Payload",
+                                               kDenseInt64PayloadDomain,
+                                               kDenseInt64Rows,
+                                               kDenseInt64Width,
+                                               "int64",
+                                               kDenseInt64Bytes,
+                                               true};
 
-af::Status SelectAlignedDenseLoad(const NodeDetail &node, Expr &cycles, PerfOutputInfo &perf,
-                                  const DenseLoadCalibration &calibration) {
-  if (node.input_dtype[0] != "float32" || node.output_dtype[0] != "float32" || !node.vectorized_shape.empty()) {
-    return af::SUCCESS;
-  }
+std::vector<Expr> GetDenseLoadDims(const NodeDetail &node) {
   // Static unit axes do not advance either address and codegen removes them.
   std::vector<Expr> dims;
   for (const auto &dim : node.input_dims) {
@@ -579,6 +619,19 @@ af::Status SelectAlignedDenseLoad(const NodeDetail &node, Expr &cycles, PerfOutp
       dims.emplace_back(dim);
     }
   }
+  return dims;
+}
+
+af::Status SelectAlignedDenseLoad(const NodeDetail &node, Expr &cycles, PerfOutputInfo &perf,
+                                  const DenseLoadCalibration &calibration) {
+  if (node.input_dtype[0] != calibration.dtype || node.output_dtype[0] != calibration.dtype ||
+      !node.vectorized_shape.empty()) {
+    return af::SUCCESS;
+  }
+  if (calibration.require_streaming && (!node.streaming_input || !node.bypass_input_l2.has_value())) {
+    return af::SUCCESS;
+  }
+  const std::vector<Expr> dims = GetDenseLoadDims(node);
   if (dims.empty() || dims.size() > kCodegenDmaMaxLen) {
     return af::SUCCESS;
   }
@@ -587,14 +640,16 @@ af::Status SelectAlignedDenseLoad(const NodeDetail &node, Expr &cycles, PerfOutp
     return af::SUCCESS;
   }
   const auto &domain = calibration.payload;
-  const std::string model = calibration.model;
+  const std::string model = calibration.require_streaming && node.bypass_input_l2.value_or(false)
+                                ? "LoadAlignedDenseInt64BypassL2Payload"
+                                : calibration.model;
   const auto &zero = af::sym::kSymbolZero;
   const Expr cores = CreateExpr("block_dim");
-  const Expr bytes =
-      (dims.size() == kCodegenDmaMaxLen ? dims.front() * dims.back() : dims.back()) * CreateExpr(kFloat32Bytes);
+  const Expr bytes = (dims.size() == kCodegenDmaMaxLen ? dims.front() * dims.back() : dims.back()) *
+                     CreateExpr(calibration.element_bytes);
   // Zero-gap rows must have no implicit DMA-block padding. Use the same payload
   // range for a packed descriptor and its flattened representation.
-  const Expr dma_block_elements = CreateExpr(static_cast<size_t>(kAlignedRowElements));
+  const Expr dma_block_elements = CreateExpr(kAlignedRowElements * kFloat32Bytes / calibration.element_bytes);
   Expr violation = zero;
   for (const auto &part : {af::sym::Abs(af::sym::Mod(dims.back(), dma_block_elements)), af::sym::Abs(node.ub_stride),
                            af::sym::Abs(node.gm_stride), OutsideDmaCalibrationRange(cores, domain.cores),
@@ -636,6 +691,7 @@ static af::Status SelectCalibratedLoad(const NodeDetail &node, const Expr &block
   GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseWideLoad));
   GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseBulkLoad));
   GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseLoad));
+  GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseInt64Load));
   return af::SUCCESS;
 }
 

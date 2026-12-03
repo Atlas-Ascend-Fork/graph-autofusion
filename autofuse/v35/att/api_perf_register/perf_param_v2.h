@@ -45,6 +45,16 @@ inline constexpr Range kLoadDenseBulkWidth{8, 32};
 inline constexpr PayloadDomain kLoadAlignedDenseWidePayload{{6, 56}, {49152, 122880}};
 inline constexpr Range kLoadDenseWideRows{5, 24};
 inline constexpr Range kLoadDenseWideWidth{1024, 4096};
+// Load and NDDMA use the same packed int64 descriptor sweep with rotating GM addresses.
+// The measured domain is shared; each API has independently fitted coefficients.
+inline constexpr PayloadDomain kDenseInt64PayloadDomain{{48, 64}, {32768, 122880}};
+inline constexpr Range kDenseInt64Rows{16, 64};
+inline constexpr Range kDenseInt64Width{128, 512};
+inline constexpr int32_t kDenseInt64Bytes = 8;
+inline constexpr int32_t kDenseInt64DmaBlockElements = 4;
+inline constexpr double kNddmaDenseInt64PayloadCycles = 0.0375777958;
+inline constexpr double kNddmaDenseInt64PayloadCoreCycles = 0.000652147507;
+inline constexpr double kNddmaDenseInt64StartupCycles = -156.353766;
 // FP32 aligned Normal/Compact Load with a dense UB and a wide GM row pitch.
 inline constexpr Range kLoadAlignedLargeRows{104, 184};
 inline constexpr Range kLoadAlignedLargeWidth{112, 168};

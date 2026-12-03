@@ -34,10 +34,8 @@ class FakeSocUtils:
     def requires_full_soc_version(npu_arch):
         return npu_arch in {"3510", "5102", "9201", "9202"}
 
-    def set_platform(self, npu_arch, vector_core_num, ub_size, soc_version=""):
-        self.set_platform_calls.append(
-            (npu_arch, vector_core_num, ub_size, soc_version)
-        )
+    def set_platform(self, *target):
+        self.set_platform_calls.append(target)
 
 
 def _make_context(module):
@@ -49,7 +47,12 @@ def test_compile_target_passes_full_soc_version_for_v35(monkeypatch):
     with load_asc_codegen_compile_module() as loaded:
         module = loaded
         queried = []
-        values = {"NpuArch": "5102", "SOC_VERSION": "MC62CM12AA", "ub_size": "245760"}
+        values = {
+            "NpuArch": "5102",
+            "SOC_VERSION": "MC62CM12AA",
+            "ub_size": "245760",
+            "L2_SIZE": 134217728,
+        }
 
         def fake_get_soc_spec(key):
             queried.append(key)
@@ -61,8 +64,10 @@ def test_compile_target_passes_full_soc_version_for_v35(monkeypatch):
 
         module._set_platform_from_compile_target(_make_context(module))
 
-        assert queried == ["NpuArch", "SOC_VERSION", "ub_size"]
-        assert fake_utils.set_platform_calls == [("5102", 8, 245760, "MC62CM12AA")]
+        assert queried == ["NpuArch", "SOC_VERSION", "ub_size", "L2_SIZE"]
+        assert fake_utils.set_platform_calls == [
+            ("5102", 8, 245760, "MC62CM12AA", 134217728)
+        ]
 
 
 def test_compile_target_does_not_query_full_soc_version_for_v2(monkeypatch):
@@ -115,8 +120,13 @@ def test_compile_target_is_set_before_graph_compile(monkeypatch, tmpdir):
         def fake_compute_graph_compile(*args, **kwargs):
             events.append("compute_graph_compile")
 
+        def fake_get_soc_spec(key):
+            if key == "L2_SIZE":
+                raise RuntimeError("unsupported L2_SIZE")
+            return values[key]
+
         fake_utils.set_platform = fake_set_platform
-        monkeypatch.setattr(module, "get_soc_spec", lambda key: values[key])
+        monkeypatch.setattr(module, "get_soc_spec", fake_get_soc_spec)
         monkeypatch.setattr(module, "ascir", types.SimpleNamespace(utils=fake_utils))
         monkeypatch.setattr(
             module, "get_codegen_compile_context", lambda: _make_context(module)

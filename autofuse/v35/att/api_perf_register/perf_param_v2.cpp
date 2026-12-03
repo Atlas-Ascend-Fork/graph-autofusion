@@ -1037,6 +1037,18 @@ const std::string kParamV2Info = R"(
                                  "hl": 0, "data_type_size": 4}
         }
     },
+    "LoadAlignedDenseInt64Payload": {
+        "model_type": "LoadStoreFunc",
+        "model_params": {
+            "int64toint64": {"h": 0, "a": 0.26680683862492377, "b": 981.4710729167407, "hl": 0, "data_type_size": 8}
+        }
+    },
+    "LoadAlignedDenseInt64BypassL2Payload": {
+        "model_type": "LoadStoreFunc",
+        "model_params": {
+            "int64toint64": {"h": 0, "a": 0, "b": 996.503631815845, "hl": 0, "data_type_size": 8}
+        }
+    },
     "LoadCompactMediumPayload": {
         "model_type": "LoadStoreFunc",
         "model_params": {

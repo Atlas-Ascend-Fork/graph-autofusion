@@ -34,8 +34,10 @@ struct NodeDetail {
   std::string optype;
   std::vector<std::string> input_dtype{};
   std::vector<std::string> output_dtype{};
-  std::vector<Expr> repeats{};           // 合轴前
-  std::vector<Expr> origin_repeats{};    // 原始图 shape，未经过 tail 切分，用于整张量规模判断
+  std::vector<Expr> repeats{};         // 合轴前
+  std::vector<Expr> origin_repeats{};  // 原始图 shape，未经过 tail 切分，用于整张量规模判断
+  std::optional<bool> bypass_input_l2{};
+  bool streaming_input{false};           // 静态原始输入工作集已确认超过缓存容量
   std::vector<Expr> vectorized_shape{};  // codegen实际使用的vectorized shape
   std::vector<Expr> input_dims{};        // 合轴后
   std::vector<Expr> output_dims{};       // 合轴后
@@ -65,6 +67,10 @@ struct NodeDetail {
     res += GetVecString(input_dims);
     res += "], gm_stride[" + std::string(gm_stride.Str().get());
     res += "], ub_stride[" + std::string(ub_stride.Str().get()) + "]";
+    res += ", streaming_input=";
+    res += streaming_input ? "true" : "false";
+    res += ", bypass_input_l2=";
+    res += bypass_input_l2 ? (*bypass_input_l2 ? "true" : "false") : "unknown";
     return res;
   }
 };

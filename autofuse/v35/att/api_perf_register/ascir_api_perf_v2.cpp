@@ -15,6 +15,7 @@
 #include "base/att_const_values.h"
 #include "v35/att/api_perf_register/ascir_reduce_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascendc_api_perf/broadcast_api_perf_v2.h"
+#include "v35/att/api_perf_register/ascendc_api_perf/data_move_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascendc_regbase_perf.h"
 #include "api_perf_register/api_perf_factory.h"
 #include "api_perf_register/ascendc_api_perf.h"
@@ -849,6 +850,31 @@ void ApplyWideNddmaReadGroupBound(const NddmaDescriptorInfo &descriptor, const T
   GELOGD("[ATT NDDMA] wide read group bound: node=%s, pitch_bytes=%lu", node.name.c_str(), pitch * kFp32Bytes);
 }
 
+bool HasStreamingDmaReadSource(const af::AscNodePtr &read, uint32_t dtype_size) {
+  if (read == nullptr || read->GetInDataNodesSize() != 1U || read->outputs().size() != 1U) {
+    return false;
+  }
+  const auto source = std::dynamic_pointer_cast<af::AscNode>(*read->GetInDataNodes().begin());
+  if (source == nullptr || source->GetType() != kData || source->outputs().size() != 1U) {
+    return false;
+  }
+  const auto &input = source->outputs[0].attr;
+  const auto &output = read->outputs[0].attr;
+  const auto bytes_per_element = CreateExpr(dtype_size);
+  // Inductor Data placeholders can omit the view. The read retains the full GM view in its logical strides.
+  const bool has_data_view = !input.repeats.empty() || !input.strides.empty();
+  return (!has_data_view ||
+          ascendcapi_v2::HasStreamingDmaWorkingSet(input.repeats, input.strides, bytes_per_element)) &&
+         ascendcapi_v2::HasStreamingDmaWorkingSet(output.repeats, output.strides, bytes_per_element);
+}
+
+bool IsSupportedNddmaDataType(const TensorShapeInfo &shape_info) {
+  uint64_t expected_dtype_size = 0U;
+  const auto dtype_iter = kDataTypeSizeMap.find(shape_info.data_type);
+  return dtype_iter != kDataTypeSizeMap.end() && dtype_iter->second.GetConstValue(expected_dtype_size) &&
+         expected_dtype_size != 0U && expected_dtype_size == shape_info.data_type_size;
+}
+
 af::Status TryNewNddmaModel(const TensorShapeInfo &shape_info, const NodeInfo &node, NodeDetail &node_detail,
                             PerfOutputInfo &perf_res, bool &selected) {
   selected = false;
@@ -868,10 +894,7 @@ af::Status TryNewNddmaModel(const TensorShapeInfo &shape_info, const NodeInfo &n
     LogNddmaFallback(node_detail.name, shape_info.data_type, nullptr, result);
     return af::SUCCESS;
   }
-  uint64_t expected_dtype_size = 0U;
-  const auto dtype_iter = kDataTypeSizeMap.find(shape_info.data_type);
-  if (dtype_iter == kDataTypeSizeMap.end() || !dtype_iter->second.GetConstValue(expected_dtype_size) ||
-      expected_dtype_size == 0U || expected_dtype_size != shape_info.data_type_size) {
+  if (!IsSupportedNddmaDataType(shape_info)) {
     result.raw_rank = shape_info.repeats.size();
     result.fallback_reason = NddmaFallbackReason::kDtypeUnsupported;
     LogNddmaFallback(node_detail.name, shape_info.data_type, nullptr, result);
@@ -887,8 +910,12 @@ af::Status TryNewNddmaModel(const TensorShapeInfo &shape_info, const NodeInfo &n
     return af::SUCCESS;
   }
   node_detail.nddma_descriptor = descriptor;
+  const bool streaming_input = shape_info.data_type == "int64" && !node.bypass_input_l2.value_or(true) &&
+                               HasStreamingDmaReadSource(node.node_ptr, shape_info.data_type_size);
+  node_detail.bypass_input_l2 = node.bypass_input_l2;
+  node_detail.streaming_input = streaming_input;
   GE_ASSERT_SUCCESS(EvaluateNddmaModel(descriptor, shape_info.data_type, CreateExpr("block_dim"), result,
-                                       HasDirectStoreConsumer(node.node_ptr)));
+                                       HasDirectStoreConsumer(node.node_ptr), streaming_input));
   result.raw_rank = shape_info.repeats.size();
   if (!result.selected) {
     LogNddmaFallback(node_detail.name, shape_info.data_type, &descriptor, result);
@@ -949,6 +976,9 @@ af::Status LoadApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_sh
   dma_info.optype = node_ptr->GetType();
   dma_info.input_dtype = {merged_output_shapes.data_type};
   dma_info.output_dtype = {merged_output_shapes.data_type};
+  dma_info.bypass_input_l2 = node.bypass_input_l2;
+  dma_info.streaming_input = merged_output_shapes.data_type == "int64" && node.bypass_input_l2.has_value() &&
+                             HasStreamingDmaReadSource(node_ptr, merged_output_shapes.data_type_size);
   const auto physical_shape = GetMergedCompactLoadShape(merged_output_shapes, node);
   const auto &dma_shape = physical_shape ? *physical_shape : merged_output_shapes;
   GE_ASSERT_SUCCESS(SetDims(dma_shape, dma_info));

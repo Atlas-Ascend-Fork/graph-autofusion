@@ -518,6 +518,8 @@ af::Status GetDMAActualPerf(const NodeDetail &node_info, const Expr &swap_outer_
   cur_node.block_count_idx = node_info.block_count_idx;
   cur_node.repeats = node_info.repeats;
   cur_node.origin_repeats = node_info.origin_repeats;
+  cur_node.streaming_input = node_info.streaming_input;
+  cur_node.bypass_input_l2 = node_info.bypass_input_l2;
   cur_node.vectorized_shape = node_info.vectorized_shape;
   cur_node.ternary_ops = node_info.ternary_ops;
   cur_node.nddma_descriptor = node_info.nddma_descriptor;

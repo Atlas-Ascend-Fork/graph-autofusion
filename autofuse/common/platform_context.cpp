@@ -9,27 +9,49 @@
  */
 
 #include "common/platform_context.h"
+#include <limits>
+#include "acl/acl_rt.h"
 #include "rt_external_base.h"
 #include "common/checker.h"
 
 namespace {
 const uint32_t kSocStrMaxLen = 32U;
 const uint32_t kMaxValueLen = 16U;
+constexpr uint32_t kL2ValueMaxLen = 32U;
 const char *kSocInfo = "SoCInfo";
 const char *kAICoreSpec = "AICoreSpec";
 const char *kVectorCoreCnt = "vector_core_cnt";
 const char *kUbSize = "ub_size";
 const char *kL2Size = "l2_size";
+// Codegen and the streaming model both use thresholds up to twice the capacity.
+constexpr int64_t kL2SizeThresholdScale = 2;
+constexpr int64_t kMaxL2Size = std::numeric_limits<int64_t>::max() / kL2SizeThresholdScale;
 std::string g_full_soc_version;
 
-bool ParseInt64(const char *value, const char *key_name, int64_t &result) {
+bool ParseInt64(const char *value, const char *key_name, int64_t &result, bool require_full_value = false) {
   try {
     std::string str_value(value);
-    result = static_cast<int64_t>(std::stoll(str_value));
+    size_t parsed = 0U;
+    const auto parsed_value = std::stoll(str_value, &parsed);
+    if (require_full_value && parsed != str_value.size()) {
+      return false;
+    }
+    result = static_cast<int64_t>(parsed_value);
   } catch (...) {
     GE_LOGE("ParseInt64 failed: invalid value '%s' for %s", value, key_name);
     return false;
   }
+  return true;
+}
+
+bool ReadRuntimeL2Size(int64_t &l2_size) {
+  char value[kL2ValueMaxLen] = {};
+  int64_t capacity = 0;
+  if (rtGetSocSpec(kSocInfo, kL2Size, value, sizeof(value)) != RT_ERROR_NONE || value[sizeof(value) - 1U] != '\0' ||
+      !ParseInt64(value, kL2Size, capacity, true) || capacity <= 0 || capacity > kMaxL2Size) {
+    return false;
+  }
+  l2_size = capacity;
   return true;
 }
 }  // namespace
@@ -44,6 +66,9 @@ void PlatformContext::SetPlatform(const std::string &platform_name) {
   std::lock_guard<std::mutex> lg(mutex_);
   g_full_soc_version.clear();
   if (!platform_name.empty()) {
+    if (platform_info_.soc_ver != platform_name) {
+      platform_info_.l2_size = 0;
+    }
     platform_info_.soc_ver = platform_name;
     initialized_ = true;
     GELOGI("Set platform: soc_ver=%s", platform_info_.soc_ver.c_str());
@@ -152,10 +177,8 @@ af::Status PlatformContext::InitPlatformInfo() {
   GE_ASSERT_TRUE(res == RT_ERROR_NONE, "Failed to get ub_size.");
   GE_ASSERT_TRUE(ParseInt64(ub_size_str, "ub_size", platform_info_.ub_size), "Failed to parse ub_size.");
 
-  char l2_size_str[kMaxValueLen] = {};
-  res = rtGetSocSpec(kSocInfo, kL2Size, l2_size_str, kMaxValueLen);
-  GE_ASSERT_TRUE(res == RT_ERROR_NONE, "Failed to get l2_size.");
-  GE_ASSERT_TRUE(ParseInt64(l2_size_str, "l2_size", platform_info_.l2_size), "Failed to parse l2_size.");
+  platform_info_.l2_size = 0;
+  GE_ASSERT_TRUE(ReadRuntimeL2Size(platform_info_.l2_size), "Failed to get valid l2_size.");
   initialized_ = true;
   GELOGI("Platform info: soc_ver=%s, aiv_num=%lld, ub_size=%lld bytes, l2_size=%lld bytes",
          platform_info_.soc_ver.c_str(), platform_info_.aiv_num, platform_info_.ub_size, platform_info_.l2_size);
@@ -171,6 +194,21 @@ af::Status PlatformContext::GetPlatformInfo(PlatformInfo &platform_info) {
   platform_info = platform_info_;
   GELOGD("GetPlatformInfo: soc_ver=%s, aiv_num=%lld, ub_size=%lld", platform_info_.soc_ver.c_str(),
          platform_info_.aiv_num, platform_info_.ub_size);
+  return af::SUCCESS;
+}
+
+af::Status PlatformContext::GetL2Size(int64_t &l2_size) {
+  l2_size = 0;
+  GE_ASSERT_SUCCESS(Initialize());
+  std::lock_guard<std::mutex> lg(mutex_);
+  if (platform_info_.l2_size > 0 && platform_info_.l2_size <= kMaxL2Size) {
+    l2_size = platform_info_.l2_size;
+  } else if (!g_full_soc_version.empty()) {
+    const auto *runtime_soc = aclrtGetSocName();
+    if (runtime_soc != nullptr && g_full_soc_version == runtime_soc && ReadRuntimeL2Size(l2_size)) {
+      platform_info_.l2_size = l2_size;
+    }
+  }
   return af::SUCCESS;
 }
 

@@ -26,6 +26,20 @@ class RuntimeSocSpecFailStub : public ge::RuntimeStub {
     return -1;
   }
 };
+
+class RuntimeL2SizeStub : public ge::RuntimeStub {
+ public:
+  rtError_t rtGetSocSpec(const char *label, const char *key, char *val, const uint32_t maxLen) override {
+    if (std::strcmp(key, "l2_size") != 0) {
+      return RuntimeStub::rtGetSocSpec(label, key, val, maxLen);
+    }
+    ++l2_queries;
+    return strcpy_s(val, maxLen, l2) == EOK ? RT_ERROR_NONE : -1;
+  }
+
+  const char *l2 = "134217728";
+  int l2_queries = 0;
+};
 }  // namespace
 
 class PlatformContextTest : public testing::Test {
@@ -117,6 +131,45 @@ TEST_F(PlatformContextTest, SetPlatformTargetStoresAndGetDualFields) {
   EXPECT_EQ(ge::PlatformContext::GetInstance().GetPlatformTarget(npu_arch, soc_version), af::SUCCESS);
   EXPECT_EQ(npu_arch, "5102");
   EXPECT_EQ(soc_version, "MC62CM12AA");
+}
+
+TEST_F(PlatformContextTest, ResolvesL2FromCompileTargetOrMatchingRuntime) {
+  constexpr int64_t kTargetL2 = 64 * 1024 * 1024;
+  constexpr int64_t kRuntimeL2 = 128 * 1024 * 1024;
+  auto runtime = std::make_shared<RuntimeL2SizeStub>();
+  ge::RuntimeStub::SetInstance(runtime);
+  auto &context = ge::PlatformContext::GetInstance();
+  ge::PlatformInfo info{"3510", 64, 253952, kTargetL2};
+  int64_t l2 = 0;
+  ASSERT_EQ(context.SetPlatformTarget(info, runtime->aclrtGetSocName()), af::SUCCESS);
+  ASSERT_EQ(context.GetL2Size(l2), af::SUCCESS);
+  EXPECT_EQ(l2, kTargetL2);
+  EXPECT_EQ(runtime->l2_queries, 0);
+
+  info.l2_size = 0;
+  ASSERT_EQ(context.SetPlatformTarget(info, "different-target"), af::SUCCESS);
+  ASSERT_EQ(context.GetL2Size(l2), af::SUCCESS);
+  EXPECT_EQ(l2, 0);
+  EXPECT_EQ(runtime->l2_queries, 0);
+
+  ASSERT_EQ(context.SetPlatformTarget(info, runtime->aclrtGetSocName()), af::SUCCESS);
+  ASSERT_EQ(context.GetL2Size(l2), af::SUCCESS);
+  EXPECT_EQ(l2, kRuntimeL2);
+  ASSERT_EQ(context.GetL2Size(l2), af::SUCCESS);
+  EXPECT_EQ(runtime->l2_queries, 1);
+}
+
+TEST_F(PlatformContextTest, InvalidRuntimeL2KeepsCapacityUnknown) {
+  auto runtime = std::make_shared<RuntimeL2SizeStub>();
+  ge::RuntimeStub::SetInstance(runtime);
+  auto &context = ge::PlatformContext::GetInstance();
+  ASSERT_EQ(context.SetPlatformTarget({"3510", 64, 253952, 0}, runtime->aclrtGetSocName()), af::SUCCESS);
+  for (const char *value : {"128MiB", "0", "-1", "9223372036854775807", "9223372036854775808"}) {
+    runtime->l2 = value;
+    int64_t l2 = 0;
+    ASSERT_EQ(context.GetL2Size(l2), af::SUCCESS);
+    EXPECT_EQ(l2, 0);
+  }
 }
 
 TEST_F(PlatformContextTest, SetPlatformTargetUpdatesUbSizeOverride) {

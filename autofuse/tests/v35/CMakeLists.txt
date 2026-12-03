@@ -11,6 +11,7 @@ file(GLOB_RECURSE ATT_UT_FILES "${CMAKE_CURRENT_SOURCE_DIR}/ut/att/*.cpp")
 # Replay physical descriptors through the registered v35 models in both host test builds.
 set(ATT_MODEL_SCENARIO_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/att/gen_model_info/api_perf_register/test_calibrated_ascir_perf_v2.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/att/gen_model_info/api_perf_register/test_streaming_int64_perf_v2.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/att/gen_model_info/api_perf_register/test_calibrated_nddma_model_v2.cpp
 )
 file(GLOB_RECURSE ASCIR_REG_FUNC_FILES "${CODE_ROOT_DIR}/v35/ascir/reg_func/*.cpp")

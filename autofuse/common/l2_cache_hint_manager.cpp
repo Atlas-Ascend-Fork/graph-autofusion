@@ -25,7 +25,6 @@ using namespace af::ops;
 
 namespace {
 constexpr char const kAscBackendType[] = "AscBackend";
-constexpr char const kSkipL2CacheHintAttr[] = "_skip_l2_cache_hint";
 // 单广播轴扩成2 / 广播前的轴尺寸为1 / L2减半校验的除数
 constexpr int64_t kBroadcastFactor = 2;
 constexpr int64_t kPreBroadcastDimSize = 1;
@@ -289,10 +288,11 @@ bool ExprInGraph(const af::Expression &expr, const std::set<std::string> &graph_
 
 namespace optimize {
 af::Status L2CacheHintManager::GetL2Size(int64_t &l2_size) {
-  ge::PlatformInfo platform_info;
-  GE_ASSERT_SUCCESS(ge::PlatformContext::GetInstance().GetPlatformInfo(platform_info));
-  l2_size = platform_info.l2_size;
-  return af::SUCCESS;
+  return ge::PlatformContext::GetInstance().GetL2Size(l2_size);
+}
+
+bool L2CacheHintManager::SkipsInputHint(const af::AscNode &node) {
+  return af::AttrUtils::HasAttr(node.GetOpDesc(), kSkipL2CacheHintAttr);
 }
 
 std::set<size_t> L2CacheHintManager::CollectSkipL2CacheHintIndices(const ascir::ImplGraph &graph) {
@@ -301,7 +301,7 @@ std::set<size_t> L2CacheHintManager::CollectSkipL2CacheHintIndices(const ascir::
     if (!af::ops::IsOps<af::ascir_op::Data>(node)) {
       continue;
     }
-    if (!af::AttrUtils::HasAttr(node->GetOpDesc(), kSkipL2CacheHintAttr)) {
+    if (!SkipsInputHint(*node)) {
       continue;
     }
     int64_t index = -1;
@@ -310,6 +310,37 @@ std::set<size_t> L2CacheHintManager::CollectSkipL2CacheHintIndices(const ascir::
     skip_indices.insert(static_cast<size_t>(index));
   }
   return skip_indices;
+}
+
+L2CacheHintManager::HintMode L2CacheHintManager::ResolveHintMode(const ascir::GmTensorSizes &sizes,
+                                                                 const ascir::ImplGraph &graph, int64_t l2_size) {
+  if (sizes.input_sizes.empty() || sizes.output_sizes.empty()) {
+    return HintMode::kOmit;
+  }
+  int64_t total_size = 0;
+  const bool is_static = sizes.total_size.IsConstExpr() && sizes.total_size.GetConstValue(total_size);
+  if ((is_static && total_size <= l2_size) || !AllExprSymbolsInGraph(sizes, graph)) {
+    return HintMode::kOmit;
+  }
+  return is_static || sizes.min_total_size > l2_size ? HintMode::kAlways : HintMode::kRuntime;
+}
+
+std::optional<bool> L2CacheHintManager::GetStaticInputBypass(const ascir::GmTensorSizes &sizes,
+                                                             const ascir::ImplGraph &graph, const af::AscNodePtr &input,
+                                                             int64_t l2_size) {
+  int64_t index = -1;
+  if (input == nullptr || !GetNodeIndex(input, index) || index < 0 ||
+      static_cast<size_t>(index) >= sizes.input_sizes.size() || sizes.output_sizes.empty()) {
+    return std::nullopt;
+  }
+  const auto mode = ResolveHintMode(sizes, graph, l2_size);
+  if (mode == HintMode::kOmit || CollectSkipL2CacheHintIndices(graph).count(static_cast<size_t>(index)) != 0U) {
+    return false;
+  }
+  if (mode == HintMode::kRuntime) {
+    return std::nullopt;
+  }
+  return true;
 }
 
 bool L2CacheHintManager::AllExprSymbolsInGraph(const ascir::GmTensorSizes &sizes, const ascir::ImplGraph &graph) {
@@ -720,7 +751,7 @@ static void MarkDataNodeIfData(const af::NodePtr &node, int64_t input_bytes, int
   if (!af::ops::IsOps<af::ascir_op::Data>(node)) {
     return;
   }
-  (void)af::AttrUtils::SetBool(node->GetOpDesc(), kSkipL2CacheHintAttr, true);
+  (void)af::AttrUtils::SetBool(node->GetOpDesc(), L2CacheHintManager::kSkipL2CacheHintAttr, true);
   GELOGI(
       "L2Ctrl single broadcast inline scene, keep L2 cache for input[%s], input_bytes[%lld], "
       "output_bytes[%lld], l2_size[%lld].",

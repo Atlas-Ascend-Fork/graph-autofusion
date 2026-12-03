@@ -11,16 +11,25 @@
 #ifndef COMMON_L2_CACHE_HINT_MANAGER_H_
 #define COMMON_L2_CACHE_HINT_MANAGER_H_
 
+#include <optional>
 #include "schedule_result.h"
 #include "ascir/meta/ascir.h"
 
 namespace optimize {
 class L2CacheHintManager {
  public:
+  enum class HintMode { kOmit, kAlways, kRuntime };
+  static constexpr char kSkipL2CacheHintAttr[] = "_skip_l2_cache_hint";
+
   static af::Status ParseGraph(const af::ComputeGraph &graph, ::ascir::FusedScheduledResult &fused_scheduled_result);
   static bool AllExprSymbolsInGraph(const ascir::GmTensorSizes &sizes, const ascir::ImplGraph &graph);
   static std::set<size_t> CollectSkipL2CacheHintIndices(const ascir::ImplGraph &graph);
   static af::Status GetL2Size(int64_t &l2_size);
+  static bool SkipsInputHint(const af::AscNode &node);
+  static HintMode ResolveHintMode(const ascir::GmTensorSizes &sizes, const ascir::ImplGraph &graph, int64_t l2_size);
+  // Nullopt means the input policy cannot be determined at compile time.
+  static std::optional<bool> GetStaticInputBypass(const ascir::GmTensorSizes &sizes, const ascir::ImplGraph &graph,
+                                                  const af::AscNodePtr &input, int64_t l2_size);
 
  private:
   static af::Status CalcTensorSizes(const af::ComputeGraph &graph, const ::ascir::FusedScheduledResult &fsr,

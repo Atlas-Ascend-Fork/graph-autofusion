@@ -1637,7 +1637,7 @@ PyMethodDef UtilsMethods[] = {
     {"report_durations", reinterpret_cast<PyCFunction>(pyascir::UtilsReportDurations), METH_VARARGS,
      "report durations"},
     {"set_platform", reinterpret_cast<PyCFunction>(pyascir::UtilsSetPlatform), METH_VARARGS,
-     "set platform for platform context"},
+     "set platform for platform context, with optional SoC version and L2 capacity in bytes"},
     {"requires_full_soc_version", reinterpret_cast<PyCFunction>(pyascir::UtilsRequiresFullSocVersion), METH_VARARGS,
      "check whether npu arch requires full soc version"},
     {NULL}};
