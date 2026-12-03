@@ -213,6 +213,41 @@ TEST_F(CommonUtilsTest, TemplateSemanticNameMarksBoundaryFusionAndClears) {
   EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SIMT/Adaptive");
 }
 
+// [负索引语义] 同一 policy/offset 下，negative_index_support 开启（发射体新增回绕指令序列，
+// fused 组按任一成员开启计入）与关闭必须是不同身份，否则 ATT/TopN/cache/PGO 会把两种实现的
+// 成本与复用混在一起。
+TEST_F(CommonUtilsTest, SimtSemanticFeatureDistinguishesNegativeIndex) {
+  using Policy = indirect_load::SimtAddressPolicy;
+  const std::string plain = BuildSimtSemanticFeature(Policy::kStrided, false, false);
+  const std::string negative = BuildSimtSemanticFeature(Policy::kStrided, false, false, true);
+  EXPECT_EQ(plain, "SIMT/Strided/Offset64");
+  EXPECT_EQ(negative, "SIMT/Strided/Offset64/NegIndex");
+  EXPECT_NE(plain, negative);
+  // 与 GatherOnly 正交组合时分量顺序稳定；缺省第 4 参保持既有三参调用名称不变。
+  EXPECT_EQ(BuildSimtSemanticFeature(Policy::kStructuredMagic, true, true, true),
+            "SIMT/StructuredMagic/Offset32/GatherOnly/NegIndex");
+  EXPECT_EQ(BuildSimtSemanticFeature(static_cast<Policy>(-1), true, false, false), "SIMT/Adaptive/Offset32");
+}
+
+// [负索引语义·兜底采集点] 无 CodegenApiParam 时按节点属性生成名称，开关置位/清除必须让名称
+// 可区分且回落干净（不残留 NegIndex）；SK 兜底路径（role 为空）同经该分量。
+TEST_F(CommonUtilsTest, TemplateSemanticNameMarksNegativeIndexAndClears) {
+  af::AscGraph graph("indirect_load_negative_index_semantic_graph");
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  const auto node = graph.AddNode(indirect_load);
+  ASSERT_NE(node, nullptr);
+  ASSERT_EQ(ascir::SetTemplateId(node, ascir::TemplateId::kIndirectLoadSimt), af::SUCCESS);
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SIMT/Adaptive");
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SIMT/Adaptive/NegIndex");
+  indirect_load.ir_attr.SetNegative_index_support(false);
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SIMT/Adaptive");
+  ASSERT_EQ(ascir::SetTemplateId(node, ascir::TemplateId::kIndirectLoadSK), af::SUCCESS);
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SK");
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SK/NegIndex");
+}
+
 TEST_F(CommonUtilsTest, TemplateSemanticNameNormalizesAtMetadataBoundary) {
   const std::vector<std::pair<std::string, std::string>> cases = {
       {"Reduce/Common/Norm/AR/NoReuseSrc+NDDMA.Cast", "Reduce/Common@Norm#AR|NoReuseSrc+NDDMA.Cast"},

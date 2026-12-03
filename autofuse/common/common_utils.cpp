@@ -244,7 +244,7 @@ const char *GetSimtSemanticRole(const indirect_load::SimtAddressPolicy policy) {
 }
 
 std::string BuildSimtSemanticFeature(const indirect_load::SimtAddressPolicy policy, const bool use_uint32_offset,
-                                     const bool boundary_fusion) {
+                                     const bool boundary_fusion, const bool negative_index_support) {
   std::string feature = std::string(semantic::kSimtPrefix) + GetSimtSemanticRole(policy) + semantic::kOffsetPrefix +
                         (use_uint32_offset ? "32" : "64");
   // 边界化形态（SIMT 仅做 gather，输出链交普通 VF）与全链折叠形态 API 集不同，必须能在
@@ -252,6 +252,12 @@ std::string BuildSimtSemanticFeature(const indirect_load::SimtAddressPolicy poli
   if (boundary_fusion) {
     feature += "/";
     feature += semantic::kGatherOnly;
+  }
+  // [负索引语义] 开启时发射体新增回绕指令序列（成员间开关独立，fused 组按任一成员开启
+  // 计入），ON/OFF 变体若同名会互相命中对方的 ATT/TopN/cache/PGO 条目。
+  if (negative_index_support) {
+    feature += "/";
+    feature += semantic::kNegIndex;
   }
   return feature;
 }
@@ -293,6 +299,11 @@ std::string GetIndirectLoadSemanticName(const af::AscNodePtr &node) {
   } else if (template_id == ascir::TemplateId::kIndirectLoadSK) {
     strategy = semantic::kSk;
     role.clear();
+  }
+  // [负索引语义] 开启时发射体新增回绕指令序列，与关闭态必须不同身份（与三个 codegen 采集点
+  // 的 /NegIndex 分量一致）；fused primary 按任一成员开启计入（HasIndirectLoadNegativeSupport）。
+  if (ascgen_utils::indirect_load::HasIndirectLoadNegativeSupport(node)) {
+    AppendSemanticPart(features, semantic::kNegIndex);
   }
   return MakeTemplateSemanticName(semantic::kIndirectLoad, strategy, role, features);
 }

@@ -5947,7 +5947,9 @@ TEST_F(TestBackendIndirectLoadGraphHintSimdReproE2e, GeneratesGraphHintSimdRepro
   EXPECT_NE(result.kernel.find("// IndirectLoad SIMD"), std::string::npos);
   // The scheduler gives this repro a padded output window (axis-1 stride is 24 while the payload span is 23).
   // The embedding fast path is selected by the facade and leaves the original strided implementation as fallback.
-  EXPECT_NE(result.kernel.find("IndirectLoadSimdFallback>(2), true>"), std::string::npos);
+  // The repro graph sets negative_index_support=true (frontend simulation); since codegen started consuming the
+  // flag, the CaseTag emits the third template argument (NegativeSupport) as true.
+  EXPECT_NE(result.kernel.find("IndirectLoadSimdFallback>(2), true, true>"), std::string::npos);
   EXPECT_NE(result.kernel.find("IndirectLoadSimdStrided<float, int64_t, 3, 1>"), std::string::npos);
   EXPECT_NE(result.kernel.find("local_8_actual_size = (3 - 1) * 24 + (23 - 1) + 1"), std::string::npos);
   indirect_load_test::WriteGeneratedFiles(result);

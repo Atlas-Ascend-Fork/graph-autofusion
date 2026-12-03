@@ -650,6 +650,37 @@ bool HasLoweringMetadata(const af::AscNodePtr &node) {
   return metadata.version == 1U && metadata.axis >= 0L && metadata.outer_axis != af::kIdNone;
 }
 
+bool GetNegativeIndexSupport(const af::AscNodePtr &node) {
+  if (node == nullptr || node->attr.ir_attr == nullptr) {
+    return false;
+  }
+  bool negative_index_support = false;
+  // 属性缺失或读取失败按 false 处理（缺省零行为变化），不中断编译。
+  (void)node->attr.ir_attr->GetAttrValue(kNegativeIndexSupportAttr, negative_index_support);
+  return negative_index_support;
+}
+
+bool HasIndirectLoadNegativeSupport(const af::AscNodePtr &node) {
+  if (GetNegativeIndexSupport(node)) {
+    return true;
+  }
+  if (!IsSimtFusedPrimary(node)) {
+    return false;
+  }
+  const auto owner_graph = node->GetOwnerComputeGraph();
+  if (owner_graph == nullptr) {
+    return false;
+  }
+  // 成员节点名是跨图副本稳定的唯一可信引用（与 GenerateSimt 成员收集同一寻址方式）。
+  for (const auto &member_name : GetSimtFusedMemberNames(node)) {
+    const auto member = std::dynamic_pointer_cast<af::AscNode>(owner_graph->FindNode(member_name.c_str()));
+    if (GetNegativeIndexSupport(member)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 namespace {
 af::Expression ProductFrom(const LogicalTensorView &view, size_t begin) {
   af::Expression product = af::sym::kSymbolOne;
