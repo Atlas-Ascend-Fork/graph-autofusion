@@ -53,16 +53,15 @@ template <typename OffsetT, bool Embedding> struct Policy {
   using OffsetType = OffsetT;
   static constexpr bool kEmbedding = Embedding;
 };
-template <uint32_t Threads, typename X, typename FusedBody, typename Context, typename AddressPolicy,
-          bool NegativeSupport>
+template <uint32_t Threads, typename X, typename FusedBody, typename Context, typename AddressPolicy>
 void LaunchIndirectLoadSimt(X *, typename FusedBody::OutputTargets, Context, uint32_t,
                            typename AddressPolicy::OffsetType, AddressPolicy) {
   launched = Threads;
 }
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy>
 bool TryIndirectLoadSimtEmbeddingRows(X *, typename FusedBody::OutputTargets, Context, uint32_t,
                                      typename AddressPolicy::OffsetType, AddressPolicy) { return false; }
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy>
 bool TryIndirectLoadSimtEmbeddingMte(X *, typename FusedBody::OutputTargets, Context, uint32_t,
                                     typename AddressPolicy::OffsetType, AddressPolicy) {
   ++mte_calls;
@@ -144,7 +143,7 @@ namespace Simt {
 struct Dim3 { explicit Dim3(unsigned) {} };
 template <auto Fn, typename... Args> void VF_CALL(Args...) { ++launches; }
 }
-template <uint32_t, typename, typename, typename, typename, bool>
+template <uint32_t, typename, typename, typename, typename>
 void IndirectLoadSimtEmbeddingRowsKernel() {}
 struct Body {
   static constexpr unsigned kGmOutputCount=1, kUbOutputCount=0;
@@ -199,7 +198,6 @@ def test_embedding_rows_kernel_coordinates(tmp_path, payload):
 #include <cassert>
 #define __simt_vf__
 #define __aicore__
-#define __simt_callee__
 #define __gm__
 #define LAUNCH_BOUND(x)
 struct { uint32_t x; } threadIdx, blockDim;
@@ -220,9 +218,6 @@ struct Body {
  }
 };
 """
-        + "namespace Internal {\n"
-        + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
-        + "\n}  // namespace Internal\n"
         + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
         + r"""
 int main() {
@@ -242,130 +237,5 @@ int main() {
     )
     driver.write_text(driver_source.replace("512", str(payload)))
     binary = tmp_path / "coordinates"
-    subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
-
-
-@pytest.mark.parametrize("payload", [128, 256, 512, 1024])
-def test_embedding_rows_kernel_negative_index(tmp_path, payload):
-    compiler = shutil.which("g++")
-    if compiler is None:
-        pytest.skip("g++ is required")
-    source = HEADER.read_text()
-    driver = tmp_path / "negative.cpp"
-    driver_source = (
-        r"""
-#include <cstdint>
-#include <vector>
-#include <cassert>
-#define __simt_vf__
-#define __aicore__
-#define __simt_callee__
-#define __gm__
-#define LAUNCH_BOUND(x)
-struct { uint32_t x; } threadIdx, blockDim;
-struct Policy { using OffsetType=uint32_t; };
-struct Context { const int64_t *indices; int64_t input_axis_size; };
-struct Body {
- struct OutputTargets { float *output; };
- static int64_t Index(uint32_t oi,uint32_t row,Context c) {
-  assert(oi==row*512); return c.indices[row];
- }
- static float Outputs(float v,uint32_t oi,uint32_t index,uint32_t axis,uint32_t prefix,Context) {
-  assert(index==axis && axis==prefix);
-  uint32_t col=oi-prefix*512; assert(col<512);
-  return v+float(col);
- }
- static void Store(OutputTargets t,uint32_t oi,uint32_t local,Context,float v) {
-  assert(oi-local==512);t.output[oi]=v;
- }
-};
-"""
-        + "namespace Internal {\n"
-        + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
-        + "\n}  // namespace Internal\n"
-        + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
-        + r"""
-int main() {
- std::vector<float> input(40*512),output(40*512,-1);
- std::vector<int64_t> indices(40);
- // negative_index_support=true: indices span -dim..-1, wrap must restore r.
- for(unsigned r=0;r<40;++r)indices[r]=int64_t(r)-40;
- for(unsigned i=0;i<input.size();++i)input[i]=float(i);
- blockDim.x=2048;
- Context ctx{indices.data(),40};
- for(threadIdx.x=0;threadIdx.x<2048;++threadIdx.x)
-  IndirectLoadSimtEmbeddingRowsKernel<512,float,Body,Context,Policy,true>(
-    input.data(),{output.data()},ctx,32*512,512);
- for(unsigned r=1;r<33;++r)for(unsigned col=0;col<512;++col)
-  assert(output[r*512+col]==input[r*512+col]+float(col));
- assert(output[0]==-1 && output[33*512]==-1);
-}
-"""
-    )
-    driver.write_text(driver_source.replace("512", str(payload)))
-    binary = tmp_path / "negative"
-    subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
-
-
-def test_embedding_rows_kernel_illegal_index_does_not_crash(tmp_path):
-    # 非法越界索引（-dim-1）契约：仅要求不崩溃，不做结果断言（回绕结果属未定义行为，
-    # 不上升为语义承诺）。kernel 只处理行 1..32，indices[0]=-41 不会被读取，
-    # 行 1..32 回绕到 r-1 均在界内，进程正常退出即通过。
-    compiler = shutil.which("g++")
-    if compiler is None:
-        pytest.skip("g++ is required")
-    source = HEADER.read_text()
-    driver = tmp_path / "illegal.cpp"
-    driver_source = (
-        r"""
-#include <cstdint>
-#include <vector>
-#include <cstdio>
-#include <cassert>
-#define __simt_vf__
-#define __aicore__
-#define __simt_callee__
-#define __gm__
-#define LAUNCH_BOUND(x)
-struct { uint32_t x; } threadIdx, blockDim;
-struct Policy { using OffsetType=uint32_t; };
-struct Context { const int64_t *indices; int64_t input_axis_size; };
-struct Body {
- struct OutputTargets { float *output; };
- static int64_t Index(uint32_t oi,uint32_t row,Context c) {
-  assert(oi==row*512); return c.indices[row];
- }
- static float Outputs(float v,uint32_t oi,uint32_t index,uint32_t axis,uint32_t prefix,Context) {
-  uint32_t col=oi-prefix*512; return v+float(col);
- }
- static void Store(OutputTargets t,uint32_t oi,uint32_t local,Context,float v) {
-  t.output[oi]=v;
- }
-};
-"""
-        + "namespace Internal {\n"
-        + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
-        + "\n}  // namespace Internal\n"
-        + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
-        + r"""
-int main() {
- std::vector<float> input(40*512),output(40*512,-1);
- std::vector<int64_t> indices(40);
- for(unsigned r=0;r<40;++r)indices[r]=int64_t(r)-41;  // -dim-1 .. -2: illegal range
- for(unsigned i=0;i<input.size();++i)input[i]=float(i);
- blockDim.x=2048;
- Context ctx{indices.data(),40};
- for(threadIdx.x=0;threadIdx.x<2048;++threadIdx.x)
-  IndirectLoadSimtEmbeddingRowsKernel<512,float,Body,Context,Policy,true>(
-    input.data(),{output.data()},ctx,32*512,512);
- std::printf("illegal indices processed without crash\n");
- return 0;
-}
-"""
-    )
-    driver.write_text(driver_source)
-    binary = tmp_path / "illegal"
     subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

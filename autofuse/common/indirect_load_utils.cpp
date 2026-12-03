@@ -573,16 +573,6 @@ bool HasLoweringMetadata(const af::AscNodePtr &node) {
   return metadata.version == 1U && metadata.axis >= 0L && metadata.outer_axis != af::kIdNone;
 }
 
-bool GetNegativeIndexSupport(const af::AscNodePtr &node) {
-  if (node == nullptr || node->attr.ir_attr == nullptr) {
-    return false;
-  }
-  bool negative_index_support = false;
-  // 属性缺失或读取失败按 false 处理（缺省零行为变化），不中断编译。
-  (void)node->attr.ir_attr->GetAttrValue(kNegativeIndexSupportAttr, negative_index_support);
-  return negative_index_support;
-}
-
 namespace {
 af::Expression ProductFrom(const LogicalTensorView &view, size_t begin) {
   af::Expression product = af::sym::kSymbolOne;
