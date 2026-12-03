@@ -136,6 +136,7 @@ __attribute__((visibility("default"))) PyObject *PyInit_autofuse(void);
   OP(LogicalXor)                  \
   OP(Log1p)                       \
   OP(Expm1)                       \
+  OP(Elu)                         \
   OP(Log2)                        \
   OP(LShift)                      \
   OP(Mod)                         \

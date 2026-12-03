@@ -693,6 +693,17 @@ REG_ASC_IR(Expm1)
                                       af::ascir::AscIrImplCreator<af::ascir::Expm1AscIrCodegenImplV2>(),
                                       {{"T", TensorType{DT_FLOAT, DT_BF16, DT_FLOAT16}}}});
 
+REG_ASC_IR(Elu)
+    .Input("x", "T")
+    .Output("y", "T")
+    .Attr<float>("alpha")
+    .Attr<float>("scale")
+    .Attr<float>("input_scale")
+    .ComputeType(ComputeType::kComputeElewise)
+    .Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::EluAscIrAttImplV2>(),
+                            af::ascir::AscIrImplCreator<af::ascir::EluAscIrCodegenImplV2>(),
+                            {{"T", TensorType{DT_FLOAT, DT_BF16, DT_FLOAT16}}}});
+
 REG_ASC_IR(Log2)
     .Input("x", "T")
     .Output("y", "T")

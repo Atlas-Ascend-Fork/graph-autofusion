@@ -2236,6 +2236,32 @@ def Expm1(
     )
 
 
+def Elu(
+    owner_graph: ascir.HintGraph,
+    x: ascir.OpsOperatorOutput,
+    *,
+    alpha: float,
+    scale: float = 1.0,
+    input_scale: float = 1.0,
+    axis: List[ascir.Axis],
+    size: Optional[List[ascir.SizeExpr]] = None,
+    stride: Optional[List[ascir.SizeExpr]] = None,
+) -> ascir.OpsOperatorOutput:
+    name = _generate_op_name(owner_graph, "Elu".lower())
+    op = ascir.ops.Elu(name)
+    meta = _get_metadata(owner_graph)
+    meta.ops.append(op)
+
+    op.attr.ir_attr.alpha = alpha
+    op.attr.ir_attr.scale = scale
+    op.attr.ir_attr.input_scale = input_scale
+    op.attr.sched.axis = axis
+    op.x = x
+    _infer_or_set_view(op.y, axis, size, stride)
+    op.infer_dtype()
+    return op.y
+
+
 def Log2(
     owner_graph: ascir.HintGraph,
     x: ascir.OpsOperatorOutput,

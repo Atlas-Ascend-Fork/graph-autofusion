@@ -71,6 +71,7 @@ set(ascendc_api_regbase_extend_src
         atan2.h
         airy_ai.h
         copy_sign.h
+        elu.h
         erfcx.h
         expm1.h
         fmod.h

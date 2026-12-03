@@ -311,6 +311,7 @@ inline const std::string kLogicalXor = "LogicalXor";
 inline const std::string kLog1p = "Log1p";
 inline const std::string kLog2 = "Log2";
 inline const std::string kExpm1 = "Expm1";
+inline const std::string kElu = "Elu";
 inline const std::string kLShift = "LShift";
 inline const std::string kMod = "Mod";
 inline const std::string kIsnan = "Isnan";

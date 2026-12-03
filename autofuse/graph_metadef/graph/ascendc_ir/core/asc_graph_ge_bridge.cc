@@ -165,6 +165,9 @@ AscNodePtr AscGraphAddAscirNodeByType(AscGraph &asc_graph, const char *op_type, 
   if (type == ascir_op::Div::Type) {
     MAKE_NODE(Div);
   }
+  if (type == ascir_op::Elu::Type) {
+    MAKE_NODE(Elu);
+  }
   if (type == ascir_op::Eq::Type) {
     MAKE_NODE(Eq);
   }
