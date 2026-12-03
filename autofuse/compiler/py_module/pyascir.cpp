@@ -57,6 +57,8 @@ inline constexpr char kNegativeIndexSupportAttr[] = "negative_index_support";
 inline constexpr char kNeedCheckBoundAttr[] = "need_check_bound";
 inline constexpr char kMaxAttr[] = "max";
 inline constexpr char kAlphaAttr[] = "alpha";
+inline constexpr char kScaleAttr[] = "scale";
+inline constexpr char kInputScaleAttr[] = "input_scale";
 inline constexpr char kNAttr[] = "n";
 inline constexpr char kRightAttr[] = "right";
 inline constexpr char kErrorMsgAttr[] = "error_msg";
@@ -1313,6 +1315,12 @@ DEFINE_IR_ATTR_ACCESSORS(LeakyRelu, AscLeakyReluIrAttrDef, kNegativeSlopeAttr, f
                          PyFloat_AsDouble, SetNegative_slope, GetNegative_slope)
 DEFINE_IR_ATTR_ACCESSORS(Axpy, AscAxpyIrAttrDef, kAlphaAttr, float, PyFloat_Check, PyFloat_FromDouble, PyFloat_AsDouble,
                          SetAlpha, GetAlpha)
+DEFINE_IR_ATTR_ACCESSORS(Elu, AscEluIrAttrDef, kAlphaAttr, float, PyFloat_Check, PyFloat_FromDouble, PyFloat_AsDouble,
+                         SetAlpha, GetAlpha)
+DEFINE_IR_ATTR_ACCESSORS(Elu, AscEluIrAttrDef, kScaleAttr, float, PyFloat_Check, PyFloat_FromDouble, PyFloat_AsDouble,
+                         SetScale, GetScale)
+DEFINE_IR_ATTR_ACCESSORS(Elu, AscEluIrAttrDef, kInputScaleAttr, float, PyFloat_Check, PyFloat_FromDouble,
+                         PyFloat_AsDouble, SetInput_scale, GetInput_scale)
 DEFINE_IR_ATTR_ACCESSORS(ShiftedChebyshevPolynomialT, AscShiftedChebyshevPolynomialTIrAttrDef, kNAttr, int64_t,
                          PyLong_Check, PyLong_FromLong, PyLong_AsLong, SetN, GetN)
 DEFINE_IR_ATTR_ACCESSORS(ShiftedChebyshevPolynomialU, AscShiftedChebyshevPolynomialUIrAttrDef, kNAttr, int64_t,
@@ -1477,6 +1485,7 @@ const std::map<std::string, typename IrAttr<OpType>::handler> IrAttr<OpType>::at
      AutoRegAttrHandle<af::ascir_op::BatchMatMulBias, kHasRelu, kOffsetX, kAdjX1, kAdjX2, kEnableHf32>::RegHandle},
     {"LeakyRelu", AutoRegAttrHandle<af::ascir_op::LeakyRelu, kNegativeSlopeAttr>::RegHandle},
     {"Axpy", AutoRegAttrHandle<af::ascir_op::Axpy, kAlphaAttr>::RegHandle},
+    {"Elu", AutoRegAttrHandle<af::ascir_op::Elu, kAlphaAttr, kScaleAttr, kInputScaleAttr>::RegHandle},
     {"ShiftedChebyshevPolynomialT", AutoRegAttrHandle<af::ascir_op::ShiftedChebyshevPolynomialT, kNAttr>::RegHandle},
     {"ShiftedChebyshevPolynomialU", AutoRegAttrHandle<af::ascir_op::ShiftedChebyshevPolynomialU, kNAttr>::RegHandle},
     {"ShiftedChebyshevPolynomialV", AutoRegAttrHandle<af::ascir_op::ShiftedChebyshevPolynomialV, kNAttr>::RegHandle},
@@ -1637,7 +1646,7 @@ PyMethodDef UtilsMethods[] = {
     {"report_durations", reinterpret_cast<PyCFunction>(pyascir::UtilsReportDurations), METH_VARARGS,
      "report durations"},
     {"set_platform", reinterpret_cast<PyCFunction>(pyascir::UtilsSetPlatform), METH_VARARGS,
-     "set platform for platform context"},
+     "set platform for platform context, with optional SoC version and L2 capacity in bytes"},
     {"requires_full_soc_version", reinterpret_cast<PyCFunction>(pyascir::UtilsRequiresFullSocVersion), METH_VARARGS,
      "check whether npu arch requires full soc version"},
     {NULL}};

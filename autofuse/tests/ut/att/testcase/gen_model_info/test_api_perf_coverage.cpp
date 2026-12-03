@@ -78,7 +78,17 @@ TEST_F(ApiPerfCoverageTest, NodeDetailsFormatEmptyAndPopulatedDtypes) {
   NodeDetail detail;
   detail.name = "load";
   detail.optype = "Load";
-  EXPECT_EQ(detail.ToString(), "load[Load], input_dtype[], output_dtype[], dim_info[], gm_stride[0], ub_stride[0]");
+  EXPECT_EQ(detail.ToString(),
+            "load[Load], input_dtype[], output_dtype[], dim_info[], gm_stride[0], ub_stride[0], "
+            "streaming_input=false, bypass_input_l2=unknown");
+  detail.streaming_input = true;
+  detail.bypass_input_l2 = true;
+  EXPECT_NE(detail.ToString().find("streaming_input=true, bypass_input_l2=true"), std::string::npos);
+  detail.bypass_input_l2 = false;
+  EXPECT_NE(detail.ToString().find("bypass_input_l2=false"), std::string::npos);
+  detail.bypass_input_l2.reset();
+  EXPECT_NE(detail.ToString().find("bypass_input_l2=unknown"), std::string::npos);
+  detail.streaming_input = false;
   detail.input_dtype = {"float16", "int32"};
   detail.output_dtype = {"float32", "int16"};
   detail.input_dims = {CreateExpr(2), CreateExpr(3)};

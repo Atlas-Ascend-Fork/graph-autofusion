@@ -111,7 +111,8 @@ class AscBackendGraph {
 std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_post_reduce = false,
                                                               const bool single_node_chain = false,
                                                               const bool long_broadcast_chain = false,
-                                                              const bool reverse_member_creation = false) {
+                                                              const bool reverse_member_creation = false,
+                                                              const bool mixed_negative_support = false) {
   auto graph = std::make_shared<af::AscGraph>("fused_group_codegen_ut_graph");
   const af::Expression rows = graph->CreateSizeVar(8L);
   const af::Expression width = graph->CreateSizeVar(16L);
@@ -196,7 +197,8 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_po
     indirect_load1.x1 = input1_load.y;
     indirect_load1.x2 = index_load.y;
     indirect_load1.ir_attr.SetAxis(1);
-    indirect_load1.ir_attr.SetNegative_index_support(true);
+    // [负索引支持] 成员开关独立：mixed 形态下成员 1 关闭（false），成员 0 保持 true。
+    indirect_load1.ir_attr.SetNegative_index_support(!mixed_negative_support);
     indirect_load1.ir_attr.SetNeed_check_bound(true);
     indirect_load1.ir_attr.SetMax(input_width);
     indirect_load1.y.dtype = ge::DT_FLOAT16;
@@ -362,6 +364,56 @@ TEST(IndirectLoadCodegenFusedGroupTest, GeneratesFusedSimtGroupKernel) {
   codegen::CodegenResult result;
   ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
   EXPECT_NE(result.kernel.find("// IndirectLoad SIMT Fused"), std::string::npos);
+}
+
+// [负索引支持] fused 组成员开关独立：两成员开关不同时，仅开启成员发射 FusedCtx 回绕尺寸
+// 字段。fused 发射的成员编号由调度决定（本图节点 indirect_load0 → k=1、indirect_load1 →
+// k=0，与节点名反序），故断言取语义而非编号：全开形态两字段都在场；混合形态恰一个在场。
+// 混合断言同时排除组级共享开关的两类错误实现（any-true 两字段全出、all-true 全无）。
+TEST(IndirectLoadCodegenFusedGroupTest, MixedNegativeSupportEmitsPerMemberSizeFields) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  const auto generate = [](const bool mixed, std::string &kernel) -> bool {
+    AscBackendGraph backend(mixed ? "fused_group_negative_mixed_ut_host" : "fused_group_negative_both_ut_host",
+                            {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32}, {ge::DT_FLOAT16});
+    const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph(false, false, false, false, mixed));
+    if (graph == nullptr) {
+      return false;
+    }
+    optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+    ascir::FusedScheduledResult scheduled_result;
+    if (optimizer.Optimize(graph, scheduled_result) != af::SUCCESS) {
+      return false;
+    }
+    codegen::Codegen codegen(codegen::CodegenOptions{});
+    codegen::CodegenResult result;
+    if (codegen.Generate({}, scheduled_result, result) != af::SUCCESS) {
+      return false;
+    }
+    kernel = result.kernel;
+    return true;
+  };
+
+  std::string both_on_kernel;
+  ASSERT_TRUE(generate(false, both_on_kernel));
+  ASSERT_NE(both_on_kernel.find("// IndirectLoad SIMT Fused"), std::string::npos) << both_on_kernel;
+  EXPECT_NE(both_on_kernel.find("input_axis_size0"), std::string::npos) << both_on_kernel;
+  EXPECT_NE(both_on_kernel.find("input_axis_size1"), std::string::npos) << both_on_kernel;
+
+  std::string mixed_kernel;
+  ASSERT_TRUE(generate(true, mixed_kernel));
+  ASSERT_NE(mixed_kernel.find("// IndirectLoad SIMT Fused"), std::string::npos) << mixed_kernel;
+  const bool mixed_has_size0 = mixed_kernel.find("input_axis_size0") != std::string::npos;
+  const bool mixed_has_size1 = mixed_kernel.find("input_axis_size1") != std::string::npos;
+  EXPECT_NE(mixed_has_size0, mixed_has_size1)
+      << "member switches differ, so exactly one wrap-around size field must be emitted:\n"
+      << mixed_kernel;
 }
 
 TEST(IndirectLoadCodegenFusedGroupTest, PostReduceFusedSimtGroupUsesPerTileInvocation) {

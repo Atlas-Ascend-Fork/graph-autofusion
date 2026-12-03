@@ -257,7 +257,10 @@ CV_COMMON_MIX_WHITE_LIST = [
     12305,
     12353,
     12369,
+    16385,
+    16401,
     16449,
+    16465,
     28673,
     28689,
     28737,
@@ -717,12 +720,20 @@ def _set_platform_from_compile_target(codegen_context):
         soc_version = get_soc_spec("SOC_VERSION") or ""
 
     ub_size = int(get_soc_spec("ub_size"))
-    ascir.utils.set_platform(
+    target = (
         npu_arch,
         codegen_context.static_compile_vector_core_num,
         ub_size,
         soc_version,
     )
+    if requires_full_soc_version:
+        try:
+            l2_size = int(get_soc_spec("L2_SIZE"))
+        except (RuntimeError, TypeError, ValueError):
+            l2_size = 0
+        if l2_size > 0:
+            target += (l2_size,)
+    ascir.utils.set_platform(*target)
     return npu_arch
 
 
@@ -2086,6 +2097,16 @@ def is_matmul_relu_fixpip(tiling_info, cube_info):
     return cube_info[4] and (key & 0x30000) != 0x30000 and (key & ~0x30050) in (1, 2)
 
 
+MATMUL_HF32_ENABLE_BIT = 0x40
+
+
+def _matmul_uses_hf32(cube_attributes, is_batch):
+    mode = cube_attributes.get("enable_hf32", False)
+    if is_batch:
+        return bool(mode)
+    return bool(mode & MATMUL_HF32_ENABLE_BIT)
+
+
 def _is_fp32_large_k(a_trans, a_shape, cube_output_type_size, enable_hf32):
     """fp32类型且K轴>=2048且未启用hf32时, CV融合不能选择UB模板(精度问题), 需走common兜底"""
     if cube_output_type_size != 4:  # 非fp32
@@ -2430,6 +2451,7 @@ def create_matmul_dynamic_tiling_data(temp_dir, cube_info):
             "MatMulV3TilingDataCopy",
             "MatMulV3TilingData",
             "MatMulToMulBasicTilingData",
+            "MatMulFmaTilingData",
             "MatMulV3KEqZeroBasicTilingData",
         )
     )
@@ -2913,7 +2935,7 @@ def ascbc_matmul_kernel_tiling_pro(
         compile_context,
         tiling_info,
         cube_info,
-        enable_hf32=cube_attributes.get("enable_hf32", False),
+        enable_hf32=_matmul_uses_hf32(cube_attributes, is_batch),
     )
 
 
@@ -2975,7 +2997,7 @@ def ascbc_matmul_kernel_dynamic_tiling_pro(
         _origin_outputs_,
     ]
     a_trans = 1 if cube_attributes.get("transpose_x1", False) else 0
-    enable_hf32 = cube_attributes.get("enable_hf32", False)
+    enable_hf32 = _matmul_uses_hf32(cube_attributes, is_batch)
     if is_fp32_large_k_matmul_dynamic(cube_info, a_trans, enable_hf32):
         use_cv_common[0] = True
         logger.info("CV fusion op, fp32 large K dynamic, force use_cv_common")

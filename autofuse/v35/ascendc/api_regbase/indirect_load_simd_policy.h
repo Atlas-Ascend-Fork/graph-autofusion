@@ -292,6 +292,10 @@ struct IndirectLoadSimdAddressContext {
   uint32_t input_inner;
   uint32_t index_inner;
   bool inner_layout_matches;
+  // [负索引支持] 回绕尺寸（输入张量 gather 轴逻辑 size）：由 InitIndirectLoadSimdAddressContext
+  // 的 input_axis 实参填充（此前该实参被 (void) 忽略）。仅 NegativeSupport 开启的 CaseTag 消费；
+  // 关闭时字段为死数据，不产生任何指令（模板内部结构，不影响 codegen golden）。
+  uint32_t input_axis_size;
 };
 
 enum class IndirectLoadSimdAddressMode : uint8_t {
@@ -325,6 +329,23 @@ __simd_callee__ inline void IndirectLoadSimdDivMod(MicroAPI::RegTensor<uint32_t>
   MicroAPI::Div(quotient, value, divisor_reg, mask);
   MicroAPI::Mul(product, quotient, divisor_reg, mask);
   MicroAPI::Sub(remainder, value, product, mask);
+}
+
+// [负索引支持] 向量化负索引转正：索引寄存器按 int32 解释，负 lane 加回绕尺寸后合并回写
+// （与单算子 gather.h ConvertNegIndices 同款指令序列）。仅 NegativeSupport 开启时发射指令，
+// 关闭时为空函数体，零额外开销。int64 索引沿用现有 SIMD 窄化路径（先转 int32），要求输入
+// 轴尺寸和回绕后索引可落入 int32 值域（与单算子限制一致）。
+template <bool NegativeSupport>
+__simd_callee__ inline void IndirectLoadSimdNormalizeNegativeIndex(MicroAPI::RegTensor<uint32_t> &index,
+                                                                   uint32_t input_axis_size, MicroAPI::MaskReg mask) {
+  if constexpr (NegativeSupport) {
+    auto &signed_index = reinterpret_cast<MicroAPI::RegTensor<int32_t> &>(index);
+    MicroAPI::MaskReg is_negative;
+    MicroAPI::RegTensor<int32_t> adjusted;
+    MicroAPI::CompareScalar<int32_t, CMPMODE::LT>(is_negative, signed_index, 0, mask);
+    MicroAPI::Adds(adjusted, signed_index, static_cast<int32_t>(input_axis_size), is_negative);
+    MicroAPI::Copy<int32_t, MicroAPI::MaskMergeMode::MERGING>(signed_index, adjusted, is_negative);
+  }
 }
 
 template <size_t Index, typename First, typename... Rest>

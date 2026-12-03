@@ -14,6 +14,7 @@
 #include "tests/framework/broadcast_backward/broadcast_backward_test_utils.h"
 #include "tests/framework/broadcast_backward/broadcast_backward_ut_utils.h"
 #include "optimize/graph_pass/broadcast_backward_pass.h"
+#include "optimize/graph_pass/broadcast_backward_shared_split.h"
 
 namespace {
 using af::AscGraph;
@@ -225,4 +226,34 @@ TEST(BroadcastBackwardPassSt, MovesFullBackwardWhenScalarBranchKeepsResidualAxis
   EXPECT_TRUE(IsConnected(graph, "merge", "A1"));
   EXPECT_TRUE(IsConnected(graph, "A1", "backward_broadcast_merge_0"));
   EXPECT_TRUE(IsConnected(graph, "backward_broadcast_merge_0", "store"));
+}
+
+TEST(BroadcastBackwardPassSt, MergesBackEquivalentTailCastAfterSharedBroadcastSplit) {
+  // 广播被两个单消费 Cast 共享：拆分后形成两条"广播+尾 Cast"纯链，回滚时广播链与
+  // 等价尾 Cast 一并合并去重，覆盖 MergeEquivalentTailCast 的 ST 集成路径。
+  const auto s0 = Sym("s0");
+  const auto s1 = Sym("s1");
+  auto graph = AscGraphBuilder("broadcast_backward_split_tail_cast_roundtrip_st")
+                   .Loops({s0, s1})
+                   .Data("data", 0)
+                   .Load("load", "data", kCompactRepeats, kCompactStrides)
+                   .Broadcast("brc", "load", {s0, s1})
+                   .Cast("cast1", "brc", af::DT_FLOAT16)
+                   .Cast("cast2", "brc", af::DT_FLOAT16)
+                   .Abs("abs1", "cast1")
+                   .Abs("abs2", "cast2")
+                   .Store("store1", "abs1")
+                   .Output("output1", "store1")
+                   .Store("store2", "abs2")
+                   .Output("output2", "store2")
+                   .Build();
+  CompleteApiInfo(graph);
+  ASSERT_EQ(optimize::broadcast_backward_shared_split::SplitSharedBroadcastConsumers(graph), af::SUCCESS);
+  ASSERT_EQ(optimize::broadcast_backward_shared_split::MergeSharedBroadcastConsumers(graph), af::SUCCESS);
+  EXPECT_FALSE(HasNode(graph, "brc_consumer_split_1"));
+  EXPECT_FALSE(HasNode(graph, "cast2"));
+  EXPECT_TRUE(IsConnected(graph, "brc", "cast1"));
+  EXPECT_TRUE(IsConnected(graph, "cast1", "abs1"));
+  EXPECT_TRUE(IsConnected(graph, "cast1", "abs2"));
+  EXPECT_EQ(FindNode(graph, "cast1")->GetOutDataAnchor(0)->GetPeerInDataAnchors().size(), 2U);
 }

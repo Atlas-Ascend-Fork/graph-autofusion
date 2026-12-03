@@ -118,6 +118,21 @@ class SimtRuntimeSizeRegistry {
   static std::string ShiftFieldRef(size_t index) {
     return "context." + ShiftFieldName(index);
   }
+  // [u32 变体 32 位 magic] 与 rt_size_N 配对的 32 位公式 magic/shift（仅 fused u32 变体的
+  // FusedCtx 发射并预算；单 gather Context 的 magic 字段已随偏移宽度声明，无需另配）。
+  // 32 位 body 的除法走 32 位乘移序列：64 位 mulhi 在 AIV 上是长序列且引发寄存器溢出。
+  static std::string Magic32FieldName(size_t index) {
+    return "rt_div_magic32_" + std::to_string(index);
+  }
+  static std::string Shift32FieldName(size_t index) {
+    return "rt_div_shift32_" + std::to_string(index);
+  }
+  static std::string Magic32FieldRef(size_t index) {
+    return "context." + Magic32FieldName(index);
+  }
+  static std::string Shift32FieldRef(size_t index) {
+    return "context." + Shift32FieldName(index);
+  }
 
   // 除数静态：字面量除法（aicc 折叠）；除数运行期：magic 乘移除法。返回值为商表
   // 达式；quotient_var 非空时改为「先声明商变量再引用」两段式（避免上层取模展开
@@ -128,16 +143,20 @@ class SimtRuntimeSizeRegistry {
     const std::string rendered = InlineOrContext(divisor, tpipe, offset_type);
     size_t index = 0UL;
     const bool is_runtime = TryGetContextIndex(divisor, tpipe, index);
+    // Context 带 32 位 magic 对且偏移类型为 uint32_t 时改走 32 位字段（三实参全 u32）。
+    const bool use_magic32 = with_magic32_ && offset_type == "uint32_t";
+    const std::string magic_ref = use_magic32 ? Magic32FieldRef(index) : MagicFieldRef(index);
+    const std::string shift_ref = use_magic32 ? Shift32FieldRef(index) : ShiftFieldRef(index);
     if (quotient_var != nullptr && is_runtime) {
       *quotient_var = "index_div_" + std::to_string(div_quotient_count_++);
       quotient_stmts_.push_back("    const " + offset_type + " " + *quotient_var + " = Simt::UintDiv(" + dividend +
-                                ", " + MagicFieldRef(index) + ", " + ShiftFieldRef(index) + ");");
+                                ", " + magic_ref + ", " + shift_ref + ");");
       return *quotient_var;
     }
     if (!is_runtime) {
       return "(" + dividend + ") / " + rendered;
     }
-    return "Simt::UintDiv(" + dividend + ", " + MagicFieldRef(index) + ", " + ShiftFieldRef(index) + ")";
+    return "Simt::UintDiv(" + dividend + ", " + magic_ref + ", " + shift_ref + ")";
   }
 
   // 取模展开为 x - div(x) * divisor（乘法廉价；div(x) 的除数与本层除数一致，直
@@ -150,8 +169,10 @@ class SimtRuntimeSizeRegistry {
     if (!TryGetContextIndex(divisor, tpipe, index)) {
       return "(" + value + ") % " + rendered;
     }
-    return "(" + value + " - Simt::UintDiv(" + value + ", " + MagicFieldRef(index) + ", " + ShiftFieldRef(index) +
-           ") * " + rendered + ")";
+    const bool use_magic32 = with_magic32_ && offset_type == "uint32_t";
+    const std::string magic_ref = use_magic32 ? Magic32FieldRef(index) : MagicFieldRef(index);
+    const std::string shift_ref = use_magic32 ? Shift32FieldRef(index) : ShiftFieldRef(index);
+    return "(" + value + " - Simt::UintDiv(" + value + ", " + magic_ref + ", " + shift_ref + ") * " + rendered + ")";
   }
 
   // 一次坐标分解内累积的商变量声明（发射坐标行前先落地，避免重复内联）。
@@ -162,6 +183,15 @@ class SimtRuntimeSizeRegistry {
 
   size_t div_quotient_count_ = 0UL;
   std::vector<std::string> quotient_stmts_;
+  // 变体发射开关：当前 Context 是否带 32 位 magic 对（见 Magic32FieldName）。开启且偏移类型为
+  // uint32_t 时 UintDiv 改走 32 位字段；u64 变体与单 gather 路径恒为关闭。
+  void SetMagic32(bool enabled) {
+    with_magic32_ = enabled;
+  }
+  bool HasMagic32() const {
+    return with_magic32_;
+  }
+  bool with_magic32_ = false;
   std::vector<std::string> TakeEntries() {
     return std::move(entries_);
   }
@@ -180,7 +210,8 @@ class SimtRuntimeSizeRegistry {
 Status GenerateSimtContextDefinition(const std::string &context_name,
                                      const std::vector<ascgen_utils::indirect_load::SimtGmTensorMetadata> &gm_tensors,
                                      bool has_output_inner_size, bool has_idx_table, const std::string &offset_type,
-                                     const std::vector<std::string> &runtime_size_exprs, std::stringstream &ss) {
+                                     const std::vector<std::string> &runtime_size_exprs, bool negative_index_support,
+                                     std::stringstream &ss) {
   ss << "struct " << context_name << " {" << std::endl;
   for (const auto &tensor : gm_tensors) {
     std::string dtype;
@@ -208,6 +239,12 @@ Status GenerateSimtContextDefinition(const std::string &context_name,
   // 段传入；字段序与 GenerateSimtContextInitializer 的初始化序一致。
   for (size_t i = 0UL; i < runtime_size_exprs.size(); ++i) {
     ss << "  uint64_t " << SimtRuntimeSizeRegistry::FieldName(i) << ";" << std::endl;
+  }
+  // [负索引支持] 回绕尺寸经 Context 传入：kernel 在索引乘 input_axis_stride 前转正。
+  // 字段置于 rt_size 区之后、magic/shift 之前——聚合初始化只覆盖到本字段为止，其后
+  // magic/shift/output_inner_div 保持尾部零值省略语义，初始化序与定义序一致。
+  if (negative_index_support) {
+    ss << "  uint64_t input_axis_size;" << std::endl;
   }
   // [SIMT 动态 shape 坐标分解加速] 与 rt_size_N 一一配对的除法 magic/shift（初
   // 始化一次，热循环 UintDiv 消费），类型随偏移宽度。
@@ -699,11 +736,11 @@ af::Status BuildSimtPerLoadIndexOffsetExpressions(const ascgen_utils::indirect_l
               // 同款（对齐 :647-653）。
               const bool unit_output_stride = af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[out_dim],
                                                                                af::ops::One) == af::TriBool::kTrue;
+              const std::string wide_output = "static_cast<" + wide_type + ">(" + output_index_expr + ")";
               const std::string dividend =
-                  unit_output_stride
-                      ? "static_cast<" + wide_type + ">(" + output_index_expr + ")"
-                      : runtime_sizes.MakeRuntimeDiv(output_index_expr, logical_view.output.strides[out_dim], tpipe,
-                                                     wide_type, &quotient_var);
+                  unit_output_stride ? wide_output
+                                     : runtime_sizes.MakeRuntimeDiv(wide_output, logical_view.output.strides[out_dim],
+                                                                    tpipe, wide_type, &quotient_var);
               const std::string mod_expr = runtime_sizes.MakeRuntimeMod(dividend, view.sizes[dim], tpipe, wide_type);
               std::vector<std::string> quotient_stmts;
               runtime_sizes.TakeQuotientStmts(quotient_stmts);
@@ -784,10 +821,11 @@ af::Status BuildSimtPerLoadIndexOffsetExpressions(const ascgen_utils::indirect_l
           const bool unit_output_stride =
               af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[dim], af::ops::One) == af::TriBool::kTrue;
           std::string quotient_var;
-          const std::string dividend =
-              unit_output_stride ? "static_cast<" + wide_type + ">(" + output_index_expr + ")"
-                                 : runtime_sizes.MakeRuntimeDiv(output_index_expr, logical_view.output.strides[dim],
-                                                                tpipe, wide_type, &quotient_var);
+          const std::string wide_output = "static_cast<" + wide_type + ">(" + output_index_expr + ")";
+          const std::string dividend = unit_output_stride
+                                           ? wide_output
+                                           : runtime_sizes.MakeRuntimeDiv(wide_output, logical_view.output.strides[dim],
+                                                                          tpipe, wide_type, &quotient_var);
           const std::string mod_expr = runtime_sizes.MakeRuntimeMod(dividend, view.sizes[dim], tpipe, wide_type);
           std::vector<std::string> quotient_stmts;
           runtime_sizes.TakeQuotientStmts(quotient_stmts);
@@ -1288,9 +1326,17 @@ af::Status BuildSimtLocalRowWriteIndex(const Tensor *target, const af::Expressio
     // [动态行宽乘移除法] AIV 无硬件除法器，运行期行宽直译软件除/模是逐元素固定开销；复
     // 用注册表 MakeRuntimeDiv/MakeRuntimeMod（Context 初始化处预算 magic/shift，热循环
     // UintDiv 乘移序列）；静态行宽保持字面量除模（aicc 折叠），与既有静态产物一致。
-    const std::string quotient = runtime_sizes.MakeRuntimeDiv("local_index", inner_size, tpipe, offset_type);
-    const std::string remainder = runtime_sizes.MakeRuntimeMod("local_index", inner_size, tpipe, offset_type);
-    write_index = "(" + quotient + ") * (" + stride_expr + ") + " + remainder;
+    // [类型契约] Simt::UintDiv 为单模板参数 T UintDiv(T, T, T)，三实参必须同型；双发 32
+    // 位 body 的 Context 与 FusedCtx 的 rt_div magic/shift 字段恒为 uint64，被积元须在宽类
+    // 型上求值后截断回 offset_type（与 Load 侧 / Store 目标偏移侧的 wide_type 同法）。
+    // Context 带 32 位 magic 对（fused u32 变体）时三实参全 u32 走 32 位乘移，不提升被积元；
+    // 否则按 wide_type 契约提升到 uint64 求值后截断回 offset_type。
+    const bool u32_magic = runtime_sizes.HasMagic32() && offset_type == "uint32_t";
+    const std::string wide_type = (offset_type == "uint32_t" && !u32_magic) ? "uint64_t" : offset_type;
+    const std::string wide_local = "static_cast<" + wide_type + ">(local_index)";
+    const std::string quotient = runtime_sizes.MakeRuntimeDiv(wide_local, inner_size, tpipe, wide_type);
+    const std::string remainder = runtime_sizes.MakeRuntimeMod(wide_local, inner_size, tpipe, wide_type);
+    write_index = "static_cast<" + offset_type + ">((" + quotient + ") * (" + stride_expr + ") + " + remainder + ")";
     return af::SUCCESS;
   }
   if (!prefer_aligned_fallback) {
@@ -1349,9 +1395,10 @@ std::string BuildSimtStoreTargetOffsetExpr(const SimtOutputChain &chain,
       const bool unit_logical_stride =
           af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[dim], af::ops::One) == af::TriBool::kTrue;
       std::string quotient_var;
+      const std::string wide_output = "static_cast<" + wide_type + ">(output_index)";
       const std::string dividend = unit_logical_stride
-                                       ? "static_cast<" + wide_type + ">(output_index)"
-                                       : runtime_sizes.MakeRuntimeDiv("output_index", logical_view.output.strides[dim],
+                                       ? wide_output
+                                       : runtime_sizes.MakeRuntimeDiv(wide_output, logical_view.output.strides[dim],
                                                                       tpipe, wide_type, &quotient_var);
       const std::string mod_expr = runtime_sizes.MakeRuntimeMod(dividend, chain.target_sizes[dim], tpipe, wide_type);
       std::vector<std::string> quotient_stmts;
@@ -1845,11 +1892,11 @@ void EmitSimdParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &curren
                     const Tensor &output, const LogicalTensorInfo &input_info, const LogicalTensorInfo &index_info,
                     const ascgen_utils::indirect_load::LogicalTensorView &output_layout,
                     const ascgen_utils::indirect_load::SimdLoweringMetadata &metadata, size_t axis_pos,
-                    std::stringstream &ss) {
+                    bool negative_index_support, std::stringstream &ss) {
   const size_t rank = input_info.sizes.size();
   ss << "  using IndirectLoadSimdCase = AscendC::IndirectLoadSimdCaseTag<"
      << "static_cast<AscendC::IndirectLoadSimdFallback>(" << static_cast<int64_t>(metadata.fallback) << "), "
-     << (metadata.try_embedding ? "true" : "false") << ">;" << std::endl;
+     << (metadata.try_embedding ? "true" : "false") << (negative_index_support ? ", true" : "") << ">;" << std::endl;
   ss << "  AscendC::IndirectLoadSimdParams<IndirectLoadSimdCase, " << rank << "> indirect_load_simd_params{";
   const std::string output_offset = tpipe.tiler.Offset(current_axis, output.axis, output.axis_strides);
   if (metadata.try_embedding) {
@@ -1863,10 +1910,14 @@ void EmitSimdParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &curren
   } else if (metadata.fallback == ascgen_utils::indirect_load::SimdFallback::kStrided) {
     const std::string logical_output_size = GetSimdLogicalOutputSize(tpipe, output);
     const auto output_strides = GetSimdOutputStrides(tpipe, output, output_layout);
+    // [负索引支持] strided 布局无 input_axis 字段：开关开启时补发射回绕尺寸（Params 结构
+    // 尾部字段，聚合初始化省略时零值——关闭时保持现有文本，golden 不变）。回绕尺寸恒取
+    // 输入张量 gather 轴逻辑 size（不能取 max 或 stride）。
     ss << "static_cast<uint32_t>(" << logical_output_size << "), static_cast<uint32_t>(" << output.actual_size << "), "
        << output_offset << ", {" << JoinSizeExprs(index_info.sizes, tpipe) << "}, {"
        << JoinSizeExprs(input_info.strides, tpipe) << "}, {" << JoinSizeExprs(index_info.strides, tpipe) << "}, {"
-       << JoinSizeExprs(output_strides, tpipe) << "}";
+       << JoinSizeExprs(output_strides, tpipe) << "}"
+       << (negative_index_support ? ", " + tpipe.tiler.Size(input_info.sizes[axis_pos]) : "") << "";
   } else {
     ss << "static_cast<uint32_t>(" << output.actual_size << "), static_cast<uint32_t>(" << input.actual_size << "), "
        << output_offset << ", " << tpipe.tiler.Size(input_info.sizes[axis_pos]) << ", {"
@@ -1902,7 +1953,8 @@ af::Status GenerateSimtContextInitializer(
     const std::string &context_name, const std::vector<ascgen_utils::indirect_load::SimtGmTensorMetadata> &gm_tensors,
     const TPipe &tpipe, const std::string &output_inner_size_expr, const std::string &output_inner_dtype,
     const std::string &idx_table_expr, const std::string &idx_base_expr, const std::string &idx_row_stride_expr,
-    const std::vector<std::string> &runtime_size_exprs, const std::string &offset_type, std::stringstream &ss) {
+    const std::vector<std::string> &runtime_size_exprs, const std::string &input_axis_size_expr,
+    const std::string &offset_type, std::stringstream &ss) {
   ss << "  " << context_name << " context{";
   for (size_t i = 0UL; i < gm_tensors.size(); ++i) {
     const auto &gm_tensor = gm_tensors[i];
@@ -1931,6 +1983,13 @@ af::Status GenerateSimtContextInitializer(
   for (size_t i = 0UL; i < runtime_size_exprs.size(); ++i) {
     ss << (gm_tensors.empty() && output_inner_size_expr.empty() && idx_table_expr.empty() && i == 0UL ? "" : ", ")
        << "static_cast<uint64_t>(" << runtime_size_exprs[i] << ")";
+  }
+  // [负索引支持] 回绕尺寸（输入张量 gather 轴逻辑 size）：位于 rt_size 区之后、尾部零值
+  // magic/shift 之前，与 GenerateSimtContextDefinition 的字段序一致。
+  if (!input_axis_size_expr.empty()) {
+    const bool has_prior = !gm_tensors.empty() || !output_inner_size_expr.empty() || !idx_table_expr.empty() ||
+                           !runtime_size_exprs.empty();
+    ss << (has_prior ? ", " : "") << input_axis_size_expr;
   }
   ss << "};" << std::endl;
   // [SIMT 动态 shape 坐标分解加速] 聚合初始化（magic/shift 尾部零值初始化）后逐
@@ -2130,8 +2189,12 @@ Status IndirectLoadRegApiCall::ParseAttr(const ascir::NodeView &node) {
       GE_ASSERT_SUCCESS(ResolveSimtMetadata(node, metadata.simt, node_map));
     }
   }
-  GELOGI("[IndirectLoad] Parse codegen attrs for node[%s], axis[%ld], template_id[%d].", node->GetNamePtr(), axis_,
-         static_cast<int32_t>(template_id_));
+  // [负索引支持] SK 与 SIMT/SIMD 共用同一开关字段：属性缺失或读取失败按 false 处理
+  // （GetNegativeIndexSupport 内部兜底），不中断编译。
+  negative_index_support_ =
+      ascgen_utils::indirect_load::GetNegativeIndexSupport(std::dynamic_pointer_cast<af::AscNode>(node));
+  GELOGI("[IndirectLoad] Parse codegen attrs for node[%s], axis[%ld], template_id[%d], negative_index_support[%d].",
+         node->GetNamePtr(), axis_, static_cast<int32_t>(template_id_), negative_index_support_ ? 1 : 0);
   return af::SUCCESS;
 }
 
@@ -2341,9 +2404,9 @@ Status IndirectLoadRegApiCall::GenerateFuncDefinition(const TPipe &tpipe, const 
   const std::string context_guard = kSimtContextGuardPrefix + definition_name;
   ss << "#ifndef " << context_guard << std::endl;
   ss << "#define " << context_guard << std::endl;
-  GE_ASSERT_SUCCESS(GenerateSimtContextDefinition(context_name, simt_gm_tensors_,
-                                                  UseRuntimeOutputInnerSize(has_post_reduce_, logical_view_),
-                                                  use_prepass, offset_type, runtime_size_exprs, ss));
+  GE_ASSERT_SUCCESS(GenerateSimtContextDefinition(
+      context_name, simt_gm_tensors_, UseRuntimeOutputInnerSize(has_post_reduce_, logical_view_), use_prepass,
+      offset_type, runtime_size_exprs, negative_index_support_, ss));
   ss << "#endif" << std::endl;
   const size_t ub_output_count = static_cast<size_t>(std::count_if(
       output_chains_.begin(), output_chains_.end(), [](const SimtOutputChain &chain) { return chain.local_target; }));
@@ -2469,7 +2532,7 @@ Status IndirectLoadRegApiCall::GenerateSk(const TPipe &tpipe, const std::vector<
   GE_ASSERT_SUCCESS(SetSemanticFeature(semantic::kSk));
   ss << "{" << std::endl;
   ss << "  AscendC::IndirectLoadSk<" << x_dtype_name << ", " << index_dtype_name << ", " << x_info.sizes.size() << ", "
-     << axis_ << ">(" << std::endl;
+     << axis_ << (negative_index_support_ ? ", true" : "") << ">(" << std::endl;
   ss << "      " << x << ", " << index << ", " << y << ", " << tpipe.tmp_buf.name << "_" << tmp_iter->second << ", "
      << y.actual_size << ", " << tpipe.tiler.Offset(current_axis, y.axis, y.axis_strides) << ", "
      << tpipe.tiler.Size(x_info.sizes[axis_pos]) << ", " << JoinSizeExprs(index_info.sizes, tpipe) << ", "
@@ -2551,7 +2614,7 @@ Status IndirectLoadRegApiCall::GenerateSimd(const TPipe &tpipe, const std::vecto
   GE_ASSERT_SUCCESS(SetSemanticFeature(simd_feature));
   ss << "{" << std::endl;
   EmitSimdParams(tpipe, current_axis, input, output, input_info, index_info, logical_view_.output, simd_metadata_,
-                 axis_pos, ss);
+                 axis_pos, negative_index_support_, ss);
   const std::string tmp_name = simd_metadata_.fallback == ascgen_utils::indirect_load::SimdFallback::kStrided
                                    ? tpipe.tmp_buf.name + "_" + std::to_string(tmp_iter->second)
                                    : "";
@@ -2719,7 +2782,8 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
   const auto emit_simt_call = [&](const std::string &body_ref, const std::string &case_ref,
                                   const std::string &params_ref, const std::string &offset_arg,
                                   const std::string &indent) {
-    ss << indent << "AscendC::IndirectLoadSimt<" << input_dtype << ", " << body_ref << ", " << case_ref << ">(\n";
+    ss << indent << "AscendC::IndirectLoadSimt<" << input_dtype << ", " << body_ref << ", " << case_ref
+       << (negative_index_support_ ? ", true" : "") << ">(\n";
     ss << indent << "    input_ptr, " << body_ref << "::OutputTargets{" << targets_fields << "}, context, "
        << "static_cast<uint32_t>(" << actual_size_expr << "), " << offset_arg << ", " << params_ref << ");"
        << std::endl;
@@ -2965,6 +3029,8 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       ascgen_utils::indirect_load::TemplateLogicalView logical_view;
       size_t rank;
       int64_t axis;
+      // [负索引支持] 成员间开关独立：每成员单独读取，FusedEval 内按成员转正。
+      bool negative_index_support;
     };
     std::vector<FusedMemberData> members;
     members.reserve(member_count);
@@ -2993,6 +3059,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       md.logical_view = meta.logical_view;
       md.rank = meta.logical_view.input.sizes.size();
       md.axis = meta.axis;
+      md.negative_index_support = ascgen_utils::indirect_load::GetNegativeIndexSupport(member_node);
       GE_ASSERT_SUCCESS(ResolveSimtNodes(meta.simt.index_node_names, node_map, md.index_nodes));
       members.emplace_back(std::move(md));
     }
@@ -3314,6 +3381,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     for (const auto &fused_variant : fused_variants) {
       const std::string &body_offset_type = fused_variant.first;
       const std::string &body_suffix = fused_variant.second;
+      fused_runtime_sizes.SetMagic32(body_offset_type == "uint32_t");
       // Phase 2：FusedCtx——N 路 input 指针 + 逐成员策略参数（常量驻留）+ context 张量。
       for (size_t k = 0UL; k < member_count; ++k) {
         ss << "  using FusedCase" << body_suffix << k << " = "
@@ -3351,10 +3419,26 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         ss << "    uint64_t " << SimtRuntimeSizeRegistry::MagicFieldName(i) << ";\n";
         ss << "    uint64_t " << SimtRuntimeSizeRegistry::ShiftFieldName(i) << ";\n";
       }
+      // [u32 变体 32 位 magic] 32 位 body 的局部目标行写回除法走 32 位公式 magic/shift（三
+      // 实参全 u32；64 位 mulhi 在 AIV 上是长序列且引发寄存器溢出）。仅 u32 变体发射，u64
+      // 变体产物不变；聚合初始化尾部零值，下方逐字段预算覆盖。
+      if (body_offset_type == "uint32_t") {
+        for (size_t i = 0UL; i < fused_runtime_sizes.Entries().size(); ++i) {
+          ss << "    uint32_t " << SimtRuntimeSizeRegistry::Magic32FieldName(i) << ";\n";
+          ss << "    uint32_t " << SimtRuntimeSizeRegistry::Shift32FieldName(i) << ";\n";
+        }
+      }
       // Policy 对象存入 FusedCtx（向量侧每 tile 构造一次，热循环内只读）。
       for (size_t k = 0UL; k < member_count; ++k) {
         ss << "    AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k << ">::Policy policy"
            << k << ";\n";
+      }
+      // [负索引支持] 每成员一份回绕尺寸：成员开关独立，仅开启的成员发射字段（尾部字段，
+      // 聚合初始化不覆盖，下方逐字段赋值，与 policy 同法）。
+      for (size_t k = 0UL; k < member_count; ++k) {
+        if (members[k].negative_index_support) {
+          ss << "    uint64_t input_axis_size" << k << ";\n";
+        }
       }
       ss << "  };\n";
       ss << "  FusedCtx" << body_suffix << " fctx" << body_suffix << " = {\n";
@@ -3389,11 +3473,44 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
            << SimtRuntimeSizeRegistry::ShiftFieldName(i) << ", static_cast<uint64_t>(fctx" << body_suffix << "."
            << SimtRuntimeSizeRegistry::FieldName(i) << "));\n";
       }
+      // [u32 变体 32 位 magic] <uint32_t> 公式内部有 / divisor（u64 版本为比较/减法实现），
+      // 除数须非零且无损落入 32 位域——与 post-Reduce 写回的 output_inner_div 口径一致：为 0
+      // （空张量）以 1 代除，≥ 2^32 不预算（magic32/shift32 保持 0，此时 u32 body 被 guard
+      // 排除或 actual_size=0 循环不执行，值不被消费）。FusedCtx 初始化在 use_u32 守卫之前
+      // 无条件执行，保护不可省。
+      if (body_offset_type == "uint32_t") {
+        for (size_t i = 0UL; i < fused_runtime_sizes.Entries().size(); ++i) {
+          const std::string ctx = "fctx" + body_suffix;
+          ss << "  {\n";
+          ss << "    const uint64_t div_size = " << ctx << "." << SimtRuntimeSizeRegistry::FieldName(i) << " != 0U ? "
+             << ctx << "." << SimtRuntimeSizeRegistry::FieldName(i) << " : 1U;\n";
+          ss << "    uint32_t magic32 = 0U;\n";
+          ss << "    uint32_t shift32 = 0U;\n";
+          ss << "    if ((div_size >> 32U) == 0U) {\n";
+          ss << "      AscendC::Internal::IndirectLoadGetUintDivMagicAndShift<uint32_t>(magic32, shift32, "
+                "static_cast<uint32_t>(div_size));\n";
+          ss << "    }\n";
+          ss << "    " << ctx << "." << SimtRuntimeSizeRegistry::Magic32FieldName(i) << " = magic32;\n";
+          ss << "    " << ctx << "." << SimtRuntimeSizeRegistry::Shift32FieldName(i) << " = shift32;\n";
+          ss << "  }\n";
+        }
+      }
       // Policy 每 tile 构造一次，热循环内 FusedEval 只读。
       for (size_t k = 0UL; k < member_count; ++k) {
         ss << "  fctx" << body_suffix << ".policy" << k
            << " = AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k << ">::MakePolicy(fctx"
            << body_suffix << ".params" << k << ");\n";
+      }
+      // [负索引支持] 成员回绕尺寸：恒取该成员输入张量 gather 轴逻辑 size（不能取 max 或
+      // stride），动态 shape 下为运行期表达式；成员开关关闭时不发射（字段与赋值均无）。
+      for (size_t k = 0UL; k < member_count; ++k) {
+        if (members[k].negative_index_support) {
+          const size_t member_axis_pos = static_cast<size_t>(members[k].axis);
+          GE_ASSERT_TRUE(member_axis_pos < members[k].logical_view.input.sizes.size(),
+                         "IndirectLoad fused member[%zu] axis is out of range.", k);
+          ss << "  fctx" << body_suffix << ".input_axis_size" << k << " = static_cast<uint64_t>("
+             << tpipe.tiler.Size(members[k].logical_view.input.sizes[member_axis_pos]) << ");\n";
+        }
       }
       // Phase 3：FusedBody。线程档上限 = schedule 侧发射计划的单一真值源结果
       // （merge_info.max_thread_tier，模型与 demand 见 PlanSimtEmission）与 offset 位宽
@@ -3470,7 +3587,16 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         const auto index_result = index_values.find(members[k].index_result_tensor_id);
         GE_ASSERT_TRUE(index_result != index_values.end(), "Fused member[%zu] index result tensor has no scalar value.",
                        k);
-        ss << "        const OffsetType idx" << k << " = static_cast<OffsetType>(" << index_result->second << ");\n";
+        // [负索引支持] 成员开关独立：开启时先按有符号表达式回绕（idx < 0 ? idx + dim : idx），
+        // 再 static_cast<OffsetType>（OffsetType 无符号，先转换会使负值判断失效）；dim 取
+        // FusedCtx.input_axis_sizeK。关闭时与既有文本一致。
+        if (members[k].negative_index_support) {
+          ss << "        const auto raw_idx" << k << " = static_cast<int64_t>(" << index_result->second << ");\n";
+          ss << "        const OffsetType idx" << k << " = static_cast<OffsetType>(raw_idx" << k << " < 0 ? raw_idx"
+             << k << " + static_cast<int64_t>(context.input_axis_size" << k << ") : raw_idx" << k << ");\n";
+        } else {
+          ss << "        const OffsetType idx" << k << " = static_cast<OffsetType>(" << index_result->second << ");\n";
+        }
         ss << "        OffsetType input_offset" << k << " = static_cast<OffsetType>(addr" << k << ".input_base);\n";
         ss << "        if constexpr (uses_input_axis" << k << ") {\n";
         ss << "          input_offset" << k << " += idx" << k << " * static_cast<OffsetType>(context.policy" << k
@@ -3713,9 +3839,18 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     GE_ASSERT_TRUE(local_chain != output_chains_.end(), "IndirectLoad SIMT post Reduce local output is missing.");
     GE_ASSERT_SUCCESS(Tensor::DtypeName(local_chain->dtype, output_inner_dtype));
   }
-  GE_ASSERT_SUCCESS(GenerateSimtContextInitializer(context_name, simt_gm_tensors_, tpipe, output_inner_size_expr,
-                                                   output_inner_dtype, idx_table_expr, idx_base_expr,
-                                                   idx_row_stride_expr, runtime_size_exprs, offset_type, ss));
+  // [负索引支持] 回绕尺寸：输入张量在 gather 轴上的逻辑 size（不能取 max 或 stride），
+  // 动态 shape 下为运行期表达式；开关关闭时置空，Context 布局与初始化均保持现状。
+  std::string input_axis_size_expr;
+  if (negative_index_support_) {
+    const size_t axis_pos = static_cast<size_t>(axis_);
+    GE_ASSERT_TRUE(axis_pos < logical_view_.input.sizes.size(), "IndirectLoad SIMT axis is out of range, node[%s].",
+                   node_name.c_str());
+    input_axis_size_expr = "static_cast<uint64_t>(" + tpipe.tiler.Size(logical_view_.input.sizes[axis_pos]) + ")";
+  }
+  GE_ASSERT_SUCCESS(GenerateSimtContextInitializer(
+      context_name, simt_gm_tensors_, tpipe, output_inner_size_expr, output_inner_dtype, idx_table_expr, idx_base_expr,
+      idx_row_stride_expr, runtime_size_exprs, input_axis_size_expr, offset_type, ss));
   GE_ASSERT_SUCCESS(
       GenerateSimtInvocation(tpipe, input_dtype, outer_tb_var, use_prepass ? &prepass_plan : nullptr, ss));
   ss << "}" << std::endl;

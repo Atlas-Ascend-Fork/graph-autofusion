@@ -203,15 +203,17 @@ PyObject *UtilsSetPlatform(const PyObject *self_pyobject, PyObject *args, const 
   const char *platform = nullptr;
   long long vector_core_num = 0;
   long long ub_size = 0;
+  long long l2_size = 0;
   const char *soc_version = nullptr;
-  if (PyArg_ParseTuple(args, "sLL|s", &platform, &vector_core_num, &ub_size, &soc_version) == kPythonFail) {
-    return PyErr_Format(PyExc_TypeError, "UtilsSetPlatform param parse failed, expected string, long, long");
+  if (PyArg_ParseTuple(args, "sLL|sL", &platform, &vector_core_num, &ub_size, &soc_version, &l2_size) == kPythonFail) {
+    return PyErr_Format(PyExc_TypeError, "UtilsSetPlatform param parse failed, expected (str, int, int[, str[, int]])");
   }
   PY_ASSERT_NOTNULL(platform);
   ge::PlatformInfo platform_info;
   platform_info.soc_ver = std::string(platform);
   platform_info.aiv_num = static_cast<int64_t>(vector_core_num);
   platform_info.ub_size = static_cast<int64_t>(ub_size);
+  platform_info.l2_size = static_cast<int64_t>(l2_size);
   const std::string full_soc_version = (soc_version == nullptr) ? std::string() : std::string(soc_version);
   if (ge::PlatformContext::GetInstance().SetPlatformTarget(platform_info, full_soc_version) != af::SUCCESS) {
     return PyErr_Format(PyExc_RuntimeError, "UtilsSetPlatform failed: npu arch and soc version are inconsistent");

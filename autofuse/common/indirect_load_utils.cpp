@@ -350,17 +350,9 @@ af::AscNodePtr GetPostReduceInputProducer(const af::AscNodePtr &node) {
   return FindPostReduceChain(node).input_producer;
 }
 
-af::AscNodePtr GetSimtPostReduceLocalProducer(const af::AscNodePtr &node) {
-  const auto chain = FindPostReduceChain(node);
-  const auto reduce = chain.reduce;
-  const auto input_producer = chain.input_producer;
-  if (reduce == nullptr) {
-    return nullptr;
-  }
-  // Materialize the shared pre-reduction value when the normalization tail
-  // consumes it as well. A scalar evaluator cannot expose intermediate values
-  // through the single UB target reserved for the reduction input.
-  std::unordered_set<const af::AscNode *> tail;
+namespace {
+// 归约后尾链闭包：Reduce 自身及其全部下游节点。
+void CollectPostReduceTailNodes(const af::AscNodePtr &reduce, std::unordered_set<const af::AscNode *> &tail) {
   std::vector<af::AscNodePtr> tail_nodes{reduce};
   for (size_t i = 0UL; i < tail_nodes.size(); ++i) {
     const auto current = tail_nodes[i];
@@ -374,6 +366,21 @@ af::AscNodePtr GetSimtPostReduceLocalProducer(const af::AscNodePtr &node) {
       }
     }
   }
+}
+}  // namespace
+
+af::AscNodePtr GetSimtPostReduceLocalProducer(const af::AscNodePtr &node) {
+  const auto chain = FindPostReduceChain(node);
+  const auto reduce = chain.reduce;
+  const auto input_producer = chain.input_producer;
+  if (reduce == nullptr) {
+    return nullptr;
+  }
+  // Materialize the shared pre-reduction value when the normalization tail
+  // consumes it as well. A scalar evaluator cannot expose intermediate values
+  // through the single UB target reserved for the reduction input.
+  std::unordered_set<const af::AscNode *> tail;
+  CollectPostReduceTailNodes(reduce, tail);
   auto local_producer = input_producer;
   auto boundary = input_producer;
   while (boundary != nullptr && boundary != node) {
@@ -394,6 +401,22 @@ af::AscNodePtr GetSimtPostReduceLocalProducer(const af::AscNodePtr &node) {
     boundary = producer;
   }
   return local_producer;
+}
+
+bool IsSimtValueConsumedByPostReduceTail(const af::AscNodePtr &node) {
+  const auto reduce = GetPostReduceConsumer(node);
+  if (node == nullptr || reduce == nullptr) {
+    return false;
+  }
+  std::unordered_set<const af::AscNode *> tail;
+  CollectPostReduceTailNodes(reduce, tail);
+  for (const auto &out : node->GetOutDataNodes()) {
+    const auto consumer = std::dynamic_pointer_cast<af::AscNode>(out);
+    if (consumer != nullptr && consumer != reduce && tail.count(consumer.get()) != 0UL) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool ShouldSkipTpipeTensorCollection(const af::AscNodePtr &node) {
@@ -548,6 +571,16 @@ bool HasLoweringMetadata(const af::AscNodePtr &node) {
   }
   const auto metadata = node->GetOpDesc()->TryGetExtAttr(kLoweringMetadataAttr, IndirectLoadLoweringMetadata{});
   return metadata.version == 1U && metadata.axis >= 0L && metadata.outer_axis != af::kIdNone;
+}
+
+bool GetNegativeIndexSupport(const af::AscNodePtr &node) {
+  if (node == nullptr || node->attr.ir_attr == nullptr) {
+    return false;
+  }
+  bool negative_index_support = false;
+  // 属性缺失或读取失败按 false 处理（缺省零行为变化），不中断编译。
+  (void)node->attr.ir_attr->GetAttrValue(kNegativeIndexSupportAttr, negative_index_support);
+  return negative_index_support;
 }
 
 namespace {

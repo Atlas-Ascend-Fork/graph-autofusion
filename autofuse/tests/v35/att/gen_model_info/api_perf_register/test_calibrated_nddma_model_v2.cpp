@@ -18,6 +18,47 @@
 
 namespace att {
 namespace {
+TEST(CalibratedNddmaModelV2, DenseInt64NddmaMatchesHoldoutAndRejectsOtherLayouts) {
+  NddmaDescriptorInfo descriptor;
+  descriptor.output_dims = {CreateExpr(56), CreateExpr(256)};
+  descriptor.input_strides = {CreateExpr(256), CreateExpr(1)};
+  descriptor.output_strides = {CreateExpr(256), CreateExpr(1)};
+  descriptor.vectorized_axis = {0, 1};
+  NddmaModelResult result;
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "int64", CreateExpr(64), result, false, true), af::SUCCESS);
+  ASSERT_TRUE(result.selected);
+  EXPECT_EQ(result.model_name, "NDDMA_ND_MULTICORE_DENSE_INT64_V1");
+  constexpr double kHoldoutCycles = 8997.0;
+  EXPECT_NEAR(GetNddmaConstCycles(result.cycles), kHoldoutCycles, kHoldoutCycles * 0.05);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(64), result, false, true), af::SUCCESS);
+  EXPECT_NE(result.model_name, "NDDMA_ND_MULTICORE_DENSE_INT64_V1");
+  descriptor.input_strides[0] = CreateExpr(260);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "int64", CreateExpr(64), result, false, true), af::SUCCESS);
+  EXPECT_NE(result.model_name, "NDDMA_ND_MULTICORE_DENSE_INT64_V1");
+  descriptor.input_strides[0] = CreateExpr(256);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "int64", CreateExpr(32), result, false, true), af::SUCCESS);
+  EXPECT_NE(result.model_name, "NDDMA_ND_MULTICORE_DENSE_INT64_V1");
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "int64", CreateExpr(64), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, "NDDMA_ND_MULTICORE_DENSE_INT64_V1");
+
+  const Expr rows = CreateExpr("dense_int64_rows");
+  descriptor.output_dims[0] = rows;
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "int64", CreateExpr(64), result, false, true), af::SUCCESS);
+  bool found_guard = false;
+  for (const auto &term : result.ternary_ops) {
+    if (Str(term.first).find("nddma_dense_int64") == std::string::npos) {
+      continue;
+    }
+    found_guard = true;
+    const auto guard = term.second.DeepCopyIfCase();
+    int64_t violation = 0;
+    ASSERT_TRUE(guard->GetCondLeft().Replace({{rows, CreateExpr(56)}}).GetConstValue(violation));
+    EXPECT_EQ(violation, 0);
+    ASSERT_TRUE(guard->GetCondLeft().Replace({{rows, CreateExpr(65)}}).GetConstValue(violation));
+    EXPECT_GT(violation, 0);
+  }
+  EXPECT_TRUE(found_guard);
+}
 TEST(CalibratedNddmaModelV2, SparseNg2SymbolicDomainMatchesConcreteDescriptors) {
   const Expr tile = CreateExpr("ng2_sparse_tile");
   for (const char *dtype : {"uint8", "float16", "float32", "int64"}) {

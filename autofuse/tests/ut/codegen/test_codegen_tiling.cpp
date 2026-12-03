@@ -5629,7 +5629,7 @@ TEST_F(TestCodegenTiling, TestBatchMatmulDynamicShapeFuse) {
   EXPECT_NE(common_source.find("tiling_data->cv_tiling_data.fusion_mode = 1;"), std::string::npos);
   EXPECT_NE(common_source.find("const bool aiv_only = is_cv_safety_aiv_only_mode(cube_tiling_key);"),
             std::string::npos);
-  EXPECT_NE(common_source.find("launch_block_dim = aiv_only ? block_dim"), std::string::npos);
+  EXPECT_NE(common_source.find("launch_block_dim = aiv_only ? std::max(cube_block_dim, block_dim)"), std::string::npos);
   EXPECT_NE(common_source.find("mix_mode = is_cv_safety_fusion_mode(cube_tiling_key)"), std::string::npos);
   EXPECT_NE(common_source.find("cv_aic_num = is_cv_safety_blockidx_scheduled_mode(cube_tiling_key)"),
             std::string::npos);
@@ -8541,6 +8541,19 @@ int main() {
 })";
     ASSERT_TRUE(CompileAndRunCode(source));
   }
+}
+
+TEST_F(TestCodegenTiling, MatmulFmaCommonUsesAivOnlyForEachTranspose) {
+  std::stringstream helpers;
+  codegen::AppendCvSafetyMixModeHelperDefs(helpers, false);
+  const std::string source = "#include <cstdint>\n" + helpers.str() + R"(
+int main() {
+  for (const int64_t key : {16385, 16401, 16449, 16465}) {
+    if (is_cv_safety_fusion_mode(key) != 2) { return 1; }
+  }
+  return is_cv_safety_fusion_mode(1) == 2;
+})";
+  ASSERT_TRUE(CompileAndRunCode("#include <initializer_list>\n" + source));
 }
 
 TEST_F(TestCodegenTiling, StreamKIdleCubeStillNotifiesPairedVectors) {

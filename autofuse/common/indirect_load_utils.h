@@ -29,6 +29,7 @@ constexpr size_t kIndexTensorIndex = 1UL;
 constexpr char kTemplateLogicalViewAttr[] = "af.internal.indirect_load.logical_view";
 constexpr char kAccessInfoAttr[] = "af.internal.indirect_load.access_info";
 constexpr char kLoweringMetadataAttr[] = "af.internal.indirect_load.lowering_metadata";
+constexpr char kNegativeIndexSupportAttr[] = "negative_index_support";
 
 enum class TemplateRole : int64_t {
   kNone,
@@ -523,6 +524,8 @@ af::AscNodePtr GetPostReduceConsumer(const af::AscNodePtr &node);
 af::AscNodePtr GetPostReduceInputProducer(const af::AscNodePtr &node);
 // Returns the SIMT/normal materialization boundary, which may precede the Reduce input.
 af::AscNodePtr GetSimtPostReduceLocalProducer(const af::AscNodePtr &node);
+// Returns true when a node downstream of the post Reduce consumes the IndirectLoad value itself.
+bool IsSimtValueConsumedByPostReduceTail(const af::AscNodePtr &node);
 // Returns the terminal tensor ID of a chain whose API emission is skipped.
 ascir::TensorId FindSkippedChainResultTensor(const af::AscNodePtr &root);
 bool ShouldSkipTpipeTensorCollection(const af::AscNodePtr &node);
@@ -539,6 +542,9 @@ bool IsIndexSourceConverged(const af::AscNodePtr &indirect_load);
 af::Status SetLoweringMetadata(const af::AscNodePtr &node, const IndirectLoadLoweringMetadata &metadata);
 af::Status GetLoweringMetadata(const af::AscNodePtr &node, IndirectLoadLoweringMetadata &metadata);
 bool HasLoweringMetadata(const af::AscNodePtr &node);
+// [负索引支持] 读取 IndirectLoad 的 negative_index_support 开关（属性名与单算子 Gather 一致）。
+// 属性缺失、ir_attr 为空或读取失败时统一按 false 处理，不中断编译（缺省零行为变化）。
+bool GetNegativeIndexSupport(const af::AscNodePtr &node);
 af::Status FinalizeLoweringMetadata(const af::AscNodePtr &node, bool &is_supported);
 // [共享 side-input 外部 store] 调度侧 SIMT 区域折叠：输出链侧节点被 IL 前向闭包外直连
 // Store 消费（融合 kernel 的另一路输出）且该 Store 消费者全部为 Output（kernel 输出汇聚

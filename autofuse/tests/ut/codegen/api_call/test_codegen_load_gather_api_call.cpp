@@ -1086,3 +1086,185 @@ TEST(CodegenKernel, LoadGatherApiCall_WhenLastAxisOutputIsPaddedWithBlockInnerAx
                                 "(int64_t)z5z6t_size], (s4)/(1), (z0z1z2z3b_size * z5z6t_size), tmp_buf_0, "
                                 "z5z6t_size, ((8 * Ceiling((Rational(1 , 8) * z5z6t_size))))/(1));\n"});
 }
+
+// A3（910C，V1 向量路径）回归：输出为 3 轴向量化视图（行组 stride = 行步进×中间轴 size、
+// 行 stride = 行步进、最内轴单位步进）时按均匀行折叠发射——向量化长度为逻辑元素数
+// （行数×inner），inner/row_stride 承载行间 padding。修复前该形态命中
+// GetGatherCallLayout 的 GE_ASSERT_TRUE 早退，经 ErrorResult::operator T() 静默返回
+// 全空 layout，发射出 "GatherExtend(..., 512, , tmp_buf_0)" 的非法 C++（设备侧 E40021）。
+TEST(CodegenKernel, LoadGatherApiCall_WhenLastAxisOutputIs3AxisPaddedRows) {
+  std::string binaryname = "GatherExtend";
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  af::AscGraph graph("test");
+  auto current_axis = CreateGraphAttrAxisIsLastAxisAndParamHasMoreThanOneAxis<ge::DT_FLOAT>(graph, tiler, 4);
+  auto node = graph.FindNode("gather");
+  node->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+  af::AxisId block_inner_id = af::kIdNone;
+  af::AxisId tile_outer_id = af::kIdNone;
+  af::AxisId tile_inner_id = af::kIdNone;
+  for (const auto &axis : graph.GetAllAxis()) {
+    if (axis->name == "z0z1z2z3b") {
+      block_inner_id = axis->id;
+    }
+    if (axis->name == "z5z6T") {
+      tile_outer_id = axis->id;
+    }
+    if (axis->name == "z5z6t") {
+      tile_inner_id = axis->id;
+    }
+  }
+  ASSERT_NE(block_inner_id, af::kIdNone);
+  ASSERT_NE(tile_outer_id, af::kIdNone);
+  ASSERT_NE(tile_inner_id, af::kIdNone);
+  const auto row_stride = af::Symbol(8);
+  // 与调度器同源：行组步进从输出张量自身 repeats 构造（SetVectorizedStridesForTensor
+  // 同款口径），保证均匀行条件可静态证明（Ceiling 形态的 axis.size 与 repeats 不同源，
+  // 会退化为不可证）。
+  const auto &out_axes = node->outputs[0].attr.axis;
+  const auto mid_it = std::find(out_axes.begin(), out_axes.end(), tile_outer_id);
+  ASSERT_NE(mid_it, out_axes.end());
+  const auto mid_size = node->outputs[0].attr.repeats[mid_it - out_axes.begin()];
+  node->outputs[0].attr.vectorized_axis = {block_inner_id, tile_outer_id, tile_inner_id};
+  node->outputs[0].attr.vectorized_strides = {af::sym::Mul(row_stride, mid_size), row_stride, One};
+  tpipe.AddTensor(node->inputs[0]);
+  tpipe.AddTensor(node->inputs[1]);
+  tpipe.AddTensor(node->outputs[0]);
+  codegen::ApiTensor x1;
+  codegen::ApiTensor x2;
+  x1.id = node->inputs[0].attr.mem.tensor_id;
+  x2.id = node->inputs[1].attr.mem.tensor_id;
+  codegen::GatherApiCall call("GatherExtend");
+  EXPECT_EQ(call.Init(node), 0);
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  std::string result;
+  auto status = call.Generate(tpipe, current_axis, result);
+  EXPECT_EQ(status, af::SUCCESS);
+  EXPECT_EQ(result, std::string{"GatherExtend(local_2, global_0[z0z1z2z3 * (s4)/(1)], global_1[(int64_t)z5z6T * "
+                                "(int64_t)z5z6t_size], (s4)/(1), (z0z1z2z3b_size * (s5 * s6 / (z5z6t_size)) * "
+                                "z5z6t_size), tmp_buf_0, z5z6t_size, 8);\n"});
+  EXPECT_EQ(result.find(", ,"), std::string::npos);
+}
+
+// 与上一用例同视图，但行组 stride 与均匀行条件不符（无法静态证明
+// stride == row_stride × Π(更内非最内轴 size)）：必须以 codegen 失败显式拒绝，
+// 而不是静默发射空参（修复前 GE_ASSERT_TRUE 早退返回全空 layout，生成非法 C++）。
+TEST(CodegenKernel, LoadGatherApiCall_WhenLastAxisOutputIs3AxisNonUniformRows) {
+  std::string binaryname = "GatherExtend";
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  af::AscGraph graph("test");
+  auto current_axis = CreateGraphAttrAxisIsLastAxisAndParamHasMoreThanOneAxis<ge::DT_FLOAT>(graph, tiler, 4);
+  auto node = graph.FindNode("gather");
+  node->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+  af::AxisId block_inner_id = af::kIdNone;
+  af::AxisId tile_outer_id = af::kIdNone;
+  af::AxisId tile_inner_id = af::kIdNone;
+  for (const auto &axis : graph.GetAllAxis()) {
+    if (axis->name == "z0z1z2z3b") {
+      block_inner_id = axis->id;
+    }
+    if (axis->name == "z5z6T") {
+      tile_outer_id = axis->id;
+    }
+    if (axis->name == "z5z6t") {
+      tile_inner_id = axis->id;
+    }
+  }
+  ASSERT_NE(block_inner_id, af::kIdNone);
+  ASSERT_NE(tile_outer_id, af::kIdNone);
+  ASSERT_NE(tile_inner_id, af::kIdNone);
+  const auto row_stride = af::Symbol(8);
+  node->outputs[0].attr.vectorized_axis = {block_inner_id, tile_outer_id, tile_inner_id};
+  node->outputs[0].attr.vectorized_strides = {af::Symbol(16), row_stride, One};
+  tpipe.AddTensor(node->inputs[0]);
+  tpipe.AddTensor(node->inputs[1]);
+  tpipe.AddTensor(node->outputs[0]);
+  codegen::ApiTensor x1;
+  codegen::ApiTensor x2;
+  x1.id = node->inputs[0].attr.mem.tensor_id;
+  x2.id = node->inputs[1].attr.mem.tensor_id;
+  codegen::GatherApiCall call("GatherExtend");
+  EXPECT_EQ(call.Init(node), 0);
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  std::string result;
+  auto status = call.Generate(tpipe, current_axis, result);
+  EXPECT_NE(status, af::SUCCESS);
+  EXPECT_EQ(result.find("GatherExtend"), std::string::npos);
+  EXPECT_EQ(result.find(", ,"), std::string::npos);
+}
+
+// 检视回归（P2）：1 轴视图 + 未设置 strides（空表）保持旧容忍语义——按紧凑处理
+// 发射 actual_size 变量名，不因一致性强校验失败（一致性校验仅对 >=2 轴要求逐轴 strides）。
+TEST(CodegenKernel, LoadGatherApiCall_WhenLastAxisOutputIsOneAxisWithoutStrides) {
+  std::string binaryname = "GatherExtend";
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  af::AscGraph graph("test");
+  auto current_axis = CreateGraphAttrAxisIsLastAxisAndParamHasMoreThanOneAxis<ge::DT_FLOAT>(graph, tiler, 4);
+  auto node = graph.FindNode("gather");
+  node->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+  af::AxisId tile_inner_id = af::kIdNone;
+  for (const auto &axis : graph.GetAllAxis()) {
+    if (axis->name == "z5z6t") {
+      tile_inner_id = axis->id;
+    }
+  }
+  ASSERT_NE(tile_inner_id, af::kIdNone);
+  node->outputs[0].attr.vectorized_axis = {tile_inner_id};
+  node->outputs[0].attr.vectorized_strides = {};
+  tpipe.AddTensor(node->inputs[0]);
+  tpipe.AddTensor(node->inputs[1]);
+  tpipe.AddTensor(node->outputs[0]);
+  codegen::ApiTensor x1;
+  codegen::ApiTensor x2;
+  x1.id = node->inputs[0].attr.mem.tensor_id;
+  x2.id = node->inputs[1].attr.mem.tensor_id;
+  codegen::GatherApiCall call("GatherExtend");
+  EXPECT_EQ(call.Init(node), 0);
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  std::string result;
+  auto status = call.Generate(tpipe, current_axis, result);
+  EXPECT_EQ(status, af::SUCCESS);
+  EXPECT_EQ(result, std::string{"GatherExtend(local_2, global_0[z0z1z2z3 * (s4)/(1)], global_1[(int64_t)z5z6T * "
+                                "(int64_t)z5z6t_size], (s4)/(1), local_2_actual_size, tmp_buf_0);\n"});
+}
+
+// 检视回归（P2 补充）：0 轴视图（未设置 vectorized）的两种历史状态均保持旧容忍语义——
+// strides 为空、或至多一个单位步长，均 SUCCESS 且第 5 参为 actual_size 变量名；
+// 一致性校验不对 0/1 轴要求 strides 与轴数等长。
+TEST(CodegenKernel, LoadGatherApiCall_WhenOutputHasNoVectorizedAxes) {
+  const std::string expect =
+      "GatherExtend(local_2, global_0[z0z1z2z3 * (s4)/(1)], global_1[(int64_t)z5z6T * "
+      "(int64_t)z5z6t_size], (s4)/(1), local_2_actual_size, tmp_buf_0);\n";
+  for (int case_id = 0; case_id < 2; ++case_id) {
+    codegen::Tiler tiler;
+    codegen::TPipe tpipe("tpipe", tiler);
+    af::AscGraph graph("test");
+    auto current_axis = CreateGraphAttrAxisIsLastAxisAndParamHasMoreThanOneAxis<ge::DT_FLOAT>(graph, tiler, 4);
+    auto node = graph.FindNode("gather");
+    node->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+    node->outputs[0].attr.vectorized_axis = {};
+    std::vector<af::Expression> strides =
+        (case_id == 0) ? std::vector<af::Expression>{} : std::vector<af::Expression>{af::sym::kSymbolOne};
+    node->outputs[0].attr.vectorized_strides = strides;
+    tpipe.AddTensor(node->inputs[0]);
+    tpipe.AddTensor(node->inputs[1]);
+    tpipe.AddTensor(node->outputs[0]);
+    codegen::ApiTensor x1;
+    codegen::ApiTensor x2;
+    x1.id = node->inputs[0].attr.mem.tensor_id;
+    x2.id = node->inputs[1].attr.mem.tensor_id;
+    codegen::GatherApiCall call("GatherExtend");
+    EXPECT_EQ(call.Init(node), 0);
+    call.inputs.push_back(&x1);
+    call.inputs.push_back(&x2);
+    std::string result;
+    auto status = call.Generate(tpipe, current_axis, result);
+    EXPECT_EQ(status, af::SUCCESS);
+    EXPECT_EQ(result, expect);
+  }
+}

@@ -30,6 +30,7 @@
 #include "gen_model_info/expr_gen/arg_list_reorder.h"
 #include "reuse_group_utils/reuse_group_utils.h"
 #include "schedule_result.h"
+#include "l2_cache_hint_manager.h"
 #include "ascgraph_info_complete.h"
 #include "ascir_ops.h"
 #include "ascir/meta/ascir_ops_utils.h"
@@ -65,6 +66,17 @@ bool HasGatherNode(const std::vector<std::vector<af::AscGraph>> &schedule_groups
           return true;
         }
       }
+    }
+  }
+  return false;
+}
+
+// 判断图中是否存在 IndirectLoad 节点。ATT 解析器会跳过 direct-GM（SIMT）形态的 IndirectLoad
+// 并丢弃其 NodeInfo，因此门控必须按图节点判定，不能只看 tuning_space->node_infos。
+bool GraphContainsIndirectLoad(const af::AscGraph &graph) {
+  for (const auto &node : graph.GetAllNodes()) {
+    if (node != nullptr && node->GetType() == ascgen_utils::template_semantic::kIndirectLoad) {
+      return true;
     }
   }
   return false;
@@ -187,9 +199,35 @@ af::Status RefreshCommonUbExprContext(const af::AscGraph &graph, ModelInfo &mode
 }
 }  // namespace
 
+static void FillInt64ReadCachePolicy(const af::AscGraph &graph, const ascir::GmTensorSizes &sizes,
+                                     std::vector<NodeInfo> &nodes) {
+  std::optional<int64_t> l2_size;
+  for (auto &node : nodes) {
+    const auto &read = node.node_ptr;
+    if (read == nullptr || (!af::ops::IsOps<af::ascir_op::Load>(read) && !af::ops::IsOps<af::ascir_op::Nddma>(read)) ||
+        read->outputs().size() != 1U || read->outputs[0].attr.dtype != ge::DT_INT64 ||
+        read->GetInDataNodesSize() != 1U) {
+      continue;
+    }
+    const auto input = std::dynamic_pointer_cast<af::AscNode>(*read->GetInDataNodes().begin());
+    if (input == nullptr || input->GetType() != kData) {
+      continue;
+    }
+    if (!l2_size.has_value()) {
+      int64_t capacity = 0;
+      if (optimize::L2CacheHintManager::GetL2Size(capacity) != af::SUCCESS) {
+        return;
+      }
+      l2_size = capacity;
+    }
+    node.bypass_input_l2 = optimize::L2CacheHintManager::GetStaticInputBypass(sizes, graph, input, *l2_size);
+  }
+}
+
 static af::Status GenerateSingleModelInfoWithContext(const af::AscGraph &graph, ModelInfo &model_info,
                                                      TuningSpacePtr &tuning_space, const uint32_t tiling_case_id,
-                                                     bool is_cv_ub_fusion) {
+                                                     bool is_cv_ub_fusion,
+                                                     const ascir::GmTensorSizes *gm_sizes = nullptr) {
   GE_ASSERT_SUCCESS(ValidateSocPerfEntry(), "Validate SoC performance target failed.");
   GELOGI("[DFX]Begin to generate model info for graph %s of tiling case id %u", graph.GetName().c_str(),
          tiling_case_id);
@@ -201,8 +239,12 @@ static af::Status GenerateSingleModelInfoWithContext(const af::AscGraph &graph, 
   GE_ASSERT_NOTNULL(tuning_space, "Create tuning space failed.");
   att::AscendGraphParser ascend_graph_parser(tuning_space);
   GE_ASSERT_SUCCESS(ascend_graph_parser.GraphParser(graph), "Get tuning space failed.");
+  model_info.has_indirect_load = GraphContainsIndirectLoad(graph);
   for (auto &node_info : tuning_space->node_infos) {
     node_info.is_cv_ub_fusion = is_cv_ub_fusion;
+  }
+  if (gm_sizes != nullptr) {
+    FillInt64ReadCachePolicy(graph, *gm_sizes, tuning_space->node_infos);
   }
   // step2: get basic expr constraint
   att::GenerateTilingExpr tiling_expr(tuning_space);
@@ -424,6 +466,7 @@ struct ModelGenerationContext {
   // kUBFuse 生成专用的固定 2D NDDMA 描述，不使用默认 DataCopyParams 描述。
   bool is_cv_ub_fusion{false};
   bool enable_workspace_alignment{false};
+  const ascir::GmTensorSizes *gm_sizes{nullptr};
 };
 
 static af::Status GenerateModelInfoWithContext(const std::vector<af::AscGraph> &graph_list,
@@ -472,9 +515,9 @@ static af::Status GenerateModelInfoWithContext(const std::vector<af::AscGraph> &
            graph.GetName().c_str(), context.enable_gather_reduce_penalty, tuning_space->penalty_cache_line_size);
     tuning_space->cache_line_config = &model_info.cache_line_config;
     GetThreadLocalContext().SetOption(options);
-    GE_ASSERT_SUCCESS(
-        GenerateSingleModelInfoWithContext(graph, model_info, tuning_space, tiling_key, context.is_cv_ub_fusion),
-        "General model info failed.");
+    GE_ASSERT_SUCCESS(GenerateSingleModelInfoWithContext(graph, model_info, tuning_space, tiling_key,
+                                                         context.is_cv_ub_fusion, context.gm_sizes),
+                      "General model info failed.");
     if (IsAxesReorderAlgorithm()) {
       ArgListReorder arg_list_reorder(tuning_space);
       GE_ASSERT_SUCCESS(
@@ -547,12 +590,7 @@ bool GroupGraphContainsIndirectLoad(const std::vector<af::AscGraph> &graphs, con
     if (graph.GetName() != graph_name) {
       continue;
     }
-    for (const auto &node : graph.GetAllNodes()) {
-      if (node != nullptr && node->GetType() == ascgen_utils::template_semantic::kIndirectLoad) {
-        return true;
-      }
-    }
-    return false;
+    return GraphContainsIndirectLoad(graph);
   }
   return false;
 }
@@ -599,7 +637,7 @@ af::Status ProcessAndSetScheduleGroupInfo(const std::vector<std::vector<af::AscG
                                           const ascir::FusedScheduledResult &schedule_results,
                                           const std::map<std::string, std::string> &options,
                                           att::ParsedScheduleResult &out_schedule_groups, size_t asc_graph_id,
-                                          size_t impl_graph_id) {
+                                          size_t impl_graph_id, bool is_inductor_scene) {
   // 前端 ABI 动态符号集合：codegen 与 ATT 统一按该集合决定 tiling data 字段宽度。
   std::set<std::string> dynamic_size_var_names;
   ascgen_utils::CollectDynamicSizeVarNames(schedule_results, dynamic_size_var_names);
@@ -622,7 +660,8 @@ af::Status ProcessAndSetScheduleGroupInfo(const std::vector<std::vector<af::AscG
     // 但 Codegen 最终生成 kUBFuse 固定 2D 描述。
     const bool is_cv_ub_fusion = schedule_result.cube_type == ascir::CubeTemplateType::kUBFuse;
     const ModelGenerationContext context{enable_gather_reduce_penalty, is_cv_ub_fusion,
-                                         schedule_result.enable_workspace_alignment};
+                                         schedule_result.enable_workspace_alignment,
+                                         is_inductor_scene ? &schedule_results.gm_tensor_sizes : nullptr};
     GE_ASSERT_SUCCESS(
         GenerateModelInfoWithContext(schedule_groups[schedule_group_id], model_info_list, options,
                                      out_schedule_groups.enable_group_parallel, context, schedule_result.semantic_name),
@@ -651,7 +690,7 @@ af::Status ProcessAndSetScheduleGroupInfo(const std::vector<std::vector<af::AscG
 
 af::Status GetModelInfoMap(const ascir::FusedScheduledResult &schedule_results,
                            const std::map<std::string, std::string> &options,
-                           FusedParsedScheduleResult &out_all_model_infos) {
+                           FusedParsedScheduleResult &out_all_model_infos, bool is_inductor_scene) {
   GE_ASSERT_SUCCESS(ValidateSocPerfEntry(), "Validate SoC performance target failed.");
   std::vector<std::vector<std::vector<std::vector<af::AscGraph>>>> all_graphs_lists;
   std::map<std::string, std::string> all_graph_score_funcs;
@@ -679,7 +718,8 @@ af::Status GetModelInfoMap(const ascir::FusedScheduledResult &schedule_results,
       out_schedule_groups.var_relations =
           schedule_results.node_idx_to_scheduled_results[asc_graph_id][impl_graph_id].var_relations;
       GE_ASSERT_SUCCESS(ProcessAndSetScheduleGroupInfo(schedule_groups, all_graph_score_funcs, schedule_results,
-                                                       options, out_schedule_groups, asc_graph_id, impl_graph_id));
+                                                       options, out_schedule_groups, asc_graph_id, impl_graph_id,
+                                                       is_inductor_scene));
     }
   }
   // 合并所有可以复用的group

@@ -206,7 +206,8 @@ void TestGatherRowsSingleRowPadded(uint32_t inner, uint32_t row_stride, uint32_t
     }
     LocalTensor<T> output = outTensor.Get<T>();
     // 与 GatherUbFullLoad 相同的 span 公式：rows==1 时物理止于 inner，padding 槽不存在。
-    GatherRows(output, src0_ub, offsets_ub, vectorized_axis_size, inner_size, stride, 1U, inner_size);
+    // rows==1 单发路径 offsets_stride 取 inner_size（紧凑落盘，idx_pos=0 基址恒对齐）。
+    GatherRows(output, src0_ub, offsets_ub, vectorized_axis_size, inner_size, stride, 1U, inner_size, inner_size);
     UbToGmSize(y, output, row_stride);
   };
 
@@ -239,4 +240,50 @@ TEST(TestApiGather, Test_gather_rows_single_row) {
 // ICPU 模拟器不支持"向量域写后标量域读 UB"（读回全 0），该路径仅真机可验。
 TEST(TestApiGather, Test_gather_last_axis_padded_scalar_fallback_device_only) {
   GTEST_SKIP() << "scalar fallback reads UB via scalar pipe after vector Muls; ICPU returns zeros (device-only path)";
+}
+
+// DataCopyPad 多块搬运（blockLen 非 32B 倍数）的块推进语义回归：实测 UB 侧相邻块的
+// 推进量 = "前块补齐到 32B 整数倍后实际占用的字节数 + dstStride*32B"，不是前块数据
+// 本身的字节数。3 块 x 9 个 uint32（blockLen=36B，dstStride=0）应落位 [0,9)、[16,25)、
+// [32,41)（64B 行距）——这正是 GatherUbFullLoad offsets 对齐落盘所依赖的硬件行为。
+TEST(TestApiGather, Test_dcpad_multiblock_rounded_block_advance) {
+  const uint32_t inner = 9U;
+  const uint32_t blocks = 3U;
+  const uint32_t total = inner * blocks;
+  uint32_t *src = (uint32_t *)AscendC::GmAlloc(sizeof(uint32_t) * total);
+  for (uint32_t b = 0U; b < blocks; ++b) {
+    for (uint32_t i = 0U; i < inner; ++i) {
+      src[b * inner + i] = b * 100U + i;
+    }
+  }
+  const uint32_t outLen = 48U;
+  uint32_t *out = (uint32_t *)AscendC::GmAlloc(sizeof(uint32_t) * outLen);
+  for (uint32_t i = 0U; i < outLen; ++i) {
+    out[i] = 0U;
+  }
+  auto kernel = [](uint32_t *src, uint32_t *out) {
+    TPipe pipe;
+    TBuf<TPosition::VECIN> buf;
+    pipe.InitBuffer(buf, 256U);
+    LocalTensor<uint32_t> ub = buf.Get<uint32_t>();
+    AscendC::GlobalTensor<uint32_t> gm;
+    gm.SetGlobalBuffer((__gm__ uint32_t *)src);
+    AscendC::DataCopyExtParams p;
+    p.blockCount = 3U;
+    p.blockLen = 9U * sizeof(uint32_t);
+    p.srcStride = 0;
+    p.dstStride = 0;
+    AscendC::DataCopyPad(ub, gm, p, AscendC::DataCopyPadExtParams<uint32_t>());
+    int32_t eid = static_cast<int32_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_S));
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(eid);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(eid);
+    UbToGm(out, ub, 48U);
+  };
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1, src, out);
+  for (uint32_t i = 0U; i < inner; ++i) {
+    EXPECT_EQ(out[i], i);
+    EXPECT_EQ(out[16U + i], 100U + i);
+    EXPECT_EQ(out[32U + i], 200U + i);
+  }
 }

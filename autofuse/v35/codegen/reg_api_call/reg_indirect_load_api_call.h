@@ -123,6 +123,10 @@ class IndirectLoadRegApiCall final : public ApiCall {
   ascgen_utils::indirect_load::IndirectLoadAccessInfo access_info_;
   mutable ascgen_utils::indirect_load::SimdLoweringMetadata simd_metadata_;
   bool has_post_reduce_{false};
+  // [负索引支持] IndirectLoad 的 negative_index_support 开关（ParseAttr 写入，Generate* 只读）：
+  // 开启时 SIMT/SIMD/SK 三路模板在索引参与寻址前做一次回绕（idx < 0 ? idx + dim : idx），
+  // dim 取 logical_view_.input.sizes[axis_]；关闭或缺失时零行为变化。
+  bool negative_index_support_{false};
   // 行写回布局无法解析时是否按对齐行回退（post-Reduce / 组员共享 Reduce / 边界化+Reduce）。
   bool prefer_aligned_row_fallback_{false};
   std::vector<af::AscNodePtr> index_nodes_;
