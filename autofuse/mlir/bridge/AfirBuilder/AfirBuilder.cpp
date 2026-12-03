@@ -30,6 +30,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
@@ -1266,6 +1267,19 @@ Value buildIndexExprValue(OpBuilder &builder, Location loc, const NodeInfo &node
     return {};
   }
   if (auto integerType = dyn_cast<IntegerType>(elementType)) {
+    // `arith.index_cast` 只接受 signless 整数；对放开的无符号宽度（ui8 / ui16 / ui32），
+    // bridge 仅产出 `index -> uiN` 这一种形状的 `builtin.unrealized_conversion_cast`，
+    // 由 ConvertAFIRToAscendCPass 标为动态非法并下降为 `emitc.cast`。
+    // 运行期值超出目标无符号位宽时按 C 风格强转静默回绕，与 legacy `constexpr uintN_t k = <expr>;` 一致。
+    if (integerType.isUnsigned() && isBuiltUnsignedLiteralWidth(integerType.getWidth())) {
+      return builder.create<UnrealizedConversionCastOp>(loc, integerType, *size).getOutputs().front();
+    }
+    if (!integerType.isSignless()) {
+      emitError(loc) << "UnsupportedOperation: IndexExpr node '" << node.name << "' dtype '" << node.output.tensor.dtype
+                     << "' unsigned symbolic IndexExpr is not modeled by the bridge (only uint8, uint16 and uint32 "
+                        "are)";
+      return {};
+    }
     return builder.create<arith::IndexCastOp>(loc, integerType, *size).getResult();
   }
   auto floatType = dyn_cast<FloatType>(elementType);

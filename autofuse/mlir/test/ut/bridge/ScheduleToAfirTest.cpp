@@ -1446,6 +1446,52 @@ TEST(ScheduleToAfirTest, MaterializesASymbolicIndexExprInTheSizePrologue) {
   });
 }
 
+// 无符号整数类型的符号 IndexExpr 不能直接构造 arith.index_cast（仅接受 signless 整数），
+// bridge 用 builtin.unrealized_conversion_cast 承接 index -> ui8 并在下降阶段转 emitc.cast。
+TEST(ScheduleToAfirTest, MaterializesUnsignedSymbolicIndexExprWithUnrealizedCast) {
+  constexpr int64_t kInnerExtent = 8;
+  constexpr unsigned kUint8BitWidth = 8U;
+  af::testing::AscGraphBuilder builder("elewise_unsigned_index_expr");
+  const auto extent = builder.SizeVar("s0");
+  auto graph = builder.Loops({extent, af::testing::Sym(kInnerExtent)})
+                   .IndexExpr("k", af::Expression::Parse("s0 + 2"), af::DT_UINT8)
+                   .BroadcastFromScalar("brc", "k")
+                   .Store("store_y", "brc")
+                   .Output("y", "store_y", 0, af::DT_UINT8)
+                   .Build();
+  AssignTensorIds(graph);
+  graph.SetTilingKey(0);
+
+  mlir::MLIRContext context;
+  ascir::FusedScheduledResult fusedResult;
+  fusedResult.fused_graph_name = "elewise_unsigned_index_expr";
+  ascir::ScheduleGroup group;
+  group.impl_graphs.push_back(std::move(graph));
+  ascir::ScheduledResult scheduled;
+  scheduled.schedule_groups.push_back(std::move(group));
+  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
+
+  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0);
+  ASSERT_TRUE(module);
+
+  unsigned castCount = 0;
+  module->walk([&](mlir::UnrealizedConversionCastOp castOp) {
+    if (!llvm::hasSingleElement(castOp.getInputs()) || !llvm::hasSingleElement(castOp.getOutputs())) {
+      return;
+    }
+    mlir::Value input = castOp.getInputs().front();
+    mlir::Value output = castOp.getOutputs().front();
+    auto outType = mlir::dyn_cast<mlir::IntegerType>(output.getType());
+    if (input.getType().isIndex() && outType && outType.isUnsignedInteger(kUint8BitWidth)) {
+      EXPECT_TRUE(mlir::isa_and_nonnull<mlir::afir::SymbolicEvalOp>(input.getDefiningOp()));
+      EXPECT_TRUE(llvm::hasSingleElement(output.getUsers()));
+      EXPECT_TRUE(mlir::isa<mlir::afir::BroadcastOp>(*output.getUsers().begin()));
+      ++castCount;
+    }
+  });
+  EXPECT_EQ(castCount, 1U);
+}
+
 // 字面量解析。这一类的失败方式全是静默给出另一个值，所以每一条都得单独钉。
 //
 // 反面教材是 `StringRef::getAsInteger(unsigned, APInt&)`：无符号重载 + 「按字符串估出

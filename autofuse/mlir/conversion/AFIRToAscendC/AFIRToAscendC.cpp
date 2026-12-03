@@ -31,6 +31,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/STLExtras.h"
 
 using namespace mlir::afir;
 
@@ -75,6 +76,31 @@ LogicalResult verifyCanonicalLoweringInput(Operation *root) {
   });
   return result;
 }
+
+bool isIndexToUnsignedIntegerCast(UnrealizedConversionCastOp op) {
+  if (!llvm::hasSingleElement(op.getInputs()) || !llvm::hasSingleElement(op.getOutputs())) {
+    return false;
+  }
+  auto resultInt = dyn_cast<IntegerType>(op.getOutputs().front().getType());
+  return op.getInputs().front().getType().isIndex() && resultInt && resultInt.isUnsigned();
+}
+
+struct LowerUnsignedIndexCastPattern final : public OpConversionPattern<UnrealizedConversionCastOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (!isIndexToUnsignedIntegerCast(op)) {
+      return rewriter.notifyMatchFailure(op, "not an index to unsigned integer cast");
+    }
+    Type resultType = getTypeConverter()->convertType(op.getOutputs().front().getType());
+    if (!resultType) {
+      return rewriter.notifyMatchFailure(op, "failed to convert unsigned integer result type");
+    }
+    rewriter.replaceOpWithNewOp<emitc::CastOp>(op, resultType, adaptor.getInputs().front());
+    return success();
+  }
+};
 
 struct ConvertAFIRToAscendCPass : public PassWrapper<ConvertAFIRToAscendCPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertAFIRToAscendCPass)
@@ -135,6 +161,7 @@ struct ConvertAFIRToAscendCPass : public PassWrapper<ConvertAFIRToAscendCPass, O
     // 等根算子上报告 legalize 失败，掩盖实际缺失的符号算子处理。
     afir::detail::populateSymbolicLoweringPatterns(patterns);
     populateReducePaddingPatterns(patterns);
+    patterns.add<LowerUnsignedIndexCastPattern>(typeConverter, context);
 
     ConversionTarget conversionTarget(*context);
     conversionTarget.markUnknownOpDynamicallyLegal([](Operation *operation) {
@@ -147,6 +174,8 @@ struct ConvertAFIRToAscendCPass : public PassWrapper<ConvertAFIRToAscendCPass, O
     conversionTarget.addIllegalDialect<afir::AFIRDialect>();
     conversionTarget.addLegalDialect<ascendc::AscendCDialect>();
     conversionTarget.addIllegalOp<ascendc::ReduceInitOp>();
+    conversionTarget.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
+        [](UnrealizedConversionCastOp op) { return !isIndexToUnsignedIntegerCast(op); });
     if (failed(applyFullConversion(getOperation(), conversionTarget, std::move(patterns)))) {
       signalPassFailure();
     }
