@@ -3762,6 +3762,106 @@ TEST(BroadcastBackwardPass, RollsBackAllConsumersWhenClonesMergeBeforeLongerChai
   EXPECT_EQ(FindNode(graph, "brc0")->GetOutDataNodesSize(), 4U);
 }
 
+namespace {
+void AddMultiLevelPrefixMergeBroadcasts(AscGraphBuilder &builder, const std::vector<af::Expression> &r1,
+                                        const std::vector<af::Expression> &r2, const std::vector<af::Expression> &r3) {
+  builder.Broadcast("b0_c1", "scalar", r1)
+      .Broadcast("b0_c2", "scalar", r1)
+      .Broadcast("b1_c2", "b0_c2", r2)
+      .Broadcast("b0_c3", "scalar", r1)
+      .Broadcast("b1_c3", "b0_c3", r2)
+      .Broadcast("b0_c4", "scalar", r1)
+      .Broadcast("b1_c4", "b0_c4", r2)
+      .Broadcast("b2_c4", "b1_c4", r3)
+      .Broadcast("b0_c5", "scalar", r1)
+      .Broadcast("b1_c5", "b0_c5", r2)
+      .Broadcast("b2_c5", "b1_c5", r3);
+}
+
+void AddMultiLevelPrefixMergeConsumers(AscGraphBuilder &builder, const std::vector<af::Expression> &r1,
+                                       const std::vector<af::Expression> &r2, const std::vector<af::Expression> &r3) {
+  builder.Data("data1", 0)
+      .Data("data2", 1)
+      .Data("data3", 2)
+      .Data("data4", 3)
+      .Data("data5", 4)
+      .Load("load1", "data1", r1)
+      .Load("load2", "data2", r2)
+      .Load("load3", "data3", r2)
+      .Load("load4", "data4", r3)
+      .Load("load5", "data5", r3)
+      .Add("add1", "b0_c1", "load1")
+      .Add("add2", "b1_c2", "load2")
+      .Add("add3", "b1_c3", "load3")
+      .Add("add4", "b2_c4", "load4")
+      .Add("add5", "b2_c5", "load5")
+      .Store("store1", "add1")
+      .Output("output1", "store1")
+      .Store("store2", "add2")
+      .Output("output2", "store2")
+      .Store("store3", "add3")
+      .Output("output3", "store3")
+      .Store("store4", "add4")
+      .Output("output4", "store4")
+      .Store("store5", "add5")
+      .Output("output5", "store5");
+}
+
+AscGraph BuildMultiLevelPrefixMergeGraph() {
+  const auto s0 = Sym("s0");
+  const auto s1 = Sym("s1");
+  const auto s2 = Sym("s2");
+  const auto one = af::sym::kSymbolOne;
+  const std::vector<af::Expression> r1 = {s0, one, one};
+  const std::vector<af::Expression> r2 = {s0, s1, one};
+  const std::vector<af::Expression> r3 = {s0, s1, s2};
+  AscGraphBuilder builder("broadcast_backward_merge_multi_level_prefix");
+  builder.Loops({s0, s1, s2}).Scalar("scalar", "1.0");
+  AddMultiLevelPrefixMergeBroadcasts(builder, r1, r2, r3);
+  AddMultiLevelPrefixMergeConsumers(builder, r1, r2, r3);
+  return builder.Build();
+}
+
+void ExpectMultiLevelPrefixMergeResult(AscGraph &graph) {
+  const auto s0 = Sym("s0");
+  const auto s1 = Sym("s1");
+  const auto s2 = Sym("s2");
+  const auto one = af::sym::kSymbolOne;
+  EXPECT_TRUE(IsConnected(graph, "b0_c4", "add1"));
+  EXPECT_TRUE(IsConnected(graph, "b1_c4", "add2"));
+  EXPECT_TRUE(IsConnected(graph, "b1_c4", "add3"));
+  EXPECT_TRUE(IsConnected(graph, "b2_c4", "add4"));
+  EXPECT_TRUE(IsConnected(graph, "b2_c4", "add5"));
+  EXPECT_EQ(FindNode(graph, "b0_c4")->GetOutDataNodesSize(), 2U);
+  EXPECT_EQ(FindNode(graph, "b1_c4")->GetOutDataNodesSize(), 3U);
+  EXPECT_EQ(FindNode(graph, "b2_c4")->GetOutDataNodesSize(), 2U);
+  for (const char *removed : {"b0_c1", "b0_c2", "b1_c2", "b0_c3", "b1_c3", "b0_c5", "b1_c5", "b2_c5"}) {
+    EXPECT_FALSE(HasNode(graph, removed)) << removed;
+  }
+  const auto add1_src = InputProducer(FindNode(graph, "add1"), 0);
+  ASSERT_NE(add1_src, nullptr);
+  EXPECT_EQ(add1_src->GetType(), af::ascir_op::Broadcast::Type);
+  ExpectStaticEq(add1_src->outputs[0].attr.repeats, {s0, one, one});
+  ExpectStaticEq(InputProducer(FindNode(graph, "add2"), 0)->outputs[0].attr.repeats, {s0, s1, one});
+  ExpectStaticEq(InputProducer(FindNode(graph, "add4"), 0)->outputs[0].attr.repeats, {s0, s1, s2});
+}
+}  // namespace
+
+// MergeChainInto 多级前缀合并回归：len1 链先并入 len2 链时消费者挂在 len2 链首；
+// len2 链随后作为 dup 并入 len3 链，若只改接链尾消费边，链首消费者会随 len2 节点
+// 删除而悬空。下图重建 scalar 5 路、len1/len2/len3 三条同源等价前缀链的无后移拆分
+// 终态，节点插入顺序即危险合并序（短链先于长链收集）：
+//   len1: b0_c1 -> add1
+//   len2: b0_c2 -> b1_c2 -> add2 ; b0_c3 -> b1_c3 -> add3
+//   len3: b0_c4 -> b1_c4 -> b2_c4 -> add4 ; b0_c5 -> b1_c5 -> b2_c5 -> add5
+// 断言最终全部消费者回到最长等价链的对应位置，任何 Add 的广播侧输入都不悬空。
+TEST(BroadcastBackwardSharedSplit, KeepsIntermediateConsumersAcrossMultiLevelPrefixMerge) {
+  auto graph = BuildMultiLevelPrefixMergeGraph();
+  CompleteApiInfo(graph);
+  ASSERT_EQ(optimize::broadcast_backward_shared_split::MergeSharedBroadcastConsumers(graph), af::SUCCESS);
+  ExpectMultiLevelPrefixMergeResult(graph);
+}
+
 TEST(BroadcastBackwardPass, SkipsPartialBackwardWhenScalarBranchFullyRemovedButUnsupported) {
   // 标量位于 Add 的 in-0（仅 in-1 支持标量）。B0 扩维轴 {s0} 全落在公共轴 s0 内，
   // 提交时会被整链删除并使标量直连 Add；守卫按 CheckNodeSupportsScalarInput 判定

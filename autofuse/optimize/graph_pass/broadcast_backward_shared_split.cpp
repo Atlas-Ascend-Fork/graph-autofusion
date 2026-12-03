@@ -556,64 +556,92 @@ Status CollectPureBroadcastChains(const AscGraph &graph, std::vector<PureChain> 
   return SUCCESS;
 }
 
-// dup 链（keep 的等价前缀）尾全部消费者的输入边逐边改接 keep 链同位置节点，拆除 dup
-// 链全部数据边后删除节点。重定向目标是 keep.nodes[dup_len-1] 而非 keep 链尾：dup 与
-// keep 仅在前 dup_len 个位置等价，链长不同时 keep 链尾的扩维视图与 dup 链尾不同。
-// 链尾单消费者只在收集时刻成立：合并循环中作为 keep 吸收过消费者的链之后仍可能作为
-// dup 参与合并，必须改接其链尾全部消费边，仅改接首个会把其余消费边随节点删除丢弃。
-Status MergeChainInto(AscGraph &graph, const PureChain &keep, const PureChain &dup) {
-  const size_t dup_len = dup.nodes.size();
-  auto dup_tail_out = dup.nodes.back()->GetOutDataAnchor(0);
-  GE_ASSERT_NOTNULL(dup_tail_out);
-  GE_ASSERT_TRUE(!dup_tail_out->GetPeerInDataAnchors().empty());
-  const auto peer_ins = dup_tail_out->GetPeerInDataAnchors();
-  auto keep_peer_out = keep.nodes[dup_len - 1U]->GetOutDataAnchor(0);
-  GE_ASSERT_NOTNULL(keep_peer_out);
+// 将 dup 单个节点的外部消费边改接到 keep 同位置节点；dup_successor 为链内后继边，保留给拆除阶段。
+Status RelinkExternalConsumers(const NodePtr &dup_node, const NodePtr &keep_node, const NodePtr &dup_successor) {
+  auto dup_out = dup_node->GetOutDataAnchor(0);
+  auto keep_out = keep_node->GetOutDataAnchor(0);
+  GE_ASSERT_NOTNULL(dup_out);
+  GE_ASSERT_NOTNULL(keep_out);
+  // 拷贝消费边列表，避免遍历中 RemoveEdge/AddEdge 使锚点视图失效。
+  const auto peer_ins = dup_out->GetPeerInDataAnchors();
   for (const auto &peer_in : peer_ins) {
-    GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveEdge(dup_tail_out, peer_in));
-    GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::AddEdge(keep_peer_out, peer_in));
+    if (peer_in == nullptr) {
+      continue;
+    }
+    if (dup_successor != nullptr && ToAscNode(peer_in->GetOwnerNode()) == dup_successor) {
+      continue;
+    }
+    GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveEdge(dup_out, peer_in));
+    GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::AddEdge(keep_out, peer_in));
   }
+  return SUCCESS;
+}
 
-  auto head_in = dup.nodes.front()->GetInDataAnchor(0);
+// 拆除 dup 链的链头输入边与链内数据边后删除全部节点；外部消费边须已由 RelinkExternalConsumers 改接。
+Status RemoveChainEdgesAndNodes(AscGraph &graph, const std::vector<NodePtr> &nodes) {
+  auto head_in = nodes.front()->GetInDataAnchor(0);
   GE_ASSERT_NOTNULL(head_in);
   auto head_peer_out = head_in->GetPeerOutAnchor();
   if (head_peer_out != nullptr) {
     GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveEdge(head_peer_out, head_in));
   }
-  for (size_t index = 0U; index + 1U < dup.nodes.size(); ++index) {
+  for (size_t index = 0U; index + 1U < nodes.size(); ++index) {
     GE_ASSERT_GRAPH_SUCCESS(
-        af::GraphUtils::RemoveEdge(dup.nodes[index]->GetOutDataAnchor(0), dup.nodes[index + 1U]->GetInDataAnchor(0)));
+        af::GraphUtils::RemoveEdge(nodes[index]->GetOutDataAnchor(0), nodes[index + 1U]->GetInDataAnchor(0)));
   }
-  for (const auto &node : dup.nodes) {
+  for (const auto &node : nodes) {
     GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveNodeWithoutRelink(af::AscGraphUtils::GetComputeGraph(graph), node));
     af::NodeUtils::UnlinkAll(*node);
   }
-  // 尾 Cast 合并：双方链等长且尾 Cast 等价时，dup 尾 Cast 的消费者改接 keep 尾
-  // Cast 后删除（等价 Cast 去重，与广播链合并同步回滚）。链长不同（前缀合并）时
-  // dup 尾 Cast 挂在 keep 链中间位置，与 keep 链尾 Cast 视图可能不同，保持独立。
-  if (keep.tail_cast != nullptr && dup.tail_cast != nullptr && keep.nodes.size() == dup.nodes.size() &&
-      AreCastNodesEquivalent(keep.tail_cast, dup.tail_cast)) {
-    auto dup_cast_out = dup.tail_cast->GetOutDataAnchor(0);
-    GE_ASSERT_NOTNULL(dup_cast_out);
-    GE_ASSERT_TRUE(!dup_cast_out->GetPeerInDataAnchors().empty());
-    // 与主链尾同口径：keep 尾 Cast 亦可能在合并循环中累积消费者，改接全部消费边。
-    const auto cast_peer_ins = dup_cast_out->GetPeerInDataAnchors();
-    auto keep_cast_out = keep.tail_cast->GetOutDataAnchor(0);
-    GE_ASSERT_NOTNULL(keep_cast_out);
-    for (const auto &cast_peer_in : cast_peer_ins) {
-      GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveEdge(dup_cast_out, cast_peer_in));
-      GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::AddEdge(keep_cast_out, cast_peer_in));
-    }
-    auto dup_cast_in = dup.tail_cast->GetInDataAnchor(0);
-    GE_ASSERT_NOTNULL(dup_cast_in);
-    auto dup_cast_peer_out = dup_cast_in->GetPeerOutAnchor();
-    if (dup_cast_peer_out != nullptr) {
-      GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveEdge(dup_cast_peer_out, dup_cast_in));
-    }
-    GE_ASSERT_GRAPH_SUCCESS(
-        af::GraphUtils::RemoveNodeWithoutRelink(af::AscGraphUtils::GetComputeGraph(graph), dup.tail_cast));
-    af::NodeUtils::UnlinkAll(*dup.tail_cast);
+  return SUCCESS;
+}
+
+// 尾 Cast 合并：双方链等长且尾 Cast 等价时，dup 尾 Cast 的消费者改接 keep 尾
+// Cast 后删除（等价 Cast 去重，与广播链合并同步回滚）。链长不同（前缀合并）时
+// dup 尾 Cast 挂在 keep 链中间位置，与 keep 链尾 Cast 视图可能不同，保持独立。
+Status MergeEquivalentTailCast(AscGraph &graph, const PureChain &keep, const PureChain &dup) {
+  if (keep.tail_cast == nullptr || dup.tail_cast == nullptr || keep.nodes.size() != dup.nodes.size() ||
+      !AreCastNodesEquivalent(keep.tail_cast, dup.tail_cast)) {
+    return SUCCESS;
   }
+  auto dup_cast_out = dup.tail_cast->GetOutDataAnchor(0);
+  GE_ASSERT_NOTNULL(dup_cast_out);
+  GE_ASSERT_TRUE(!dup_cast_out->GetPeerInDataAnchors().empty());
+  // 与主链尾同口径：keep 尾 Cast 亦可能在合并循环中累积消费者，改接全部消费边。
+  const auto cast_peer_ins = dup_cast_out->GetPeerInDataAnchors();
+  auto keep_cast_out = keep.tail_cast->GetOutDataAnchor(0);
+  GE_ASSERT_NOTNULL(keep_cast_out);
+  for (const auto &cast_peer_in : cast_peer_ins) {
+    GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveEdge(dup_cast_out, cast_peer_in));
+    GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::AddEdge(keep_cast_out, cast_peer_in));
+  }
+  auto dup_cast_in = dup.tail_cast->GetInDataAnchor(0);
+  GE_ASSERT_NOTNULL(dup_cast_in);
+  auto dup_cast_peer_out = dup_cast_in->GetPeerOutAnchor();
+  if (dup_cast_peer_out != nullptr) {
+    GE_ASSERT_GRAPH_SUCCESS(af::GraphUtils::RemoveEdge(dup_cast_peer_out, dup_cast_in));
+  }
+  GE_ASSERT_GRAPH_SUCCESS(
+      af::GraphUtils::RemoveNodeWithoutRelink(af::AscGraphUtils::GetComputeGraph(graph), dup.tail_cast));
+  af::NodeUtils::UnlinkAll(*dup.tail_cast);
+  return SUCCESS;
+}
+
+// dup 链（keep 的等价前缀）每个节点的外部消费边逐位置改接 keep 链同位置节点，拆除 dup
+// 链全部数据边后删除节点。重定向目标是 keep.nodes[index] 而非 keep 链尾：dup 与 keep
+// 仅在前 dup_len 个位置等价，链长不同时 keep 链尾的扩维视图与 dup 链尾不同。
+// 前缀合并会把更短链的消费者挂到长链的中间/头部节点，该长链之后仍可能作为 dup 并入
+// 更长链；只改接链尾会使中间节点的消费边随节点删除被丢弃，因此必须逐位置改接。
+Status MergeChainInto(AscGraph &graph, const PureChain &keep, const PureChain &dup) {
+  const size_t dup_len = dup.nodes.size();
+  GE_ASSERT_TRUE(dup_len > 0U);
+  GE_ASSERT_TRUE(dup_len <= keep.nodes.size());
+  for (size_t index = 0U; index < dup_len; ++index) {
+    const NodePtr successor = index + 1U < dup_len ? dup.nodes[index + 1U] : nullptr;
+    GE_ASSERT_SUCCESS(RelinkExternalConsumers(dup.nodes[index], keep.nodes[index], successor));
+  }
+  GE_ASSERT_SUCCESS(RemoveChainEdgesAndNodes(graph, dup.nodes));
+  GE_ASSERT_SUCCESS(MergeEquivalentTailCast(graph, keep, dup));
   return SUCCESS;
 }
 
