@@ -54,9 +54,6 @@ struct IndirectLoadSkParams {
   int64_t output_slice_count;
   int64_t outer_begin;
   int64_t outer_count;
-  // [负索引支持] 回绕尺寸（输入张量 gather 轴逻辑 size）：MakeIndirectLoadSkParams 由现有
-  // input_axis 入参无条件保存（模板内部结构，不影响 codegen golden；仅开关开启时消费）。
-  int64_t input_axis_size;
 };
 
 template <int32_t Rank, int32_t Axis>
@@ -78,8 +75,7 @@ __aicore__ inline IndirectLoadSkParams MakeIndirectLoadSkParams(const int64_t *s
           input_slice_count,
           output_slice_count,
           outer_begin,
-          outer_end - outer_begin,
-          input_axis};
+          outer_end - outer_begin};
 }
 
 template <typename X, int32_t Rank, int32_t Axis>
@@ -98,7 +94,7 @@ __aicore__ inline void CopyIndirectLoadSkInput(const GlobalTensor<X> &x, const L
   }
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false>
+template <typename X, typename Index, int32_t Rank, int32_t Axis>
 __aicore__ inline void BuildIndirectLoadSkOffsets(const LocalTensor<Index> &index, const LocalTensor<uint32_t> &offsets,
                                                   const IndirectLoadSkParams &params, uint32_t actual_size,
                                                   int64_t output_offset) {
@@ -121,14 +117,7 @@ __aicore__ inline void BuildIndirectLoadSkOffsets(const LocalTensor<Index> &inde
     if constexpr (Axis + 1 < Rank) {
       index_offset += IndirectLoadSkInnerOffset<Rank - 1, Axis, 2 * Rank>::Call(inner, params.shape);
     }
-    // [负索引支持] GetValue 后、计算 src_idx 前回绕（设计文档）：输入窗口按 input_slice_count
-    // 覆盖 gather 轴完整跨度，回绕后仍落在已装载窗口内，无需扩大窗口或改可行性判定。
-    int64_t index_value = static_cast<int64_t>(index.GetValue(index_offset));
-    if constexpr (NegativeSupport) {
-      if (index_value < 0) {
-        index_value += params.input_axis_size;
-      }
-    }
+    const int64_t index_value = static_cast<int64_t>(index.GetValue(index_offset));
     int64_t input_inner_offset = 0;
     if constexpr (Axis + 1 < Rank) {
       input_inner_offset = IndirectLoadSkInnerOffset<Rank - 1, Axis, Rank>::Call(inner, params.shape);
@@ -140,7 +129,7 @@ __aicore__ inline void BuildIndirectLoadSkOffsets(const LocalTensor<Index> &inde
 }
 }  // namespace Internal
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSk(const GlobalTensor<X> &x, const LocalTensor<Index> &index,
                                       const LocalTensor<X> &y, const LocalTensor<uint8_t> &tmp, uint32_t actual_size,
                                       int64_t output_offset, int64_t input_axis, ShapeArgs... shape_args) {
@@ -157,8 +146,7 @@ __aicore__ inline void IndirectLoadSk(const GlobalTensor<X> &x, const LocalTenso
   AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event_id);
   AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event_id);
   LocalTensor<uint32_t> offsets = tmp[input_bytes].template ReinterpretCast<uint32_t>();
-  Internal::BuildIndirectLoadSkOffsets<X, Index, Rank, Axis, NegativeSupport>(index, offsets, params, actual_size,
-                                                                              output_offset);
+  Internal::BuildIndirectLoadSkOffsets<X, Index, Rank, Axis>(index, offsets, params, actual_size, output_offset);
   int32_t offset_event_id = static_cast<int32_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V));
   AscendC::SetFlag<AscendC::HardEvent::S_V>(offset_event_id);
   AscendC::WaitFlag<AscendC::HardEvent::S_V>(offset_event_id);

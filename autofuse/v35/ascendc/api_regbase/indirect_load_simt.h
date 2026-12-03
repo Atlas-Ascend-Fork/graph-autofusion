@@ -137,28 +137,6 @@ inline __aicore__ constexpr uint32_t IndirectLoadLog2() {
   return shift;
 }
 
-// [负索引支持] 负索引回绕：仅一次加法（idx += dim），回绕后仍 < 0 或 >= dim 的输入沿用
-// 既有越界契约。T 为索引的有符号类型（int32_t/int64_t）——OffsetT 是无符号的，转正必须
-// 先于向 OffsetT 的转换，否则负值已回绕为大正数、判断失效。
-template <typename T>
-__simt_callee__ __aicore__ inline T IndirectLoadSimtNormalizeNegativeIndex(T index, T input_axis_size) {
-  return index < 0 ? static_cast<T>(index + input_axis_size) : index;
-}
-
-// [负索引支持] MTE 路径索引解析：AicoreIndex 返回有符号索引类型，先在有符号域回绕再转
-// 无符号 OffsetT（Embedding 家族 kEmbedding 恒真，回绕在乘 input_axis_stride 前）。
-// NegativeSupport 为 false 时不访问 context.input_axis_size，Context 布局保持现状。
-template <bool NegativeSupport, typename OffsetT, typename FusedBody, typename ContextT>
-__simt_callee__ __aicore__ inline OffsetT IndirectLoadSimtResolveMteIndex(OffsetT row, OffsetT index_stride,
-                                                                          ContextT context) {
-  const auto raw_index = FusedBody::AicoreIndex(row * index_stride, context);
-  if constexpr (NegativeSupport) {
-    return static_cast<OffsetT>(
-        IndirectLoadSimtNormalizeNegativeIndex(raw_index, static_cast<decltype(raw_index)>(context.input_axis_size)));
-  }
-  return static_cast<OffsetT>(raw_index);
-}
-
 template <typename OffsetT>
 struct IndirectLoadSimtAddress {
   OffsetT index_offset;
@@ -653,8 +631,7 @@ struct IndirectLoadSimtCaseSelector<
   }
 };
 
-template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy,
-          bool NegativeSupport = false>
+template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtKernel(
     __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, uint32_t actual_size,
     typename AddressPolicy::OffsetType output_offset, AddressPolicy address_policy) {
@@ -662,16 +639,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtKerne
   for (uint32_t i = threadIdx.x; i < actual_size; i += blockDim.x) {
     const OffsetT output_index = output_offset + static_cast<OffsetT>(i);
     const auto address = address_policy.GetAddress(output_index);
-    // [负索引支持] Index() 返回索引有符号类型（int32_t/int64_t）；先在有符号域回绕再转
-    // 无符号 OffsetT。kUsesInputAxis 为 false 时索引不参与输入轴寻址，转正无意义，跳过
-    // （NegativeSupport 关闭时不访问 context.input_axis_size，Context 布局保持现状）。
-    const auto raw_index = FusedBody::Index(output_index, address.index_offset, context);
-    auto signed_index = raw_index;
-    if constexpr (NegativeSupport && AddressPolicy::kUsesInputAxis) {
-      signed_index = Internal::IndirectLoadSimtNormalizeNegativeIndex(
-          raw_index, static_cast<decltype(raw_index)>(context.input_axis_size));
-    }
-    const OffsetT indirect_index = static_cast<OffsetT>(signed_index);
+    const OffsetT indirect_index = static_cast<OffsetT>(FusedBody::Index(output_index, address.index_offset, context));
     OffsetT input_offset = address.input_base;
     if constexpr (AddressPolicy::kUsesInputAxis) {
       input_offset += indirect_index * address_policy.input_axis_stride;
@@ -687,20 +655,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtKerne
   }
 }
 
-template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy,
-          bool NegativeSupport = false>
+template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __aicore__ inline void LaunchIndirectLoadSimt(__gm__ X *x, typename FusedBody::OutputTargets targets, Context context,
                                               uint32_t actual_size, typename AddressPolicy::OffsetType output_offset,
                                               AddressPolicy address_policy) {
-  Simt::VF_CALL<IndirectLoadSimtKernel<ThreadNum, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+  Simt::VF_CALL<IndirectLoadSimtKernel<ThreadNum, X, FusedBody, Context, AddressPolicy>>(
       Simt::Dim3(ThreadNum), x, targets, context, actual_size, output_offset, address_policy);
 }
 
 // Embedding rows share one index across the payload dimension.  Load that
 // index once per warp so boundary fragments do not fall back to one index load
 // for every payload element when a flattened tile cuts through a row.
-template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy,
-          bool NegativeSupport = false>
+template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtEmbeddingKernel(
     __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, uint32_t actual_size,
     typename AddressPolicy::OffsetType output_offset, AddressPolicy address_policy) {
@@ -725,15 +691,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtEmbed
     const OffsetT index_offset = row * index_stride;
     OffsetT indirect_index = 0U;
     if (lane_id == 0U) {
-      // [负索引支持] Index() 返回有符号索引类型：先回绕再转无符号 OffsetT（Embedding
-      // Policy 的 kUsesInputAxis 恒真，无需重复判定），回绕发生在乘 input_axis_stride 前。
-      const auto raw_index = FusedBody::Index(row_begin, index_offset, context);
-      if constexpr (NegativeSupport) {
-        indirect_index = static_cast<OffsetT>(Internal::IndirectLoadSimtNormalizeNegativeIndex(
-            raw_index, static_cast<decltype(raw_index)>(context.input_axis_size)));
-      } else {
-        indirect_index = static_cast<OffsetT>(raw_index);
-      }
+      indirect_index = static_cast<OffsetT>(FusedBody::Index(row_begin, index_offset, context));
     }
     indirect_index = Simt::WarpShflSync(indirect_index, 0);
     const OffsetT input_row = indirect_index * input_axis_stride;
@@ -752,40 +710,40 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtEmbed
 }
 
 // 根据选embedding行，选择择合适的线程数
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __aicore__ inline void LaunchIndirectLoadSimtEmbeddingByRows(__gm__ X *x, typename FusedBody::OutputTargets targets,
                                                              Context context, uint32_t row_count,
                                                              typename AddressPolicy::OffsetType output_offset,
                                                              AddressPolicy address_policy) {
   const uint32_t actual_size = row_count * static_cast<uint32_t>(address_policy.shape[1]);
   if (row_count <= 1U) {
-    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<32U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<32U, X, FusedBody, Context, AddressPolicy>>(
         Simt::Dim3(32U), x, targets, context, actual_size, output_offset, address_policy);
   } else if (row_count <= 2U) {
-    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<64U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<64U, X, FusedBody, Context, AddressPolicy>>(
         Simt::Dim3(64U), x, targets, context, actual_size, output_offset, address_policy);
   } else if (row_count <= 4U) {
-    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<128U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<128U, X, FusedBody, Context, AddressPolicy>>(
         Simt::Dim3(128U), x, targets, context, actual_size, output_offset, address_policy);
   } else if (row_count <= 8U) {
-    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<256U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<256U, X, FusedBody, Context, AddressPolicy>>(
         Simt::Dim3(256U), x, targets, context, actual_size, output_offset, address_policy);
   } else if (row_count <= 16U) {
-    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<512U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<512U, X, FusedBody, Context, AddressPolicy>>(
         Simt::Dim3(512U), x, targets, context, actual_size, output_offset, address_policy);
   } else {
-    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<1024U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+    Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<1024U, X, FusedBody, Context, AddressPolicy>>(
         Simt::Dim3(1024U), x, targets, context, actual_size, output_offset, address_policy);
   }
 }
 
 // 处理 embedding 输出中的“残片”——不是完整一行的数据
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __aicore__ inline void LaunchIndirectLoadSimtEmbeddingFragment(__gm__ X *x, typename FusedBody::OutputTargets targets,
                                                                Context context, uint32_t actual_size,
                                                                typename AddressPolicy::OffsetType output_offset,
                                                                AddressPolicy address_policy) {
-  Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<32U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+  Simt::VF_CALL<IndirectLoadSimtEmbeddingKernel<32U, X, FusedBody, Context, AddressPolicy>>(
       Simt::Dim3(32U), x, targets, context, actual_size, output_offset, address_policy);
 }
 
@@ -794,104 +752,15 @@ inline __aicore__ constexpr bool IndirectLoadUse2048Threads() {
   return sizeof(typename AddressPolicy::OffsetType) == sizeof(uint32_t);
 }
 
-// [codecheck 门禁] MTE 事件等待三连（FetchEventID/SetFlag/WaitFlag）收敛为独立 helper：
-// Event 为编译期模板实参，逐行等价于原处内联三行，事件同步语义不变。
-template <HardEvent Event>
-__simt_callee__ __aicore__ inline void IndirectLoadSimtWaitEvent() {
-  const int32_t event_id = static_cast<int32_t>(GetTPipePtr()->FetchEventID(Event));
-  SetFlag<Event>(event_id);
-  WaitFlag<Event>(event_id);
-}
-
-// [codecheck 门禁] Embedding MTE 行批 gather 循环收敛为独立 helper：循环体逐行保持原文本
-// （含负索引回绕注释与 Internal:: 前缀），row/indirect_index 局部量语义不变。
-template <typename X, typename FusedBody, typename Context, typename OffsetT, bool NegativeSupport>
-__simt_callee__ __aicore__ inline void IndirectLoadSimtEmbeddingMteGatherBatch(
-    LocalTensor<X> &input_local, GlobalTensor<X> &input_gm, Context context, OffsetT first_row, uint32_t row_offset,
-    uint32_t batch_rows, OffsetT inner_size, OffsetT input_axis_stride, OffsetT index_stride) {
-  for (uint32_t local_row = 0U; local_row < batch_rows; ++local_row) {
-    const OffsetT row = first_row + static_cast<OffsetT>(row_offset + local_row);
-    // [负索引支持] AicoreIndex 返回有符号索引：先回绕再转无符号 OffsetT（回绕在乘
-    // input_axis_stride 前），收敛至 MTE 索引解析 helper。
-    const OffsetT indirect_index =
-        Internal::IndirectLoadSimtResolveMteIndex<NegativeSupport, OffsetT, FusedBody>(row, index_stride, context);
-    DataCopy(input_local[static_cast<OffsetT>(local_row) * inner_size], input_gm[indirect_index * input_axis_stride],
-             static_cast<uint32_t>(inner_size));
-  }
-}
-
-// [codecheck 门禁] Embedding MTE 行搬运收敛为独立 helper（行为等价重构）：TQue 初始化、事件
-// 同步、行批 DataCopy 与 suffix 收尾逐行保持原文本；inner_size/row_bytes 等常量按同一
-// address_policy 原地重算（编译期折叠同值）；full_row_elements = row_count * inner_size 与原式
-// remaining_elements - remaining_elements % inner_size 商乘恒等。InitBuffer 失败沿用 Try 语义
-// 返回 false，交由上层回退其他路径。
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
-__simt_callee__ __aicore__ inline bool IndirectLoadSimtEmbeddingMteCopyRows(
-    __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, AddressPolicy address_policy,
-    uint32_t remaining_elements, uint32_t row_count, uint32_t prefix_elements,
-    typename AddressPolicy::OffsetType output_offset) {
-  using OffsetT = typename AddressPolicy::OffsetType;
-  constexpr uint32_t kBufferBytes = 192U * 1024U - 256U;
-  const OffsetT inner_size = address_policy.shape[1];
-  const OffsetT input_axis_stride = address_policy.input_axis_stride;
-  const OffsetT index_stride = address_policy.shape[4];
-  const uint64_t row_bytes = static_cast<uint64_t>(inner_size) * sizeof(X);
-  const uint32_t batch_capacity = kBufferBytes / static_cast<uint32_t>(row_bytes);
-  TQue<QuePosition::VECIN, 1> input_queue;
-  if (!GetTPipePtr()->InitBuffer(input_queue, 1U, kBufferBytes)) {
-    return false;
-  }
-  GlobalTensor<X> input_gm;
-  input_gm.SetGlobalBuffer(x);
-  GlobalTensor<X> output_gm;
-  output_gm.SetGlobalBuffer((__gm__ X *)targets.output0);
-  const OffsetT aligned_output_offset = output_offset + static_cast<OffsetT>(prefix_elements);
-  const OffsetT first_row = aligned_output_offset / inner_size;
-  const uint32_t mte_row_count = row_count;
-  for (uint32_t row_offset = 0U; row_offset < mte_row_count; row_offset += batch_capacity) {
-    const uint32_t remaining_rows = mte_row_count - row_offset;
-    const uint32_t batch_rows = remaining_rows < batch_capacity ? remaining_rows : batch_capacity;
-    LocalTensor<X> input_local = input_queue.template AllocTensor<X>();
-    IndirectLoadSimtEmbeddingMteGatherBatch<X, FusedBody, Context, OffsetT, NegativeSupport>(
-        input_local, input_gm, context, first_row, row_offset, batch_rows, inner_size, input_axis_stride, index_stride);
-    input_queue.EnQue(input_local);
-    input_local = input_queue.template DeQue<X>();
-    IndirectLoadSimtWaitEvent<HardEvent::MTE2_MTE3>();
-    DataCopy(output_gm[aligned_output_offset + static_cast<OffsetT>(row_offset) * inner_size], input_local,
-             batch_rows * static_cast<uint32_t>(inner_size));
-    if (row_offset + batch_rows < mte_row_count) {
-      IndirectLoadSimtWaitEvent<HardEvent::MTE3_MTE2>();
-    }
-    input_queue.FreeTensor(input_local);
-  }
-
-  const uint32_t full_row_elements = row_count * static_cast<uint32_t>(inner_size);
-  const uint32_t suffix_elements = remaining_elements - full_row_elements;
-  if (suffix_elements != 0U) {
-    const OffsetT suffix_offset = aligned_output_offset + static_cast<OffsetT>(full_row_elements);
-    LaunchIndirectLoadSimtEmbeddingFragment<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, suffix_elements, suffix_offset, address_policy);
-  }
-  return true;
-}
-
-// [codecheck 门禁] Embedding MTE 模板形态与 dtype 资格判定收敛为独立 constexpr 谓词：
-// 逐条件与 TryIndirectLoadSimtEmbeddingMte 守卫链等价（De Morgan 取反合取），编译期
-// 路径选择不变，不触及任何发射文本。
-template <typename X, typename FusedBody, typename AddressPolicy>
-inline __aicore__ constexpr bool IndirectLoadSimtEmbeddingMteEligible() {
-  return FusedBody::kGmOutputCount == 1U && FusedBody::kUbOutputCount == 0U &&
-         IndirectLoadHasAicoreIndex<FusedBody>::kValue && IndirectLoadHasIdentityOutput<FusedBody>::kValue &&
-         AddressPolicy::kEmbedding && std::is_same<X, typename FusedBody::PrimaryOutputType>::value &&
-         (sizeof(X) == sizeof(uint16_t) || sizeof(X) == sizeof(uint32_t));
-}
-
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __aicore__ inline bool TryIndirectLoadSimtEmbeddingMte(__gm__ X *x, typename FusedBody::OutputTargets targets,
                                                        Context context, uint32_t actual_size,
                                                        typename AddressPolicy::OffsetType output_offset,
                                                        AddressPolicy address_policy) {
-  if constexpr (!IndirectLoadSimtEmbeddingMteEligible<X, FusedBody, AddressPolicy>()) {
+  if constexpr (FusedBody::kGmOutputCount != 1U || FusedBody::kUbOutputCount != 0U ||
+                !IndirectLoadHasAicoreIndex<FusedBody>::kValue || !IndirectLoadHasIdentityOutput<FusedBody>::kValue ||
+                !AddressPolicy::kEmbedding || !std::is_same<X, typename FusedBody::PrimaryOutputType>::value ||
+                (sizeof(X) != sizeof(uint16_t) && sizeof(X) != sizeof(uint32_t))) {
     return false;
   } else {
     using OffsetT = typename AddressPolicy::OffsetType;
@@ -910,9 +779,11 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingMte(__gm__ X *x, typename Fus
       return false;
     }
     const OffsetT output_row_offset = output_offset % inner_size;
-    const OffsetT prefix_room = output_row_offset == 0U ? 0U : inner_size - output_row_offset;
     const uint32_t prefix_elements =
-        prefix_room < static_cast<OffsetT>(actual_size) ? static_cast<uint32_t>(prefix_room) : actual_size;
+        output_row_offset == 0U
+            ? 0U
+            : static_cast<uint32_t>(inner_size - output_row_offset < actual_size ? inner_size - output_row_offset
+                                                                                 : actual_size);
     const uint32_t remaining_elements = actual_size - prefix_elements;
     const uint32_t full_row_elements = remaining_elements - remaining_elements % static_cast<uint32_t>(inner_size);
     const uint32_t row_count = full_row_elements / static_cast<uint32_t>(inner_size);
@@ -921,24 +792,64 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingMte(__gm__ X *x, typename Fus
       return false;
     }
     if (row_count == 0U) {
-      LaunchIndirectLoadSimtEmbeddingFragment<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-          x, targets, context, actual_size, output_offset, address_policy);
+      LaunchIndirectLoadSimtEmbeddingFragment<X, FusedBody>(x, targets, context, actual_size, output_offset,
+                                                            address_policy);
       return true;
     }
     if (prefix_elements != 0U) {
-      LaunchIndirectLoadSimtEmbeddingFragment<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-          x, targets, context, prefix_elements, output_offset, address_policy);
+      LaunchIndirectLoadSimtEmbeddingFragment<X, FusedBody>(x, targets, context, prefix_elements, output_offset,
+                                                            address_policy);
     }
 
-    return IndirectLoadSimtEmbeddingMteCopyRows<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, address_policy, remaining_elements, row_count, prefix_elements, output_offset);
+    TQue<QuePosition::VECIN, 1> input_queue;
+    if (!GetTPipePtr()->InitBuffer(input_queue, 1U, kBufferBytes)) {
+      return false;
+    }
+    GlobalTensor<X> input_gm;
+    input_gm.SetGlobalBuffer(x);
+    GlobalTensor<X> output_gm;
+    output_gm.SetGlobalBuffer((__gm__ X *)targets.output0);
+    const OffsetT aligned_output_offset = output_offset + static_cast<OffsetT>(prefix_elements);
+    const OffsetT first_row = aligned_output_offset / inner_size;
+    const uint32_t mte_row_count = row_count;
+    for (uint32_t row_offset = 0U; row_offset < mte_row_count; row_offset += batch_capacity) {
+      const uint32_t remaining_rows = mte_row_count - row_offset;
+      const uint32_t batch_rows = remaining_rows < batch_capacity ? remaining_rows : batch_capacity;
+      LocalTensor<X> input_local = input_queue.template AllocTensor<X>();
+      for (uint32_t local_row = 0U; local_row < batch_rows; ++local_row) {
+        const OffsetT row = first_row + static_cast<OffsetT>(row_offset + local_row);
+        const OffsetT indirect_index = static_cast<OffsetT>(FusedBody::AicoreIndex(row * index_stride, context));
+        DataCopy(input_local[static_cast<OffsetT>(local_row) * inner_size],
+                 input_gm[indirect_index * input_axis_stride], static_cast<uint32_t>(inner_size));
+      }
+      input_queue.EnQue(input_local);
+      input_local = input_queue.template DeQue<X>();
+      const int32_t input_ready_event_id = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_MTE3));
+      SetFlag<HardEvent::MTE2_MTE3>(input_ready_event_id);
+      WaitFlag<HardEvent::MTE2_MTE3>(input_ready_event_id);
+      DataCopy(output_gm[aligned_output_offset + static_cast<OffsetT>(row_offset) * inner_size], input_local,
+               batch_rows * static_cast<uint32_t>(inner_size));
+      if (row_offset + batch_rows < mte_row_count) {
+        const int32_t output_done_event_id = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
+        SetFlag<HardEvent::MTE3_MTE2>(output_done_event_id);
+        WaitFlag<HardEvent::MTE3_MTE2>(output_done_event_id);
+      }
+      input_queue.FreeTensor(input_local);
+    }
+
+    const uint32_t suffix_elements = remaining_elements - full_row_elements;
+    if (suffix_elements != 0U) {
+      const OffsetT suffix_offset = aligned_output_offset + static_cast<OffsetT>(full_row_elements);
+      LaunchIndirectLoadSimtEmbeddingFragment<X, FusedBody>(x, targets, context, suffix_elements, suffix_offset,
+                                                            address_policy);
+    }
+    return true;
   }
 }
 
 // Keep at most eight elements per thread and at least one warp per row.
 // Fixed payloads permit unrolling and hoisting row-invariant fused inputs.
-template <uint32_t Payload, typename X, typename FusedBody, typename Context, typename AddressPolicy,
-          bool NegativeSupport = false>
+template <uint32_t Payload, typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtEmbeddingRowsKernel(
     __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, uint32_t actual_size,
     typename AddressPolicy::OffsetType output_offset) {
@@ -949,14 +860,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtEmbedding
   const OffsetT last_row = (output_offset + static_cast<OffsetT>(actual_size)) / Payload;
   for (OffsetT row = output_offset / Payload + group; row < last_row; row += blockDim.x / kRowThreads) {
     const OffsetT row_begin = row * Payload;
-    // [负索引支持] Index() 返回有符号索引类型：先回绕再转无符号 OffsetT，回绕在乘
-    // Payload 前（Embedding 家族 kEmbedding 恒真，无 kUsesInputAxis 判定）。
-    const auto raw_index = FusedBody::Index(row_begin, row, context);
-    OffsetT index = static_cast<OffsetT>(raw_index);
-    if constexpr (NegativeSupport) {
-      index = static_cast<OffsetT>(Internal::IndirectLoadSimtNormalizeNegativeIndex(
-          raw_index, static_cast<decltype(raw_index)>(context.input_axis_size)));
-    }
+    const OffsetT index = static_cast<OffsetT>(FusedBody::Index(row_begin, row, context));
 #pragma unroll
     for (uint32_t part = 0U; part < Payload / kRowThreads; ++part) {
       const OffsetT column = lane + part * kRowThreads;
@@ -968,7 +872,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtEmbedding
   }
 }
 
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename FusedBody::OutputTargets targets,
                                                         Context context, uint32_t actual_size,
                                                         typename AddressPolicy::OffsetType output_offset,
@@ -985,20 +889,19 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename Fu
     }
     switch (payload) {
       case 128U:
-        Simt::VF_CALL<IndirectLoadSimtEmbeddingRowsKernel<128U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+        Simt::VF_CALL<IndirectLoadSimtEmbeddingRowsKernel<128U, X, FusedBody, Context, AddressPolicy>>(
             Simt::Dim3(2048U), x, targets, context, actual_size, output_offset);
         return true;
       case 256U:
-        Simt::VF_CALL<IndirectLoadSimtEmbeddingRowsKernel<256U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+        Simt::VF_CALL<IndirectLoadSimtEmbeddingRowsKernel<256U, X, FusedBody, Context, AddressPolicy>>(
             Simt::Dim3(2048U), x, targets, context, actual_size, output_offset);
         return true;
       case 512U:
-        Simt::VF_CALL<IndirectLoadSimtEmbeddingRowsKernel<512U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+        Simt::VF_CALL<IndirectLoadSimtEmbeddingRowsKernel<512U, X, FusedBody, Context, AddressPolicy>>(
             Simt::Dim3(2048U), x, targets, context, actual_size, output_offset);
         return true;
       case 1024U:
-        Simt::VF_CALL<
-            IndirectLoadSimtEmbeddingRowsKernel<1024U, X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+        Simt::VF_CALL<IndirectLoadSimtEmbeddingRowsKernel<1024U, X, FusedBody, Context, AddressPolicy>>(
             Simt::Dim3(2048U), x, targets, context, actual_size, output_offset);
         return true;
       default:
@@ -1007,52 +910,44 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename Fu
   }
 }
 
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy>
 __aicore__ inline void DispatchIndirectLoadSimt(__gm__ X *x, typename FusedBody::OutputTargets targets, Context context,
                                                 uint32_t actual_size, typename AddressPolicy::OffsetType output_offset,
                                                 AddressPolicy address_policy) {
   if constexpr (AddressPolicy::kEmbedding) {
-    if (TryIndirectLoadSimtEmbeddingMte<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-            x, targets, context, actual_size, output_offset, address_policy)) {
+    if (TryIndirectLoadSimtEmbeddingMte<X, FusedBody>(x, targets, context, actual_size, output_offset,
+                                                      address_policy)) {
       return;
     }
   }
-  if (TryIndirectLoadSimtEmbeddingRows<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-          x, targets, context, actual_size, output_offset, address_policy)) {
+  if (TryIndirectLoadSimtEmbeddingRows<X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy)) {
     return;
   }
   // A tile fitting in one warp needs no additional idle warps.
   if (actual_size <= 32U) {
-    LaunchIndirectLoadSimt<32U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(x, targets, context, actual_size,
-                                                                                       output_offset, address_policy);
+    LaunchIndirectLoadSimt<32U, X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
     return;
   }
   if (actual_size <= 128U) {
-    LaunchIndirectLoadSimt<128U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, actual_size, output_offset, address_policy);
+    LaunchIndirectLoadSimt<128U, X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
     return;
   }
   if (actual_size <= 256U) {
-    LaunchIndirectLoadSimt<256U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, actual_size, output_offset, address_policy);
+    LaunchIndirectLoadSimt<256U, X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
     return;
   }
   if (actual_size <= 512U) {
-    LaunchIndirectLoadSimt<512U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, actual_size, output_offset, address_policy);
+    LaunchIndirectLoadSimt<512U, X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
     return;
   }
   if (actual_size <= 1024U) {
-    LaunchIndirectLoadSimt<1024U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, actual_size, output_offset, address_policy);
+    LaunchIndirectLoadSimt<1024U, X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
     return;
   }
   if constexpr (IndirectLoadUse2048Threads<AddressPolicy>()) {
-    LaunchIndirectLoadSimt<2048U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, actual_size, output_offset, address_policy);
+    LaunchIndirectLoadSimt<2048U, X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
   } else {
-    LaunchIndirectLoadSimt<1024U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
-        x, targets, context, actual_size, output_offset, address_policy);
+    LaunchIndirectLoadSimt<1024U, X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
   }
 }
 }  // namespace Internal
@@ -1060,9 +955,7 @@ __aicore__ inline void DispatchIndirectLoadSimt(__gm__ X *x, typename FusedBody:
 template <typename CaseTag>
 using IndirectLoadSimtParams = typename Internal::IndirectLoadSimtCaseSelector<CaseTag>::Params;
 
-// [负索引支持] NegativeSupport 置于 Context 之前（带默认值 false）：Context 仍从实参推导，
-// codegen 开启时发射 IndirectLoadSimt<X, Body, Case, true>，关闭时保持三实参现状。
-template <typename X, typename FusedBody, typename CaseTag, bool NegativeSupport = false, typename Context>
+template <typename X, typename FusedBody, typename CaseTag, typename Context>
 __aicore__ inline void IndirectLoadSimt(
     __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, uint32_t actual_size,
     typename Internal::IndirectLoadSimtCaseSelector<CaseTag>::OffsetType output_offset,
@@ -1073,8 +966,7 @@ __aicore__ inline void IndirectLoadSimt(
   using Selector = Internal::IndirectLoadSimtCaseSelector<CaseTag>;
   if (actual_size != 0U) {
     const typename Selector::Policy address_policy = Selector::MakePolicy(params);
-    Internal::DispatchIndirectLoadSimt<X, FusedBody, Context, typename Selector::Policy, NegativeSupport>(
-        x, targets, context, actual_size, output_offset, address_policy);
+    Internal::DispatchIndirectLoadSimt<X, FusedBody>(x, targets, context, actual_size, output_offset, address_policy);
   }
   if constexpr (FusedBody::kGmOutputCount > 0U) {
     const int32_t event_id = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
@@ -1085,13 +977,12 @@ __aicore__ inline void IndirectLoadSimt(
   }
 }
 
-template <typename X, typename FusedBody, typename CaseTag, bool NegativeSupport = false, typename Context>
+template <typename X, typename FusedBody, typename CaseTag, typename Context>
 __aicore__ inline void IndirectLoadSimtMulti(
     __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, uint32_t actual_size,
     typename Internal::IndirectLoadSimtCaseSelector<CaseTag>::OffsetType output_offset,
     const IndirectLoadSimtParams<CaseTag> &params) {
-  IndirectLoadSimt<X, FusedBody, CaseTag, NegativeSupport, Context>(x, targets, context, actual_size, output_offset,
-                                                                    params);
+  IndirectLoadSimt<X, FusedBody, CaseTag>(x, targets, context, actual_size, output_offset, params);
 }
 
 // [seq-V1] 多 gather 水平融合 fused kernel：单 evaluator、逐路 load + 寄存器归并。
