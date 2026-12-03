@@ -11,7 +11,10 @@
 #ifndef OPTIMIZE_BUFFER_ALLOCATE_BUF_QUE_ALLOCATOR_H_
 #define OPTIMIZE_BUFFER_ALLOCATE_BUF_QUE_ALLOCATOR_H_
 
+#include <limits>
 #include <map>
+#include <string>
+#include <unordered_map>
 #include "ascir.h"
 #include "schedule_result.h"
 #include "ascgen_log.h"
@@ -24,6 +27,15 @@ class BufQueAllocator {
   Status AllocBufQue(::ascir::FusedScheduledResult &fused_scheduled_result);
   Status PrepareImplGraphMemoryPlan(::ascir::FusedScheduledResult &fused_scheduled_result);
   Status CollectFusedIoNodes(::ascir::FusedScheduledResult &fused_scheduled_result);
+  // seq-V1 融合发射的成员生命周期上下文（一趟遍历收集，详见 .cpp 注释）。
+  struct SimtFusedMemberContext {
+    bool has_member{false};
+    int64_t graph_entry_id{std::numeric_limits<int64_t>::max()};
+    std::unordered_map<std::string, int64_t> member_to_primary;
+  };
+  static SimtFusedMemberContext CollectSimtFusedMemberContext(const af::AscGraph &graph);
+  static void ReanchorSimtFusedMemberLifeStart(const af::AscNodePtr &node, TensorInfo &tensor_info,
+                                               const SimtFusedMemberContext &context);
 
  private:
   static Status HoistInvariantLoads(af::AscGraph &graph);

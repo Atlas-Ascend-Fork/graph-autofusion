@@ -13,6 +13,8 @@
 #include <ascir_utils.h>
 #include <array>
 #include <iostream>
+#include <sstream>
+#include <utility>
 
 #include "gtest/gtest.h"
 
@@ -31,6 +33,7 @@
 #include "ascir_ops_utils.h"
 #include "autoschedule/tiling_group.h"
 #include "indirect_load_utils.h"
+#include "graph/utils/op_desc_utils.h"
 #include "schedule_utils.h"
 #include "ascir_utils.h"
 #include "platform_context.h"
@@ -2667,4 +2670,296 @@ TEST_F(BufQueAllocatorUT, WorkspaceIdentityIsNodeName) {
   const auto &renamed_graphs = renamed.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs;
   EXPECT_NE(WorkspaceTensorId(renamed_graphs[1], "copy_of_max_Workspace"),
             WorkspaceTensorId(renamed_graphs[0], "max_Workspace"));
+}
+
+// ---- seq-V1 融合组成员生命周期锚定（动态 shape 8 路 gather 精度 Fail 回归）----
+// 形态：gather0(primary) / gather1 → add0；add0 + gather2(成员，拓扑序在 add0 之后) → add1 → 尾轴
+// Sum → Store，三路 IL 输出均为 VecCalc TBuf。gather2 若按自身 op id 起算，区间 [gather2, add1] 与
+// primary 的 [gather0, add0] 不相交，会被判可复用 primary 的 UB block；而融合发射下 gather2 的值
+// 实际由 primary 的单次 IndirectLoadSimtFused 调用在 gather0 位置写入，复用即 val 相互覆盖。
+struct FusedMemberGraphDims {
+  std::vector<af::AxisId> axes;
+  std::vector<af::Expression> out;
+  std::vector<af::Expression> out_strides;
+  std::vector<af::Expression> table_repeats;
+  std::vector<af::Expression> table_strides;
+  af::Expression table_cols;
+};
+
+// 共享 index 表：Data(4) → Load(MTE2, VecIn)，视图同输出 [rows, cols]
+static void AppendIndexLoad(af::AscGraph &graph, const FusedMemberGraphDims &d) {
+  af::ascir_op::Data indices("indices", graph);
+  indices.ir_attr.SetIndex(4);
+  indices.attr.api.type = af::ApiType::kAPITypeBuffer;
+  indices.y.dtype = ge::DT_INT32;
+  *indices.y.axis = d.axes;
+  *indices.y.repeats = d.out;
+  *indices.y.strides = d.out_strides;
+  af::ascir_op::Load index_load("index_load");
+  graph.AddNode(index_load);
+  index_load.x = indices.y;
+  index_load.y.dtype = ge::DT_INT32;
+  index_load.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  index_load.attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  *index_load.y.axis = d.axes;
+  *index_load.y.repeats = d.out;
+  *index_load.y.strides = d.out_strides;
+}
+
+// 值表：Data(data_index) → Load(MTE2, VecIn)，视图 [rows, table_cols]
+static void AppendTableLoad(af::AscGraph &graph, const std::string &name, int64_t data_index, ge::DataType dtype,
+                            const FusedMemberGraphDims &d) {
+  af::ascir_op::Data data(("data_" + name).c_str(), graph);
+  data.ir_attr.SetIndex(data_index);
+  data.attr.api.type = af::ApiType::kAPITypeBuffer;
+  data.y.dtype = dtype;
+  *data.y.axis = d.axes;
+  *data.y.repeats = d.table_repeats;
+  *data.y.strides = d.table_strides;
+  af::ascir_op::Load load(("load_" + name).c_str());
+  graph.AddNode(load);
+  load.x = data.y;
+  load.y.dtype = dtype;
+  load.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load.attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  *load.y.axis = d.axes;
+  *load.y.repeats = d.table_repeats;
+  *load.y.strides = d.table_strides;
+}
+
+// 一路共 index gather：值表 Load → IndirectLoad(Vector, VecCalc)；按节点名重建 Operator 句柄连线
+// （LinkByIrIndex 即时建边，局部 Operator 可析构）
+static void AppendSharedIndexGather(af::AscGraph &graph, const std::string &name, int64_t data_index,
+                                    const af::AscOpOutput &index, const FusedMemberGraphDims &d) {
+  AppendTableLoad(graph, name, data_index, ge::DT_FLOAT16, d);
+  af::Operator table_op = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(("load_" + name).c_str()));
+  af::ascir_op::IndirectLoad gather(name.c_str());
+  const auto gather_node = graph.AddNode(gather);
+  // UT 平台为 v1 注册表，无 IndirectLoad codegen impl（生产 v2 平台由 V2 注册表提供）；标
+  // skips_api_emit 角色使 GetAndSetNodeTempBuffer 跳过 impl 查询，不影响分配器的类型/单元判定。
+  ASSERT_NE(gather_node, nullptr);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateRole(gather_node,
+                                                         ascgen_utils::indirect_load::TemplateRole::kSimtFanoutBranch),
+            af::SUCCESS);
+  gather.x1 = af::AscOpOutput(&table_op, 0U);
+  gather.x2 = index;
+  gather.ir_attr.SetAxis(1);
+  gather.ir_attr.SetNeed_check_bound(true);
+  gather.ir_attr.SetMax(d.table_cols);
+  gather.y.dtype = ge::DT_FLOAT16;
+  gather.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  gather.attr.api.unit = af::ComputeUnit::kUnitVector;
+  *gather.y.axis = d.axes;
+  *gather.y.repeats = d.out;
+  *gather.y.strides = d.out_strides;
+}
+
+// Vector 单元的 Add，输入按图中已有节点名解析
+static void AppendVectorAdd(af::AscGraph &graph, const std::string &name, const std::string &lhs,
+                            const std::string &rhs, const FusedMemberGraphDims &d) {
+  af::Operator lhs_op = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(lhs.c_str()));
+  af::Operator rhs_op = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(rhs.c_str()));
+  af::ascir_op::Add add(name.c_str());
+  graph.AddNode(add);
+  add.x1 = af::AscOpOutput(&lhs_op, 0U);
+  add.x2 = af::AscOpOutput(&rhs_op, 0U);
+  add.y.dtype = ge::DT_FLOAT16;
+  add.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  add.attr.api.unit = af::ComputeUnit::kUnitVector;
+  *add.y.axis = d.axes;
+  *add.y.repeats = d.out;
+  *add.y.strides = d.out_strides;
+}
+
+static af::AscGraph MakeFusedMemberAfterConsumerGraph() {
+  af::AscGraph graph("fused_member_after_consumer");
+  const af::Expression rows = graph.CreateSizeVar(8L);
+  const af::Expression cols = graph.CreateSizeVar(16L);
+  FusedMemberGraphDims d;
+  d.axes = {graph.CreateAxis("z0", rows).id, graph.CreateAxis("z1", cols).id};
+  d.out = {rows, cols};
+  d.out_strides = {cols, af::ops::One};
+  d.table_cols = graph.CreateSizeVar(64L);
+  d.table_repeats = {rows, d.table_cols};
+  d.table_strides = {d.table_cols, af::ops::One};
+
+  AppendIndexLoad(graph, d);
+  af::Operator index_op = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode("index_load"));
+  AppendSharedIndexGather(graph, "gather0", 0L, af::AscOpOutput(&index_op, 0U), d);
+  AppendSharedIndexGather(graph, "gather1", 1L, af::AscOpOutput(&index_op, 0U), d);
+  AppendVectorAdd(graph, "add0", "gather0", "gather1", d);
+  // 末路成员：建图序在消费前两路的 add0 之后（对应线上 add 树被 VF 分区切分后的 op-id 关系）
+  AppendSharedIndexGather(graph, "gather2", 2L, af::AscOpOutput(&index_op, 0U), d);
+  AppendVectorAdd(graph, "add1", "add0", "gather2", d);
+
+  // 尾轴 Sum：对齐真实 post-Reduce 形态（gather → add → sum）。若 add1 直连 Store，Add 的 inplace 链会把
+  // IL/add 的 VecCalc 张量并进 copy-out 队列块（alloc_type 变 Queue、无独立 buf.id），与产品形态不符。
+  af::Operator add1_op = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode("add1"));
+  af::ascir_op::Sum sum("sum");
+  graph.AddNode(sum);
+  sum.x = af::AscOpOutput(&add1_op, 0U);
+  sum.y.dtype = ge::DT_FLOAT16;
+  sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  sum.attr.api.unit = af::ComputeUnit::kUnitVector;
+  *sum.y.axis = {d.axes[0]};
+  *sum.y.repeats = {d.out[0]};
+  *sum.y.strides = {af::ops::One};
+
+  af::Operator sum_op = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode("sum"));
+  af::ascir_op::Store store("store");
+  graph.AddNode(store);
+  store.x = af::AscOpOutput(&sum_op, 0U);
+  store.y.dtype = ge::DT_FLOAT16;
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+  store.attr.api.unit = af::ComputeUnit::kUnitMTE3;
+  *store.y.axis = {d.axes[0]};
+  *store.y.repeats = {d.out[0]};
+  *store.y.strides = {af::ops::One};
+
+  af::ascir_op::Output output("output");
+  graph.AddNode(output);
+  output.ir_attr.SetIndex(0);
+  output.attr.api.type = af::ApiType::kAPITypeBuffer;
+  output.x = store.y;
+  return graph;
+}
+
+// 诊断辅助：把张量的分配属性拼进断言消息（CI 只回传失败块，便于远程定位）
+static std::string TensorAllocDiag(const af::AscNodePtr &node) {
+  const auto &mem = node->outputs[0].attr.mem;
+  std::ostringstream oss;
+  oss << " [node=" << node->GetName() << " type=" << node->GetType() << " id=" << node->GetOpDescBarePtr()->GetId()
+      << " alloc_type=" << static_cast<int32_t>(mem.alloc_type) << " position=" << static_cast<int32_t>(mem.position)
+      << " reuse_id=" << mem.reuse_id << " buf.id=" << node->outputs[0].attr.buf.id
+      << " que.id=" << node->outputs[0].attr.que.id << " api.type=" << static_cast<int32_t>(node->attr.api.type)
+      << " is_buffer=" << ScheduleUtils::IsBuffer(node) << " out_users=" << node->GetOutDataNodesSize() << "]";
+  return oss.str();
+}
+
+// 张量实际占用的存储块 (是否队列, id)：队列型取 que.id（含 VecCalc 张量复用已死队列的情况），其余取
+// buf.id；两类 id 由各自计数器分配，必须带类型比较
+static std::pair<bool, int64_t> TensorStorageKey(const af::AscTensorAttr &attr) {
+  const bool is_queue = attr.mem.alloc_type == af::AllocType::kAllocTypeQueue;
+  return {is_queue, is_queue ? attr.que.id : attr.buf.id};
+}
+
+// 与 node 的输出共用同一存储块、且生产者 op id 更早的输出张量个数
+static size_t CountEarlierTensorsSharingStorage(const af::AscGraph &graph, const af::AscNodePtr &node) {
+  const auto storage = TensorStorageKey(node->outputs[0].attr);
+  const int64_t node_id = node->GetOpDescBarePtr()->GetId();
+  size_t count = 0U;
+  for (const auto &other : graph.GetAllNodes()) {
+    if (other->GetOpDescBarePtr() == nullptr || other->GetOpDescBarePtr()->GetId() >= node_id) {
+      continue;
+    }
+    for (const auto &out : other->outputs()) {
+      count += (storage.second != af::kIdNone && TensorStorageKey(out->attr) == storage) ? 1UL : 0UL;
+    }
+  }
+  return count;
+}
+
+TEST_F(BufQueAllocatorUT, SimtFusedMemberAfterConsumerGetsDistinctUbBlock) {
+  auto graph = MakeFusedMemberAfterConsumerGraph();
+  const auto primary = graph.FindNode("gather0");
+  const auto member1 = graph.FindNode("gather1");
+  const auto member2 = graph.FindNode("gather2");
+  const auto add0 = graph.FindNode("add0");
+  ASSERT_NE(primary, nullptr);
+  ASSERT_NE(member1, nullptr);
+  ASSERT_NE(member2, nullptr);
+  ASSERT_NE(add0, nullptr);
+  // 前提：末路成员的 op id 排在消费前两路的 add0 之后（否则不会触发区间不相交误判）
+  ASSERT_GT(member2->GetOpDescBarePtr()->GetId(), add0->GetOpDescBarePtr()->GetId());
+
+  ASSERT_EQ(ascgen_utils::indirect_load::SetSimtFusedPrimary(primary, {"gather0", "gather1", "gather2"}), af::SUCCESS);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetSimtFusedMemberEmitted(member1), af::SUCCESS);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetSimtFusedMemberEmitted(member2), af::SUCCESS);
+
+  size_t total_vecin_nums = 0UL;
+  size_t total_vecout_nums = 0UL;
+  ASSERT_EQ(BufQueAllocator().AllocateWithinGroup(graph, total_vecin_nums, total_vecout_nums), af::SUCCESS);
+
+  for (const auto &il : {primary, member1, member2}) {
+    EXPECT_EQ(il->outputs[0].attr.mem.alloc_type, af::AllocType::kAllocTypeBuffer) << TensorAllocDiag(il);
+    EXPECT_EQ(il->outputs[0].attr.mem.position, af::Position::kPositionVecCalc) << TensorAllocDiag(il);
+    EXPECT_NE(il->outputs[0].attr.buf.id, af::kIdNone) << TensorAllocDiag(il) << TensorAllocDiag(add0);
+  }
+  // 修复前 member2 复用 primary 的 block（区间 [gather2,add1] 与 [gather0,add0] 判为不相交）
+  EXPECT_NE(member2->outputs[0].attr.buf.id, primary->outputs[0].attr.buf.id);
+  EXPECT_NE(member2->outputs[0].attr.buf.id, member1->outputs[0].attr.buf.id);
+  EXPECT_NE(member2->outputs[0].attr.buf.id, add0->outputs[0].attr.buf.id);
+  EXPECT_NE(primary->outputs[0].attr.buf.id, member1->outputs[0].attr.buf.id);
+  // 存储层面：成员输出不得复用任何更早张量（含已死队列）的块——修复前它复用 primary 的块
+  EXPECT_EQ(CountEarlierTensorsSharingStorage(graph, member2), 0U) << TensorAllocDiag(member2);
+}
+
+TEST_F(BufQueAllocatorUT, NonFusedIndirectLoadAfterConsumerStillReusesDeadBlock) {
+  // 对照：未标融合发射时 gather2 确在自身位置诞生，复用已死的前序 block 是正确行为，修复不应改变。
+  auto graph = MakeFusedMemberAfterConsumerGraph();
+  const auto primary = graph.FindNode("gather0");
+  const auto member1 = graph.FindNode("gather1");
+  const auto member2 = graph.FindNode("gather2");
+  ASSERT_NE(primary, nullptr);
+  ASSERT_NE(member1, nullptr);
+  ASSERT_NE(member2, nullptr);
+
+  size_t total_vecin_nums = 0UL;
+  size_t total_vecout_nums = 0UL;
+  ASSERT_EQ(BufQueAllocator().AllocateWithinGroup(graph, total_vecin_nums, total_vecout_nums), af::SUCCESS);
+
+  // 未标融合发射时 gather2 在自身 op id 诞生，允许复用更早已死张量的存储（VecCalc 块或已死的 VecIn 队列）
+  EXPECT_NE(TensorStorageKey(member2->outputs[0].attr).second, af::kIdNone) << TensorAllocDiag(member2);
+  EXPECT_GE(CountEarlierTensorsSharingStorage(graph, member2), 1UL)
+      << "non-fused IL born at its own op id should reuse storage of an earlier dead tensor" << TensorAllocDiag(member2)
+      << TensorAllocDiag(primary) << TensorAllocDiag(member1);
+}
+
+TEST_F(BufQueAllocatorUT, SimtFusedMemberLifeStartAnchorsToPrimaryElseGraphEntry) {
+  auto graph = MakeFusedMemberAfterConsumerGraph();
+  const auto primary = graph.FindNode("gather0");
+  const auto member2 = graph.FindNode("gather2");
+  ASSERT_NE(primary, nullptr);
+  ASSERT_NE(member2, nullptr);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetSimtFusedPrimary(primary, {"gather0", "gather1", "gather2"}), af::SUCCESS);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetSimtFusedMemberEmitted(member2), af::SUCCESS);
+
+  const auto context = BufQueAllocator::CollectSimtFusedMemberContext(graph);
+  EXPECT_TRUE(context.has_member);
+  EXPECT_EQ(context.graph_entry_id, graph.FindNode("indices")->GetOpDescBarePtr()->GetId());
+  ASSERT_EQ(context.member_to_primary.size(), 3UL);
+  EXPECT_EQ(context.member_to_primary.at("gather2"), primary->GetOpDescBarePtr()->GetId());
+
+  TensorInfo info;
+  info.life_start = member2->GetOpDescBarePtr()->GetId();
+  BufQueAllocator::ReanchorSimtFusedMemberLifeStart(member2, info, context);
+  EXPECT_EQ(info.life_start, primary->GetOpDescBarePtr()->GetId());
+
+  // primary 不在本图（提升到祖先循环）：锚到图入口
+  info.life_start = member2->GetOpDescBarePtr()->GetId();
+  BufQueAllocator::SimtFusedMemberContext cross_loop;
+  cross_loop.has_member = true;
+  cross_loop.graph_entry_id = 42L;
+  BufQueAllocator::ReanchorSimtFusedMemberLifeStart(member2, info, cross_loop);
+  EXPECT_EQ(info.life_start, 42L);
+
+  // 名表内但无发射标记的 primary：不改动
+  info.life_start = 7L;
+  BufQueAllocator::ReanchorSimtFusedMemberLifeStart(primary, info, context);
+  EXPECT_EQ(info.life_start, 7L);
+
+  // 与融合组无关的节点：不改动（曾因缺少逐节点判断被误锚到图入口）
+  for (const char *unrelated : {"add0", "indices"}) {
+    const auto node = graph.FindNode(unrelated);
+    ASSERT_NE(node, nullptr) << unrelated;
+    info.life_start = 7L;
+    BufQueAllocator::ReanchorSimtFusedMemberLifeStart(node, info, context);
+    EXPECT_EQ(info.life_start, 7L) << unrelated;
+  }
+
+  // 图中无融合成员：has_member 为假、名表为空；图入口 id 仍在单趟遍历中累计
+  const auto none = BufQueAllocator::CollectSimtFusedMemberContext(MakeStaticLoadStoreGraph("no_member", 8));
+  EXPECT_FALSE(none.has_member);
+  EXPECT_TRUE(none.member_to_primary.empty());
+  EXPECT_NE(none.graph_entry_id, BufQueAllocator::SimtFusedMemberContext{}.graph_entry_id);
 }
