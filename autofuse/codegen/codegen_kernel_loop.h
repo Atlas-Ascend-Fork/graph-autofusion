@@ -194,6 +194,18 @@ struct Loop {
                       std::stringstream &ss, CacheContext &cache_context);
   Status GenerateBody(const Tiler &tiler, const TPipe &tpipe, std::vector<ascir::AxisId> &current_axis,
                       std::stringstream &ss, CacheContext &cache_context);
+  Status GenerateNestedLoop(const Tiler &tiler, const TPipe &tpipe, Loop &loop,
+                            const std::vector<ApiCall *> &cross_loop_calls, std::vector<ascir::AxisId> &current_axis,
+                            std::stringstream &ss, CacheContext &cache_context);
+  Status GenerateCallBody(const TPipe &tpipe, const TPipe *mm_queue_pipe, size_t body_index,
+                          std::vector<ascir::AxisId> &current_axis, std::stringstream &ss, CacheContext &cache_context);
+  Status PrepareSimtFusedOutputs(const TPipe &tpipe, const TPipe *mm_queue_pipe, size_t body_index,
+                                 std::stringstream &ss);
+  Status AllocSimtFusedMember(ApiCall &member, const ApiCall &primary, bool emitted_before, const TPipe &tpipe,
+                              std::stringstream &ss) const;
+  Status GenerateCachedCall(ApiCall &call, const TPipe &tpipe, const TPipe &call_tpipe,
+                            std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
+                            CacheContext &cache_context) const;
   void GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, const Axis &axis, std::stringstream &ss,
                                 CacheContext &cache_context) const;
   bool IsFindInUsedCalls(const ApiCall *call) const;
