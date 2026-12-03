@@ -138,6 +138,33 @@ Status GetNodeOutputDtype(const NodePtr &node, DataType &dtype) {
   return af::SUCCESS;
 }
 
+Status GetPeerOutDtype(const NodePtr &node, DataType &dtype) {
+  const auto in_anchor = node->GetInDataAnchor(0);
+  GE_ASSERT_NOTNULL(in_anchor);
+  const auto peer_out_anchor = in_anchor->GetPeerOutAnchor();
+  GE_ASSERT_NOTNULL(peer_out_anchor);
+  const auto peer_out_node = peer_out_anchor->GetOwnerNode();
+  GE_ASSERT_NOTNULL(peer_out_node);
+  const auto op_desc = peer_out_node->GetOpDesc();
+  GE_ASSERT_NOTNULL(op_desc);
+  dtype = op_desc->GetOutputDesc(static_cast<uint32_t>(peer_out_anchor->GetIdx())).GetDataType();
+  return af::SUCCESS;
+}
+
+Status GetPeerOutTensorDesc(const NodePtr &node, GeTensorDescPtr &tensor_desc) {
+  const auto in_anchor = node->GetInDataAnchor(0);
+  GE_ASSERT_NOTNULL(in_anchor);
+  const auto peer_out_anchor = in_anchor->GetPeerOutAnchor();
+  GE_ASSERT_NOTNULL(peer_out_anchor);
+  const auto peer_out_node = peer_out_anchor->GetOwnerNode();
+  GE_ASSERT_NOTNULL(peer_out_node);
+  const auto op_desc = peer_out_node->GetOpDesc();
+  GE_ASSERT_NOTNULL(op_desc);
+  tensor_desc = op_desc->MutableOutputDesc(static_cast<uint32_t>(peer_out_anchor->GetIdx()));
+  GE_ASSERT_NOTNULL(tensor_desc);
+  return af::SUCCESS;
+}
+
 Status SetNodeOutputDtype(const NodePtr &node, DataType dtype) {
   const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
   GE_ASSERT_NOTNULL(asc_node);
@@ -371,12 +398,11 @@ Status DeleteUnretainedCastNodes(AscGraph &asc_graph, const CastChain &chain, co
   return af::SUCCESS;
 }
 
-Status OptimizeLinearCastChain(AscGraph &asc_graph, const NodePtr &source, const CastChain &chain,
-                               std::vector<NodePtr> &retained_nodes) {
+Status OptimizeLinearCastChain(AscGraph &asc_graph, const CastChain &chain, std::vector<NodePtr> &retained_nodes) {
   retained_nodes.clear();
   GE_ASSERT_TRUE(chain.nodes.size() > 1U);
   DataType source_dtype;
-  GE_ASSERT_SUCCESS(GetNodeOutputDtype(source, source_dtype));
+  GE_ASSERT_SUCCESS(GetPeerOutDtype(chain.nodes.front(), source_dtype));
   if (source_dtype == chain.output_dtypes.back()) {
     for (auto i = chain.nodes.size(); i > 0U; --i) {
       GE_ASSERT_SUCCESS(DelNode(asc_graph, chain.nodes[i - 1U]));
@@ -391,13 +417,13 @@ Status OptimizeLinearCastChain(AscGraph &asc_graph, const NodePtr &source, const
   return DeleteUnretainedCastNodes(asc_graph, chain, MarkRetainedCastNodes(plan), retained_nodes);
 }
 
-Status CanOptimizeLinearCastChain(const NodePtr &source, const CastChain &chain, bool &can_optimize) {
+Status CanOptimizeLinearCastChain(const CastChain &chain, bool &can_optimize) {
   can_optimize = false;
   if (chain.nodes.size() <= 1U) {
     return af::SUCCESS;
   }
   DataType source_dtype;
-  GE_ASSERT_SUCCESS(GetNodeOutputDtype(source, source_dtype));
+  GE_ASSERT_SUCCESS(GetPeerOutDtype(chain.nodes.front(), source_dtype));
   if (!IsFloatDataType(source_dtype)) {
     return af::SUCCESS;
   }
@@ -406,9 +432,9 @@ Status CanOptimizeLinearCastChain(const NodePtr &source, const CastChain &chain,
   return af::SUCCESS;
 }
 
-Status DeleteIdentityCast(AscGraph &asc_graph, const NodePtr &source, const NodePtr &cast_node, bool &deleted) {
+Status DeleteIdentityCast(AscGraph &asc_graph, const NodePtr &cast_node, bool &deleted) {
   DataType source_dtype;
-  GE_ASSERT_SUCCESS(GetNodeOutputDtype(source, source_dtype));
+  GE_ASSERT_SUCCESS(GetPeerOutDtype(cast_node, source_dtype));
   DataType cast_dtype;
   GE_ASSERT_SUCCESS(GetNodeOutputDtype(cast_node, cast_dtype));
   deleted = source_dtype == cast_dtype;
@@ -510,7 +536,7 @@ Status ConfigureCastTensor(const NodePtr &src_node, const NodePtr &cast_node, co
   if (src_node->GetType() == af::ascir_op::Scalar::Type) {
     GE_ASSERT_SUCCESS(GetOutputTensorDesc(next_node, src_tensor_desc));
   } else {
-    GE_ASSERT_SUCCESS(GetOutputTensorDesc(src_node, src_tensor_desc));
+    GE_ASSERT_SUCCESS(GetPeerOutTensorDesc(cast_node, src_tensor_desc));
   }
   GE_ASSERT_NOTNULL(src_tensor_desc);
   const auto src_attr = src_tensor_desc->GetAttrsGroup<AscTensorAttr>();
@@ -530,7 +556,7 @@ Status ProcessCastNodePrecision(AscGraph &asc_graph, const NodePtr &node) {
   GeTensorDescPtr output_tensor_desc;
   GE_ASSERT_SUCCESS(GetOutputTensorDesc(node, output_tensor_desc));
   DataType peer_output_dtype;
-  GE_ASSERT_SUCCESS(GetNodeOutputDtype(peer_out_node, peer_output_dtype));
+  GE_ASSERT_SUCCESS(GetPeerOutDtype(node, peer_output_dtype));
   const auto output_dtype = output_tensor_desc->GetDataType();
   if (IsFloatToUltraLowNeedInsertCast(peer_out_node, peer_output_dtype, output_dtype)) {
     GE_ASSERT_SUCCESS(UpdateTopoId(asc_graph, node, 1));
@@ -558,23 +584,21 @@ Status ProcessCastChains(AscGraph &asc_graph, const std::vector<NodePtr> &nodes)
     if (processed.find(node) != processed.end()) {
       continue;
     }
-    NodePtr source;
-    GE_ASSERT_SUCCESS(GetPeerOutNode(node, source, 0));
     CastChain chain;
     GE_ASSERT_SUCCESS(CollectLinearCastChain(node, chain));
     bool can_optimize = false;
-    GE_ASSERT_SUCCESS(CanOptimizeLinearCastChain(source, chain, can_optimize));
+    GE_ASSERT_SUCCESS(CanOptimizeLinearCastChain(chain, can_optimize));
     if (!can_optimize) {
       processed.insert(node);
       bool deleted = false;
-      GE_ASSERT_SUCCESS(DeleteIdentityCast(asc_graph, source, node, deleted));
+      GE_ASSERT_SUCCESS(DeleteIdentityCast(asc_graph, node, deleted));
       if (!deleted) {
         retained_nodes.push_back(node);
       }
       continue;
     }
     std::vector<NodePtr> chain_retained_nodes;
-    GE_ASSERT_SUCCESS(OptimizeLinearCastChain(asc_graph, source, chain, chain_retained_nodes));
+    GE_ASSERT_SUCCESS(OptimizeLinearCastChain(asc_graph, chain, chain_retained_nodes));
     retained_nodes.insert(retained_nodes.end(), chain_retained_nodes.begin(), chain_retained_nodes.end());
     for (const auto &cast_node : chain.nodes) {
       processed.insert(cast_node);
