@@ -53,6 +53,14 @@ namespace {
 //     ├─ tile  → zT (TileOuter, id 1)   zt (TileInner, id 2, zt_size)
 //     └─ zT 再 block → zTB (BlockOuter, id 3)   zTb (BlockInner, id 4, zTb_size)
 //
+// DescriptorShape 的轴身份。IR 文本保留原始编号，C++ 断言与场景构造使用这些名字。
+constexpr int64_t kZTileInnerAxis = 2;
+constexpr int64_t kZBlockOuterAxis = 3;
+constexpr int64_t kZBlockInnerAxis = 4;
+constexpr int64_t kYTileOuterAxis = 6;
+constexpr int64_t kYTileInnerAxis = 7;
+constexpr int64_t kYOriginalAxis = 8;
+
 // `sched.loop_axis = 4`，所以 BlockOuter 反查得 3、TileOuter 反查得 1。
 // `globalVectorizedAxis` 的哨兵：空串已经有含义（「整个字段不出现」），不能拿它兼职。
 inline constexpr const char *kSameAsLocalVectorizedAxis = "<same-as-local>";
@@ -397,29 +405,50 @@ module {
     return parseSourceString<ModuleOp>(source, &context);
   }
 
-  // 模块里唯一的那个 `afir.load`。
-  Operation *FindLoad(ModuleOp module) {
-    Operation *found = nullptr;
-    module.walk([&](Operation *op) {
-      if (op->getName().getStringRef() == "afir.load") {
-        found = op;
-      }
-    });
-    return found;
+  // 解析与定位共用一个生命周期；不构建计划，允许用例先修改绑定或验证构建失败。
+  void InitLoad(const DescriptorShape &shape) {
+    ASSERT_NO_FATAL_FAILURE(InitModule(Parse(shape), "afir.load"));
+    load = transfer;
   }
 
-  // 模块里唯一的那个 `afir.store`。
-  Operation *FindStore(ModuleOp module) {
-    Operation *found = nullptr;
-    module.walk([&](Operation *op) {
-      if (op->getName().getStringRef() == "afir.store") {
-        found = op;
-      }
-    });
-    return found;
+  void InitStore(const DescriptorShape &shape) {
+    ASSERT_NO_FATAL_FAILURE(InitModule(ParseStore(shape), "afir.store"));
+    store = transfer;
+  }
+
+  void InitLowered(const DescriptorShape &shape) {
+    ASSERT_NO_FATAL_FAILURE(InitModule(ParseLowered(shape), "afir.load"));
+    load = transfer;
   }
 
   MLIRContext context;
+  OwningOpRef<ModuleOp> module;
+  Operation *load = nullptr;
+  Operation *store = nullptr;
+  func::FuncOp func;
+
+ private:
+  void InitModule(OwningOpRef<ModuleOp> parsed, StringRef operationName) {
+    // 丢弃旧 IR 前先清除借用句柄，便于同一用例多次初始化。
+    load = nullptr;
+    store = nullptr;
+    func = {};
+    transfer = nullptr;
+    module = std::move(parsed);
+    ASSERT_TRUE(module);
+    unsigned count = 0;
+    module->walk([&](Operation *op) {
+      if (op->getName().getStringRef() == operationName) {
+        transfer = op;
+        ++count;
+      }
+    });
+    ASSERT_EQ(count, 1U) << "fixture requires exactly one " << operationName.str();
+    func = transfer->getParentOfType<func::FuncOp>();
+    ASSERT_TRUE(func);
+  }
+
+  Operation *transfer = nullptr;
 };
 
 TEST_F(TransferPlanTest, SharedValuePreservesAllAxisAndRoleBindings) {
@@ -511,10 +540,7 @@ TEST_F(TransferPlanTest, PlanSideSelectsWhichDescriptorIsLocal) {
   DescriptorShape shape;
   shape.globalVectorizedAxis = "";
   shape.globalVectorizedStrides = "";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   // Load 有结果：`Automatic` 取 `result_descs`，那一侧切了 tile。
   FailureOr<TransferPlan> automatic = buildTransferPlan(load);
@@ -532,10 +558,7 @@ TEST_F(TransferPlanTest, PlanSideSelectsWhichDescriptorIsLocal) {
 
 // 基线：一根向量化轴，集合差是 `[3, 4]`，各自带 `strides` 表里对应那一格。
 TEST_F(TransferPlanTest, SingleVectorizedAxisBuildsScheduledPlan) {
-  OwningOpRef<ModuleOp> module = Parse(DescriptorShape{});
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(DescriptorShape{}));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -545,8 +568,8 @@ TEST_F(TransferPlanTest, SingleVectorizedAxisBuildsScheduledPlan) {
   EXPECT_EQ(plan->dims.front().extent.getValue().getValue(), "zt_size");
   // 顺序跟 `axis` 表（外 -> 内），不是跟轴 id 排序：偏移求和本身与顺序无关，但生成的
   // 加法链顺序要可预期，lit 才钉得住。
-  EXPECT_EQ(OuterAxesOf(*plan),
-            (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {4, "zt_size"}}));
+  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{
+                                    {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kZBlockInnerAxis, "zt_size"}}));
 }
 
 // 向量化轴是被排除的那一批，不是被漏掉的。两根向量化轴时集合差只剩一项——这条同时
@@ -558,14 +581,12 @@ TEST_F(TransferPlanTest, VectorizedAxisIsExcludedFromOuterAxes) {
   DescriptorShape shape;
   shape.vectorizedAxis = "[4]";
   shape.vectorizedStrides = R"AF(#afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
-  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {2, "1"}}));
+  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{
+                                    {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kZTileInnerAxis, "1"}}));
 }
 
 // 合并块轴。RCore 把 A 与 R 的两根 TileOuter 先合成一根再做 block 切分，合并出来的轴
@@ -577,15 +598,12 @@ TEST_F(TransferPlanTest, VectorizedAxisIsExcludedFromOuterAxes) {
 TEST_F(TransferPlanTest, MergedBlockAxisContributesAnOffsetTerm) {
   DescriptorShape shape;
   shape.blockOuterTail = R"AF(align = #afir.expr<"1">, from = [1, 5])AF";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan)) << "合并块轴上反查落空，集合差不应该跟着落空";
-  EXPECT_EQ(OuterAxesOf(*plan),
-            (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {4, "zt_size"}}));
+  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{
+                                    {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kZBlockInnerAxis, "zt_size"}}));
 }
 
 // GM 偏移的步长必须取自 GM 侧（`destination_descs`）的步长表，而不是局部侧的。
@@ -604,16 +622,13 @@ TEST_F(TransferPlanTest, StoreOuterStrideComesFromTheGlobalSideDescriptor) {
   shape.strides = R"AF(#afir.expr<"0">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
   // GM 侧（落点）在同一根轴上有真实步长。
   shape.destinationStrides = R"AF(#afir.expr<"(zTb_size * zt_size)">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = ParseStore(shape);
-  ASSERT_TRUE(module);
-  Operation *store = FindStore(*module);
-  ASSERT_NE(store, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitStore(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(store);
   ASSERT_TRUE(succeeded(plan));
   EXPECT_EQ(plan->kind, TransferPlanKind::Scheduled);
-  EXPECT_EQ(OuterAxesOf(*plan),
-            (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {4, "zt_size"}}))
+  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{
+                                    {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kZBlockInnerAxis, "zt_size"}}))
       << "块轴在落点上有步长，不能因为它在生产者那块 UB 张量上被压平就整项消失";
 }
 
@@ -627,14 +642,12 @@ TEST_F(TransferPlanTest, StoreZeroStrideIsJudgedOnTheGlobalSideDescriptor) {
   // 与上一条正好对调：局部侧有步长，GM 侧才是被压平的那一侧。
   shape.strides = R"AF(#afir.expr<"(zTb_size * zt_size)">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
   shape.destinationStrides = R"AF(#afir.expr<"0">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = ParseStore(shape);
-  ASSERT_TRUE(module);
-  Operation *store = FindStore(*module);
-  ASSERT_NE(store, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitStore(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(store);
   ASSERT_TRUE(succeeded(plan));
-  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{{3, "0"}, {4, "zt_size"}}))
+  EXPECT_EQ(OuterAxesOf(*plan),
+            (std::vector<std::pair<int64_t, std::string>>{{kZBlockOuterAxis, "0"}, {kZBlockInnerAxis, "zt_size"}}))
       << "剔零发生在偏移发射时（computeGlobalOffset），不在集合差里——这里钉的是取到的那一格";
 }
 
@@ -653,16 +666,13 @@ TEST_F(TransferPlanTest, StoreWithADifferentDestinationAxisBasisKeepsTheLocalStr
   shape.destinationStrides = R"AF(#afir.expr<"1">)AF";
   shape.destinationMemref = "memref<256xf16>";
   shape.indexingMaps = "affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d2)>";
-  OwningOpRef<ModuleOp> module = ParseStore(shape);
-  ASSERT_TRUE(module);
-  Operation *store = FindStore(*module);
-  ASSERT_NE(store, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitStore(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(store);
   ASSERT_TRUE(succeeded(plan)) << "轴基不同不是缺信息，是落点没被调度过——不能因此拒掉整条搬运";
   EXPECT_EQ(plan->kind, TransferPlanKind::Scheduled);
-  EXPECT_EQ(OuterAxesOf(*plan),
-            (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {4, "zt_size"}}));
+  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{
+                                    {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kZBlockInnerAxis, "zt_size"}}));
 }
 
 // NDDMA can retain its input GM strides after broadcasting. A plain output
@@ -675,13 +685,12 @@ TEST_F(TransferPlanTest, StoreProjectsOriginalDestinationStridesInsteadOfProduce
   shape.destinationStrides = R"AF(#afir.expr<"1">)AF";
   shape.destinationMemref = "memref<256xf16>";
   shape.indexingMaps = "affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d2)>";
-  OwningOpRef<ModuleOp> module = ParseStore(shape);
-  ASSERT_TRUE(module);
-  FailureOr<TransferPlan> plan = buildTransferPlan(FindStore(*module));
+  ASSERT_NO_FATAL_FAILURE(InitStore(shape));
+  FailureOr<TransferPlan> plan = buildTransferPlan(store);
   ASSERT_TRUE(succeeded(plan));
   EXPECT_EQ(plan->kind, TransferPlanKind::Scheduled);
-  EXPECT_EQ(OuterAxesOf(*plan),
-            (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {4, "zt_size"}}));
+  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{
+                                    {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kZBlockInnerAxis, "zt_size"}}));
   ASSERT_EQ(plan->dims.size(), 1U);
   EXPECT_EQ(plan->dims.front().globalStride.getValue().getValue(), "1");
   EXPECT_EQ(plan->dims.front().localStride.getValue().getValue(), "1");
@@ -703,16 +712,13 @@ TEST_F(TransferPlanTest, StoreSharedNonVectorizedAxisTakesTheDestinationStrideNo
   // 落点在同一根轴上有真实步长，且与真实复现一样没有 `vectorized_axis`。
   shape.destinationStrides = R"AF(#afir.expr<"(zTb_size * zt_size)">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
   shape.destinationVectorizedAxis = "";
-  OwningOpRef<ModuleOp> module = ParseStore(shape);
-  ASSERT_TRUE(module);
-  Operation *store = FindStore(*module);
-  ASSERT_NE(store, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitStore(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(store);
   ASSERT_TRUE(succeeded(plan));
   EXPECT_EQ(plan->kind, TransferPlanKind::Scheduled);
-  EXPECT_EQ(OuterAxesOf(*plan),
-            (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {4, "zt_size"}}))
+  EXPECT_EQ(OuterAxesOf(*plan), (std::vector<std::pair<int64_t, std::string>>{
+                                    {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kZBlockInnerAxis, "zt_size"}}))
       << "共享轴在生产者那块 UB 张量上步长为 0 不代表落点也是 0，不能因此整项消失";
 }
 
@@ -742,16 +748,14 @@ TEST_F(TransferPlanTest, StoreWithExtraScheduledDestinationAxesTakesTheGlobalAxi
   shape.destinationVectorizedAxis = "[2]";
   shape.destinationVectorizedStrides = R"AF(#afir.expr<"1">)AF";
   shape.indexingMaps = "affine_map<(d0, d1, d2, d3) -> (d0, d1, d2)>, affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>";
-  OwningOpRef<ModuleOp> module = ParseStore(shape);
-  ASSERT_TRUE(module);
-  Operation *store = FindStore(*module);
-  ASSERT_NE(store, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitStore(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(store);
   ASSERT_TRUE(succeeded(plan));
   EXPECT_EQ(plan->kind, TransferPlanKind::Scheduled);
   EXPECT_EQ(OuterAxesOf(*plan),
-            (std::vector<std::pair<int64_t, std::string>>{{3, "(zTb_size * zt_size)"}, {6, "128"}, {4, "zt_size"}}))
+            (std::vector<std::pair<int64_t, std::string>>{
+                {kZBlockOuterAxis, "(zTb_size * zt_size)"}, {kYTileOuterAxis, "128"}, {kZBlockInnerAxis, "zt_size"}}))
       << "只在落点上出现的轴（workspace 行号）也要贡献偏移项，否则所有核写同一行";
 }
 
@@ -767,10 +771,7 @@ TEST_F(TransferPlanTest, TileCoveringEveryAxisFallsBackToIdentityPlan) {
   shape.repeats = R"AF(#afir.expr<"zt_size">)AF";
   shape.strides = R"AF(#afir.expr<"1">)AF";
   shape.indexingMaps = "affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -795,10 +796,7 @@ TEST_F(TransferPlanTest, MismatchedDescriptorTablesAreRejectedBeforeThePlanBuild
 // 两根不连续的向量化轴恰好归约成两项——最内两项直接进 `DataCopyPadExtend`，一层循环都不
 // 生成。这是搬运能力的基线形态；多于两项由 `ThreeExtentsEmitOneOuterLoop` 那一组覆盖。
 TEST_F(TransferPlanTest, TwoEffectiveExtentsAreSupported) {
-  OwningOpRef<ModuleOp> module = Parse(TwoAxisShape(/*innerAxis=*/7, "y1t_size", "s1", "y1t_size"));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(TwoAxisShape(/*innerAxis=*/kYTileInnerAxis, "y1t_size", "s1", "y1t_size")));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -809,10 +807,7 @@ TEST_F(TransferPlanTest, MissingVectorizedAxisFallsBackToIdentityPlan) {
   DescriptorShape shape;
   shape.vectorizedAxis = "";
   shape.vectorizedStrides = "";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -830,10 +825,7 @@ TEST_F(TransferPlanTest, MissingVectorizedAxisFallsBackToIdentityPlan) {
 TEST_F(TransferPlanTest, StrideSymbolOutsideSizeVarIsRejected) {
   DescriptorShape shape;
   shape.strides = R"AF(#afir.expr<"(rogue_size * zt_size)">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   EXPECT_TRUE(failed(buildTransferPlan(load)));
 }
@@ -845,10 +837,7 @@ TEST_F(TransferPlanTest, StrideSymbolOutsideSizeVarIsRejected) {
 TEST_F(TransferPlanTest, StrideSymbolsWithinSizeVarAreAccepted) {
   DescriptorShape shape;
   shape.strides = R"AF(#afir.expr<"(zTb_size * zt_size)">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   EXPECT_TRUE(succeeded(buildTransferPlan(load)));
 }
@@ -859,10 +848,7 @@ TEST_F(TransferPlanTest, ConstantStridesNeedNoSizeVariables) {
   DescriptorShape shape;
   shape.strides = R"AF(#afir.expr<"128">, #afir.expr<"16">, #afir.expr<"1">)AF";
   shape.sizeVar = R"AF(#afir.expr<"s0">, #afir.expr<"zt_size">, #afir.expr<"zTb_size">)AF";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   EXPECT_TRUE(succeeded(buildTransferPlan(load)));
 }
@@ -898,12 +884,7 @@ Value FindBoundValue(func::FuncOp func, int64_t axis, AxisValueRole role) {
 // 取错的后果全是静默错值：把循环轴的序号也当成 `axis_index` 去查，在真实 IR 里会命中
 // 源轴（被 block 切开的那根 TileOuter）的标记，两者差一个整块偏移。
 TEST_F(TransferPlanTest, OffsetSumsBlockIndexAndLoopInduction) {
-  OwningOpRef<ModuleOp> module = ParseLowered(DescriptorShape{});
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto func = load->getParentOfType<func::FuncOp>();
-  ASSERT_TRUE(func);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(DescriptorShape{}));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -919,7 +900,7 @@ TEST_F(TransferPlanTest, OffsetSumsBlockIndexAndLoopInduction) {
   ASSERT_TRUE(blockTerm);
   ASSERT_TRUE(roundTerm);
 
-  EXPECT_EQ(blockTerm.getLhs(), FindBoundValue(func, 3, AxisValueRole::AxisIndex));
+  EXPECT_EQ(blockTerm.getLhs(), FindBoundValue(func, kZBlockOuterAxis, AxisValueRole::AxisIndex));
   auto loop = load->getParentOfType<scf::ForOp>();
   ASSERT_TRUE(loop);
   EXPECT_EQ(roundTerm.getLhs(), loop.getInductionVar());
@@ -933,7 +914,7 @@ TEST_F(TransferPlanTest, OffsetSumsBlockIndexAndLoopInduction) {
       << "复合步长 (zTb_size * zt_size) 应当物化成一次符号求值";
 
   // 长度取向量化轴的 `actual_size` 绑定本身，不再就地重算尾块 select。
-  EXPECT_EQ(indices->blockLen, FindBoundValue(func, 2, AxisValueRole::ActualSize));
+  EXPECT_EQ(indices->blockLen, FindBoundValue(func, kZTileInnerAxis, AxisValueRole::ActualSize));
   // 一维退化：blockCount 恒 1、两侧缝隙恒 0。
   EXPECT_TRUE(matchPattern(indices->blockCount, m_One()));
   EXPECT_TRUE(matchPattern(indices->globalStride, m_Zero()));
@@ -945,10 +926,7 @@ TEST_F(TransferPlanTest, OffsetSumsBlockIndexAndLoopInduction) {
 TEST_F(TransferPlanTest, UnitStrideTermSkipsTheMultiply) {
   DescriptorShape shape;
   shape.strides = R"AF(#afir.expr<"zt_size">, #afir.expr<"1">, #afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = ParseLowered(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -968,10 +946,7 @@ TEST_F(TransferPlanTest, UnitStrideTermSkipsTheMultiply) {
 TEST_F(TransferPlanTest, ZeroStrideTermIsDropped) {
   DescriptorShape shape;
   shape.strides = R"AF(#afir.expr<"0">, #afir.expr<"zt_size">, #afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = ParseLowered(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -993,13 +968,8 @@ TEST_F(TransferPlanTest, ZeroStrideTermIsDropped) {
 // 回落的后果是尾块多搬一截：越界或读到别的 tile 的数据，编译期完全看不出来。这条用例
 // 把它钉成一次失败。
 TEST_F(TransferPlanTest, MissingActualSizeBindingFailsInsteadOfGuessing) {
-  OwningOpRef<ModuleOp> module = ParseLowered(DescriptorShape{});
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto func = load->getParentOfType<func::FuncOp>();
-  ASSERT_TRUE(func);
-  Value actual = FindBoundValue(func, 2, AxisValueRole::ActualSize);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(DescriptorShape{}));
+  Value actual = FindBoundValue(func, kZTileInnerAxis, AxisValueRole::ActualSize);
   ASSERT_TRUE(actual);
   actual.getDefiningOp()->removeAttr(kAxisBindingAttrName);
 
@@ -1019,11 +989,8 @@ TEST_F(TransferPlanTest, MissingActualSizeBindingFailsInsteadOfGuessing) {
 // 规则 1 正例：范围为 1 的轴不占一维。
 TEST_F(TransferPlanTest, UnitExtentAxisIsDropped) {
   // 外层 z0t 的范围写成 1，于是只剩内层 yo 一项。
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "s1", "s1", "s1", "1", "1", /*outerExtent=*/"1");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "s1", "s1", "1", "1", /*outerExtent=*/"1");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1031,39 +998,33 @@ TEST_F(TransferPlanTest, UnitExtentAxisIsDropped) {
 }
 
 TEST_F(TransferPlanTest, InnerUnitPreservesPaddedLocalRows) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "1", "1", "8", "0", "0");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  auto plan = buildTransferPlan(FindLoad(*module));
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "1", "1", "8", "0", "0");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
+  auto plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
   EXPECT_EQ(DimsOf(*plan), (std::vector<DimTriple>{{"zt_size", "1", "8"}, {"1", "1", "1"}}));
 }
 
 TEST_F(TransferPlanTest, InnerUnitPreservesBothRowPitches) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "1", "16", "8", "0", "0");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  auto plan = buildTransferPlan(FindLoad(*module));
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "1", "16", "8", "0", "0");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
+  auto plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
   EXPECT_EQ(DimsOf(*plan), (std::vector<DimTriple>{{"zt_size", "16", "8"}, {"1", "1", "1"}}));
 }
 
 TEST_F(TransferPlanTest, InnerUnitDoesNotSplitContiguousRows) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "1", "1", "1", "0", "0");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  auto plan = buildTransferPlan(FindLoad(*module));
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "1", "1", "1", "0", "0");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
+  auto plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
   EXPECT_EQ(DimsOf(*plan), (std::vector<DimTriple>{{"zt_size", "1", "1"}}));
 }
 
 // 规则 1 反例：范围不是 1 的轴留着。与正例只差 `outerExtent` 一个字段。
 TEST_F(TransferPlanTest, NonUnitExtentAxisIsKept) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "s1", "(2 * s1)", "(3 * s1)");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "(2 * s1)", "(3 * s1)");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1077,11 +1038,8 @@ TEST_F(TransferPlanTest, NonUnitExtentAxisIsKept) {
 // 张量在同一根轴上 stride 不是 0）。
 TEST_F(TransferPlanTest, ZeroStrideAxisIsDropped) {
   // 内层 yo 两侧都是 0；外层 z0t 的 UB stride 是 1，满足 legacy 的剔除条件。
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "s1", "s1", "1", "0", "0");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "s1", "1", "0", "0");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1095,11 +1053,8 @@ TEST_F(TransferPlanTest, ZeroStrideAxisIsDropped) {
 // stride 不为 1，则保留当前轴」。写成无条件跳过会让那一维的重复次数整个丢掉——DMA 少搬
 // 一维，不报错。
 TEST_F(TransferPlanTest, ZeroStrideAxisIsKeptWhenPreviousLocalStrideIsNotUnit) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "s1", "s1", "(3 * s1)", "0", "0");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "s1", "(3 * s1)", "0", "0");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1111,11 +1066,8 @@ TEST_F(TransferPlanTest, ZeroStrideAxisIsKeptWhenPreviousLocalStrideIsNotUnit) {
 // 内层 yo：extent=s1，两侧 stride 都是 1。外层 z0t 的两侧 stride 都恰好是 `1 × s1`，
 // 于是这两维在两个空间里都是一整块连续内存。
 TEST_F(TransferPlanTest, ContiguousAxesAreMerged) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "s1", "s1", "s1");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "s1", "s1");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1127,11 +1079,8 @@ TEST_F(TransferPlanTest, ContiguousAxesAreMerged) {
 // 只看一侧的后果很具体：UB 里两行之间隔着对齐填充，合并之后 DMA 会把填充区也当成数据
 // 连着写，下一行的开头被覆盖。
 TEST_F(TransferPlanTest, AxesContiguousOnlyInGlobalSpaceAreNotMerged) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "s1", "s1", "(8 + s1)");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "s1", "(8 + s1)");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1145,11 +1094,8 @@ TEST_F(TransferPlanTest, AxesContiguousOnlyInGlobalSpaceAreNotMerged) {
 // 在这里会给出同样的答案，但在 `(s1 * zt_size)` 与 `(zt_size * s1)` 上会给错，所以判据
 // 必须走符号层。
 TEST_F(TransferPlanTest, UnprovableContiguityDoesNotMerge) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/8, "y1t_size", "s1", "s1");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "y1t_size", "s1", "s1");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1164,11 +1110,8 @@ TEST_F(TransferPlanTest, UnprovableContiguityDoesNotMerge) {
 // 理由是尾块：TileInner 的范围在最后一轮会缩水，而合并后一项只有一个 extent 表达式，
 // 表达不了「内层缩了、外层没缩」。合并之后尾块那一轮会多搬一截。
 TEST_F(TransferPlanTest, MergeDoesNotCrossTileInnerBoundary) {
-  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/7, "y1t_size", "y1t_size", "y1t_size");
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  DescriptorShape shape = TwoAxisShape(/*innerAxis=*/kYTileInnerAxis, "y1t_size", "y1t_size", "y1t_size");
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1276,10 +1219,7 @@ FailureOr<EmittedTransfer> EmitAndObserve(Operation *op, OpBuilder &builder, con
 // 没有这条，「一律生成一层」会让一维与二维搬运各多一层只跑一轮的循环——数值仍然对，产物
 // 平白多一层嵌套，而上面两条正例发现不了。
 TEST_F(TransferPlanTest, TwoExtentsEmitNoOuterLoop) {
-  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(2));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(OuterLoopShape(2)));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1295,12 +1235,7 @@ TEST_F(TransferPlanTest, TwoExtentsEmitNoOuterLoop) {
 
 // 三项：一层。归约后的项数不再是能力边界——此前超过两项时这里报形状不支持。
 TEST_F(TransferPlanTest, ThreeExtentsEmitOneOuterLoop) {
-  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(3));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto func = load->getParentOfType<func::FuncOp>();
-  ASSERT_TRUE(func);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(OuterLoopShape(3)));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1317,7 +1252,7 @@ TEST_F(TransferPlanTest, ThreeExtentsEmitOneOuterLoop) {
   Value inductionVar = emitted->loops.front().getInductionVar();
 
   // 上界是最外那一项的实际范围，不是标称尺寸：尾块那一轮少几行。
-  EXPECT_EQ(emitted->loops.front().getUpperBound(), FindBoundValue(func, 2, AxisValueRole::ActualSize));
+  EXPECT_EQ(emitted->loops.front().getUpperBound(), FindBoundValue(func, kZTileInnerAxis, AxisValueRole::ActualSize));
   // GM 侧的行内偏移叠在 tile 起点之上，UB 侧从 0 起算。
   auto globalSum = emitted->indices.globalOffset.getDefiningOp<arith::AddIOp>();
   ASSERT_TRUE(globalSum);
@@ -1333,17 +1268,12 @@ TEST_F(TransferPlanTest, ThreeExtentsEmitOneOuterLoop) {
   EXPECT_NE(globalTerm.getRhs(), localTerm.getRhs());
 
   // 最内两项照旧进 DMA 的 blockCount / blockLen。
-  EXPECT_EQ(emitted->indices.blockCount, FindBoundValue(func, 7, AxisValueRole::ActualSize));
+  EXPECT_EQ(emitted->indices.blockCount, FindBoundValue(func, kYTileInnerAxis, AxisValueRole::ActualSize));
 }
 
 // 四项：两层。层数是 N − 2，不是「有循环就行」。
 TEST_F(TransferPlanTest, FourExtentsEmitTwoOuterLoops) {
-  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(4));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto func = load->getParentOfType<func::FuncOp>();
-  ASSERT_TRUE(func);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(OuterLoopShape(4)));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1358,8 +1288,8 @@ TEST_F(TransferPlanTest, FourExtentsEmitTwoOuterLoops) {
   FailureOr<EmittedTransfer> emitted = EmitAndObserve(load, builder, *plan);
   ASSERT_TRUE(succeeded(emitted));
   ASSERT_EQ(emitted->loops.size(), 2U);
-  EXPECT_EQ(emitted->loops[0].getUpperBound(), FindBoundValue(func, 2, AxisValueRole::ActualSize));
-  EXPECT_EQ(emitted->loops[1].getUpperBound(), FindBoundValue(func, 7, AxisValueRole::ActualSize));
+  EXPECT_EQ(emitted->loops[0].getUpperBound(), FindBoundValue(func, kZTileInnerAxis, AxisValueRole::ActualSize));
+  EXPECT_EQ(emitted->loops[1].getUpperBound(), FindBoundValue(func, kYTileInnerAxis, AxisValueRole::ActualSize));
 
   // 两层各自贡献一项，两侧各自累加。漏掉任何一项都表现为每轮搬同一块——数值上整段重复，
   // 文本比对看不出来。
@@ -1437,12 +1367,7 @@ FailureOr<SmallVector<LocalSpanTerm, 4>> MaterializeAndDecompose(Operation *load
 // 一维退化：跨度就是最内那一项的 actual extent（`1 + (actual - 1) * 1`）。这条同时说明
 // 公式没有为一维走另一条分支——一维与多维是同一条生成路径。
 TEST_F(TransferPlanTest, LocalSpanOfOneExtentIsTheInnermostActualExtent) {
-  OwningOpRef<ModuleOp> module = ParseLowered(DescriptorShape{});
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto func = load->getParentOfType<func::FuncOp>();
-  ASSERT_TRUE(func);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(DescriptorShape{}));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1450,7 +1375,7 @@ TEST_F(TransferPlanTest, LocalSpanOfOneExtentIsTheInnermostActualExtent) {
   FailureOr<SmallVector<LocalSpanTerm, 4>> terms = MaterializeAndDecompose(load, *plan);
   ASSERT_TRUE(succeeded(terms));
   ASSERT_EQ(terms->size(), 1U);
-  EXPECT_EQ((*terms)[0].actual, FindBoundValue(func, 2, AxisValueRole::ActualSize));
+  EXPECT_EQ((*terms)[0].actual, FindBoundValue(func, kZTileInnerAxis, AxisValueRole::ActualSize));
   EXPECT_TRUE(matchPattern((*terms)[0].stride, m_One()));
 }
 
@@ -1458,12 +1383,7 @@ TEST_F(TransferPlanTest, LocalSpanOfOneExtentIsTheInnermostActualExtent) {
 // 参数。尾块只缩行数，不缩 UB 的行距——两者取同一个公式的话，尾块那一轮算出来的跨度会比
 // 真实布局短，最后几行算不到，且不报错。
 TEST_F(TransferPlanTest, LocalSpanUsesActualExtentAndNominalStride) {
-  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(3));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto func = load->getParentOfType<func::FuncOp>();
-  ASSERT_TRUE(func);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(OuterLoopShape(3)));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1472,25 +1392,22 @@ TEST_F(TransferPlanTest, LocalSpanUsesActualExtentAndNominalStride) {
   ASSERT_TRUE(succeeded(terms));
   ASSERT_EQ(terms->size(), 3U);
 
-  Value axis2Actual = FindBoundValue(func, 2, AxisValueRole::ActualSize);
-  Value axis7Actual = FindBoundValue(func, 7, AxisValueRole::ActualSize);
-  ASSERT_TRUE(axis2Actual && axis7Actual);
-  EXPECT_EQ((*terms)[0].actual, axis2Actual);
-  EXPECT_EQ((*terms)[1].actual, axis7Actual);
+  Value zTileActual = FindBoundValue(func, kZTileInnerAxis, AxisValueRole::ActualSize);
+  Value yTileActual = FindBoundValue(func, kYTileInnerAxis, AxisValueRole::ActualSize);
+  ASSERT_TRUE(zTileActual && yTileActual);
+  EXPECT_EQ((*terms)[0].actual, zTileActual);
+  EXPECT_EQ((*terms)[1].actual, yTileActual);
   // 最外一项的 UB 行距是 `y1t_size`，与轴 7 的 actual 同名不同值。取到 actual 就说明
   // stride 也被尾块替换过了。
-  EXPECT_NE((*terms)[0].stride, axis7Actual);
-  EXPECT_NE((*terms)[1].stride, axis2Actual);
+  EXPECT_NE((*terms)[0].stride, yTileActual);
+  EXPECT_NE((*terms)[1].stride, zTileActual);
   EXPECT_TRUE(matchPattern((*terms)[2].stride, m_One()));
 }
 
 // 合并之后一项就是一项：两侧都连续的相邻轴在有效视图里已经并成 `(s1 * zt_size)`，跨度
 // 公式不需要知道它原来是两根轴。
 TEST_F(TransferPlanTest, LocalSpanOfMergedAxesHasOneTerm) {
-  OwningOpRef<ModuleOp> module = ParseLowered(TwoAxisShape(/*innerAxis=*/8, "s1", "s1", "s1"));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "s1", "s1")));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1504,10 +1421,7 @@ TEST_F(TransferPlanTest, LocalSpanOfMergedAxesHasOneTerm) {
 // 保留下来的 zero-stride 项对跨度贡献 0：它在 UB 里原地重复，不往后走。项照常生成，因为
 // 按项数生成与按项数分解是同一条规则，特判掉反而会让调用方数不准自己有几项。
 TEST_F(TransferPlanTest, LocalSpanOfZeroStrideExtentContributesNothing) {
-  OwningOpRef<ModuleOp> module = ParseLowered(TwoAxisShape(/*innerAxis=*/8, "s1", "s1", "(3 * s1)", "0", "0"));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLowered(TwoAxisShape(/*innerAxis=*/kYOriginalAxis, "s1", "s1", "(3 * s1)", "0", "0")));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1526,10 +1440,7 @@ TEST_F(TransferPlanTest, LocalSpanOfIdentityPlanFails) {
   DescriptorShape shape;
   shape.vectorizedAxis = "";
   shape.vectorizedStrides = "";
-  OwningOpRef<ModuleOp> module = Parse(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
+  ASSERT_NO_FATAL_FAILURE(InitLoad(shape));
 
   FailureOr<TransferPlan> plan = buildTransferPlan(load);
   ASSERT_TRUE(succeeded(plan));
@@ -1538,75 +1449,162 @@ TEST_F(TransferPlanTest, LocalSpanOfIdentityPlanFails) {
   EXPECT_TRUE(failed(materializeScheduledLocalSpan(load, builder, *plan)));
 }
 
+// 两个 split-inner 向量轴的长度作用域测试。每次 Init 都拥有一份独立 IR，
+// 测试正文只负责制造作用域差异并验证长度选择。
+class VectorExtentTest : public TransferPlanTest {
+ protected:
+  void Init(const DescriptorShape &shape = OuterLoopShape(2)) {
+    ASSERT_NO_FATAL_FAILURE(InitLowered(shape));
+    auto plan = collapseVectorizedAxes(load);
+    ASSERT_TRUE(succeeded(plan));
+    ASSERT_EQ(plan->segments.size(), 2U);
+    ASSERT_EQ(plan->segments[0].axes, SmallVector<int64_t>{kZTileInnerAxis});
+    ASSERT_EQ(plan->segments[1].axes, SmallVector<int64_t>{kYTileInnerAxis});
+    segments = std::move(*plan);
+  }
+
+  const VectorSegment &BroadcastSegment() const {
+    return segments.segments[1];
+  }
+  const VectorSegment &DerivedSegment() const {
+    return segments.segments[0];
+  }
+
+  // ParseLowered / OuterLoopShape 用 addi(nominal, 0) 构造 ActualSize。
+  // 先校验夹具约定，再给其标称输入补 AxisSize；不适用于任意 ActualSize 定义。
+  void BindNominalSize(Value actual, int64_t axis, Value &nominal) {
+    ASSERT_TRUE(actual);
+    auto add = actual.getDefiningOp<arith::AddIOp>();
+    ASSERT_TRUE(add);
+    ASSERT_TRUE(matchPattern(add.getRhs(), m_Zero()));
+    nominal = add.getLhs();
+    ASSERT_NE(nominal.getDefiningOp(), nullptr);
+    addAxisBinding(nominal.getDefiningOp(), AxisBindingAttr::get(&context, axis, AxisValueRole::AxisSize));
+  }
+
+  VectorPlan segments;
+};
+
 // 即使标称布局连续，内层切分轴的尾块也不能与外层合成连续段。
-TEST_F(TransferPlanTest, VectorSegmentsKeepAnInnerTailBoundary) {
+TEST_F(VectorExtentTest, VectorSegmentsKeepAnInnerTailBoundary) {
   DescriptorShape shape = OuterLoopShape(2);
   shape.vectorizedStrides = R"AF(#afir.expr<"y1t_size">, #afir.expr<"1">)AF";
-  OwningOpRef<ModuleOp> module = ParseLowered(shape);
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto segments = collapseVectorizedAxes(load);
-  ASSERT_TRUE(succeeded(segments));
-  ASSERT_EQ(segments->segments.size(), 2U);
-  EXPECT_EQ(segments->segments[0].axes, SmallVector<int64_t>{2});
-  EXPECT_EQ(segments->segments[1].axes, SmallVector<int64_t>{7});
+  ASSERT_NO_FATAL_FAILURE(Init(shape));
+  EXPECT_EQ(DerivedSegment().axes, SmallVector<int64_t>{kZTileInnerAxis});
+  EXPECT_EQ(BroadcastSegment().axes, SmallVector<int64_t>{kYTileInnerAxis});
   OpBuilder builder(load);
-  auto actual = materializeActualSegmentExtent(load, builder, segments->segments[1]);
+  auto actual = materializeActualSegmentExtent(load, builder, BroadcastSegment());
   ASSERT_TRUE(succeeded(actual));
-  auto func = load->getParentOfType<func::FuncOp>();
-  EXPECT_EQ(*actual, FindBoundValue(func, 7, AxisValueRole::ActualSize));
-  auto withFallback = materializeActualSegmentExtent(load, builder, segments->segments[1], {7});
+  EXPECT_EQ(*actual, FindBoundValue(func, kYTileInnerAxis, AxisValueRole::ActualSize));
+  auto withFallback = materializeActualSegmentExtent(load, builder, BroadcastSegment(), {kYTileInnerAxis});
   ASSERT_TRUE(succeeded(withFallback));
   EXPECT_EQ(*withFallback, *actual);
 }
 
-TEST_F(TransferPlanTest, BroadcastAxisCanUseNominalExtentOutsideSplitLoop) {
-  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(2));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto segments = collapseVectorizedAxes(load);
-  ASSERT_TRUE(succeeded(segments));
-  ASSERT_EQ(segments->segments.size(), 2U);
-  const auto &segment = segments->segments[1];
-  EXPECT_EQ(segment.axes, SmallVector<int64_t>{7});
+TEST_F(VectorExtentTest, BroadcastAxisCanUseNominalExtentOutsideSplitLoop) {
+  ASSERT_NO_FATAL_FAILURE(Init());
+  const auto &segment = BroadcastSegment();
+  EXPECT_EQ(segment.axes, SmallVector<int64_t>{kYTileInnerAxis});
 
-  auto func = load->getParentOfType<func::FuncOp>();
   Operation *outside = func.front().getTerminator();
   OpBuilder builder(outside);
   EXPECT_TRUE(failed(materializeActualSegmentExtent(outside, builder, segment)));
-  EXPECT_TRUE(failed(materializeActualSegmentExtent(outside, builder, segment, {2})));
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(outside, builder, segment, {kZTileInnerAxis})));
 
-  auto extent = materializeActualSegmentExtent(outside, builder, segment, {7});
+  auto extent = materializeActualSegmentExtent(outside, builder, segment, {kYTileInnerAxis});
   ASSERT_TRUE(succeeded(extent));
   auto nominal = extent->getDefiningOp<TilingParamOp>();
   ASSERT_TRUE(nominal);
   EXPECT_EQ(nominal.getSymbol(), "y1t_size");
 }
 
-TEST_F(TransferPlanTest, VectorSegmentRejectsMissingInnerActualSize) {
-  // 夹具 OuterLoopShape(2) 里：轴 6 是切分循环轴，轴 7 是循环内的广播轴。
-  constexpr int64_t kSplitLoopAxis = 6;
-  constexpr int64_t kBroadcastAxis = 7;
-  OwningOpRef<ModuleOp> module = ParseLowered(OuterLoopShape(2));
-  ASSERT_TRUE(module);
-  Operation *load = FindLoad(*module);
-  ASSERT_NE(load, nullptr);
-  auto segments = collapseVectorizedAxes(load);
-  ASSERT_TRUE(succeeded(segments));
-  ASSERT_EQ(segments->segments.size(), 2U);
-  auto func = load->getParentOfType<func::FuncOp>();
-  Value actual = FindBoundValue(func, kBroadcastAxis, AxisValueRole::ActualSize);
+TEST_F(VectorExtentTest, VectorSegmentRejectsMissingInnerActualSize) {
+  ASSERT_NO_FATAL_FAILURE(Init());
+  Value actual = FindBoundValue(func, kYTileInnerAxis, AxisValueRole::ActualSize);
   ASSERT_TRUE(actual);
   actual.getDefiningOp()->removeAttr(kAxisBindingAttrName);
   OpBuilder builder(load);
-  EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[1])));
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, BroadcastSegment())));
 
   auto loop = load->getParentOfType<scf::ForOp>();
   ASSERT_TRUE(loop);
-  addAxisBinding(loop, AxisBindingAttr::get(load->getContext(), kSplitLoopAxis, AxisValueRole::Loop));
-  EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, segments->segments[1], {kBroadcastAxis})));
+  addAxisBinding(loop, AxisBindingAttr::get(load->getContext(), kYTileOuterAxis, AxisValueRole::Loop));
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, BroadcastSegment(), {kYTileInnerAxis})));
+}
+
+// A cached broadcast may run before or after the loop that clips its expanded
+// axis. That sibling loop's tail must not define the whole-tile extent.
+TEST_F(VectorExtentTest, VectorSegmentOutsidePairedLoopUsesWholeTile) {
+  for (bool beforeLoop : {true, false}) {
+    SCOPED_TRACE(beforeLoop ? "BeforeLoop" : "AfterLoop");
+    ASSERT_NO_FATAL_FAILURE(Init());
+    Value actual = FindBoundValue(func, kYTileInnerAxis, AxisValueRole::ActualSize);
+    ASSERT_TRUE(actual);
+    Value nominal;
+    ASSERT_NO_FATAL_FAILURE(BindNominalSize(actual, kYTileInnerAxis, nominal));
+    OpBuilder builder(load);
+    Value zero = builder.create<arith::ConstantIndexOp>(load->getLoc(), 0);
+    Value one = builder.create<arith::ConstantIndexOp>(load->getLoc(), 1);
+    auto loop = builder.create<scf::ForOp>(load->getLoc(), zero, one, one);
+    actual.getDefiningOp()->moveBefore(loop.getBody()->getTerminator());
+    if (beforeLoop) {
+      load->moveBefore(loop);
+    }
+    builder.setInsertionPoint(load);
+    auto extent = materializeActualSegmentExtent(load, builder, BroadcastSegment());
+    ASSERT_TRUE(succeeded(extent));
+    EXPECT_EQ(*extent, nominal);
+    auto withFallback = materializeActualSegmentExtent(load, builder, BroadcastSegment(), {kYTileInnerAxis});
+    ASSERT_TRUE(succeeded(withFallback));
+    EXPECT_EQ(*withFallback, nominal);
+  }
+}
+
+// Physical loop/index bindings must veto whole-tile fallback even when the
+// schedule prefix omits the paired axis. Test both caller fallback policies.
+TEST_F(VectorExtentTest, PairedLoopBindingsRejectNominalExtentWithConflictingSchedule) {
+  for (bool useAxisIndex : {false, true}) {
+    SCOPED_TRACE(useAxisIndex ? "AxisIndex" : "Loop");
+    ASSERT_NO_FATAL_FAILURE(Init());
+    Value actual = FindBoundValue(func, kYTileInnerAxis, AxisValueRole::ActualSize);
+    ASSERT_TRUE(actual);
+    Value nominal;
+    ASSERT_NO_FATAL_FAILURE(BindNominalSize(actual, kYTileInnerAxis, nominal));
+    if (useAxisIndex) {
+      Value index = FindBoundValue(func, kZBlockOuterAxis, AxisValueRole::AxisIndex);
+      ASSERT_TRUE(index);
+      addAxisBinding(index.getDefiningOp(), AxisBindingAttr::get(&context, kYTileOuterAxis, AxisValueRole::AxisIndex));
+    } else {
+      auto loop = load->getParentOfType<scf::ForOp>();
+      ASSERT_TRUE(loop);
+      addAxisBinding(loop, AxisBindingAttr::get(&context, kYTileOuterAxis, AxisValueRole::Loop));
+    }
+    OpBuilder builder(load);
+    // A valid ActualSize remains preferred over the available AxisSize.
+    for (bool allowNominal : {false, true}) {
+      SmallVector<int64_t> fallbackAxes;
+      if (allowNominal) {
+        fallbackAxes.push_back(kYTileInnerAxis);
+      }
+      auto extent = materializeActualSegmentExtent(load, builder, BroadcastSegment(), fallbackAxes);
+      ASSERT_TRUE(succeeded(extent));
+      EXPECT_EQ(*extent, actual);
+    }
+    actual.getDefiningOp()->removeAttr(kAxisBindingAttrName);
+    EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, BroadcastSegment())));
+    EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, BroadcastSegment(), {kYTileInnerAxis})));
+  }
+}
+
+TEST_F(VectorExtentTest, VectorSegmentInsideDerivedLoopStillRequiresTailBinding) {
+  ASSERT_NO_FATAL_FAILURE(Init());
+  Value actual = FindBoundValue(func, kZTileInnerAxis, AxisValueRole::ActualSize);
+  ASSERT_TRUE(actual);
+  Value nominal;
+  ASSERT_NO_FATAL_FAILURE(BindNominalSize(actual, kZTileInnerAxis, nominal));
+  actual.getDefiningOp()->removeAttr(kAxisBindingAttrName);
+  OpBuilder builder(load);
+  EXPECT_TRUE(failed(materializeActualSegmentExtent(load, builder, DerivedSegment())));
 }
 
 }  // namespace
