@@ -301,6 +301,11 @@ class FunctionLoopGenerator {
     return path;
   }
 
+  static bool isReduceOp(Operation *op) {
+    return isa_and_nonnull<afir::MinOp, afir::MaxOp, afir::SumOp, afir::MeanOp, afir::ProdOp, afir::AnyOp, afir::AllOp>(
+        op);
+  }
+
   // A copy on the final reduce-to-store edge inherits the reduce schedule.
   // Place it immediately before the store once all escaped accumulation axes finish.
   static void placeFinalReduceCopy(Operation &op) {
@@ -310,8 +315,7 @@ class FunctionLoopGenerator {
     Operation *store = *op.getResult(0).getUsers().begin();
     Operation *reduce = op.getOperand(0).getDefiningOp();
     if (store != op.getNextNode() || !isa<afir::StoreOp>(store) || store->getOperand(0) != op.getResult(0) ||
-        !isa_and_nonnull<afir::MinOp, afir::MaxOp, afir::SumOp, afir::MeanOp, afir::ProdOp, afir::AnyOp, afir::AllOp>(
-            reduce)) {
+        !isReduceOp(reduce)) {
       return;
     }
     auto copySched = op.getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
@@ -358,9 +362,13 @@ class FunctionLoopGenerator {
 
   static constexpr size_t kBinaryInputCount = 2;
   static constexpr int64_t kClonedAllocCount = 2;
+  static constexpr unsigned kUbBufferIdSetInlineCapacity = 8;
+  static constexpr unsigned kInterveningOpSetInlineCapacity = 16;
+  using UbBufferIdSet = llvm::SmallDenseSet<int64_t, kUbBufferIdSetInlineCapacity>;
 
   static bool isStreamingBinaryOp(Operation *op) {
-    return isa_and_nonnull<afir::SubOp, afir::MinimumOp, afir::MaximumOp, afir::MulOp, afir::EqOp>(op);
+    return isa_and_nonnull<afir::AddOp, afir::SubOp, afir::MulOp, afir::DivOp, afir::TrueDivOp, afir::MinimumOp,
+                           afir::MaximumOp, afir::EqOp>(op);
   }
 
   static void removeEmptyLoopNode(LoopTreeNode *node) {
@@ -378,11 +386,11 @@ class FunctionLoopGenerator {
   }
 
   bool canStreamBinaryInput(Operation *producer, LoopTreeNode *producerScope, LoopTreeNode *current) {
-    if (!producerScope || (!isa_and_nonnull<afir::LoadOp, afir::CastOp>(producer) && !isStreamingBinaryOp(producer))) {
+    if (!producerScope ||
+        (!isa_and_nonnull<afir::LoadOp, afir::CastOp, afir::ExpOp>(producer) && !isStreamingBinaryOp(producer))) {
       return false;
     }
-    return producerScope == current || (isa<afir::CastOp>(producer) && producerScope->parent == current->parent &&
-                                        producerScope->axisId == current->axisId);
+    return producerScope == current || isPrecedingSiblingLoop(producerScope, current);
   }
 
   // A reduced operand can be invariant on a tile axis that the other operand
@@ -448,6 +456,49 @@ class FunctionLoopGenerator {
     return argument && argument.getRole() == afir::KernelArgRole::Input;
   }
 
+  bool isSafeExternalInvariantOperand(Value value, Attribute operandDesc, LoopTreeNode *scope) {
+    if (tileAxisStride(operandDesc, scope->axisId) != AxisStride::Invariant) {
+      return false;
+    }
+    Operation *producer = value.getDefiningOp();
+    if (!producer || !operationPlacement.count(producer)) {
+      return true;
+    }
+    LoopTreeNode *producerScope = operationPlacement.lookup(producer);
+    if (producerScope != scope && isAncestor(producerScope, scope)) {
+      return true;
+    }
+    if (!isPrecedingSiblingLoop(producerScope, scope)) {
+      return false;
+    }
+    auto accumulation = afir::analyzeReduceAccumulation(producer);
+    return succeeded(accumulation) && llvm::is_contained(accumulation->accumulationAxes, scope->axisId);
+  }
+
+  FailureOr<Operation *> getPrivateStreamingBinaryInput(Operation *node, LoopTreeNode *scope) {
+    auto inputs = node->getAttrOfType<ArrayAttr>(afir::kOperandDescsAttrName);
+    ValueRange values = node->getOperands().take_front(kBinaryInputCount);
+    if (!inputs || inputs.size() != values.size()) {
+      return failure();
+    }
+    Operation *streamingInput = nullptr;
+    for (auto [index, value] : llvm::enumerate(values)) {
+      Operation *defOp = value.getDefiningOp();
+      if (defOp && operationPlacement.lookup(defOp) == scope) {
+        if (streamingInput) {
+          return failure();
+        }
+        streamingInput = defOp;
+      } else if (!isSafeExternalInvariantOperand(value, inputs[index], scope)) {
+        return failure();
+      }
+    }
+    if (!streamingInput) {
+      return failure();
+    }
+    return streamingInput;
+  }
+
   // Collect a private chain that can read the same GM tile again after a reduction.
   FailureOr<SmallVector<Operation *>> collectPrivateTileChain(Operation *producer, Operation *consumer,
                                                               LoopTreeNode *scope) {
@@ -478,13 +529,39 @@ class FunctionLoopGenerator {
         if (pow.getLhs() != pow.getRhs()) {
           return failure();
         }
-      } else if (!isa<afir::CastOp>(node)) {
+        consumer = node;
+        node = node->getOperand(0).getDefiningOp();
+      } else if (isa<afir::CastOp, afir::ExpOp>(node)) {
+        consumer = node;
+        node = node->getOperand(0).getDefiningOp();
+      } else if (isStreamingBinaryOp(node)) {
+        auto nextNode = getPrivateStreamingBinaryInput(node, scope);
+        if (failed(nextNode)) {
+          return failure();
+        }
+        consumer = node;
+        node = *nextNode;
+      } else {
         return failure();
       }
-      consumer = node;
-      node = node->getOperand(0).getDefiningOp();
     }
     return failure();
+  }
+
+  static bool isChainSuffixAfterReduce(const LoopTreeNode *current, Operation *reduce, ArrayRef<Operation *> chain) {
+    if (current->items.size() <= chain.size()) {
+      return false;
+    }
+    const size_t reduceIndex = current->items.size() - chain.size() - 1;
+    if (current->items[reduceIndex].operation != reduce) {
+      return false;
+    }
+    for (size_t i = 0; i < chain.size(); ++i) {
+      if (current->items[reduceIndex + 1 + i].operation != chain[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   FailureOr<SmallVector<Operation *>> getStreamingTileOperations(Operation *producer, Operation *reduce,
@@ -499,8 +576,13 @@ class FunctionLoopGenerator {
       return failure();
     }
     auto chain = collectPrivateTileChain(producer, consumer, previous);
-    if (failed(chain) || current->items.empty() || current->items.back().operation != reduce ||
-        !isa<afir::MaxOp, afir::MeanOp>(reduce)) {
+    if (failed(chain) || current->items.empty() || !isReduceOp(reduce)) {
+      return failure();
+    }
+    if (previous == current && isChainSuffixAfterReduce(current, reduce, *chain)) {
+      return chain;
+    }
+    if (current->items.back().operation != reduce) {
       return failure();
     }
     if (previous != current) {
@@ -509,11 +591,168 @@ class FunctionLoopGenerator {
     auto first = llvm::find_if(current->items, [&](const auto &item) { return item.operation == chain->front(); });
     if (first == current->items.end() ||
         !llvm::all_of(llvm::make_range(first, std::prev(current->items.end())), [](const LoopTreeItem &item) {
-          return isa_and_nonnull<afir::LoadOp, afir::CastOp, afir::PowOp>(item.operation);
+          return isa_and_nonnull<afir::LoadOp, afir::CastOp, afir::PowOp, afir::ExpOp>(item.operation) ||
+                 isStreamingBinaryOp(item.operation);
         })) {
       return failure();
     }
     return chain;
+  }
+
+  static std::optional<int64_t> getNonQueueUbBufferId(Value value) {
+    if (!value) {
+      return std::nullopt;
+    }
+    if (Value tied = afir::getTiedDestination(value)) {
+      value = tied;
+    }
+    auto buffer = afir::getBufferDescAttr(value);
+    if (!buffer || !buffer.getSpace() || buffer.getSpace().getValue() != afir::Space::UB ||
+        afir::isCanonicalQueueResource(buffer) || buffer.getBufferId() < 0) {
+      return std::nullopt;
+    }
+    return buffer.getBufferId();
+  }
+
+  static void collectWrittenNonQueueUbBufferIds(Operation *op, UbBufferIdSet &ids) {
+    auto partition = afir::getOperandPartition(op);
+    if (failed(partition)) {
+      return;
+    }
+    for (Value dest : partition->destinations(op)) {
+      if (auto id = getNonQueueUbBufferId(dest)) {
+        ids.insert(*id);
+      }
+    }
+    const unsigned tmpBegin = partition->inputCount + partition->destinationCount;
+    for (Value tmp : op->getOperands().slice(tmpBegin, partition->tmpBufferCount)) {
+      if (auto id = getNonQueueUbBufferId(tmp)) {
+        ids.insert(*id);
+      }
+    }
+  }
+
+  static void collectSubtreeOperations(const LoopTreeNode *node, SmallVectorImpl<Operation *> &ops) {
+    for (const LoopTreeItem &item : node->items) {
+      if (item.operation != nullptr) {
+        ops.push_back(item.operation);
+      } else if (item.loop) {
+        collectSubtreeOperations(item.loop.get(), ops);
+      }
+    }
+  }
+
+  static void collectInterveningOperations(ArrayRef<Operation *> tile, LoopTreeNode *previous, LoopTreeNode *current,
+                                           SmallVectorImpl<Operation *> &intervening) {
+    bool seenTileStart = false;
+    for (const LoopTreeItem &item : previous->items) {
+      if (item.operation == tile.front()) {
+        seenTileStart = true;
+      }
+      if (!seenTileStart) {
+        continue;
+      }
+      if (item.operation != nullptr) {
+        if (!llvm::is_contained(tile, item.operation)) {
+          intervening.push_back(item.operation);
+        }
+      } else if (item.loop) {
+        collectSubtreeOperations(item.loop.get(), intervening);
+      }
+    }
+    if (previous == current || !current->parent) {
+      return;
+    }
+    bool between = false;
+    for (const LoopTreeItem &item : current->parent->items) {
+      if (item.loop.get() == previous) {
+        between = true;
+        continue;
+      }
+      if (!between) {
+        continue;
+      }
+      if (item.operation != nullptr) {
+        intervening.push_back(item.operation);
+      } else if (item.loop) {
+        collectSubtreeOperations(item.loop.get(), intervening);
+      }
+      if (item.loop.get() == current) {
+        break;
+      }
+    }
+  }
+
+  static void collectTileNonQueueUbIds(ArrayRef<Operation *> tile, UbBufferIdSet &externalReadIds,
+                                       UbBufferIdSet &tileWrittenIds) {
+    for (Operation *op : tile) {
+      collectWrittenNonQueueUbBufferIds(op, tileWrittenIds);
+      auto partition = afir::getOperandPartition(op);
+      if (failed(partition)) {
+        continue;
+      }
+      for (Value input : partition->inputs(op)) {
+        if (llvm::is_contained(tile, input.getDefiningOp())) {
+          continue;
+        }
+        if (auto id = getNonQueueUbBufferId(input)) {
+          externalReadIds.insert(*id);
+        }
+      }
+    }
+  }
+
+  static void collectInterveningAndLiveUbIds(ArrayRef<Operation *> tile, ArrayRef<Operation *> intervening,
+                                             Operation &consumer, Operation *reduce,
+                                             UbBufferIdSet &interveningWrittenIds, UbBufferIdSet &liveAfterCurrentIds) {
+    llvm::SmallDenseSet<Operation *, kInterveningOpSetInlineCapacity> interveningSet(intervening.begin(),
+                                                                                     intervening.end());
+    for (Operation *op : intervening) {
+      collectWrittenNonQueueUbBufferIds(op, interveningWrittenIds);
+      for (Value result : op->getResults()) {
+        bool escapesIntervening = llvm::any_of(result.getUsers(), [&](Operation *user) {
+          return !interveningSet.contains(user) && !llvm::is_contained(tile, user);
+        });
+        if (escapesIntervening) {
+          if (auto id = getNonQueueUbBufferId(result)) {
+            liveAfterCurrentIds.insert(*id);
+          }
+        }
+      }
+    }
+    for (Value result : reduce->getResults()) {
+      if (auto id = getNonQueueUbBufferId(result)) {
+        liveAfterCurrentIds.insert(*id);
+      }
+    }
+    if (auto consumerPartition = afir::getOperandPartition(&consumer); succeeded(consumerPartition)) {
+      for (Value input : consumerPartition->inputs(&consumer)) {
+        if (!llvm::is_contained(tile, input.getDefiningOp())) {
+          if (auto id = getNonQueueUbBufferId(input)) {
+            liveAfterCurrentIds.insert(*id);
+          }
+        }
+      }
+    }
+  }
+
+  // 非队列 UB 资源按 buffer_id 物理复用同一 TBuf：推迟私有链跨过中间算子与归约循环时，
+  // 必须确保外部操作数不被中间算子覆写，且私有链自身写入不覆写后续仍存活的归约结果。
+  static bool hasConflictingNonQueueUbReuse(ArrayRef<Operation *> tile, Operation &consumer, Operation *reduce,
+                                            LoopTreeNode *previous, LoopTreeNode *current) {
+    SmallVector<Operation *> intervening;
+    collectInterveningOperations(tile, previous, current, intervening);
+
+    UbBufferIdSet externalReadIds;
+    UbBufferIdSet tileWrittenIds;
+    collectTileNonQueueUbIds(tile, externalReadIds, tileWrittenIds);
+
+    UbBufferIdSet interveningWrittenIds;
+    UbBufferIdSet liveAfterCurrentIds;
+    collectInterveningAndLiveUbIds(tile, intervening, consumer, reduce, interveningWrittenIds, liveAfterCurrentIds);
+
+    return llvm::any_of(externalReadIds, [&](int64_t id) { return interveningWrittenIds.contains(id); }) ||
+           llvm::any_of(tileWrittenIds, [&](int64_t id) { return liveAfterCurrentIds.contains(id); });
   }
 
   bool separateCompletedReduction(Operation &consumer, Operation *producer, Operation *reduce, LoopTreeNode *&current) {
@@ -526,6 +765,9 @@ class FunctionLoopGenerator {
       return false;
     }
     LoopTreeNode *previous = operationPlacement.lookup(producer);
+    if (hasConflictingNonQueueUbReuse(*tile, consumer, reduce, previous, current)) {
+      return false;
+    }
     LoopTreeNode *parent = current->parent;
     auto next = std::make_unique<LoopTreeNode>(current->axisId, parent);
     for (Operation *operation : *tile) {
