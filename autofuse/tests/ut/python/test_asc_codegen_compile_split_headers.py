@@ -54,6 +54,40 @@ def test_static_cv_ub_keys_match_runtime_policy_and_keep_fallbacks(
     )
 
 
+@pytest.mark.parametrize(
+    "mode,is_batch,expected",
+    [
+        (0x2, False, False),
+        (0x20, False, False),
+        (0x40, False, True),
+        (True, True, True),
+    ],
+)
+def test_matmul_impl_mode_decodes_only_hf32_bit(
+    asc_codegen_compile_module, mode, is_batch, expected
+):
+    assert (
+        asc_codegen_compile_module._matmul_uses_hf32({"enable_hf32": mode}, is_batch)
+        is expected
+    )
+
+
+@pytest.mark.parametrize("cube_key", [16385, 16401, 16449, 16465])
+def test_static_fma_common_keeps_aiv_launch(
+    asc_codegen_compile_module, monkeypatch, cube_key
+):
+    module = asc_codegen_compile_module
+    monkeypatch.setattr(
+        module, "static_shape_cv_common_compile", lambda **kwargs: (9, 0, True, False)
+    )
+    tiling = SimpleNamespace(tiling_key=cube_key, file_content="")
+    context = module.SafetyFusionCtx({}, None, tiling, False, 16, -1, [False])
+    macros = module._apply_safety_fusion(context)
+    assert "#define CUBE_BLOCK_DIM 16" in macros
+    assert "#define CV_SAFETY_FUSION_MIX_MODE 1" in tiling.file_content
+    assert "#define CV_SAFETY_FUSION_AIV_ONLY 1" in tiling.file_content
+
+
 @pytest.mark.parametrize("cube_key", [257, 258, 274, 322, 338, 769, 770, 2097410])
 def test_static_iterbatch_covers_all_launch_blocks(
     asc_codegen_compile_module, monkeypatch, cube_key
@@ -303,6 +337,7 @@ def test_dynamic_cv_vector_view_preserves_runtime_abi(
         "MatMulV3TilingDataCopy": 744,
         "MatMulV3TilingData": 232,
         "MatMulToMulBasicTilingData": 112,
+        "MatMulFmaTilingData": 48,
         "MatMulV3KEqZeroBasicTilingData": 64,
         "BatchMatMulV3BasicTilingData": 100,
         "BatchMatMulV3TilingData": 384,
