@@ -1653,14 +1653,14 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxRaPartialColumnGateBoundaries) {
   ExpectArgReduceCycles(ArgReduceTestCost(false, 65, 65), 2 * 3 + 65 * 3 + 128 * 7);
   ExpectArgReduceCycles(ArgReduceTestCost(false, 31, 62, false, true, kInt32), 3 + 62 * 3 + 61 * 4 + 1);
   // Crossing validR<=2*A (while R<=VL) or validR<=VL chooses row-gather.
-  // Row-gather: setup 8, row body 24; each block's Arange/Muls/Adds adds 6 cycles.
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 1, 3), 8 + 24 + 6);
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 31, 63), 8 + 31 * (24 + 6));
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 32, 65), 8 + 32 * (24 + 12 + 7 + 2));
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 63, 65), 8 + 63 * (24 + 12 + 7 + 2));
+  // Row-gather: setup 8 plus one shared Muls (2), no per-block address-vector construction.
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 1, 3), 10 + 24);
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 31, 63), 10 + 31 * 24);
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 32, 65), 10 + 32 * (24 + 7 + 2));
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 63, 65), 10 + 63 * (24 + 7 + 2));
   // The gate uses validR, not storage R: both predicates must hold.
   ExpectArgReduceCycles(ArgReduceTestCost(false, 32, 129, false, false, kFloat32, 64), 3 + 64 * 3 + 63 * 7);
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 32, 129, false, false, kFloat32, 65), 8 + 32 * (24 + 12 + 7 + 2));
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 32, 129, false, false, kFloat32, 65), 10 + 32 * (24 + 7 + 2));
   // b64 VL=32: partial-column mask/arange/duplicate/select have no b64 entries;
   // only GE updates, int32 index Store and DeInterleave contribute.
   ExpectArgReduceCycles(ArgReduceTestCost(false, 16, 32, false, true, kInt64), 2 + 31 + 1);
@@ -1669,14 +1669,14 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxRaPartialColumnGateBoundaries) {
 }
 
 TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxRaRowGatherSinglePassAndOriginalValue) {
-  // A=13, R=129: three blocks (18 offset cycles), two updates (14), tail mask/select (2).
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129), 8 + 13 * (24 + 18 + 14 + 2));
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, false, kInt32), 5 + 13 * (12 + 18 + 8 + 2));
+  // A=13, R=129: shared offsets cost 2, two updates (14), tail mask/select (2).
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129), 10 + 13 * (24 + 14 + 2));
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, false, kInt32), 7 + 13 * (12 + 8 + 2));
   // Original-value recovery adds two Adds (4), Muls (2), mask (1), and one Store (1) per row.
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true), 8 + 13 * (24 + 18 + 14 + 2 + 8));
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kInt32), 5 + 13 * (12 + 18 + 8 + 2 + 8));
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true), 10 + 13 * (24 + 14 + 2 + 8));
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kInt32), 7 + 13 * (12 + 8 + 2 + 8));
   // validR=64 still exceeds 2*A: one gathered block, no subsequent tail-mask/select.
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kFloat32, 64), 8 + 13 * (24 + 6 + 8));
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kFloat32, 64), 10 + 13 * (24 + 8));
   ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kInt64), 13 * (5 + 4 + 1));
 }
 
@@ -1758,9 +1758,9 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxValidAChargesLogicalRowsAndForcesGather
     }
   }
   // R=1 would otherwise select the column path. validA<physicalA must force row-gather even at full VL.
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 64, 1, false, false, kFloat32, 0, false, 1), 8 + 24 + 6);
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 64, 1, false, false, kFloat32, 0, false, 1), 10 + 24);
   // Original-value recovery: two Adds (4), Muls (2), UpdateMask (1), Store (1).
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 16, 1, false, true, kFloat32, 0, true, 1), 8 + 24 + 6 + 8);
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 16, 1, false, true, kFloat32, 0, true, 1), 10 + 24 + 8);
   for (const int64_t valid_a : {0, 16, 17}) {
     EXPECT_EQ(PipeString(ArgReduceTestCost(false, 16, 7, false, true, kFloat32, 0, false, valid_a), PipeType::AIV_VEC),
               PipeString(ArgReduceTestCost(false, 16, 7, false, true), PipeType::AIV_VEC));

@@ -2169,6 +2169,81 @@ TEST_F(BufQueAllocatorUT, TestTensorInfoToStr) {
   ASSERT_FALSE(res.empty());
 }
 
+static af::AscGraph MakeSiblingConsumerReuseGraph(bool outer_consumer, bool index_consumed) {
+  af::AscGraph graph("multi_output_queue_reuse");
+  af::ascir_op::Data data("data", graph);
+  data.attr.api.type = af::ApiType::kAPITypeBuffer;
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  load.attr.api.type = af::ApiType::kAPITypeCompute;
+  load.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load.attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load.attr.sched.loop_axis = 1;
+  load.y.mem->position = af::Position::kPositionVecIn;
+  af::ascir_op::Cast input_cast("input_cast");
+  input_cast.x = load.y;
+  input_cast.attr.api.type = af::ApiType::kAPITypeCompute;
+  input_cast.attr.sched.loop_axis = 1;
+  input_cast.y.mem->position = af::Position::kPositionVecCalc;
+  af::ascir_op::ArgminWithValue reduce("reduce");
+  reduce.x = input_cast.y;
+  reduce.attr.api.type = af::ApiType::kAPITypeCompute;
+  reduce.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  reduce.attr.api.unit = af::ComputeUnit::kUnitVector;
+  reduce.attr.sched.loop_axis = 1;
+  reduce.value.mem->position = af::Position::kPositionVecCalc;
+  reduce.index.mem->position = af::Position::kPositionVecCalc;
+  af::ascir_op::Cast value_consumer("value_consumer");
+  value_consumer.x = reduce.value;
+  value_consumer.attr.api.type = af::ApiType::kAPITypeCompute;
+  value_consumer.y.mem->position = af::Position::kPositionVecCalc;
+  value_consumer.attr.sched.loop_axis = outer_consumer ? 2 : 1;
+  if (index_consumed) {
+    af::ascir_op::Cast index_consumer("index_consumer");
+    index_consumer.x = reduce.index;
+    index_consumer.attr.api.type = af::ApiType::kAPITypeCompute;
+    index_consumer.y.mem->position = af::Position::kPositionVecCalc;
+    index_consumer.attr.sched.loop_axis = 1;
+  }
+  return graph;
+}
+
+TEST_F(BufQueAllocatorUT, MultiOutputQueueReuseAccountsForSiblingConsumerLoops) {
+  // Both outputs are allocated together by codegen. Even an unused index must
+  // not alias the input queue when the value is consumed outside the R loop.
+  for (const bool outer_consumer : {false, true}) {
+    for (const bool index_consumed : {false, true}) {
+      SCOPED_TRACE(outer_consumer);
+      SCOPED_TRACE(index_consumed);
+      af::AscGraph graph = MakeSiblingConsumerReuseGraph(outer_consumer, index_consumed);
+      ASSERT_EQ(ScheduleUtils::TopologicalSorting(graph), af::SUCCESS);
+      TensorInfoMap tensor_infos;
+      BufQueAllocator allocator;
+      ASSERT_EQ(allocator.InitTensorInfo(graph, tensor_infos, true), af::SUCCESS);
+      const auto reduce_node = graph.FindNode("reduce");
+      ASSERT_NE(reduce_node, nullptr);
+      const auto &value_info = tensor_infos.at(&reduce_node->outputs[0].attr);
+      const auto &index_info = tensor_infos.at(&reduce_node->outputs[1].attr);
+      const std::set<int64_t> expected = outer_consumer ? std::set<int64_t>{1, 2} : std::set<int64_t>{1};
+      EXPECT_EQ(value_info.loop_axes, expected);
+      EXPECT_EQ(index_info.loop_axes, expected);
+      allocator.AllocateReuseId(graph, tensor_infos);
+      allocator.InitGroupId(graph, tensor_infos);
+      TmpBuffInfoMap tmp_buffer_infos;
+      MemReuseManager manager(tensor_infos, tmp_buffer_infos);
+      manager.AllocMemBlocks();
+      if (outer_consumer) {
+        EXPECT_EQ(reduce_node->outputs[0].attr.mem.alloc_type, af::AllocType::kAllocTypeBuffer);
+        EXPECT_EQ(reduce_node->outputs[1].attr.mem.alloc_type, af::AllocType::kAllocTypeBuffer);
+      } else {
+        // Same-loop reuse remains legal.
+        EXPECT_TRUE(reduce_node->outputs[0].attr.mem.alloc_type == af::AllocType::kAllocTypeQueue ||
+                    reduce_node->outputs[1].attr.mem.alloc_type == af::AllocType::kAllocTypeQueue);
+      }
+    }
+  }
+}
+
 TEST_F(BufQueAllocatorUT, tmp_buffer_allocation_follows_lifetime_instead_of_pointer_order) {
   std::array<af::TmpBuffer, 2> tmp_buffers;
   TmpBuffInfoMap tmp_buffer_infos;

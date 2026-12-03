@@ -80,12 +80,10 @@ using ArgReduceIndexRegT = std::conditional_t<(sizeof(T) == sizeof(int64_t)), in
 
 // 全块累加与尾块：沿 R 轴按自然顺序更新最佳值与块起点。仅做寄存器运算，不改变调用方状态。
 template <typename T, bool isRa, bool isAligned, bool isMax>
-__simd_callee__ inline void ArgReduceRowAccumulateBlocks(Reg::RegTensor<T> &bestValue,
-                                                         Reg::RegTensor<ArgReduceIndexRegT<T>> &bestBlock,
-                                                         Reg::RegTensor<T> &currentValue, __ubuf__ T *rowSrc,
-                                                         __ubuf__ T *src, uint32_t dimA, uint32_t i, uint32_t indexBase,
-                                                         uint32_t validR, Reg::RegTensor<T> &identity,
-                                                         Reg::MaskReg &allMask) {
+__simd_callee__ inline void ArgReduceRowAccumulateBlocks(
+    Reg::RegTensor<T> &bestValue, Reg::RegTensor<ArgReduceIndexRegT<T>> &bestBlock, Reg::RegTensor<T> &currentValue,
+    __ubuf__ T *rowSrc, __ubuf__ T *src, uint32_t dimA, uint32_t i, uint32_t indexBase, uint32_t validR,
+    Reg::RegTensor<T> &identity, Reg::MaskReg &allMask, Reg::RegTensor<ArgReduceIndexRegT<T>> &gatherOffsets) {
   using IndexRegT = ArgReduceIndexRegT<T>;
   constexpr uint32_t vlSize = GetVecLen() / sizeof(T);
   const uint32_t fullBlocks = validR / vlSize;
@@ -95,7 +93,12 @@ __simd_callee__ inline void ArgReduceRowAccumulateBlocks(Reg::RegTensor<T> &best
     const uint16_t blockCount = static_cast<uint16_t>(remainingBlocks < UINT16_MAX ? remainingBlocks : UINT16_MAX);
     for (uint16_t block = 0U; block < blockCount; ++block) {
       const uint32_t offset = (firstBlock + static_cast<uint32_t>(block)) * vlSize;
-      ArgReduceLoadBlock<T, isRa, isAligned>(currentValue, rowSrc, src, dimA, i, offset, true, allMask);
+      if constexpr (isRa) {
+        Reg::Gather(currentValue, src + offset * dimA + i,
+                    (Reg::RegTensor<std::make_unsigned_t<IndexRegT>> &)gatherOffsets, allMask);
+      } else {
+        ArgReduceLoadBlock<T, isRa, isAligned>(currentValue, rowSrc, src, dimA, i, offset, true, allMask);
+      }
       const IndexRegT blockStart = static_cast<IndexRegT>(static_cast<uint64_t>(indexBase) + offset);
       ArgReduceUpdateInOrder<T, IndexRegT, isMax>(bestValue, bestBlock, currentValue, blockStart, allMask);
     }
@@ -105,7 +108,12 @@ __simd_callee__ inline void ArgReduceRowAccumulateBlocks(Reg::RegTensor<T> &best
   if (fullBlocks != 0U && offset < validR) {
     uint32_t maskCount = validR - offset;
     Reg::MaskReg activeMask = Reg::UpdateMask<T>(maskCount);
-    ArgReduceLoadBlock<T, isRa, isAligned>(currentValue, rowSrc, src, dimA, i, offset, false, activeMask);
+    if constexpr (isRa) {
+      Reg::Gather(currentValue, src + offset * dimA + i,
+                  (Reg::RegTensor<std::make_unsigned_t<IndexRegT>> &)gatherOffsets, activeMask);
+    } else {
+      ArgReduceLoadBlock<T, isRa, isAligned>(currentValue, rowSrc, src, dimA, i, offset, false, activeMask);
+    }
     Reg::Select(currentValue, currentValue, identity, activeMask);
     const IndexRegT blockStart = static_cast<IndexRegT>(static_cast<uint64_t>(indexBase) + offset);
     ArgReduceUpdateInOrder<T, IndexRegT, isMax>(bestValue, bestBlock, currentValue, blockStart, allMask);
@@ -183,11 +191,17 @@ __simd_vf__ inline void ArgReduceRowImpl(__ubuf__ int32_t *indexDst, __ubuf__ T 
   Reg::RegTensor<T> currentValue, bestValue, rowMaxReg, rowMaxBcast, finiteValue, identity;
   Reg::MaskReg activeMask, eqMask, rowNaN;
   Reg::RegTensor<IndexRegT> rowIdxReg, bestBlock, cand, laneIndex, gatherIndex, bigReg;
+  Reg::RegTensor<IndexRegT> gatherOffsets;
   Reg::RegTensor<int32_t> one, zero, nanFlag;
   Reg::RegTensor<T> nanValue;
   Reg::Duplicate(identity, ArgReducePolicy<T, isMax>::identity, allMask);
   Reg::Duplicate(bigReg, std::numeric_limits<IndexRegT>::max(), allMask);
   Reg::Arange(laneIndex, 0);
+  if constexpr (isRa) {
+    // Every column and R block shares the same lane stride; advance the source
+    // pointer instead of rebuilding vector addresses in the reduction loop.
+    Reg::Muls(gatherOffsets, laneIndex, static_cast<IndexRegT>(dimA), allMask);
+  }
   uint32_t validLaneCount = validR < vlSize ? validR : vlSize;
   Reg::MaskReg validLaneMask = Reg::UpdateMask<T>(validLaneCount);
   if constexpr (std::is_same_v<T, float>) {
@@ -202,11 +216,15 @@ __simd_vf__ inline void ArgReduceRowImpl(__ubuf__ int32_t *indexDst, __ubuf__ T 
     __ubuf__ T *rowSrc = isRa ? src : src + rowBase;
     const bool firstFullBlock = validR >= vlSize;
     activeMask = firstFullBlock ? allMask : validLaneMask;
-    ArgReduceLoadBlock<T, isRa, isAligned>(currentValue, rowSrc, src, dimA, i, 0U, firstFullBlock, activeMask);
+    if constexpr (isRa) {
+      Reg::Gather(currentValue, src + i, (Reg::RegTensor<std::make_unsigned_t<IndexRegT>> &)gatherOffsets, activeMask);
+    } else {
+      ArgReduceLoadBlock<T, isRa, isAligned>(currentValue, rowSrc, src, dimA, i, 0U, firstFullBlock, activeMask);
+    }
     Reg::Select(bestValue, currentValue, identity, activeMask);
     Reg::Duplicate(bestBlock, static_cast<IndexRegT>(indexBase), allMask);
     ArgReduceRowAccumulateBlocks<T, isRa, isAligned, isMax>(bestValue, bestBlock, currentValue, rowSrc, src, dimA, i,
-                                                            indexBase, validR, identity, allMask);
+                                                            indexBase, validR, identity, allMask, gatherOffsets);
     ArgReduceRowExtreme<T, isMax>(bestValue, rowMaxReg, finiteValue, identity, nanValue, one, zero, nanFlag, rowNaN,
                                   allMask);
     ArgReduceRowSelectAndEmit<T, isRa, withValue>(

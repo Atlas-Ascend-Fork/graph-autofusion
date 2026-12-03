@@ -249,5 +249,18 @@ TEST(TestApiArgmin, WithValueInt64HandlesMinimumWithoutNegation) {
   RunMinSingleSuite<int64_t, false, true>();
   RunMinSingleSuite<int64_t, true, true>();
 }
+
+TEST(TestApiArgmin, NarrowRaLongReductionReusesGatherOffsetsAcrossColumnsAndBlocks) {
+  for (const uint32_t columns : {7U, 8U, 9U}) {
+    for (const uint32_t rows : {1024U, 1025U}) {
+      for (const auto pattern : {MinPattern::kFinite, MinPattern::kTie, MinPattern::kLimits}) {
+        MinSingleCase<int64_t> data(columns, rows, rows - 1U, 0U, 65536U);
+        ASSERT_NO_FATAL_FAILURE((data.Fill<true>(pattern)));
+        data.Execute<true, true>(rows - 1U, 0U);
+        ASSERT_NO_FATAL_FAILURE((data.Verify<true, true>()));
+      }
+    }
+  }
+}
 }  // namespace
 }  // namespace af
