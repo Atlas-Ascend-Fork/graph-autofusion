@@ -65,7 +65,11 @@ bool CollectSimtBackwardRegion(const NodePath &roots, const af::AscNodePtr &indi
     if (!region.emplace(node.get()).second || af::ops::IsOps<af::ascir_op::Load>(node)) {
       continue;
     }
-    if (node->inputs.Size() == 0UL && !af::ops::IsOps<af::ascir_op::Arange>(node)) {
+    // IndexExpr 是无输入的运行期标量表达式（动态 shape 归一化链的除数等），
+    // 与 Scalar/Arange 同属反向 walk 的合法终止边界；见
+    // CollectSimtLoweringBackwardNodes / ValidateSimtLoweringNode。
+    if (node->inputs.Size() == 0UL && !af::ops::IsOps<af::ascir_op::Arange>(node) &&
+        !af::ops::IsOps<af::ascir_op::IndexExpr>(node)) {
       return false;
     }
     if (af::ops::IsOps<af::ascir_op::Arange>(node)) {

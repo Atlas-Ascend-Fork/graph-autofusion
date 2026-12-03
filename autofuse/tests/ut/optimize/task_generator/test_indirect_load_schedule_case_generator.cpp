@@ -1626,6 +1626,52 @@ af::AscGraph BuildPostReduceDynamicIndexExprDivGraph() {
   return graph;
 }
 
+// gather → truediv(IndexExpr 除数) → add → store，无 Reduce。
+// 复现 tc_af_inductor_RmsNorm_decompose_iter4_0021_dyn 的第二个融合图形态：
+// IndexExpr 在输出链上，output_store 回溯会经过它。
+af::AscGraph BuildNoReduceDynamicIndexExprDivGraph() {
+  af::AscGraph graph("indirect_load_noreduce_dynamic_div_ut_graph");
+  const af::Expression rows = graph.CreateSizeVar("rows");
+  const af::Expression cols = graph.CreateSizeVar("cols");
+  const af::Expression src_cols = graph.CreateSizeVar("src_cols");
+  const auto a0 = graph.CreateAxis("a0", rows);
+  const auto a1 = graph.CreateAxis("a1", cols);
+  const std::vector<af::AxisId> sched_axes = {a0.id, a1.id};
+  const std::vector<af::Expression> gather_repeats = {rows, cols};
+  const std::vector<af::Expression> gather_strides = {cols, af::sym::kSymbolOne};
+  const std::vector<af::Expression> source_repeats = {rows, src_cols};
+  const std::vector<af::Expression> source_strides = {src_cols, af::sym::kSymbolOne};
+
+  af::ascir_op::Data x("x", graph);
+  x.ir_attr.SetIndex(0);
+  SetNodeView(x, af::DT_FLOAT, sched_axes, source_repeats, source_strides);
+  af::ascir_op::Load input_load("input_load");
+  input_load.x = x.y;
+  SetNodeView(input_load, af::DT_FLOAT, sched_axes, source_repeats, source_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, sched_axes, gather_repeats, gather_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, sched_axes, gather_repeats, gather_strides);
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_load.y;
+  indirect_load.ir_attr.SetAxis(1);
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(src_cols);
+  SetNodeView(indirect_load, af::DT_FLOAT, sched_axes, gather_repeats, gather_strides);
+
+  af::ascir_op::TrueDiv true_div("true_div");
+  true_div.x1 = indirect_load.y;
+  SetNodeView(true_div, af::DT_FLOAT, sched_axes, gather_repeats, gather_strides);
+  SetVectorApi(true_div);
+  BuildDynamicIndexExprDivisorChain(graph, cols, sched_axes, gather_repeats, gather_strides, true_div);
+  BuildPostDivAddStoreTail(graph, true_div.y, sched_axes, gather_repeats, gather_strides);
+  return graph;
+}
+
 af::AscGraph BuildShapeEnlargingInputPreGraph() {
   af::AscGraph graph("indirect_load_shape_enlarging_input_pre_ut_graph");
   const af::Expression x_s0 = graph.CreateSizeVar(2);
@@ -3304,6 +3350,16 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, PostReduceDynamicIndexExprDivisorKee
   std::vector<std::string> score_functions;
   // 修复前：SIMT lowering 反向 walk 到无输入的 IndexExpr 除数节点触发缺输入断言，
   // Generate 整体失败（tc_af_inductor_gather_reduce_dy_0028 的 Optimize fail）。
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  EXPECT_NE(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt), graphs.end());
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, NoReduceDynamicIndexExprDivisorKeepsSimtCandidate) {
+  auto graph = BuildNoReduceDynamicIndexExprDivGraph();
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+
   ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
   EXPECT_NE(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt), graphs.end());
 }
