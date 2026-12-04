@@ -7708,6 +7708,13 @@ TEST_F(TestOptimizerV2, PadNddmaOutputVectorizedStridesKeepBroadcastZeroStride) 
   // 广播零 stride 轴保持为零，次内维垫整到 96
   EXPECT_EQ(load_node->outputs[0].attr.vectorized_strides,
             (std::vector<af::Expression>{af::ops::Zero, af::Symbol(96), One}));
+
+  // Broadcasting the middle axis leaves the outer axis as the physical row stride.
+  *load.y.strides = {af::Symbol(89), af::ops::Zero, One};
+  *load.y.vectorized_strides = {af::Symbol(89), af::ops::Zero, One};
+  ASSERT_EQ(PadNddmaOutputVectorizedStrides(graph), af::SUCCESS);
+  EXPECT_EQ(load_node->outputs[0].attr.vectorized_strides,
+            (std::vector<af::Expression>{af::Symbol(96), af::ops::Zero, One}));
 }
 
 namespace {

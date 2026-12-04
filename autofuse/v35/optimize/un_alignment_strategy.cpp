@@ -74,7 +74,8 @@ af::Status NormalizeStoreSingletonStrides(const af::AscNodePtr &node) {
 
 // 紧凑连续布局静态校验：向量化轴规模自洽、dtype 有效、尾轴 stride==1 且 repeat>1、次内维
 // stride==尾轴 repeat（紧凑连续）且行距静态非 32B 对齐；校验通过时输出 dtype 字节数与尾轴 stride。
-bool IsCompactUnalignedRowStride(const af::AscTensorAttr &attr, int64_t &dtype_size, af::Expression &tail_stride) {
+bool IsCompactUnalignedRowStride(const af::AscTensorAttr &attr, int64_t &dtype_size, af::Expression &tail_stride,
+                                 size_t &row_axis) {
   const auto vec_stride_size = attr.vectorized_strides.size();
   if (vec_stride_size < 2UL || attr.vectorized_axis.size() != vec_stride_size ||
       attr.axis.size() != attr.repeats.size()) {
@@ -97,7 +98,16 @@ bool IsCompactUnalignedRowStride(const af::AscTensorAttr &attr, int64_t &dtype_s
   if (af::SymbolicUtils::StaticCheckEq(tail_repeat, af::sym::kSymbolOne) == af::TriBool::kTrue) {
     return false;
   }
-  const auto &penultimate_stride = attr.vectorized_strides[vec_stride_size - 2UL];
+  // Broadcast axes do not advance the address. Find the axis that steps to the next stored row.
+  row_axis = vec_stride_size - 2UL;
+  while (af::SymbolicUtils::StaticCheckEq(attr.vectorized_strides[row_axis], af::sym::kSymbolZero) ==
+         af::TriBool::kTrue) {
+    if (row_axis == 0UL) {
+      return false;
+    }
+    --row_axis;
+  }
+  const auto &penultimate_stride = attr.vectorized_strides[row_axis];
   if (af::SymbolicUtils::StaticCheckEq(penultimate_stride, af::sym::Mul(tail_repeat, tail_stride)) !=
       af::TriBool::kTrue) {
     return false;
@@ -112,7 +122,8 @@ bool IsCompactUnalignedRowStride(const af::AscTensorAttr &attr, int64_t &dtype_s
 bool PadCompactVectorizedRowStrides(af::AscTensorAttr &attr) {
   int64_t dtype_size = 0;
   af::Expression tail_stride;
-  if (!IsCompactUnalignedRowStride(attr, dtype_size, tail_stride)) {
+  size_t row_axis = 0UL;
+  if (!IsCompactUnalignedRowStride(attr, dtype_size, tail_stride, row_axis)) {
     return false;
   }
   const auto vec_stride_size = attr.vectorized_strides.size();
@@ -134,7 +145,7 @@ bool PadCompactVectorizedRowStrides(af::AscTensorAttr &attr) {
     if (index == static_cast<int64_t>(vec_stride_size) - 1) {
       stride = size_product;
       size_product = af::sym::Mul(size_product, repeat);
-    } else if (index == static_cast<int64_t>(vec_stride_size) - 2) {
+    } else if (index == static_cast<int64_t>(row_axis)) {
       stride = af::sym::Align(size_product, align_factor);
       size_product = af::sym::Mul(stride, repeat);
     } else {
