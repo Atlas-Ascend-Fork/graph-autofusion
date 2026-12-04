@@ -785,6 +785,134 @@ LogicalResult attachBufferDestinationDescriptor(const NodeBuildContext &ctx, Val
   return success();
 }
 
+constexpr unsigned kInt16BitWidth = 16U;
+constexpr unsigned kInt32BitWidth = 32U;
+constexpr size_t kBinaryOperandCount = 2U;
+
+FailureOr<Value> buildAllScalarTrueDivValue(OpBuilder &builder, Location loc, Value lhs, Value rhs, Type resultElemTy) {
+  Type inputTy = lhs.getType();
+  Type computeTy = builder.getF32Type();
+  if (inputTy.isSignlessInteger(kInt32BitWidth) && resultElemTy.isF32()) {
+    lhs = builder.createOrFold<arith::SIToFPOp>(loc, computeTy, lhs);
+    rhs = builder.createOrFold<arith::SIToFPOp>(loc, computeTy, rhs);
+  } else if (inputTy.isF16() && resultElemTy.isF16()) {
+    lhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, lhs);
+    rhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, rhs);
+  } else if (!(inputTy.isF32() && resultElemTy.isF32())) {
+    return failure();
+  }
+  Value quotient = builder.createOrFold<arith::DivFOp>(loc, lhs, rhs);
+  if (resultElemTy != computeTy) {
+    quotient = builder.createOrFold<arith::TruncFOp>(loc, resultElemTy, quotient);
+  }
+  return quotient;
+}
+
+FailureOr<Value> buildAllScalarBinaryValue(OpBuilder &builder, Location loc, StringRef nodeType, Value lhs, Value rhs,
+                                           Type resultElemTy) {
+  Type inputTy = lhs.getType();
+  if (inputTy != rhs.getType()) {
+    return failure();
+  }
+  if (nodeType == "TrueDiv") {
+    return buildAllScalarTrueDivValue(builder, loc, lhs, rhs, resultElemTy);
+  }
+  if ((nodeType != "Div" && nodeType != "Sub") || inputTy != resultElemTy) {
+    return failure();
+  }
+  if (inputTy.isF16() || inputTy.isF32()) {
+    Type computeTy = builder.getF32Type();
+    if (inputTy != computeTy) {
+      lhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, lhs);
+      rhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, rhs);
+    }
+    Value res = (nodeType == "Div") ? builder.createOrFold<arith::DivFOp>(loc, lhs, rhs)
+                                    : builder.createOrFold<arith::SubFOp>(loc, lhs, rhs);
+    return resultElemTy != computeTy ? builder.createOrFold<arith::TruncFOp>(loc, resultElemTy, res) : res;
+  }
+  if (nodeType == "Sub" && (inputTy.isSignlessInteger(kInt16BitWidth) || inputTy.isSignlessInteger(kInt32BitWidth))) {
+    // 先扩位至 i64 相减再截断回原位宽，避免有符号整数减法溢出未定义行为。
+    Type wideTy = builder.getI64Type();
+    Value wideLhs = builder.createOrFold<arith::ExtSIOp>(loc, wideTy, lhs);
+    Value wideRhs = builder.createOrFold<arith::ExtSIOp>(loc, wideTy, rhs);
+    Value diff = builder.createOrFold<arith::SubIOp>(loc, wideLhs, wideRhs);
+    return builder.createOrFold<arith::TruncIOp>(loc, resultElemTy, diff);
+  }
+  return failure();
+}
+
+// AFIR buffer-form elementwise verifier 要求至少一个有形状的输入；当调度将二元算子的两个
+// 标量广播都内联为裸标量时，改为先用标量算术求值再以 afir.broadcast 写入目标 tile。
+// 注意：1) 透传原节点的 tmp_buffer 依赖 sub/div/truediv 与 broadcast.scalar.duplicate 在
+// mem（需要 tmp）/reg（无需 tmp）两侧的 tmp 极性一致；2) operand_descs 保留 descs[0] 时，
+// 按 Broadcast.cpp 约定标量源槽位不描述 tensor dtype，对 TrueDiv i32->f32 无害。
+LogicalResult rewriteAllScalarBinaryAsBroadcast(const NodeBuildContext &ctx, ShapedType resultTy,
+                                                StringRef &operationName, SmallVectorImpl<Value> &inputOperands,
+                                                SmallVectorImpl<NamedAttribute> &attrs) {
+  if (inputOperands.size() != kBinaryOperandCount || isa<ShapedType>(inputOperands[0].getType()) ||
+      isa<ShapedType>(inputOperands[1].getType())) {
+    return success();
+  }
+  FailureOr<Value> scalarVal = buildAllScalarBinaryValue(ctx.builder, ctx.loc, ctx.node.type, inputOperands[0],
+                                                         inputOperands[1], resultTy.getElementType());
+  if (failed(scalarVal)) {
+    emitCapabilityShortfall(ctx.loc) << "UnsupportedOperation: buffer-form bridge does not support all-scalar binary "
+                                        "node '"
+                                     << ctx.node.name << "' (" << ctx.node.type << ")";
+    return failure();
+  }
+  operationName = afir::BroadcastOp::getOperationName();
+  inputOperands.assign({*scalarVal});
+  for (NamedAttribute &attr : attrs) {
+    if (attr.getName() == afir::kOperandDescsAttrName) {
+      auto descs = cast<ArrayAttr>(attr.getValue());
+      if (!descs.empty()) {
+        attr.setValue(ArrayAttr::get(ctx.context(), {descs[0]}));
+      }
+      break;
+    }
+  }
+  return success();
+}
+
+LogicalResult appendBufferNodeStorageOperands(const NodeBuildContext &ctx, StringRef operationName, Value destination,
+                                              size_t inputCount, OperationState &state) {
+  const NodeInfo &node = ctx.node;
+  if (isReduceNodeType(node.type)) {
+    return appendReduceScratchOperands(ctx, destination, state);
+  }
+  state.addOperands(destination);
+  // At most one: an operation needing more than one tmp buffer region would need
+  // the tmp operand to become variadic, and none does today.
+  if (node.tmp_buffers.size() > 1) {
+    emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' has " << node.tmp_buffers.size()
+                       << " tmp buffers; buffer form supports at most one";
+    return failure();
+  }
+  bool hasTmpBuffer = false;
+  if (!node.tmp_buffers.empty()) {
+    // ODS base 同时决定 op 是否接受 tmp buffer，以及是否需要 operandSegmentSizes。
+    // 若调度分配了 tmp buffer 而 op 不接受，说明调度假设与 ODS 不一致，不能静默丢弃，
+    // 否则实际 API 可能越界写入。
+    if (!needsOperandSegmentSizes(state.name)) {
+      emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' was given a tmp buffer but '"
+                         << operationName << "' has no tmp buffer operand";
+      return failure();
+    }
+    FailureOr<Value> tmpBuffer = makeTmpBufferAllocation(ctx, node.tmp_buffers.front());
+    if (failed(tmpBuffer)) {
+      return failure();
+    }
+    state.addOperands(*tmpBuffer);
+    hasTmpBuffer = true;
+  }
+  if (needsOperandSegmentSizes(state.name)) {
+    state.addAttribute(OpTrait::AttrSizedOperandSegments<void>::getOperandSegmentSizeAttr(),
+                       makeOperandSegmentSizes(ctx.builder, inputCount, /*hasDestination=*/true, hasTmpBuffer));
+  }
+  return success();
+}
+
 Value buildBufferNodeOp(const NodeBuildContext &ctx, ShapedType resultTy) {
   const NodeInfo &node = ctx.node;
   auto destinationType = dyn_cast<MemRefType>(resultTy);
@@ -815,46 +943,17 @@ Value buildBufferNodeOp(const NodeBuildContext &ctx, ShapedType resultTy) {
                                      << "'";
     return {};
   }
-  OperationState state(ctx.loc, operationName);
-  state.addOperands(ctx.operands);
-  if (isReduceNodeType(node.type)) {
-    if (failed(appendReduceScratchOperands(ctx, *destination, state))) {
-      return {};
-    }
-  } else {
-    state.addOperands(*destination);
-  }
-  // At most one: an operation needing more than one tmp buffer region would need
-  // the tmp operand to become variadic, and none does today.
-  if (!isReduceNodeType(node.type) && node.tmp_buffers.size() > 1) {
-    emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' has " << node.tmp_buffers.size()
-                       << " tmp buffers; buffer form supports at most one";
+  SmallVector<Value> inputOperands(ctx.operands.begin(), ctx.operands.end());
+  if (failed(rewriteAllScalarBinaryAsBroadcast(ctx, resultTy, operationName, inputOperands, attrs))) {
     return {};
   }
-  bool hasTmpBuffer = false;
-  if (!isReduceNodeType(node.type) && !node.tmp_buffers.empty()) {
-    // ODS base 同时决定 op 是否接受 tmp buffer，以及是否需要 operandSegmentSizes。
-    // 若调度分配了 tmp buffer 而 op 不接受，说明调度假设与 ODS 不一致，不能静默丢弃，
-    // 否则实际 API 可能越界写入。
-    if (!needsOperandSegmentSizes(state.name)) {
-      emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' was given a tmp buffer but '"
-                         << operationName << "' has no tmp buffer operand";
-      return {};
-    }
-    FailureOr<Value> tmpBuffer = makeTmpBufferAllocation(ctx, node.tmp_buffers.front());
-    if (failed(tmpBuffer)) {
-      return {};
-    }
-    state.addOperands(*tmpBuffer);
-    hasTmpBuffer = true;
+  OperationState state(ctx.loc, operationName);
+  state.addOperands(inputOperands);
+  if (failed(appendBufferNodeStorageOperands(ctx, operationName, *destination, inputOperands.size(), state))) {
+    return {};
   }
   if (node.type != "Store") {
     state.addTypes(resultTy);
-  }
-  if (!isReduceNodeType(node.type) && needsOperandSegmentSizes(state.name)) {
-    state.addAttribute(
-        OpTrait::AttrSizedOperandSegments<void>::getOperandSegmentSizeAttr(),
-        makeOperandSegmentSizes(ctx.builder, ctx.operands.size(), /*hasDestination=*/true, hasTmpBuffer));
   }
   state.addAttributes(attrs);
   Operation *op = ctx.builder.create(state);

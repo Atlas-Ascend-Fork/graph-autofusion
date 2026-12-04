@@ -1492,6 +1492,174 @@ TEST(ScheduleToAfirTest, MaterializesUnsignedSymbolicIndexExprWithUnrealizedCast
   EXPECT_EQ(castCount, 1U);
 }
 
+constexpr int64_t kAllScalarTileExtent = 128;
+constexpr int64_t kAllScalarUbQueueDepth = 2;
+constexpr int64_t kAllScalarGmOutBufferId = 2;
+constexpr int64_t kAllScalarTmpBufferId = 3;
+constexpr int64_t kInt32MaxWrappedDiff = 2147483647;
+
+mlir::afir::bridge::TensorValueDTO MakeAllScalarTestTensor(mlir::afir::Space space, int64_t bufferId,
+                                                           llvm::StringRef dtype) {
+  mlir::afir::bridge::TensorValueDTO tensor;
+  tensor.tensor.shape = {kAllScalarTileExtent};
+  tensor.tensor.shape_exprs = {"128"};
+  tensor.tensor.dtype = dtype.str();
+  tensor.tensor.axis = {0};
+  tensor.tensor.repeats = {"128"};
+  tensor.tensor.strides = {"1"};
+  tensor.buffer.space = space;
+  tensor.buffer.bufferId = bufferId;
+  tensor.buffer.slotCount = space == mlir::afir::Space::UB ? kAllScalarUbQueueDepth : -1;
+  tensor.buffer.queueDepth = space == mlir::afir::Space::UB ? kAllScalarUbQueueDepth : -1;
+  tensor.buffer.sizeBytesExpr = "512";
+  tensor.buffer.lifeTimeAxisId = -1;
+  return tensor;
+}
+
+mlir::afir::bridge::NodeInfo MakeScalarInputNode(llvm::StringRef name, const mlir::afir::bridge::TensorValueDTO &desc,
+                                                 llvm::StringRef value, bool dynamicIndexExpr) {
+  mlir::afir::bridge::NodeInfo node;
+  node.name = name.str();
+  node.type = dynamicIndexExpr ? "IndexExpr" : "Scalar";
+  node.output = desc;
+  if (dynamicIndexExpr) {
+    node.index_expr = value.str();
+  } else {
+    node.scalar_value = value.str();
+  }
+  return node;
+}
+
+mlir::OwningOpRef<mlir::ModuleOp> BuildAllScalarBinaryModule(mlir::MLIRContext &context, llvm::StringRef opType,
+                                                             llvm::StringRef inDtype, llvm::StringRef outDtype,
+                                                             llvm::StringRef lhsLit, llvm::StringRef rhsLit,
+                                                             bool withTmpBuffer = false, bool dynamicRhs = false) {
+  mlir::afir::bridge::TemplateInfo tmpl;
+  tmpl.name = "all_scalar_binary";
+  tmpl.original_name = tmpl.name;
+  tmpl.buffer_form = true;
+  tmpl.axes.push_back({0, "z", "original", "128"});
+
+  auto scalarDesc = MakeAllScalarTestTensor(mlir::afir::Space::GM, 0, inDtype);
+  auto localOut = MakeAllScalarTestTensor(mlir::afir::Space::UB, 1, outDtype);
+  auto gmOut = MakeAllScalarTestTensor(mlir::afir::Space::GM, kAllScalarGmOutBufferId, outDtype);
+  tmpl.outputs = {{"output", gmOut, 0}};
+
+  auto s0 = MakeScalarInputNode("s0", scalarDesc, lhsLit, /*dynamicIndexExpr=*/false);
+  auto s1 = MakeScalarInputNode("s1", scalarDesc, rhsLit, dynamicRhs);
+  mlir::afir::bridge::NodeInfo bin;
+  bin.name = "bin";
+  bin.type = opType.str();
+  bin.input_names = {"s0", "s1"};
+  bin.inputs = {scalarDesc, scalarDesc};
+  bin.output = localOut;
+  bin.sched_axis = {0};
+  bin.loop_axis = 0;
+  if (withTmpBuffer) {
+    bin.tmp_buffers.push_back({kAllScalarTmpBufferId, -1});
+  }
+  mlir::afir::bridge::NodeInfo store;
+  store.name = "output";
+  store.type = "Store";
+  store.input_names = {"bin"};
+  store.inputs = {localOut};
+  store.output = gmOut;
+  store.sched_axis = {0};
+  store.loop_axis = 0;
+
+  tmpl.nodes = {s0, s1, bin, store};
+  mlir::afir::bridge::PlanInfo plan;
+  plan.name = tmpl.name;
+  plan.templates.push_back(std::move(tmpl));
+  return mlir::afir::bridge::BuildAfirModule(context, plan);
+}
+
+// 两个输入均为标量时，buffer 形态 TrueDiv/Div/Sub 在 bridge 侧转为标量求值 + afir.broadcast，
+// 保留 tmp_buffer 并将 operand_descs 裁剪为单元素，避免触发 all-scalar verifier 拒绝（MF2906）。
+TEST(ScheduleToAfirTest, RewritesSupportedAllScalarBinaryOpsAsBroadcast) {
+  struct Case {
+    llvm::StringLiteral opType;
+    llvm::StringLiteral inDtype;
+    llvm::StringLiteral outDtype;
+    llvm::StringLiteral lhs;
+    llvm::StringLiteral rhs;
+    bool withTmp;
+    bool expectNaN;
+  };
+  constexpr Case kCases[] = {
+      {"TrueDiv", "float32", "float32", "3.0", "2.0", true, false},
+      {"TrueDiv", "int32", "float32", "0", "0", true, true},
+      {"Div", "float16", "float16", "1.0", "2.0", true, false},
+      {"Sub", "int32", "int32", "-2147483648", "1", false, false},
+  };
+  for (const Case &tc : kCases) {
+    mlir::MLIRContext context;
+    auto module = BuildAllScalarBinaryModule(context, tc.opType, tc.inDtype, tc.outDtype, tc.lhs, tc.rhs, tc.withTmp);
+    ASSERT_TRUE(module) << tc.opType.str() << " " << tc.inDtype.str();
+    unsigned broadcastCount = 0;
+    module->walk([&](mlir::afir::BroadcastOp brc) {
+      ++broadcastCount;
+      auto descs = brc->getAttrOfType<mlir::ArrayAttr>(mlir::afir::kOperandDescsAttrName);
+      ASSERT_TRUE(descs);
+      EXPECT_EQ(descs.size(), 1U);
+      EXPECT_EQ(static_cast<bool>(brc.getTmpBuffer()), tc.withTmp);
+      auto cst = brc.getInput().getDefiningOp<mlir::arith::ConstantOp>();
+      ASSERT_TRUE(cst);
+      if (tc.expectNaN) {
+        EXPECT_TRUE(mlir::cast<mlir::FloatAttr>(cst.getValue()).getValue().isNaN());
+      }
+      if (tc.opType == "Sub") {
+        EXPECT_EQ(mlir::cast<mlir::IntegerAttr>(cst.getValue()).getInt(), kInt32MaxWrappedDiff);
+      }
+    });
+    EXPECT_EQ(broadcastCount, 1U);
+  }
+}
+
+TEST(ScheduleToAfirTest, RewritesDynamicAllScalarBinaryOpsWithoutFolding) {
+  mlir::MLIRContext context;
+  auto divMod = BuildAllScalarBinaryModule(context, "TrueDiv", "int32", "float32", "1", "(1 + s0)",
+                                           /*withTmpBuffer=*/true, /*dynamicRhs=*/true);
+  ASSERT_TRUE(divMod);
+  unsigned divBroadcasts = 0;
+  divMod->walk([&](mlir::afir::BroadcastOp brc) {
+    ++divBroadcasts;
+    auto divOp = brc.getInput().getDefiningOp<mlir::arith::DivFOp>();
+    ASSERT_TRUE(divOp);
+    EXPECT_TRUE(mlir::isa_and_nonnull<mlir::arith::SIToFPOp>(divOp.getRhs().getDefiningOp()));
+  });
+  EXPECT_EQ(divBroadcasts, 1U);
+
+  auto subMod = BuildAllScalarBinaryModule(context, "Sub", "int32", "int32", "0", "(1 + s0)",
+                                           /*withTmpBuffer=*/false, /*dynamicRhs=*/true);
+  ASSERT_TRUE(subMod);
+  unsigned subBroadcasts = 0;
+  subMod->walk([&](mlir::afir::BroadcastOp brc) {
+    ++subBroadcasts;
+    auto truncOp = brc.getInput().getDefiningOp<mlir::arith::TruncIOp>();
+    ASSERT_TRUE(truncOp);
+    auto subOp = truncOp.getIn().getDefiningOp<mlir::arith::SubIOp>();
+    ASSERT_TRUE(subOp);
+    EXPECT_TRUE(mlir::isa_and_nonnull<mlir::arith::ExtSIOp>(subOp.getRhs().getDefiningOp()));
+  });
+  EXPECT_EQ(subBroadcasts, 1U);
+}
+
+TEST(ScheduleToAfirTest, RejectsUnsupportedAllScalarBinaryDtypes) {
+  constexpr std::tuple<const char *, const char *, const char *> kRejected[] = {
+      {"Div", "int32", "int32"},
+      {"TrueDiv", "bfloat16", "bfloat16"},
+      {"Sub", "int64", "int64"},
+  };
+  for (const auto &[opType, inDtype, outDtype] : kRejected) {
+    mlir::MLIRContext context;
+    context.getDiagEngine().registerHandler([](mlir::Diagnostic &) { return mlir::success(); });
+    mlir::afir::CapabilityShortfallObserver observer(context);
+    EXPECT_FALSE(BuildAllScalarBinaryModule(context, opType, inDtype, outDtype, "4", "2")) << opType << " " << inDtype;
+    EXPECT_TRUE(observer.sawShortfall()) << opType << " " << inDtype;
+  }
+}
+
 // 字面量解析。这一类的失败方式全是静默给出另一个值，所以每一条都得单独钉。
 //
 // 反面教材是 `StringRef::getAsInteger(unsigned, APInt&)`：无符号重载 + 「按字符串估出
