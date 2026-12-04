@@ -290,7 +290,6 @@ __simd_vf__ inline void ReduceRAReuseSourceUnAlignedVF(__ubuf__ T *dstAddr, __ub
                                                        uint16_t foldThree, uint32_t postUpdateStrideTail) {
   constexpr uint16_t vlSize = SupportBytes<T, 8>() ? GetVecLen() / sizeof(float) : GetVecLen() / sizeof(T);
   uint32_t tailR = dimR - mainR;
-  uint16_t needInplaceAdd = tailR > 0 ? 1 : 0;
   uint16_t base = mainR;
   uint16_t mainTimes = folds / avgFolds;
   uint16_t loopANum = (dimA + vlSize - 1) / vlSize;
@@ -306,10 +305,11 @@ __simd_vf__ inline void ReduceRAReuseSourceUnAlignedVF(__ubuf__ T *dstAddr, __ub
   Reg::MaskReg maskMain = Reg::CreateMask<T, Reg::MaskPattern::ALL, Trait>();
   Reg::MaskReg maskTail = Reg::UpdateMask<T, Trait>(tailA);
 
-  for (uint16_t i = 0; i < needInplaceAdd; i++) {
-    for (uint16_t loopR = 0; loopR < static_cast<uint16_t>(tailR); loopR++) {
-      uint64_t hoistMainAddr = (uint64_t)srcAddr + static_cast<uint64_t>(loopR * dimA * dtypeSize);
-      uint64_t hoistTailAddr = hoistMainAddr + static_cast<uint64_t>(mainR * dimA * dtypeSize);
+  for (uint32_t processed = 0; processed < tailR; processed += mainR) {
+    const uint32_t chunkRows = tailR - processed < mainR ? tailR - processed : mainR;
+    for (uint16_t loopR = 0; loopR < chunkRows; loopR++) {
+      uint64_t hoistMainAddr = (uint64_t)srcAddr + static_cast<uint64_t>(loopR) * dimA * dtypeSize;
+      uint64_t hoistTailAddr = hoistMainAddr + static_cast<uint64_t>(mainR + processed) * dimA * dtypeSize;
       uint64_t hoistMainReuseAddr = hoistMainAddr;
       Reg::LoadUnAlignPre(vUregMain, ((__ubuf__ T *&)hoistMainAddr));
       Reg::LoadUnAlignPre(vUregTail, ((__ubuf__ T *&)hoistTailAddr));

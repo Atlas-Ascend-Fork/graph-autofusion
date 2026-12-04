@@ -409,17 +409,15 @@ Status ReducePartitionCaseGenerator::GeneratorRCoreTask(ascir::HintGraph &optimi
     if (task.reduce_type != ReduceTemplateType::kCommon) {
       continue;
     }
-    // ArgReduce 的 R 轴分核（Phase1/Phase2）依赖 v2 平台的注册与 Reg 指令实现；
-    // v1 平台继续保留 ArgReduce 能力门控拦截，v2 平台放开。
-    if (HasArgReduce(task) && !SupportsArgReduceRCore(task)) {
-      GELOGI("Task contains ArgReduce op without v2 R-core support, skip R-core template generation");
+    // R 轴分核生成的 task 级门控: 分量结构前提与 ArgReduce 平台能力共用一次遍历检测,
+    // 满足任一条件即整体跳过, 由 Common/AllLoad 模板兜底。
+    if (ShouldSkipRCoreTask(task)) {
       continue;
     }
     std::vector<::ascir::ImplGraph> new_task_grouped_graphs;
     std::map<size_t, std::vector<size_t>> map;
     size_t phase_2_graph_size = 0;
     for (size_t i = 0; i < task.grouped_graphs.size(); i++) {
-      GE_ASSERT_TRUE(IsOnlyHasOneOrLessReduce(task.grouped_graphs[i]));
       if (!HasReduce(task.grouped_graphs[i])) {
         ::ascir::ImplGraph graph((task.grouped_graphs[i].GetName() + "_r_multicore").c_str());
         graph.CopyFrom(task.grouped_graphs[i]);
@@ -1454,18 +1452,33 @@ bool ReducePartitionCaseGenerator::HasReduce(const ascir::ImplGraph &impl_graph)
   return false;
 }
 
-bool ReducePartitionCaseGenerator::HasArgReduce(const ScheduleTask &task) {
+// R 轴分核生成的 task 级门控, 一次遍历同时检测两个跳过条件, 满足任一即整体跳过该 task 的
+// R-core 模板生成(不报错), 由 Common/AllLoad 模板兜底:
+// 1) 某个连通分量内出现多个 reduce: 模板按"每分量至多一个 reduce"的 Phase1/Phase2 结构
+//    展开, 多 reduce 分量仅处理首个 reduce 会丢弃其余 reduce 的计算;
+// 2) 含 ArgReduce 与 ArgReduceWithValue(输出索引/值+索引的 ArgReduce 系算子)且当前平台
+//    未注册其 R 轴分核的 v2 实现(依赖 v2 平台的注册与 Reg 指令): v1 不放开, v2 放开。
+bool ReducePartitionCaseGenerator::ShouldSkipRCoreTask(const ScheduleTask &task) {
+  bool has_arg_reduce = false;
   for (const auto &grouped_graph : task.grouped_graphs) {
     if (!HasReduce(grouped_graph)) {
       continue;
     }
+    if (!IsOnlyHasOneOrLessReduce(grouped_graph)) {
+      GELOGW("Grouped graph [%s] of graph [%s] contains more than one reduce node, skip R-core template generation.",
+             grouped_graph.GetName().c_str(), task.optimize_graph.GetName().c_str());
+      return true;
+    }
     for (const auto &node : grouped_graph.GetAllNodes()) {
-      // 匹配 ArgReduce 与 ArgReduceWithValue：两者都是输出索引/值+索引的 ArgReduce 系算子，
-      // 在 v2 平台放开 RCore 分核，在 v1 平台一致拦截（跨版本行为对称）。
       if (ScheduleUtils::IsReduce(node) && ascgen_utils::IsArgReduceFrontend(node->GetType())) {
-        return true;
+        has_arg_reduce = true;
+        break;
       }
     }
+  }
+  if (has_arg_reduce && !SupportsArgReduceRCore(task)) {
+    GELOGI("Task contains ArgReduce op without v2 R-core support, skip R-core template generation");
+    return true;
   }
   return false;
 }

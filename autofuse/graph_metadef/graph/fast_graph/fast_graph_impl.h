@@ -425,8 +425,8 @@ class FastGraphImpl {
     auto io_index_valid_flag = ((src_index == kControlEdgeIndex) && (dst_index != kControlEdgeIndex)) ||
                                ((src_index != kControlEdgeIndex) && (dst_index == kControlEdgeIndex));
     if (io_index_valid_flag) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to check output index [%d] or input index [%d].", src_index, dst_index);
-      GELOGE(GRAPH_FAILED, "[check][index] Failed to check output index [%d] or input index [%d].", src_index,
+      REPORT_INNER_ERR_MSG("E18888", "Invalid index [%d]/[%d], both must be control or data.", src_index, dst_index);
+      GELOGE(GRAPH_FAILED, "[check][index] Invalid index [%d]/[%d], both must be control or data.", src_index,
              dst_index);
       return nullptr;
     }

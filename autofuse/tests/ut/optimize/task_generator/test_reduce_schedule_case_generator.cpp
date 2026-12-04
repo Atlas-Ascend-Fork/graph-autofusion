@@ -924,6 +924,46 @@ TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_Multi_Cita_Data_Source) {
   EXPECT_TRUE(load1_redirected);
 }
 
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_MultiReduceGroupSkipsRCore) {
+  // 双 reduce 经直连链落入同一连通分量: 中间的 workspace 为 buffer 类节点
+  // (IsNotPartitionReduce 的遍历在 buffer 类节点处截断, 两个 reduce 均不触发 reduce 后
+  // 融合切分), 图内也无多输出节点可供多引用切分。该分量不满足 R-core 模板"每分量至多
+  // 一个 reduce"的结构前提, 应跳过 R-core 模板生成而非报错, 图由 Common/AllLoad 模板兜底。
+  auto graph = AscGraphBuilder("reduce_multi_reduce_group_skip_r_core")
+                   .Loops({Sym(128), Sym(64)})
+                   .Data("data", 0)
+                   .Load("load", "data")
+                   .Sum("sum0", "load", {1})
+                   .Workspace("ws", "sum0")
+                   .Sum("sum1", "ws", {0})
+                   .Store("store", "sum1")
+                   .Output("output", "store", 0)
+                   .Build();
+  auto sum0_node = graph.FindNode("sum0");
+  ASSERT_NE(sum0_node, nullptr);
+  auto ws_node = graph.FindNode("ws");
+  ASSERT_NE(ws_node, nullptr);
+  auto sum1_node = graph.FindNode("sum1");
+  ASSERT_NE(sum1_node, nullptr);
+  // builder 的 Workspace 不补输出视图, 构建期 sum1 从空视图继承: 手动补齐 ws(转发 sum0
+  // 的输出)与 sum1(沿 axis0 再归约)的输出视图, 并按真实流水线将 ws 标记为 buffer 类节点
+  ws_node->attr.api.type = af::ApiType::kAPITypeBuffer;
+  ws_node->outputs[0].attr.axis = sum0_node->outputs[0].attr.axis;
+  ws_node->outputs[0].attr.repeats = sum0_node->outputs[0].attr.repeats;
+  ws_node->outputs[0].attr.dtype = sum0_node->outputs[0].attr.dtype;
+  sum1_node->outputs[0].attr.axis = sum0_node->outputs[0].attr.axis;
+  sum1_node->outputs[0].attr.repeats = {af::ops::One, af::ops::One};
+  sum1_node->outputs[0].attr.dtype = sum0_node->outputs[0].attr.dtype;
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+
+  EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
+  EXPECT_FALSE(HasReduceTemplateType(tasks, ReduceTemplateType::kRCore));
+}
+
 void ConstructReduceWithScalarData(AscGraph &graph) {
   auto s0 = graph.CreateSizeVar(128);
   auto s1 = graph.CreateSizeVar(64);

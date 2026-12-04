@@ -244,7 +244,7 @@ const char *GetSimtSemanticRole(const indirect_load::SimtAddressPolicy policy) {
 }
 
 std::string BuildSimtSemanticFeature(const indirect_load::SimtAddressPolicy policy, const bool use_uint32_offset,
-                                     const bool boundary_fusion) {
+                                     const bool boundary_fusion, const bool negative_index_support) {
   std::string feature = std::string(semantic::kSimtPrefix) + GetSimtSemanticRole(policy) + semantic::kOffsetPrefix +
                         (use_uint32_offset ? "32" : "64");
   // 边界化形态（SIMT 仅做 gather，输出链交普通 VF）与全链折叠形态 API 集不同，必须能在
@@ -252,6 +252,12 @@ std::string BuildSimtSemanticFeature(const indirect_load::SimtAddressPolicy poli
   if (boundary_fusion) {
     feature += "/";
     feature += semantic::kGatherOnly;
+  }
+  // [负索引语义] 开启时发射体新增回绕指令序列（成员间开关独立，fused 组按任一成员开启
+  // 计入），ON/OFF 变体若同名会互相命中对方的 ATT/TopN/cache/PGO 条目。
+  if (negative_index_support) {
+    feature += "/";
+    feature += semantic::kNegIndex;
   }
   return feature;
 }
@@ -293,6 +299,11 @@ std::string GetIndirectLoadSemanticName(const af::AscNodePtr &node) {
   } else if (template_id == ascir::TemplateId::kIndirectLoadSK) {
     strategy = semantic::kSk;
     role.clear();
+  }
+  // [负索引语义] 开启时发射体新增回绕指令序列，与关闭态必须不同身份（与三个 codegen 采集点
+  // 的 /NegIndex 分量一致）；fused primary 按任一成员开启计入（HasIndirectLoadNegativeSupport）。
+  if (ascgen_utils::indirect_load::HasIndirectLoadNegativeSupport(node)) {
+    AppendSemanticPart(features, semantic::kNegIndex);
   }
   return MakeTemplateSemanticName(semantic::kIndirectLoad, strategy, role, features);
 }
@@ -1640,6 +1651,58 @@ af::Status CreateCVFusionResult(ascir::FusedScheduledResult &elemwise_schedule_r
   return CreateCVFusionResult(elemwise_schedule_result, false);
 }
 
+namespace {
+// Align the Vector N tile in elements when the Cube output broadcasts along M.
+constexpr int kCvBroadcastNTileAlignment = 32;
+
+void UpdateCvFusionGraphAxes(af::AscGraph &graph, bool allow_fragment_padding) {
+  bool n_broadcast = false;
+  bool m_broadcast = false;
+  af::AxisId batched_n_axis = af::kIdNone;
+  for (const auto &node : graph.GetAllNodes()) {
+    n_broadcast = n_broadcast || !ascir::GetCvBroadcastShape(*node).empty();
+    m_broadcast = m_broadcast || ascir::IsCvMBroadcast(*node);
+    if (!ascir::GetCvBroadcastBatchAxes(*node).empty()) {
+      batched_n_axis = ascir::GetCvBroadcastAxis(*node);
+    }
+  }
+  for (auto &ax : graph.GetAllAxis()) {
+    if (ax == nullptr) {
+      continue;
+    }
+    if (ax->type == ascir::Axis::kAxisTypeTileInner) {
+      if (batched_n_axis != af::kIdNone && !ascir::IsCvAxisDerivedFrom(graph, ax->id, batched_n_axis)) {
+        ax->align = af::Symbol(1);
+        ax->allow_oversize_axis = false;
+        continue;
+      }
+      if (m_broadcast) {
+        ax->align = af::Symbol(kCvBroadcastNTileAlignment);
+        ax->allow_oversize_axis = true;  // A padded N tail; logical M is never tiled.
+        continue;
+      }
+      if (n_broadcast && allow_fragment_padding) {
+        // Consumer tiles are independent of the Cube fragment. The host
+        // reserves that fragment separately for both buffer policies.
+        ax->align = af::Symbol(1);
+        ax->allow_oversize_axis = false;
+        continue;
+      }
+      GELOGI("Add tile inner axis(%s) symbol align for graph(%s)", ax->name.c_str(), graph.GetName().c_str());
+      // 运行时占位符（由生成 tiling 代码中 set/get_g_basen_basem_align 维护），
+      // 名字必须为合法标识符：轴属性会经 AscGraph 序列化克隆（FusedGraphUnfolder::CloneAscGraphs），
+      // 带 "()" 的名字无法被表达式 scanner/parser 解析，导致克隆图 align 丢失
+      ax->align = af::Symbol(kRuntimeAlignFuncName);
+      // A Cube fragment spans rows even when its native N axis is smaller than the fragment budget.
+      // The callback uses the fragment extents; ATT must not bound this budget by one original graph axis.
+      if (allow_fragment_padding) {
+        ax->allow_oversize_axis = true;
+      }
+    }
+  }
+}
+}  // namespace
+
 af::Status CreateCVFusionResult(ascir::FusedScheduledResult &elemwise_schedule_result, bool allow_fragment_padding) {
   allow_fragment_padding = allow_fragment_padding && !IsConv2DFusedScheduled(elemwise_schedule_result);
   if (!IsCubeFusedScheduled(elemwise_schedule_result)) {
@@ -1661,41 +1724,7 @@ af::Status CreateCVFusionResult(ascir::FusedScheduledResult &elemwise_schedule_r
   }
 
   auto update_graph_axis = [allow_fragment_padding](af::AscGraph &graph) {
-    bool n_broadcast = false;
-    bool m_broadcast = false;
-    for (const auto &node : graph.GetAllNodes()) {
-      n_broadcast = n_broadcast || !ascir::GetCvBroadcastShape(*node).empty();
-      m_broadcast = m_broadcast || ascir::IsCvMBroadcast(*node);
-    }
-    for (auto &ax : graph.GetAllAxis()) {
-      if (ax == nullptr) {
-        continue;
-      }
-      if (ax->type == ascir::Axis::kAxisTypeTileInner) {
-        if (m_broadcast) {
-          ax->align = af::Symbol(32);
-          ax->allow_oversize_axis = true;  // A padded N tail; logical M is never tiled.
-          continue;
-        }
-        if (n_broadcast && allow_fragment_padding) {
-          // Consumer tiles are independent of the Cube fragment. The host
-          // reserves that fragment separately for both buffer policies.
-          ax->align = af::Symbol(1);
-          ax->allow_oversize_axis = false;
-          continue;
-        }
-        GELOGI("Add tile inner axis(%s) symbol align for graph(%s)", ax->name.c_str(), graph.GetName().c_str());
-        // 运行时占位符（由生成 tiling 代码中 set/get_g_basen_basem_align 维护），
-        // 名字必须为合法标识符：轴属性会经 AscGraph 序列化克隆（FusedGraphUnfolder::CloneAscGraphs），
-        // 带 "()" 的名字无法被表达式 scanner/parser 解析，导致克隆图 align 丢失
-        ax->align = af::Symbol(kRuntimeAlignFuncName);
-        // A Cube fragment spans rows even when its native N axis is smaller than the fragment budget.
-        // The callback uses the fragment extents; ATT must not bound this budget by one original graph axis.
-        if (allow_fragment_padding) {
-          ax->allow_oversize_axis = true;
-        }
-      }
-    }
+    UpdateCvFusionGraphAxes(graph, allow_fragment_padding);
   };
   GE_ASSERT_SUCCESS(CreateAttResult(elemwise_schedule_result, update_graph_axis));
   return ge::GRAPH_SUCCESS;

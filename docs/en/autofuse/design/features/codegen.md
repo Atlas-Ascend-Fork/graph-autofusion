@@ -56,6 +56,13 @@ Cache guards on the Reduce/Broadcast chain skip repeated Load/Broadcast calls, s
 
 The guard wraps a single API call between `WaitInputs`/`AllocOutputs` and `SyncOutputs`/`FreeInputs`, so buffer lifetime is unaffected; see 6.2.2 for that skeleton.
 
+Ordinary Reduce broadcast caches also check whether a parameter Load's queue contents survive: if a tensor in the
+Load's share group reuses storage with another tensor in the same loop instance, the Load and its dependent cached
+calls in that loop execute every iteration and record `kNoGuard`. This protection preserves the allocation plan,
+queue and buffer counts, graph structure, and API selection, so it inherits the existing template semantic name.
+Exclusive queues, sharing without reuse, sibling loops, CV, and double-tile A/R paths retain their existing behavior.
+Regression tests check the emitted guards, dependency chain, and ATT execution records together.
+
 ### 3.3 Dependency on the External Tiling Library
 
 The actual generation logic of Host-side tiling functions resides in an external gen_tiling library. Codegen calls back to generate via a function pointer (`TilingLibCodegenFunc`, pointing to the `CodegenTiling` symbol in gen_tiling.so), and Codegen is responsible for assembling headers and concatenating translation units. This means:

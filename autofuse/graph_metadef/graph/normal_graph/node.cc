@@ -300,7 +300,7 @@ graphStatus Node::NodeImpl::AddLinkFrom(const std::string &name, const NodePtr &
   if (index != -1) {
     if (index >= static_cast<int32_t>(in_data_anchors_.size())) {
       REPORT_INNER_ERR_MSG("E18888",
-                           "op %s get input name %s 's index %d is illegal as which >= indataanchors size:%zu.",
+                           "op %s get input name %s 's index %d is illegal as which >= in data anchors size:%zu.",
                            op_->GetName().c_str(), name.c_str(), index, in_data_anchors_.size());
       GELOGE(GRAPH_FAILED, "[Check][Param] op %s get input name %s 's index %d is illegal.", op_->GetName().c_str(),
              name.c_str(), index);
@@ -462,8 +462,8 @@ AnchorPtr Node::NodeImpl::GetInAnchor(const int32_t idx) const {
 AnchorPtr Node::NodeImpl::GetOutAnchor(const int32_t idx) const {
   // Idx can't be less than -1 or >= out_data_anchors_.size(), -1 means index of control anchor_
   if ((idx < -1) || (idx >= static_cast<int32_t>(out_data_anchors_.size()))) {
-    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchorname", GetName().c_str(), GetType().c_str(),
-                         idx);
+    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchor name", GetName().c_str(),
+                         GetType().c_str(), idx);
     GELOGE(GRAPH_FAILED, "[Check][Param] Op[%s] doesn't have index[%d]'s out_anchor which optype is %s.",
            GetName().c_str(), idx, GetType().c_str());
     return nullptr;
@@ -479,8 +479,8 @@ AnchorPtr Node::NodeImpl::GetOutAnchor(const int32_t idx) const {
 
 OutDataAnchorPtr Node::NodeImpl::GetOutDataAnchor(const int32_t idx) const {
   if ((idx < 0) || (idx >= static_cast<int32_t>(out_data_anchors_.size()))) {
-    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchorname", GetName().c_str(), GetType().c_str(),
-                         idx);
+    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchor name", GetName().c_str(),
+                         GetType().c_str(), idx);
     GELOGE(GRAPH_FAILED, "[Check][Param] Op[%s] doesn't have index[%d]'s out_data_anchor which optype is %s.",
            GetName().c_str(), idx, GetType().c_str());
     return nullptr;

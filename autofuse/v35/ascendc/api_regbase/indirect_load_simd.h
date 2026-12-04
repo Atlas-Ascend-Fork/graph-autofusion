@@ -25,7 +25,9 @@ enum class IndirectLoadSimdFallback : uint8_t {
   kStrided = 2,
 };
 
-template <IndirectLoadSimdFallback Fallback, bool TryEmbedding>
+// [负索引支持] NegativeSupport（第三参，缺省 false）：开启时索引装载后按 int32 解释做向量化
+// 回绕转正（IndirectLoadSimdNormalizeNegativeIndex），关闭时零额外指令、生成代码文本不变。
+template <IndirectLoadSimdFallback Fallback, bool TryEmbedding, bool NegativeSupport = false>
 struct IndirectLoadSimdCaseTag {};
 
 template <int32_t Rank>
@@ -37,6 +39,9 @@ struct IndirectLoadSimdStridedParams {
   int64_t input_strides[Rank];
   int64_t index_strides[Rank];
   int64_t output_strides[Rank];
+  // [负索引支持] 回绕尺寸（输入张量 gather 轴逻辑 size，不能取 max 或 stride）：尾部字段，
+  // codegen 仅开关开启时发射初始化，关闭时聚合初始化缺省零值（不消费），golden 不变。
+  int64_t input_axis_size;
 };
 
 template <int32_t Rank>
@@ -146,7 +151,7 @@ struct IndirectLoadSimdArgs {
 };
 
 template <IndirectLoadSimdAddressMode Mode, typename X, typename Index, int32_t Rank, int32_t Axis, typename Action,
-          typename... ShapeArgs>
+          bool NegativeSupport = false, typename... ShapeArgs>
 __simd_callee__ inline void IndirectLoadSimdRunRepeat(IndirectLoadSimdArgs<X, Index> &args,
                                                       typename IndirectLoadSimdIndexPolicy<Index>::LoadState &state,
                                                       uint32_t base, uint32_t count, MicroAPI::MaskReg mask,
@@ -159,13 +164,16 @@ __simd_callee__ inline void IndirectLoadSimdRunRepeat(IndirectLoadSimdArgs<X, In
   using ValuePolicy = typename Traits::ValuePolicy;
   MicroAPI::RegTensor<uint32_t> source_index;
   IndexPolicy::Load(source_index, state, count);
+  // [负索引支持] 装载后、地址计算前转正（覆盖 kDirect/kDensePow2/kDenseGeneric/kStrided 全部
+  // AddressMode）；mask 外的 lane 不受影响（MERGING 语义）。
+  IndirectLoadSimdNormalizeNegativeIndex<NegativeSupport>(source_index, context.input_axis_size, mask);
   IndirectLoadSimdApplyAddress<Mode, Rank, Axis>(source_index, base, context, input_inner, address_invariant, mask,
                                                  shape_args...);
   Action::template Commit<ValuePolicy>(args.x, args.y, args.offsets, context.input_actual_size, base, source_index,
                                        mask, count);
 }
 
-template <typename X, typename Index, typename Action>
+template <typename X, typename Index, typename Action, bool NegativeSupport = false>
 __simd_callee__ inline void IndirectLoadSimdRunPair(IndirectLoadSimdArgs<X, Index> &args,
                                                     typename IndirectLoadSimdIndexPolicy<Index>::LoadState &state,
                                                     uint32_t base, uint32_t count,
@@ -176,12 +184,15 @@ __simd_callee__ inline void IndirectLoadSimdRunPair(IndirectLoadSimdArgs<X, Inde
   MicroAPI::RegTensor<uint32_t> index0, index1;
   MicroAPI::MaskReg mask0, mask1;
   IndexPolicy::LoadPair(index0, index1, mask0, mask1, state, count);
+  // [负索引支持] 半宽元素打包路径：两寄存器各自按其 mask 转正一次。
+  IndirectLoadSimdNormalizeNegativeIndex<NegativeSupport>(index0, context.input_axis_size, mask0);
+  IndirectLoadSimdNormalizeNegativeIndex<NegativeSupport>(index1, context.input_axis_size, mask1);
   Action::template CommitPair<ValuePolicy>(args.x, args.y, args.offsets, context.input_actual_size, base, index0,
                                            index1, mask0, mask1, count);
 }
 
 template <IndirectLoadSimdAddressMode Mode, typename X, typename Index, int32_t Rank, int32_t Axis, typename Action,
-          typename... ShapeArgs>
+          bool NegativeSupport = false, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSimdRunMode(IndirectLoadSimdArgs<X, Index> &args,
                                                const IndirectLoadSimdAddressContext &context, ShapeArgs... shape_args) {
   using Traits = IndirectLoadSimdModeTraits<Mode, X, Index, Rank, Axis>;
@@ -195,10 +206,11 @@ __aicore__ inline void IndirectLoadSimdRunMode(IndirectLoadSimdArgs<X, Index> &a
     if constexpr (sizeof(X) == sizeof(uint16_t) && Mode == IndirectLoadSimdAddressMode::kDirect) {
       for (uint16_t repeat = 0U; repeat < full_repeats; ++repeat) {
         const uint32_t base = static_cast<uint32_t>(repeat) * elements_per_repeat;
-        IndirectLoadSimdRunPair<X, Index, Action>(args, state, base, elements_per_repeat, context);
+        IndirectLoadSimdRunPair<X, Index, Action, NegativeSupport>(args, state, base, elements_per_repeat, context);
       }
       if (tail_count != 0U) {
-        IndirectLoadSimdRunPair<X, Index, Action>(args, state, full_repeats * elements_per_repeat, tail_count, context);
+        IndirectLoadSimdRunPair<X, Index, Action, NegativeSupport>(args, state, full_repeats * elements_per_repeat,
+                                                                   tail_count, context);
       }
     } else {
       MicroAPI::MaskReg full_mask = MicroAPI::CreateMask<uint32_t, MicroAPI::MaskPattern::ALL>();
@@ -207,21 +219,21 @@ __aicore__ inline void IndirectLoadSimdRunMode(IndirectLoadSimdArgs<X, Index> &a
       IndirectLoadSimdInitInvariants<Mode>(input_inner, address_invariant, context, full_mask);
       for (uint16_t repeat = 0U; repeat < full_repeats; ++repeat) {
         const uint32_t base = static_cast<uint32_t>(repeat) * elements_per_repeat;
-        IndirectLoadSimdRunRepeat<Mode, X, Index, Rank, Axis, Action>(
+        IndirectLoadSimdRunRepeat<Mode, X, Index, Rank, Axis, Action, NegativeSupport>(
             args, state, base, elements_per_repeat, full_mask, input_inner, address_invariant, context, shape_args...);
       }
       if (tail_count != 0U) {
         uint32_t mask_count = tail_count;
         MicroAPI::MaskReg tail_mask = MicroAPI::UpdateMask<uint32_t>(mask_count);
-        IndirectLoadSimdRunRepeat<Mode, X, Index, Rank, Axis, Action>(args, state, full_repeats * elements_per_repeat,
-                                                                      tail_count, tail_mask, input_inner,
-                                                                      address_invariant, context, shape_args...);
+        IndirectLoadSimdRunRepeat<Mode, X, Index, Rank, Axis, Action, NegativeSupport>(
+            args, state, full_repeats * elements_per_repeat, tail_count, tail_mask, input_inner, address_invariant,
+            context, shape_args...);
       }
     }
   }
 }
 
-template <typename X, typename Index, typename Action>
+template <typename X, typename Index, typename Action, bool NegativeSupport = false>
 __aicore__ inline void IndirectLoadSimdRunReuse(IndirectLoadSimdArgs<X, Index> &args,
                                                 const IndirectLoadSimdAddressContext &context) {
   using Traits = IndirectLoadSimdRegTraits<X, Index, 1, 0>;
@@ -242,6 +254,8 @@ __aicore__ inline void IndirectLoadSimdRunReuse(IndirectLoadSimdArgs<X, Index> &
       const uint32_t base = repeat * elements_per_repeat;
       MicroAPI::RegTensor<uint32_t> source_index;
       IndexPolicy::Load(source_index, state, elements_per_repeat);
+      // [负索引支持] 装载后、乘 input_inner 前转正（RunReuse 无 ApplyAddress，Mul 即首个消费）。
+      IndirectLoadSimdNormalizeNegativeIndex<NegativeSupport>(source_index, context.input_axis_size, full_mask);
       MicroAPI::Mul(source_index, source_index, input_inner, full_mask);
       MicroAPI::Add(source_index, source_index, inner_offset, full_mask);
       Action::template Commit<ValuePolicy>(args.x, args.y, args.offsets, context.input_actual_size, base, source_index,
@@ -253,6 +267,7 @@ __aicore__ inline void IndirectLoadSimdRunReuse(IndirectLoadSimdArgs<X, Index> &
       MicroAPI::MaskReg tail_mask = MicroAPI::UpdateMask<uint32_t>(mask_count);
       MicroAPI::RegTensor<uint32_t> source_index;
       IndexPolicy::Load(source_index, state, tail_count);
+      IndirectLoadSimdNormalizeNegativeIndex<NegativeSupport>(source_index, context.input_axis_size, tail_mask);
       MicroAPI::Mul(source_index, source_index, input_inner, tail_mask);
       MicroAPI::Add(source_index, source_index, inner_offset, tail_mask);
       Action::template Commit<ValuePolicy>(args.x, args.y, args.offsets, context.input_actual_size, base, source_index,
@@ -261,18 +276,18 @@ __aicore__ inline void IndirectLoadSimdRunReuse(IndirectLoadSimdArgs<X, Index> &
   }
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, typename Action>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, typename Action, bool NegativeSupport = false>
 struct IndirectLoadSimdDispatchPolicy {
   using Args = IndirectLoadSimdArgs<X, Index>;
 
   __aicore__ inline static void RunReuse(Args &args, const IndirectLoadSimdAddressContext &context) {
-    IndirectLoadSimdRunReuse<X, Index, Action>(args, context);
+    IndirectLoadSimdRunReuse<X, Index, Action, NegativeSupport>(args, context);
   }
 
   template <IndirectLoadSimdAddressMode Mode, typename... ShapeArgs>
   __aicore__ inline static void RunMode(Args &args, const IndirectLoadSimdAddressContext &context,
                                         ShapeArgs... shape_args) {
-    IndirectLoadSimdRunMode<Mode, X, Index, Rank, Axis, Action>(args, context, shape_args...);
+    IndirectLoadSimdRunMode<Mode, X, Index, Rank, Axis, Action, NegativeSupport>(args, context, shape_args...);
   }
 };
 
@@ -300,23 +315,23 @@ __aicore__ inline void IndirectLoadSimdDispatch(typename DispatchPolicy::Args &a
   DispatchPolicy::template RunMode<IndirectLoadSimdAddressMode::kDenseGeneric>(args, context, shape_args...);
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSimdRegGather(__ubuf__ X *x, __ubuf__ Index *index, __ubuf__ X *y,
                                                  uint32_t actual_size, const IndirectLoadSimdAddressContext &context,
                                                  ShapeArgs... shape_args) {
   static_assert(IndirectLoadSimdRegTraits<X, Index, Rank, Axis>::kSupported,
                 "IndirectLoad SIMD register Gather specialization is not implemented.");
   IndirectLoadSimdArgs<X, Index> args{x, index, y, nullptr, actual_size};
-  using Policy = IndirectLoadSimdDispatchPolicy<X, Index, Rank, Axis, IndirectLoadSimdGatherAction<X>>;
+  using Policy = IndirectLoadSimdDispatchPolicy<X, Index, Rank, Axis, IndirectLoadSimdGatherAction<X>, NegativeSupport>;
   IndirectLoadSimdDispatch<Rank, Axis, Policy>(args, context, shape_args...);
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSimdBuildOffsets(__ubuf__ Index *index, __ubuf__ uint32_t *offsets,
                                                     uint32_t actual_size, const IndirectLoadSimdAddressContext &context,
                                                     ShapeArgs... shape_args) {
   IndirectLoadSimdArgs<X, Index> args{nullptr, index, nullptr, offsets, actual_size};
-  using Policy = IndirectLoadSimdDispatchPolicy<X, Index, Rank, Axis, IndirectLoadSimdOffsetAction<X>>;
+  using Policy = IndirectLoadSimdDispatchPolicy<X, Index, Rank, Axis, IndirectLoadSimdOffsetAction<X>, NegativeSupport>;
   IndirectLoadSimdDispatch<Rank, Axis, Policy>(args, context, shape_args...);
 }
 
@@ -325,9 +340,11 @@ __aicore__ inline IndirectLoadSimdAddressContext InitIndirectLoadSimdAddressCont
                                                                                     uint32_t input_actual_size,
                                                                                     int64_t input_axis,
                                                                                     ShapeArgs... shape_args) {
-  (void)input_axis;
+  // [负索引支持] input_axis（输入张量 gather 轴逻辑 size）此前仅由 dense/embedding 发射链
+  // 传入且被忽略；现填充进 AddressContext 供 NormalizeNegativeIndex 消费（开关关闭时不读）。
+  const uint32_t input_axis_size = static_cast<uint32_t>(input_axis);
   if constexpr (Axis + 1 == Rank) {
-    return {0U, input_actual_size, 1U, 1U, true};
+    return {0U, input_actual_size, 1U, 1U, true, input_axis_size};
   }
   const int64_t shape[] = {static_cast<int64_t>(shape_args)...};
   uint32_t index_inner = 1U;
@@ -340,11 +357,15 @@ __aicore__ inline IndirectLoadSimdAddressContext InitIndirectLoadSimdAddressCont
   }
   const uint32_t input_inner = static_cast<uint32_t>(shape[Rank + Axis]);
   const uint32_t output_slice = static_cast<uint32_t>(shape[Axis]) * index_inner;
-  return {static_cast<uint32_t>(output_offset % static_cast<int64_t>(output_slice)), input_actual_size, input_inner,
-          index_inner, inner_layout_matches};
+  return {static_cast<uint32_t>(output_offset % static_cast<int64_t>(output_slice)),
+          input_actual_size,
+          input_inner,
+          index_inner,
+          inner_layout_matches,
+          input_axis_size};
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSimdDenseImpl(const LocalTensor<X> &x, const LocalTensor<Index> &index,
                                                  const LocalTensor<X> &y, uint32_t actual_size, int64_t output_offset,
                                                  uint32_t input_actual_size, int64_t input_axis,
@@ -356,8 +377,8 @@ __aicore__ inline void IndirectLoadSimdDenseImpl(const LocalTensor<X> &x, const 
   __ubuf__ X *y_address = (__ubuf__ X *)y.GetPhyAddr();
   const Internal::IndirectLoadSimdAddressContext context = Internal::InitIndirectLoadSimdAddressContext<Rank, Axis>(
       output_offset, input_actual_size, input_axis, shape_args...);
-  Internal::IndirectLoadSimdRegGather<X, Index, Rank, Axis>(x_address, index_address, y_address, actual_size, context,
-                                                            shape_args...);
+  Internal::IndirectLoadSimdRegGather<X, Index, Rank, Axis, NegativeSupport>(x_address, index_address, y_address,
+                                                                             actual_size, context, shape_args...);
 }
 
 template <typename X>
@@ -574,10 +595,11 @@ __aicore__ inline void IndirectLoadSimdEnsureStoV() {
 #endif
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
 __aicore__ inline bool TryIndirectLoadSimdEmbedding(const LocalTensor<X> &x, const LocalTensor<Index> &index,
                                                     const LocalTensor<X> &y, uint32_t logical_size,
-                                                    int64_t output_offset, ShapeArgs... shape_args) {
+                                                    int64_t output_offset, int64_t input_axis,
+                                                    ShapeArgs... shape_args) {
   static_assert(sizeof...(ShapeArgs) == static_cast<size_t>(4 * Rank), "IndirectLoad SIMD Embedding shape is invalid.");
   constexpr bool kScalarIndex = std::is_same_v<Index, int32_t> || std::is_same_v<Index, int64_t>;
   if constexpr (Rank > 1 && Axis >= 0 && Axis + 1 < Rank && kScalarIndex && sizeof(X) <= AscendC::ONE_BLK_SIZE) {
@@ -596,8 +618,15 @@ __aicore__ inline bool TryIndirectLoadSimdEmbedding(const LocalTensor<X> &x, con
       if (!source.ok) {
         return false;
       }
-      const int64_t index_value =
+      // [负索引支持] 标量路径：GetValue 后、乘 input_axis_stride（shape[Rank + Axis]）前回绕；
+      // input_axis 为输入张量 gather 轴逻辑 size（Params.input_axis 透传）。
+      int64_t index_value =
           static_cast<int64_t>(index.GetValue(source.index_axis_coordinate * layout.index_axis_stride));
+      if constexpr (NegativeSupport) {
+        if (index_value < 0) {
+          index_value += input_axis;
+        }
+      }
       const int64_t source_offset = index_value * shape[Rank + Axis] + source.source_offset;
       const int64_t payload_remaining = layout.payload_span - (output_index % layout.payload_span);
       const uint32_t copy_count = static_cast<uint32_t>(
@@ -628,6 +657,8 @@ struct IndirectLoadSimdStridedContext {
   int64_t output_slice_count;
   int64_t input_window_base;
   int64_t index_window_base;
+  // [负索引支持] 回绕尺寸（Params.input_axis_size 透传，输入张量 gather 轴逻辑 size）。
+  int64_t input_axis_size;
 };
 
 template <int32_t Rank>
@@ -653,7 +684,7 @@ __aicore__ inline IndirectLoadSimdStridedContext<Rank, Axis> MakeIndirectLoadSim
     index_window_base = Internal::IndirectLoadSimdOuterOffset<Axis - 1, 2 * Rank>::Call(outer_begin, shape);
   }
   return {shape,       params.output_strides, params.logical_size, params.physical_size, params.output_offset,
-          index_inner, output_slice_count,    input_window_base,   index_window_base};
+          index_inner, output_slice_count,    input_window_base,   index_window_base,    params.input_axis_size};
 }
 
 template <int32_t Rank, int32_t Axis>
@@ -712,7 +743,74 @@ __aicore__ inline bool IndirectLoadSimdStridedVecAligned(const IndirectLoadSimdS
   return true;
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis>
+// [负索引支持] 仿射快路径的 UB span 向量化转正/拷贝转正：与本文件
+// IndirectLoadSimdCopyUnaligned 同一 DataCopyUnAlignPre/UnAlign/Post 习语（按 chunk 精确
+// 读写，不整向量时无越界读），读入后在寄存器内按 int32 回绕再写出；src == dst 时为
+// 就地转正。寄存器内指令序列与单算子 gather.h ConvertNegIndices 同构。
+template <bool NegativeSupport>
+__aicore__ inline void IndirectLoadSimdNormalizeNegativeIndexSpan(__ubuf__ int32_t *dst, __ubuf__ int32_t *src,
+                                                                  int64_t count, int64_t input_axis_size) {
+  if constexpr (NegativeSupport) {
+    constexpr uint32_t elements_per_vector = VECTOR_REG_WIDTH / sizeof(int32_t);
+    for (int64_t offset = 0; offset < count; offset += elements_per_vector) {
+      const uint32_t copy_count =
+          static_cast<uint32_t>(count - offset < elements_per_vector ? count - offset : elements_per_vector);
+      __VEC_SCOPE__ {
+        MicroAPI::UnalignReg src_unalign;
+        MicroAPI::UnalignReg dst_unalign;
+        MicroAPI::RegTensor<int32_t> index_reg;
+        __ubuf__ int32_t *src_ptr = src + offset;
+        __ubuf__ int32_t *dst_ptr = dst + offset;
+        uint32_t mask_count = copy_count;
+        MicroAPI::MaskReg mask = MicroAPI::UpdateMask<int32_t>(mask_count);
+        MicroAPI::DataCopyUnAlignPre(src_unalign, src_ptr);
+        MicroAPI::DataCopyUnAlign(index_reg, src_unalign, src_ptr, copy_count);
+        IndirectLoadSimdNormalizeNegativeIndex<NegativeSupport>((MicroAPI::RegTensor<uint32_t> &)index_reg,
+                                                                static_cast<uint32_t>(input_axis_size), mask);
+        MicroAPI::DataCopyUnAlign(dst_ptr, index_reg, dst_unalign, copy_count);
+        MicroAPI::DataCopyUnAlignPost(dst_ptr, dst_unalign, 0);
+      }
+    }
+  }
+}
+
+// [负索引支持] 单 segment 仿射构建：一次 Cast + 一次 Muls + 一次 Adds 批量构建，
+// offsets 与 int32 视图同址，Gather 按 uint32 读。int64 索引先 Cast 落 offsets 视图
+// 再就地转正；int32 索引经寄存器转正后落 offsets 视图（多一次 VEC 拷贝，设计文档允
+// 许），随后以 seg_view 自身作仿射源——两路径同构。NegativeSupport 关闭时不发射转
+// 正，与既有文本逐指令一致（Index 为 32 位时无需窄化 Cast，直接按 int32 视图仿射）。
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport>
+__aicore__ inline void IndirectLoadSimdBuildStridedSegment(const LocalTensor<Index> &index,
+                                                           const LocalTensor<uint32_t> &offsets,
+                                                           const IndirectLoadSimdStridedContext<Rank, Axis> &ctx,
+                                                           int64_t seg, int64_t seg_len, int64_t index_base,
+                                                           int64_t input_base, int64_t stride_bytes) {
+  const int64_t base_bytes = input_base * static_cast<int64_t>(sizeof(X));
+  const auto index_view = index[index_base];
+  auto offsets32 = offsets.template ReinterpretCast<int32_t>();
+  const auto seg_view = offsets32[seg * seg_len];
+  if constexpr (sizeof(Index) == sizeof(int64_t)) {
+    Cast(seg_view, index_view, AscendC::RoundMode::CAST_NONE, seg_len);
+    if constexpr (NegativeSupport) {
+      IndirectLoadSimdNormalizeNegativeIndexSpan<NegativeSupport>(
+          (__ubuf__ int32_t *)offsets.GetPhyAddr() + seg * seg_len,
+          (__ubuf__ int32_t *)offsets.GetPhyAddr() + seg * seg_len, seg_len, ctx.input_axis_size);
+    }
+    Muls(seg_view, seg_view, static_cast<int32_t>(stride_bytes), seg_len);
+    Adds(seg_view, seg_view, static_cast<int32_t>(base_bytes), seg_len);
+  } else if constexpr (NegativeSupport) {
+    IndirectLoadSimdNormalizeNegativeIndexSpan<NegativeSupport>(
+        (__ubuf__ int32_t *)offsets.GetPhyAddr() + seg * seg_len, (__ubuf__ int32_t *)index.GetPhyAddr() + index_base,
+        seg_len, ctx.input_axis_size);
+    Muls(seg_view, seg_view, static_cast<int32_t>(stride_bytes), seg_len);
+    Adds(seg_view, seg_view, static_cast<int32_t>(base_bytes), seg_len);
+  } else {
+    Muls(seg_view, index_view.template ReinterpretCast<int32_t>(), static_cast<int32_t>(stride_bytes), seg_len);
+    Adds(seg_view, seg_view, static_cast<int32_t>(base_bytes), seg_len);
+  }
+}
+
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false>
 __aicore__ inline void BuildIndirectLoadSimdStridedOffsets(const LocalTensor<Index> &index,
                                                            const LocalTensor<uint32_t> &offsets,
                                                            const IndirectLoadSimdStridedContext<Rank, Axis> &ctx) {
@@ -730,9 +828,6 @@ __aicore__ inline void BuildIndirectLoadSimdStridedOffsets(const LocalTensor<Ind
       const int64_t outer_base = ctx.output_offset / slice_count;
       // offsets 为字节偏移（与通用路径 source_offset × sizeof(X) 一致）。
       const int64_t stride_bytes = ctx.shape[Rank + Axis] * static_cast<int64_t>(sizeof(X));
-      // 一次 Cast + 一次 Muls + 一次 Adds 批量构建：offsets 与 int32 视图同址，Gather 按
-      // uint32 读；Index 为 32 位时无需窄化 Cast，直接按 int32 视图仿射。
-      auto offsets32 = offsets.template ReinterpretCast<int32_t>();
       const int64_t seg_count = rows;
       const int64_t seg_len = slice_count;
       for (int64_t seg = 0; seg < seg_count; ++seg) {
@@ -745,17 +840,8 @@ __aicore__ inline void BuildIndirectLoadSimdStridedOffsets(const LocalTensor<Ind
           input_base = Internal::IndirectLoadSimdOuterOffset<Axis - 1, Rank>::Call(outer_global, ctx.shape) -
                        ctx.input_window_base;
         }
-        const int64_t base_bytes = input_base * static_cast<int64_t>(sizeof(X));
-        const auto index_view = index[index_base];
-        const auto seg_view = offsets32[seg * seg_len];
-        if constexpr (sizeof(Index) == sizeof(int64_t)) {
-          Cast(seg_view, index_view, AscendC::RoundMode::CAST_NONE, seg_len);
-          Muls(seg_view, seg_view, static_cast<int32_t>(stride_bytes), seg_len);
-          Adds(seg_view, seg_view, static_cast<int32_t>(base_bytes), seg_len);
-        } else {
-          Muls(seg_view, index_view.template ReinterpretCast<int32_t>(), static_cast<int32_t>(stride_bytes), seg_len);
-          Adds(seg_view, seg_view, static_cast<int32_t>(base_bytes), seg_len);
-        }
+        IndirectLoadSimdBuildStridedSegment<X, Index, Rank, Axis, NegativeSupport>(
+            index, offsets, ctx, seg, seg_len, index_base, input_base, stride_bytes);
       }
       return;
     }
@@ -769,7 +855,13 @@ __aicore__ inline void BuildIndirectLoadSimdStridedOffsets(const LocalTensor<Ind
   for (uint32_t i = 0; i < ctx.logical_size; ++i) {
     const int64_t global_idx = ctx.output_offset + static_cast<int64_t>(i);
     const int64_t index_offset = GetIndirectLoadSimdStridedIndexOffset<Rank, Axis>(global_idx, ctx);
-    const int64_t index_value = static_cast<int64_t>(index.GetValue(index_offset));
+    // [负索引支持] 通用标量路径：GetValue 后、参与输入偏移计算前回绕（设计文档）。
+    int64_t index_value = static_cast<int64_t>(index.GetValue(index_offset));
+    if constexpr (NegativeSupport) {
+      if (index_value < 0) {
+        index_value += ctx.input_axis_size;
+      }
+    }
     const int64_t source_offset = GetIndirectLoadSimdStridedInputOffset<Rank, Axis>(global_idx, index_value, ctx);
     offsets.SetValue(i, static_cast<uint32_t>(source_offset * sizeof(X)));
   }
@@ -818,7 +910,7 @@ __aicore__ inline void ScatterIndirectLoadSimdStridedOutput(const LocalTensor<X>
 // Strided SIMD output may contain alignment holes (for example, a logical 23-element row
 // is stored with a physical stride of 24). Keep the gather packed and expand it into the
 // padded destination layout afterwards.
-template <typename X, typename Index, int32_t Rank, int32_t Axis>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false>
 __aicore__ inline void IndirectLoadSimdStridedImpl(const LocalTensor<X> &x, const LocalTensor<Index> &index,
                                                    const LocalTensor<X> &y, const LocalTensor<uint8_t> &tmp,
                                                    const IndirectLoadSimdStridedParams<Rank> &params) {
@@ -827,7 +919,7 @@ __aicore__ inline void IndirectLoadSimdStridedImpl(const LocalTensor<X> &x, cons
   BuildIndirectLoadSimdStridedShape(shape, params);
   const auto context = MakeIndirectLoadSimdStridedContext<Rank, Axis>(shape, params);
   LocalTensor<uint32_t> offsets = tmp.template ReinterpretCast<uint32_t>();
-  BuildIndirectLoadSimdStridedOffsets<X, Index, Rank, Axis>(index, offsets, context);
+  BuildIndirectLoadSimdStridedOffsets<X, Index, Rank, Axis, NegativeSupport>(index, offsets, context);
   // 偏移表由标量循环（S 管道）写入 UB，随后的 Gather 为 VEC 指令，跨执行单元读取
   // 程序序不可见，必须显式同步（架构约束见 IndirectLoadSimdEnsureStoV）。
   IndirectLoadSimdEnsureStoV();
@@ -836,25 +928,25 @@ __aicore__ inline void IndirectLoadSimdStridedImpl(const LocalTensor<X> &x, cons
 }
 }  // namespace Internal
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSimd(const LocalTensor<X> &x, const LocalTensor<Index> &index,
                                         const LocalTensor<X> &y, uint32_t actual_size, int64_t output_offset,
                                         uint32_t input_actual_size, int64_t input_axis, ShapeArgs... shape_args) {
   static_assert(Rank > 0 && Axis >= 0 && Axis < Rank, "IndirectLoad SIMD rank or axis is invalid.");
   static_assert(sizeof...(ShapeArgs) == static_cast<size_t>(2 * Rank), "IndirectLoad SIMD shape is invalid.");
-  Internal::IndirectLoadSimdDenseImpl<X, Index, Rank, Axis>(x, index, y, actual_size, output_offset, input_actual_size,
-                                                            input_axis, shape_args...);
+  Internal::IndirectLoadSimdDenseImpl<X, Index, Rank, Axis, NegativeSupport>(
+      x, index, y, actual_size, output_offset, input_actual_size, input_axis, shape_args...);
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false>
 __aicore__ inline void IndirectLoadSimdStrided(const LocalTensor<X> &x, const LocalTensor<Index> &index,
                                                const LocalTensor<X> &y, const LocalTensor<uint8_t> &tmp,
                                                const IndirectLoadSimdStridedParams<Rank> &params) {
   static_assert(Rank > 0 && Axis >= 0 && Axis < Rank, "IndirectLoad SIMD rank or axis is invalid.");
-  Internal::IndirectLoadSimdStridedImpl<X, Index, Rank, Axis>(x, index, y, tmp, params);
+  Internal::IndirectLoadSimdStridedImpl<X, Index, Rank, Axis, NegativeSupport>(x, index, y, tmp, params);
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSimdGatherApi(const LocalTensor<X> &x, const LocalTensor<Index> &index,
                                                  const LocalTensor<X> &y, uint32_t actual_size, int64_t output_offset,
                                                  uint32_t input_actual_size, int64_t input_axis,
@@ -866,8 +958,8 @@ __aicore__ inline void IndirectLoadSimdGatherApi(const LocalTensor<X> &x, const 
   __ubuf__ uint32_t *offset_address = (__ubuf__ uint32_t *)index.GetPhyAddr();
   const Internal::IndirectLoadSimdAddressContext context = Internal::InitIndirectLoadSimdAddressContext<Rank, Axis>(
       output_offset, input_actual_size, input_axis, shape_args...);
-  Internal::IndirectLoadSimdBuildOffsets<X, Index, Rank, Axis>(index_address, offset_address, actual_size, context,
-                                                               shape_args...);
+  Internal::IndirectLoadSimdBuildOffsets<X, Index, Rank, Axis, NegativeSupport>(index_address, offset_address,
+                                                                                actual_size, context, shape_args...);
   PipeBarrier<PIPE_V>();
   const LocalTensor<uint32_t> offsets = index.template ReinterpretCast<uint32_t>();
   Gather(y, x, offsets, 0U, actual_size);
@@ -877,8 +969,8 @@ namespace Internal {
 template <typename CaseTag, int32_t Rank>
 struct IndirectLoadSimdCaseSelector;
 
-template <IndirectLoadSimdFallback Fallback, bool TryEmbedding, int32_t Rank>
-struct IndirectLoadSimdCaseSelector<IndirectLoadSimdCaseTag<Fallback, TryEmbedding>, Rank> {
+template <IndirectLoadSimdFallback Fallback, bool TryEmbedding, bool NegativeSupport, int32_t Rank>
+struct IndirectLoadSimdCaseSelector<IndirectLoadSimdCaseTag<Fallback, TryEmbedding, NegativeSupport>, Rank> {
   using Params =
       std::conditional_t<TryEmbedding, IndirectLoadSimdEmbeddingParams<Rank>,
                          std::conditional_t<Fallback == IndirectLoadSimdFallback::kStrided,
@@ -917,9 +1009,14 @@ struct IndirectLoadSimdCaseSelector<IndirectLoadSimdCaseTag<Fallback, TryEmbeddi
         strided_params.index_strides[dim] = params.index_strides[dim];
         strided_params.output_strides[dim] = params.output_strides[dim];
       }
-      AscendC::IndirectLoadSimdStrided<X, Index, Rank, Axis>(x, index, y, tmp, strided_params);
+      // [负索引支持] embedding→strided 降级时回绕尺寸随行补传（params 为 EmbeddingParams，
+      // input_axis 即输入张量 gather 轴逻辑 size；开关关闭时不赋值，保持零值不消费）。
+      if constexpr (NegativeSupport) {
+        strided_params.input_axis_size = params.input_axis;
+      }
+      AscendC::IndirectLoadSimdStrided<X, Index, Rank, Axis, NegativeSupport>(x, index, y, tmp, strided_params);
     } else {
-      AscendC::IndirectLoadSimdStrided<X, Index, Rank, Axis>(x, index, y, tmp, params);
+      AscendC::IndirectLoadSimdStrided<X, Index, Rank, Axis, NegativeSupport>(x, index, y, tmp, params);
     }
   }
 
@@ -928,8 +1025,8 @@ struct IndirectLoadSimdCaseSelector<IndirectLoadSimdCaseTag<Fallback, TryEmbeddi
   __aicore__ inline static bool TryEmbeddingImpl(const LocalTensor<X> &x, const LocalTensor<Index> &index,
                                                  const LocalTensor<X> &y, const Params &params,
                                                  std::index_sequence<Dims...>) {
-    return TryIndirectLoadSimdEmbedding<X, Index, Rank, Axis>(
-        x, index, y, params.logical_size, params.output_offset, params.index_sizes[Dims]...,
+    return TryIndirectLoadSimdEmbedding<X, Index, Rank, Axis, NegativeSupport>(
+        x, index, y, params.logical_size, params.output_offset, params.input_axis, params.index_sizes[Dims]...,
         params.input_strides[Dims]..., params.index_strides[Dims]..., params.output_strides[Dims]...);
   }
 
@@ -938,11 +1035,11 @@ struct IndirectLoadSimdCaseSelector<IndirectLoadSimdCaseTag<Fallback, TryEmbeddi
                                                  const LocalTensor<X> &y, const Params &params,
                                                  std::index_sequence<Dims...>) {
     if constexpr (Fallback == IndirectLoadSimdFallback::kRegisterGather) {
-      AscendC::IndirectLoadSimd<X, Index, Rank, Axis>(x, index, y, params.physical_size, params.output_offset,
-                                                      params.input_actual_size, params.input_axis,
-                                                      params.index_sizes[Dims]..., params.input_strides[Dims]...);
+      AscendC::IndirectLoadSimd<X, Index, Rank, Axis, NegativeSupport>(
+          x, index, y, params.physical_size, params.output_offset, params.input_actual_size, params.input_axis,
+          params.index_sizes[Dims]..., params.input_strides[Dims]...);
     } else {
-      AscendC::IndirectLoadSimdGatherApi<X, Index, Rank, Axis>(
+      AscendC::IndirectLoadSimdGatherApi<X, Index, Rank, Axis, NegativeSupport>(
           x, index, y, params.physical_size, params.output_offset, params.input_actual_size, params.input_axis,
           params.index_sizes[Dims]..., params.input_strides[Dims]...);
     }
@@ -953,33 +1050,36 @@ struct IndirectLoadSimdCaseSelector<IndirectLoadSimdCaseTag<Fallback, TryEmbeddi
 template <typename CaseTag, int32_t Rank>
 using IndirectLoadSimdParams = typename Internal::IndirectLoadSimdCaseSelector<CaseTag, Rank>::Params;
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, bool TryEmbedding>
+// [负索引支持] 三个 facade 重载的 NegativeSupport 由 CaseTag 第三模板实参推导（缺省 false，
+// 既有两实参 CaseTag 实例化不变）；tag 形参按值传递仅作重载分派。
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool TryEmbedding, bool NegativeSupport>
 __aicore__ inline void IndirectLoadSimd(
     const LocalTensor<X> &x, const LocalTensor<Index> &index, const LocalTensor<X> &y,
-    IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kRegisterGather, TryEmbedding>,
-    const IndirectLoadSimdParams<IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kRegisterGather, TryEmbedding>, Rank>
+    IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kRegisterGather, TryEmbedding, NegativeSupport>,
+    const IndirectLoadSimdParams<
+        IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kRegisterGather, TryEmbedding, NegativeSupport>, Rank>
         &params) {
-  using CaseTag = IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kRegisterGather, TryEmbedding>;
+  using CaseTag = IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kRegisterGather, TryEmbedding, NegativeSupport>;
   Internal::IndirectLoadSimdCaseSelector<CaseTag, Rank>::template RunDense<X, Index, Axis>(x, index, y, params);
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, bool TryEmbedding>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool TryEmbedding, bool NegativeSupport>
 __aicore__ inline void IndirectLoadSimdGatherApi(
     const LocalTensor<X> &x, const LocalTensor<Index> &index, const LocalTensor<X> &y,
-    IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kGatherApi, TryEmbedding>,
-    const IndirectLoadSimdParams<IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kGatherApi, TryEmbedding>, Rank>
-        &params) {
-  using CaseTag = IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kGatherApi, TryEmbedding>;
+    IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kGatherApi, TryEmbedding, NegativeSupport>,
+    const IndirectLoadSimdParams<
+        IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kGatherApi, TryEmbedding, NegativeSupport>, Rank> &params) {
+  using CaseTag = IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kGatherApi, TryEmbedding, NegativeSupport>;
   Internal::IndirectLoadSimdCaseSelector<CaseTag, Rank>::template RunDense<X, Index, Axis>(x, index, y, params);
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, bool TryEmbedding>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool TryEmbedding, bool NegativeSupport>
 __aicore__ inline void IndirectLoadSimdStrided(
     const LocalTensor<X> &x, const LocalTensor<Index> &index, const LocalTensor<X> &y, const LocalTensor<uint8_t> &tmp,
-    IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kStrided, TryEmbedding>,
-    const IndirectLoadSimdParams<IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kStrided, TryEmbedding>, Rank>
-        &params) {
-  using CaseTag = IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kStrided, TryEmbedding>;
+    IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kStrided, TryEmbedding, NegativeSupport>,
+    const IndirectLoadSimdParams<
+        IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kStrided, TryEmbedding, NegativeSupport>, Rank> &params) {
+  using CaseTag = IndirectLoadSimdCaseTag<IndirectLoadSimdFallback::kStrided, TryEmbedding, NegativeSupport>;
   Internal::IndirectLoadSimdCaseSelector<CaseTag, Rank>::template RunStrided<X, Index, Axis>(x, index, y, tmp, params);
 }
 

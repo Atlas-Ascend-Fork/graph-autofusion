@@ -26,57 +26,110 @@ using namespace af::ops;
 using namespace af::ascir_op;
 using namespace codegen;
 
-TEST(CodegenKernel, CvNBroadcastUsesItsAllocatedOutputAndTailSemantic) {
-  af::AscGraph graph("cv_explicit_n_broadcast");
-  const auto m = graph.CreateAxis("m", af::Symbol(128));
-  const auto n = graph.CreateAxis("n", af::Symbol(256));
-  Data data("data", graph);
-  Load load_op("load");
-  Broadcast broadcast_op("broadcast");
-  graph.AddNode(load_op);
-  graph.AddNode(broadcast_op);
-  load_op.x = data.y;
-  broadcast_op.x = load_op.y;
-  const auto load = graph.FindNode("load");
-  const auto broadcast = graph.FindNode("broadcast");
-  for (const auto &node : {load, broadcast}) {
-    node->attr.sched.axis = {m.id, n.id};
-    node->attr.api.type = af::ApiType::kAPITypeCompute;
-    auto &attr = node->outputs[0].attr;
-    attr.axis = {m.id, n.id};
-    attr.vectorized_axis = {m.id, n.id};
-    attr.dtype = af::DT_FLOAT16;
-    attr.mem.position = af::Position::kPositionVecCalc;
-    attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
-    attr.opt.merge_scope = af::kIdNone;
+namespace {
+class CvBroadcastRegApiCallTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    InitNodes();
+    load->outputs[0].attr.repeats = {af::Symbol(128), One};
+    load->outputs[0].attr.strides = {One, Zero};
+    load->outputs[0].attr.vectorized_strides = {af::Symbol(16), Zero};
+    load->outputs[0].attr.mem.tensor_id = 0;
+    load->outputs[0].attr.buf.id = 0;
+    broadcast->outputs[0].attr.repeats = {af::Symbol(128), af::Symbol(256)};
+    broadcast->outputs[0].attr.strides = {af::Symbol(256), One};
+    broadcast->outputs[0].attr.vectorized_strides = {af::Symbol(256), One};
+    broadcast->outputs[0].attr.mem.tensor_id = 1;
+    broadcast->outputs[0].attr.buf.id = 1;
+    broadcast->attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+    broadcast->attr.api.unit = af::ComputeUnit::kUnitVector;
+    ASSERT_EQ(tiler.AddAxis(m), af::SUCCESS);
+    ASSERT_EQ(tiler.AddAxis(n), af::SUCCESS);
+    ASSERT_EQ(tpipe.AddTensor(load->outputs[0]), af::SUCCESS);
+    ASSERT_EQ(tpipe.AddTensor(broadcast->outputs[0]), af::SUCCESS);
+    tpipe.cv_fusion_type = ascir::CubeTemplateType::kUBFuse;
+    tpipe.cv_output_broadcast = true;
+    tpipe.cv_n_axis = n.id;
+    input.id = 0;
+    ASSERT_EQ(call.Init(broadcast), af::SUCCESS);
+    call.inputs.push_back(&input);
+    source = tpipe.GetTensor(0);
+    target = tpipe.GetTensor(1);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(target, nullptr);
   }
-  load->outputs[0].attr.repeats = {af::Symbol(128), One};
-  load->outputs[0].attr.strides = {One, Zero};
-  load->outputs[0].attr.vectorized_strides = {af::Symbol(16), Zero};
-  load->outputs[0].attr.mem.tensor_id = 0;
-  load->outputs[0].attr.buf.id = 0;
-  broadcast->outputs[0].attr.repeats = {af::Symbol(128), af::Symbol(256)};
-  broadcast->outputs[0].attr.strides = {af::Symbol(256), One};
-  broadcast->outputs[0].attr.vectorized_strides = {af::Symbol(256), One};
-  broadcast->outputs[0].attr.mem.tensor_id = 1;
-  broadcast->outputs[0].attr.buf.id = 1;
-  broadcast->attr.api.compute_type = af::ComputeType::kComputeBroadcast;
-  broadcast->attr.api.unit = af::ComputeUnit::kUnitVector;
+
+  void InitNodes() {
+    Data data("data", graph);
+    Load load_op("load");
+    Broadcast broadcast_op("broadcast");
+    graph.AddNode(load_op);
+    graph.AddNode(broadcast_op);
+    load_op.x = data.y;
+    broadcast_op.x = load_op.y;
+    load = graph.FindNode("load");
+    broadcast = graph.FindNode("broadcast");
+    for (const auto &node : {load, broadcast}) {
+      node->attr.sched.axis = {m.id, n.id};
+      node->attr.api.type = af::ApiType::kAPITypeCompute;
+      auto &attr = node->outputs[0].attr;
+      attr.axis = {m.id, n.id};
+      attr.vectorized_axis = {m.id, n.id};
+      attr.dtype = af::DT_FLOAT16;
+      attr.mem.position = af::Position::kPositionVecCalc;
+      attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+      attr.opt.merge_scope = af::kIdNone;
+    }
+  }
+
+  void EnableNBatch() {
+    ASSERT_EQ(
+        ascir::SetCvBroadcastShape(broadcast, {af::Symbol(128), af::Symbol(256)}, n.id, {af::Symbol(128), One}, m.id),
+        af::SUCCESS);
+    tpipe.cv_n_batch = true;
+    tpipe.cv_m_axis = m.id;
+    tpipe.cube_output_tensor_id = 0;
+  }
+
+  void EnableMBroadcast() {
+    tpipe.cv_m_broadcast = true;
+    tpipe.cv_m_axis = m.id;
+    source->axis_size = {One, af::Symbol(256)};
+    source->vectorized_strides = {Zero, One};
+    source->axis_strides = {Zero, One};
+    load->outputs[0].attr.repeats = source->axis_size;
+    load->outputs[0].attr.strides = source->axis_strides;
+    load->outputs[0].attr.vectorized_strides = source->vectorized_strides;
+  }
+
+  void EnableScalarBroadcast() {
+    EnableMBroadcast();
+    const auto tile_n = af::Symbol("cv_tile_n_size");
+    tiler.AddSizeVar(af::SizeVar(tile_n));
+    target->vectorized_strides = {tile_n, One};
+    source->axis_size = {One, One};
+    source->vectorized_strides = {Zero, Zero};
+    source->axis_strides = {Zero, Zero};
+    source->is_ub_scalar = false;
+    source->position = af::Position::kPositionVecCalc;
+  }
+
+  af::AscGraph graph{"cv_explicit_n_broadcast"};
+  af::Axis m = graph.CreateAxis("m", af::Symbol(128));
+  af::Axis n = graph.CreateAxis("n", af::Symbol(256));
+  af::AscNodePtr load;
+  af::AscNodePtr broadcast;
   Tiler tiler;
-  ASSERT_EQ(tiler.AddAxis(m), af::SUCCESS);
-  ASSERT_EQ(tiler.AddAxis(n), af::SUCCESS);
-  TPipe tpipe("tpipe", tiler);
-  ASSERT_EQ(tpipe.AddTensor(load->outputs[0]), af::SUCCESS);
-  ASSERT_EQ(tpipe.AddTensor(broadcast->outputs[0]), af::SUCCESS);
-  tpipe.cv_fusion_type = ascir::CubeTemplateType::kUBFuse;
-  tpipe.cv_output_broadcast = true;
-  tpipe.cv_n_axis = n.id;
+  TPipe tpipe{"tpipe", tiler};
   ApiTensor input;
-  input.id = 0;
-  BroadcastRegApiCall call("BroadcastExtend");
-  ASSERT_EQ(call.Init(broadcast), af::SUCCESS);
-  call.inputs.push_back(&input);
+  BroadcastRegApiCall call{"BroadcastExtend"};
+  codegen::Tensor *source = nullptr;
+  codegen::Tensor *target = nullptr;
   std::string result;
+};
+}  // namespace
+
+TEST_F(CvBroadcastRegApiCallTest, AllocatedOutputAndTailSemantic) {
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{}, result), af::SUCCESS);
   EXPECT_NE(result.find("BroadcastExtend<half,2>(local_1, local_0, cv_dst_shape, cv_src_shape)"), std::string::npos);
   EXPECT_NE(result.find("cv_src_shape[2] = {1U, 1U}"), std::string::npos);
@@ -92,28 +145,29 @@ TEST(CodegenKernel, CvNBroadcastUsesItsAllocatedOutputAndTailSemantic) {
   EXPECT_EQ(specific->const_rank, 2);
   ASSERT_EQ(specific->dst_shape.size(), 2UL);
   EXPECT_EQ(specific->dst_shape.front().expr, af::Symbol(1));
+}
 
-  ASSERT_EQ(
-      ascir::SetCvBroadcastShape(broadcast, {af::Symbol(128), af::Symbol(256)}, n.id, {af::Symbol(128), One}, m.id),
-      af::SUCCESS);
-  tpipe.cv_n_batch = true;
-  tpipe.cv_m_axis = m.id;
-  tpipe.cube_output_tensor_id = 0;
+TEST_F(CvBroadcastRegApiCallTest, NBatchPreservesPaddedSourceStride) {
+  ASSERT_NO_FATAL_FAILURE(EnableNBatch());
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{}, result), af::SUCCESS);
-  EXPECT_NE(result.find("local_1[cv_row * cv_dst_shape[1]], local_0[cv_row * curAlignN]"), std::string::npos);
+  EXPECT_NE(result.find("cv_broadcast_tiling.srcStride[0] = curAlignN"), std::string::npos);
+  EXPECT_NE(result.find("AscendC::BroadcastExtendImpl<half,3>(local_1, local_0"), std::string::npos);
+  EXPECT_NE(result.find("cv_batch_src_shape[3] = {static_cast<uint32_t>(curAivM), 1U, 1U}"), std::string::npos);
+  EXPECT_EQ(result.find("for (int64_t cv_row"), std::string::npos);
   EXPECT_NE(result.find("local_1_actual_size = curAivM * KernelUtils::BlkAlign<half>(curAivN)"), std::string::npos);
   tpipe.cube_output_tensor_id = af::kIdNone;
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{}, result), af::SUCCESS);
-  EXPECT_NE(result.find("local_0[cv_row * KernelUtils::BlkAlign<half>(1)]"), std::string::npos);
+  EXPECT_NE(result.find("cv_broadcast_tiling.srcStride[0] = KernelUtils::BlkAlign<half>(1)"), std::string::npos);
+  const auto params = ascir_param::GetAscirNodeParams(broadcast);
+  ASSERT_NE(params, nullptr);
+  const auto specific = std::get_if<ascir_param::BroadcastNodeParams>(&params->specific_params);
+  ASSERT_NE(specific, nullptr);
   EXPECT_EQ(specific->src_shape.size(), 2UL);
   EXPECT_EQ(specific->dst_shape.size(), 2UL);
+}
 
-  // The scheduler can keep M as an outer loop while vectorizing only N.
-  // The device call stays rank two, but ATT binds only the N expression.
-  auto *source = tpipe.GetTensor(0);
-  auto *target = tpipe.GetTensor(1);
-  ASSERT_NE(source, nullptr);
-  ASSERT_NE(target, nullptr);
+TEST_F(CvBroadcastRegApiCallTest, NBatchKeepsLogicalRankWithOuterMLoop) {
+  ASSERT_NO_FATAL_FAILURE(EnableNBatch());
   source->vectorized_axis = {n.id};
   source->vectorized_axis_pos = {1};
   source->vectorized_strides = {Zero};
@@ -121,28 +175,20 @@ TEST(CodegenKernel, CvNBroadcastUsesItsAllocatedOutputAndTailSemantic) {
   target->vectorized_axis_pos = {1};
   target->vectorized_strides = {One};
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{}, result), af::SUCCESS);
-  EXPECT_NE(result.find("BroadcastExtend<half,2>"), std::string::npos);
+  EXPECT_NE(result.find("BroadcastExtendImpl<half,3>"), std::string::npos);
+  const auto params = ascir_param::GetAscirNodeParams(broadcast);
+  ASSERT_NE(params, nullptr);
+  const auto specific = std::get_if<ascir_param::BroadcastNodeParams>(&params->specific_params);
+  ASSERT_NE(specific, nullptr);
   EXPECT_EQ(specific->const_rank, 2);
   ASSERT_EQ(specific->src_shape.size(), 1UL);
   ASSERT_EQ(specific->dst_shape.size(), 1UL);
   EXPECT_EQ(specific->src_shape.front().expr, One);
   EXPECT_EQ(specific->dst_shape.front().expr, af::Symbol(256));
-  source->vectorized_axis = {m.id, n.id};
-  source->vectorized_axis_pos = {0, 1};
-  source->vectorized_strides = {af::Symbol(16), Zero};
-  target->vectorized_axis = {m.id, n.id};
-  target->vectorized_axis_pos = {0, 1};
-  target->vectorized_strides = {af::Symbol(256), One};
-  tpipe.cv_n_batch = false;
+}
 
-  tpipe.cv_m_broadcast = true;
-  tpipe.cv_m_axis = m.id;
-  source->axis_size = {One, af::Symbol(256)};
-  source->vectorized_strides = {Zero, One};
-  source->axis_strides = {Zero, One};
-  load->outputs[0].attr.repeats = source->axis_size;
-  load->outputs[0].attr.strides = source->axis_strides;
-  load->outputs[0].attr.vectorized_strides = source->vectorized_strides;
+TEST_F(CvBroadcastRegApiCallTest, MBroadcastUsesFullCallbackTile) {
+  EnableMBroadcast();
   EXPECT_EQ(tpipe.CvRows(*source), "1");
   EXPECT_EQ(tpipe.CvColumns(*source), "curAivN");
   EXPECT_EQ(tpipe.CvRows(*tpipe.GetTensor(1)), "curAivM");
@@ -156,24 +202,20 @@ TEST(CodegenKernel, CvNBroadcastUsesItsAllocatedOutputAndTailSemantic) {
   ASSERT_NE(m_specific, nullptr);
   EXPECT_EQ(m_specific->src_shape.front().expr, af::Symbol(1));
   EXPECT_EQ(m_specific->dst_shape.front().expr, af::Symbol(128));
+}
 
-  // MN becomes a scalar Duplicate, but still writes a callback-local full-M
-  // tile. A symbolic graph stride must not leak a t pointer into that scope.
-  const auto tile_n = af::Symbol("cv_tile_n_size");
-  tiler.AddSizeVar(af::SizeVar(tile_n));
-  target->vectorized_strides = {tile_n, One};
-  source->axis_size = {One, One};
-  source->vectorized_strides = {Zero, Zero};
-  source->axis_strides = {Zero, Zero};
-  source->is_ub_scalar = false;
-  source->position = af::Position::kPositionVecCalc;
+TEST_F(CvBroadcastRegApiCallTest, ScalarBroadcastUsesLocalTileAndVectorSync) {
+  EnableScalarBroadcast();
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{m.id}, result), af::SUCCESS);
   EXPECT_NE(result.find("local_1_actual_size = curAivM * KernelUtils::BlkAlign<half>(curAivN);"), std::string::npos);
   EXPECT_NE(result.find("Duplicate(local_1[0], local_0.GetValue(0), local_1_actual_size)"), std::string::npos);
   EXPECT_NE(result.find("WaitFlag<HardEvent::V_S>"), std::string::npos);
   EXPECT_EQ(result.find("t->"), std::string::npos);
   EXPECT_EQ(CodegenApiParam::GetNodeApiParam(broadcast)->semantic_feature, "Broadcast.Scalar");
+}
 
+TEST_F(CvBroadcastRegApiCallTest, ScalarFloatKeepsGeAndInductorApiSelection) {
+  EnableScalarBroadcast();
   source->dtype = af::DT_FLOAT;
   target->dtype = af::DT_FLOAT;
   source->position = af::Position::kPositionVecIn;
@@ -182,13 +224,24 @@ TEST(CodegenKernel, CvNBroadcastUsesItsAllocatedOutputAndTailSemantic) {
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{m.id}, result), af::SUCCESS);
   EXPECT_NE(result.find("BroadcastExtend<float,1>(local_1, local_0, cv_dst_shape, cv_src_shape)"), std::string::npos);
   EXPECT_EQ(result.find("GetValue"), std::string::npos);
+  const auto params = ascir_param::GetAscirNodeParams(broadcast);
+  ASSERT_NE(params, nullptr);
+  const auto specific = std::get_if<ascir_param::BroadcastNodeParams>(&params->specific_params);
+  ASSERT_NE(specific, nullptr);
   ASSERT_TRUE(specific->is_scalar);
   EXPECT_EQ(specific->const_rank, 1);
   tpipe.is_inductor = true;
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{m.id}, result), af::SUCCESS);
   EXPECT_NE(result.find("local_0.GetValue(0)"), std::string::npos);
   EXPECT_EQ(specific->const_rank, -1);
+}
 
+TEST_F(CvBroadcastRegApiCallTest, SplitScalarBroadcastUsesVectorApiForAllDtypes) {
+  EnableScalarBroadcast();
+  source->position = af::Position::kPositionVecIn;
+  tpipe.cube_output_tensor_id = source->id;
+  tpipe.cv_broadcast_n = true;
+  tpipe.is_inductor = true;
   tpipe.cv_split_nm_columns = true;
   for (const auto dtype : {af::DT_FLOAT16, af::DT_BF16, af::DT_FLOAT}) {
     SCOPED_TRACE(static_cast<int>(dtype));
@@ -200,16 +253,35 @@ TEST(CodegenKernel, CvNBroadcastUsesItsAllocatedOutputAndTailSemantic) {
     EXPECT_NE(result.find("BroadcastExtend<" + dtype_name + ",1>"), std::string::npos);
     EXPECT_EQ(result.find("GetValue"), std::string::npos);
     EXPECT_EQ(result.find("t->"), std::string::npos);
+    const auto params = ascir_param::GetAscirNodeParams(broadcast);
+    ASSERT_NE(params, nullptr);
+    const auto specific = std::get_if<ascir_param::BroadcastNodeParams>(&params->specific_params);
+    ASSERT_NE(specific, nullptr);
     EXPECT_TRUE(specific->is_scalar);
     EXPECT_EQ(specific->const_rank, 1);
   }
-  tpipe.cv_split_nm_columns = false;
-  tpipe.is_inductor = false;
+}
 
+TEST_F(CvBroadcastRegApiCallTest, DisabledBroadcastKeepsGenericSymbolicStride) {
+  EnableScalarBroadcast();
+  source->dtype = af::DT_FLOAT;
+  target->dtype = af::DT_FLOAT;
+  source->position = af::Position::kPositionVecIn;
+  tpipe.cube_output_tensor_id = source->id;
+  tpipe.cv_broadcast_n = true;
   tpipe.cv_output_broadcast = false;
   ASSERT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{m.id}, result), af::SUCCESS);
   EXPECT_NE(result.find("t->cv_tile_n_size"), std::string::npos);
+}
 
+TEST_F(CvBroadcastRegApiCallTest, CommonRowViewKeepsMaterializationFallback) {
+  EnableScalarBroadcast();
+  source->dtype = af::DT_FLOAT;
+  target->dtype = af::DT_FLOAT;
+  source->position = af::Position::kPositionVecIn;
+  tpipe.cube_output_tensor_id = source->id;
+  tpipe.cv_broadcast_n = true;
+  tpipe.cv_output_broadcast = false;
   tpipe.cv_fusion_type = ascir::CubeTemplateType::kCommon;
   source->axis_size = {One, af::Symbol(256)};
   source->axis_strides = {Zero, One};

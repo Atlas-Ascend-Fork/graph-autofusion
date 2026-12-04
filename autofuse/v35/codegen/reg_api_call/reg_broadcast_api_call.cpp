@@ -247,13 +247,19 @@ Status BroadcastRegApiCall::Generate(const TPipe &tpipe, const std::vector<ascir
     ss << "const uint32_t cv_dst_shape[2] = {" << (dst_rows == "1" ? "1U" : "static_cast<uint32_t>(curAivM)") << ", "
        << dst_columns << "};\n";
     if (batch_n) {
-      // BroadcastExtend reads a packed source. The Cube fragment and narrow
-      // Cast tensors instead have a padded stride between row scalars.
+      // A singleton middle dimension lets the existing strided broadcast API
+      // process all callback rows in one VF. Preserve the padded source stride
+      // of the Cube fragment or narrow Cast, rather than launching one VF per row.
       const auto src_stride =
           x.id == tpipe.cube_output_tensor_id ? "curAlignN" : "KernelUtils::BlkAlign<" + dtype + ">(1)";
-      ss << "for (int64_t cv_row = 0; cv_row < curAivM; ++cv_row) {\n";
-      ss << this->api_name_ << "<" << dtype << ",2>(" << y << "[cv_row * cv_dst_shape[1]], " << x << "[cv_row * "
-         << src_stride << "], cv_dst_shape, cv_src_shape);\n}\n";
+      ss << "const uint32_t cv_batch_src_shape[3] = {static_cast<uint32_t>(curAivM), 1U, 1U};\n";
+      ss << "const uint32_t cv_batch_dst_shape[3] = {static_cast<uint32_t>(curAivM), 1U, cv_dst_shape[1]};\n";
+      ss << "AscendC::BroadcastTilingExtend cv_broadcast_tiling;\n";
+      ss << "AscendC::GetBroadcastTilingInfoExtendImpl<" << dtype
+         << ",3>(3, cv_batch_dst_shape, cv_batch_src_shape, false, cv_broadcast_tiling);\n";
+      ss << "cv_broadcast_tiling.srcStride[0] = " << src_stride << ";\n";
+      ss << "AscendC::BroadcastExtendImpl<" << dtype << ",3>(" << y << ", " << x
+         << ", cv_batch_dst_shape, cv_batch_src_shape, &cv_broadcast_tiling);\n";
     } else {
       ss << this->api_name_ << "<" << dtype << ",2>(" << y << ", " << x << ", cv_dst_shape, cv_src_shape);\n";
     }

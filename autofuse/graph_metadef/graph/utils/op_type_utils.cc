@@ -134,9 +134,9 @@ graphStatus OpTypeUtils::GetOriginalType(const af::OpDescPtr &op_desc, std::stri
   GE_IF_BOOL_EXEC(type != FRAMEWORKOP, return GRAPH_SUCCESS);
   const std::string *orig_type_ptr = af::AttrUtils::GetStr(op_desc, ATTR_NAME_FRAMEWORK_ORIGINAL_TYPE);
   if (orig_type_ptr == nullptr) {
-    REPORT_INNER_ERR_MSG("E19999", "Get Attr:%s fail from op:%s(%s)", ATTR_NAME_FRAMEWORK_ORIGINAL_TYPE.c_str(),
+    REPORT_INNER_ERR_MSG("E19999", "Get Attr:%s failed from op:%s(%s)", ATTR_NAME_FRAMEWORK_ORIGINAL_TYPE.c_str(),
                          op_desc->GetName().c_str(), op_desc->GetType().c_str());
-    GELOGE(INTERNAL_ERROR, "[Get][Attr] %s fail from op:%s(%s)", ATTR_NAME_FRAMEWORK_ORIGINAL_TYPE.c_str(),
+    GELOGE(INTERNAL_ERROR, "[Get][Attr] %s failed from op:%s(%s)", ATTR_NAME_FRAMEWORK_ORIGINAL_TYPE.c_str(),
            op_desc->GetName().c_str(), op_desc->GetType().c_str());
     return INTERNAL_ERROR;
   }

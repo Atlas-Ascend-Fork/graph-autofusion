@@ -203,8 +203,8 @@ graphStatus FastNode::EraseInDataEdge(const FastEdge *const edge) {
   GE_ASSERT_NOTNULL(edge);
   const int32_t index = edge->dst_input;
   if (!CheckDataIndexIsValid(index, DirectionType::kDirectionInType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", index, data_in_num_);
-    GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", index, data_in_num_);
+    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
+    GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
     return GRAPH_FAILED;
   }
   GE_ASSERT_TRUE(in_data_edges_[index] == edge);

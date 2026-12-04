@@ -2775,7 +2775,7 @@ graphStatus GraphUtils::CopyTensorAttrs(const OpDescPtr &dst_desc, const NodePtr
     return af::GRAPH_FAILED;
   }
   if ((src_node == nullptr) || (src_node->GetOpDesc() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node is nullptr or its opdesc is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E18888", "param src_node is nullptr or its op_desc is nullptr, please check the input.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Input param src node not valid");
     return af::GRAPH_FAILED;
   }
@@ -2871,7 +2871,7 @@ graphStatus RelinkClonedControlEdges(const NodePtr &node, const NodePtr &new_nod
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 GraphUtils::RelinkGraphEdges(const NodePtr &node, const NodeCloneMap &node_clone_map) {
   if ((node == nullptr) || (node->GetOpDesc() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr or its opdesc is nullptr. check invalid");
+    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr or its op_desc is nullptr, please check the input.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Input node not valid");
     return af::GRAPH_FAILED;
   }
@@ -2893,7 +2893,7 @@ GraphUtils::RelinkGraphEdges(const NodePtr &node, const NodeCloneMap &node_clone
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RelinkGraphEdges(
     const NodePtr &node, const std::string &suffix, const std::unordered_map<std::string, NodePtr> &all_nodes) {
   if ((node == nullptr) || (node->GetOpDesc() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr or its opdesc is nullptr. check invalid");
+    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr or its op_desc is nullptr, please check the input.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Input node not valid");
     return af::GRAPH_FAILED;
   }

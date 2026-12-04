@@ -38,6 +38,7 @@
 #include "schedule_result.h"
 
 #include <algorithm>
+#include <functional>
 #include <cctype>
 #include <limits>
 #include <set>
@@ -665,6 +666,87 @@ af::Status FinalizeGroupedGraphLoweringMetadata(std::vector<ascir::ImplGraph> &g
   }
   return af::SUCCESS;
 }
+
+// 零候选显式失败日志附带各 IndirectLoad 输入视图的 sizes/strides：候选被拒的具体原因只有
+// INFO 级日志（需开 slog 才可见），ERROR 级日志带上视图数值即可直接定位不支持的输入布局。
+std::string FormatIndirectLoadInputViews(const ascir::HintGraph &graph) {
+  std::ostringstream views;
+  for (const auto &node : ascgen_utils::indirect_load::GetAllIndirectLoadNodes(graph)) {
+    for (const auto &input : node->inputs()) {
+      views << " [" << node->GetNamePtr() << "] sizes=[";
+      for (size_t dim = 0UL; dim < input->attr.repeats.size(); ++dim) {
+        if (dim > 0UL) {
+          views << ",";
+        }
+        views << input->attr.repeats[dim];
+      }
+      views << "] strides=[";
+      for (size_t dim = 0UL; dim < input->attr.strides.size(); ++dim) {
+        if (dim > 0UL) {
+          views << ",";
+        }
+        views << input->attr.strides[dim];
+      }
+      views << "]";
+    }
+  }
+  return views.str();
+}
+}  // namespace
+
+namespace {
+// [embedding-bag 规约直出] 形态命中时把 gather 轴（IL 输出 0 轴）分块出的 tile 内轴对齐到
+// payload：块边界只落在整组（样本）边界，行窗口按整组驻留、各组规约结果直接落位，不完整
+// 组只可能出现在最后一个块的末尾。ATT 的变量步进与上界都按 align 取整。
+void SetBagReduceTileAlign(ascir::ImplGraph &graph, const af::AscNodePtr &indirect_load) {
+  ascgen_utils::indirect_load::TemplateLogicalView logical_view;
+  int64_t payload = 0L;
+  if (GetTemplateLogicalView(indirect_load, logical_view) != af::SUCCESS || logical_view.output.sizes.size() < 2UL ||
+      !logical_view.output.sizes[1].GetConstValue(payload) || payload <= 0L ||
+      indirect_load->outputs()[0]->attr.axis.empty()) {
+    return;
+  }
+  const af::AxisId gather_axis_id = indirect_load->outputs()[0]->attr.axis[0];
+  // 轴的 from 链回溯到 gather 轴即为它的分块轴（递归深度即切分层级）。
+  const std::function<bool(int64_t)> descends_from_gather = [&](const int64_t axis_id) -> bool {
+    if (axis_id == static_cast<int64_t>(gather_axis_id)) {
+      return true;
+    }
+    const auto *axis = graph.FindAxis(axis_id);
+    if (axis == nullptr) {
+      return false;
+    }
+    return std::any_of(axis->from.begin(), axis->from.end(),
+                       [&](const int64_t parent) { return descends_from_gather(parent); });
+  };
+  // gather 轴与 payload 轴在调度后合并为一个轴（Merged），每核分块/tile 轴由它再切分得到；
+  // 对齐要求设置在合并轴及其切分出的 tile 轴上，ATT 的变量步进与上界都按 align 取整。
+  for (const auto &axis : graph.GetAllAxis()) {
+    if (axis == nullptr ||
+        (axis->type != af::Axis::Type::kAxisTypeMerged && axis->type != af::Axis::Type::kAxisTypeTileInner &&
+         axis->type != af::Axis::Type::kAxisTypeTileOuter)) {
+      continue;
+    }
+    if (descends_from_gather(axis->id)) {
+      axis->align = af::Symbol(payload);
+    }
+  }
+}
+
+// [embedding-bag 规约直出] 取 SIMT kernel 实际寻址使用的索引物理视图步长，交给形态判定：
+// 逻辑视图可能解析为原始装载窗口而非广播视图，不能据其判定索引布局。
+// [embedding-bag 规约直出] SIMT 默认实现候选注册后做形态判定标记（幂等）：IL 发射
+// 与 reduce 发射按 implementation 读取并切换专用调用序列；命中时同步设置分块对齐。
+// 单独抽函数以控制 Generate 的分支复杂度。
+void MarkEmbeddingBagReduceImplementation(ascir::TemplateId template_id,
+                                          const ascgen_utils::indirect_load::Implementation &implementation,
+                                          const af::AscNodePtr &indirect_load, ascir::ImplGraph &graph) {
+  if (template_id == ascir::TemplateId::kIndirectLoadSimt &&
+      implementation == ascgen_utils::indirect_load::Implementation::kDefault &&
+      ascgen_utils::indirect_load::TryMarkEmbeddingBagReduce(indirect_load)) {
+    SetBagReduceTileAlign(graph, indirect_load);
+  }
+}
 }  // namespace
 
 Status IndirectLoadScheduleCaseGenerator::Generate(ascir::HintGraph &graph, std::vector<ascir::ImplGraph> &graphs,
@@ -828,6 +910,9 @@ Status IndirectLoadScheduleCaseGenerator::Generate(ascir::HintGraph &graph, std:
       simd_lowers_to_strided = LowersToStridedSimdFacade(candidate_indirect_load);
     }
     graphs.emplace_back(std::move(candidate_graph));
+    // 形态标记与分块对齐先于评分函数生成：候选图的全部属性就位后再派生评分函数与后续调度。
+    MarkEmbeddingBagReduceImplementation(template_id, template_case.implementation, candidate_indirect_load,
+                                         graphs.back());
     score_functions.emplace_back(
         GenerateScoreFunc(template_case, access_info, candidate_indirect_load, graphs.back(), simd_lowers_to_strided));
     GELOGI("[IndirectLoad] Add schedule candidate[%d, %d] for node[%s].", static_cast<int32_t>(template_id),
@@ -850,8 +935,8 @@ Status IndirectLoadScheduleCaseGenerator::GeneratorTask(ascir::HintGraph &optimi
     // Recomputation 兜底会在调度期触发内部断言。此处显式失败，让上层按不支持处理。
     GELOGE(af::FAILED,
            "[IndirectLoad] Graph[%s] contains IndirectLoad but no template candidate was generated; the graph is "
-           "not supported by autofuse.",
-           optimize_graph.GetName().c_str());
+           "not supported by autofuse. Input views:%s",
+           optimize_graph.GetName().c_str(), FormatIndirectLoadInputViews(optimize_graph).c_str());
     return af::FAILED;
   }
   for (size_t i = 0UL; i < optimize_graphs.size(); ++i) {

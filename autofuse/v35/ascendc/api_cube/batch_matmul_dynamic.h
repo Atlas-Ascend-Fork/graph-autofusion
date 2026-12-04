@@ -254,6 +254,7 @@ __aicore__ inline __attribute__((always_inline)) void batch_mat_mul_v3(GM_ADDR a
                         BATCH_L0C2OUT_MODEL == MAT_MUL_1V2_ND_ALIG_FIXPIPE) &&
                        BATCH_ITER_MODEL == MAT_MUL_ITER_BATCH_SINGLE_BIAS) {
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3IterBatchBasicTilingData, tilingData, tilingGM);
+
     BatchMatMulV3Advanced::BatchMatMulIterBatchKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
                                                       layoutC,
                                                       static_cast<Blaze::Gemm::MatMulL0C2Out>(BATCH_L0C2OUT_MODEL)>(
@@ -398,6 +399,12 @@ __aicore__ inline __attribute__((always_inline)) void batch_mat_mul_v3_fusion(GM
     MatmulV3Advanced::MatMulTensorCVKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
                                            MAT_MUL_NO_FULL_LOAD, MAT_MUL_ON_THE_FLY, FusionOp>(
         aGM, bGM, biasGM, cGM, workspaceGM, tilingData.matMulTilingData, param, tilingData.batchDimAll);
+  } else if constexpr (BATCH_API_LEVEL == MAT_MUL_TENSOR_LEVEL && BMODEL == MAT_MUL_BASIC &&
+                       BATCH_FULL_LOAD == MAT_MUL_NO_FULL_LOAD && BATCH_L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY &&
+                       BATCH_ITER_MODEL == MAT_MUL_ITER_BATCH_SINGLE_BIAS) {
+    GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3IterBatchBasicTilingData, tilingData, tilingGM);
+    BatchMatMulV3Advanced::BatchMatMulIterBatchCVKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
+                                                        layoutC, FusionOp>(aGM, bGM, biasGM, cGM, tilingData, param);
 #endif
   }
 }

@@ -453,7 +453,8 @@ class TilingLib {
                                            const ::ascir::FusedScheduledResult &elemwise_schedule_result,
                                            std::stringstream &ss);
   static std::vector<bool> GetCvUbBufferPolicies(const ::ascir::FusedScheduledResult &fused_schedule_result);
-  std::string GenCVTilingFunc(const std::vector<bool> &broadcast_policies = {}, bool batch_n_rows = false) const;
+  std::string GenCVTilingFunc(const std::vector<bool> &broadcast_policies = {}, bool batch_n_rows = false,
+                              bool bmm_n_rows = false, int64_t full_n = 0) const;
   std::string GenTilingDataBlockDimAndWss() const;
   std::string GenTilingDataBlockDimAndWss(bool exclude_system_workspace, bool cv_broadcast = false) const;
   std::map<std::string, std::string> GenerateCVFusionStatic(

@@ -9,6 +9,8 @@
  */
 
 #include "buf_que_allocator.h"
+#include <algorithm>
+#include <limits>
 #include <queue>
 #include "ascir_ops.h"
 #include "ascgen_log.h"
@@ -716,6 +718,57 @@ void BufQueAllocator::InitTensorLifeTime(const ascir::NodeView &node, const af::
   }
 }
 
+BufQueAllocator::SimtFusedMemberContext BufQueAllocator::CollectSimtFusedMemberContext(const af::AscGraph &graph) {
+  SimtFusedMemberContext context;
+  for (const auto &node : graph.GetAllNodes()) {
+    GE_ASSERT_NOTNULL(node);
+    const auto op_desc = node->GetOpDescBarePtr();
+    if (op_desc != nullptr) {
+      context.graph_entry_id = std::min(context.graph_entry_id, op_desc->GetId());
+    }
+    // 融合发射标记只会打在 IndirectLoad 节点上，其余节点仅做类型比较
+    if (!IsOps<IndirectLoad>(node)) {
+      continue;
+    }
+    context.has_member = context.has_member || ascgen_utils::indirect_load::IsSimtFusedMemberEmitted(node);
+    if (!ascgen_utils::indirect_load::IsSimtFusedPrimary(node)) {
+      continue;
+    }
+    for (const auto &member_name : ascgen_utils::indirect_load::GetSimtFusedMemberNames(node)) {
+      context.member_to_primary.emplace(member_name, op_desc->GetId());
+    }
+  }
+  return context;
+}
+
+// seq-V1 融合发射（L2/L3）下，非 primary 成员自身不发射（IsSimtFusedMemberEmitted），其输出由
+// primary 的单次 IndirectLoadSimtFused 调用在 primary 位置统一写入。InitTensorLifeTime 按"输出在
+// 生产者自身 op id 诞生"建模，拓扑序排在消费者 VF 节点之后的成员会被判为与前序成员区间不相交：
+// 典型如 8 路共 index gather 的左深 add 树，{add..add6} 因 kMaxIONum=8 被切成 {add..add5}（消费前
+// 7 路）与 {add6,…}（消费末路）两个 VF 节点，末路成员 op-id 落在首个 VF 节点之后，life 区间
+// [26,30] 与 primary 的 [4,23] 不相交而复用同一 UB block，fused 调用里末路 val 覆盖首路 val
+// （动态 shape 8 路 gather 精度 Fail 的根因）。此处把成员输出的 life_start 锚到 primary 的 op id，
+// 使全组成员区间自真实写入点起算、两两重叠。primary 不在本图（提升到祖先循环的 cross-loop 形态）
+// 时，成员输出在本图入口即已就绪，锚到本图最小 op id。
+void BufQueAllocator::ReanchorSimtFusedMemberLifeStart(const af::AscNodePtr &node, TensorInfo &tensor_info,
+                                                       const SimtFusedMemberContext &context) {
+  if (!ascgen_utils::indirect_load::IsSimtFusedMemberEmitted(node)) {
+    return;
+  }
+  const auto iter = context.member_to_primary.find(node->GetName());
+  if (iter != context.member_to_primary.end()) {
+    GELOGD("[MemReuse] SIMT fused member [%s] life_start re-anchored from [%ld] to primary emission point [%ld].",
+           node->GetNamePtr(), tensor_info.life_start, iter->second);
+    tensor_info.life_start = iter->second;
+    return;
+  }
+  GELOGD(
+      "[MemReuse] SIMT fused member [%s] has no primary in this graph; life_start re-anchored from [%ld] to graph "
+      "entry [%ld].",
+      node->GetNamePtr(), tensor_info.life_start, context.graph_entry_id);
+  tensor_info.life_start = context.graph_entry_id;
+}
+
 Status BufQueAllocator::InitTensorMemInfo(af::AscGraph &graph, const af::AscTensor *output, TensorInfo &tensor_info) {
   tensor_info.mem_position = output->attr.mem.position;
   auto &repeats = output->attr.repeats;
@@ -754,6 +807,7 @@ Status BufQueAllocator::InitTensorInfo(af::AscGraph &graph, TensorInfoMap &tenso
   if (graph.GetName().find("non_db") != std::string::npos) {
     is_cube_none_db = true;
   }
+  const auto member_context = CollectSimtFusedMemberContext(graph);
   for (const auto &node : graph.GetAllNodes()) {
     if (ScheduleUtils::IsBuffer(node) || ScheduleUtils::IsStore(node)) {
       continue;
@@ -761,20 +815,29 @@ Status BufQueAllocator::InitTensorInfo(af::AscGraph &graph, TensorInfoMap &tenso
     if (ScheduleUtils::IsReduce(node)) {
       is_reduce_after = true;
     }
+    // Codegen allocates and hoists outputs as a call, not independently. Sibling
+    // outputs (including unused outputs) must carry the same loop scope so they
+    // cannot reuse an inner-loop queue when the call's outputs are hoisted.
+    std::set<int64_t> output_loop_axes{node->attr.sched.loop_axis};
     for (const auto &output : node->outputs()) {
-      auto &tensor_info = tensor_attr_to_tensor_info[&output->attr];
-      tensor_info.output_tensor_attr = &output->attr;
-      tensor_info.loop_axes.emplace(node->attr.sched.loop_axis);
       for (auto &peer_in_anchor : output->anchor.GetPeerInDataAnchors()) {
         if (peer_in_anchor == nullptr) {
           continue;
         }
         auto out_asc_node = dynamic_cast<af::AscNode *>(peer_in_anchor->GetOwnerNodeBarePtr());
         GE_ASSERT_NOTNULL(out_asc_node);
-        tensor_info.loop_axes.emplace(out_asc_node->attr.sched.loop_axis);
+        output_loop_axes.emplace(out_asc_node->attr.sched.loop_axis);
       }
+    }
+    for (const auto &output : node->outputs()) {
+      auto &tensor_info = tensor_attr_to_tensor_info[&output->attr];
+      tensor_info.output_tensor_attr = &output->attr;
+      tensor_info.loop_axes = output_loop_axes;
       InitTensorReuseInfoAndLifeTime(node, output, tensor_info, !is_reduce_after || is_reduce_mem_reuse,
                                      is_cube_none_db);
+      if (member_context.has_member) {
+        ReanchorSimtFusedMemberLifeStart(node, tensor_info, member_context);
+      }
       GE_ASSERT_SUCCESS(InitTensorMemInfo(graph, output, tensor_info), "Failed to init tensor info for graph [%s].",
                         graph.GetName().c_str());
       GELOGD("[MemReuse] Init node [%s]'s output tensor[%d] [%s].", node->GetNamePtr(), output->anchor.GetIdx(),

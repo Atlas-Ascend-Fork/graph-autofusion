@@ -525,8 +525,8 @@ std::unordered_set<size_t> CollectStaticMatMulMBroadcastGroupIds(
   return group_ids;
 }
 
-// Keep the final Broadcast visible to UB allocation and tiling.
-Status MarkCubeOutputBroadcast(af::AscGraph &graph, const af::AscNodePtr &load, bool &requires_common) {
+Status CollectCubeOutputBroadcastChain(const af::AscNodePtr &load, std::vector<af::AscNodePtr> &broadcasts,
+                                       std::vector<af::AscNodePtr> &chain) {
   if (load == nullptr || load->outputs().size() != 1UL || load->inputs().size() != 1UL) {
     return af::UNSUPPORTED;
   }
@@ -534,8 +534,6 @@ Status MarkCubeOutputBroadcast(af::AscGraph &graph, const af::AscNodePtr &load, 
   if (producer == nullptr || !af::ops::IsOps<af::ascir_op::Workspace>(producer->GetOwnerNode())) {
     return af::UNSUPPORTED;
   }
-  std::vector<af::AscNodePtr> broadcasts;
-  std::vector<af::AscNodePtr> chain;
   constexpr int64_t kMaxBroadcastCastElementBytes = 4;
   auto next = load;
   while (next->GetOutDataNodesSize() == 1UL) {
@@ -557,16 +555,29 @@ Status MarkCubeOutputBroadcast(af::AscGraph &graph, const af::AscNodePtr &load, 
   if (broadcasts.empty()) {
     return af::UNSUPPORTED;
   }
-  const auto &src = load->outputs[0].attr;
-  const auto &dst = broadcasts.back()->outputs[0].attr;
-  if (src.axis.size() != 2UL || src.axis != dst.axis || src.repeats.size() != 2UL || dst.repeats.size() != 2UL) {
+  return af::SUCCESS;
+}
+
+Status ValidateCubeOutputBroadcastShape(const af::AscTensorAttr &src, const af::AscTensorAttr &dst,
+                                        bool &requires_common, const std::vector<af::AxisId> &bmm_output_axes) {
+  constexpr size_t kMatrixRank = 2UL;
+  const size_t rank = src.axis.size();
+  if ((rank < kMatrixRank || (rank > kMatrixRank && src.axis != bmm_output_axes)) || src.axis != dst.axis ||
+      src.repeats.size() != rank || dst.repeats.size() != rank) {
     return af::UNSUPPORTED;
   }
   const auto eq = [](const af::Expression &lhs, const af::Expression &rhs) {
     return af::SymbolicUtils::StaticCheckEq(lhs, rhs) == af::TriBool::kTrue;
   };
+  for (size_t i = 0UL; i + kMatrixRank < rank; ++i) {
+    if (!eq(src.repeats[i], dst.repeats[i])) {
+      requires_common = true;
+      return af::UNSUPPORTED;  // Every output batch axis must remain unchanged.
+    }
+  }
+  const size_t m_index = rank - kMatrixRank;
   bool has_broadcast = false;
-  for (size_t i = 0UL; i < 2UL; ++i) {
+  for (size_t i = m_index; i < rank; ++i) {
     if (!eq(src.repeats[i], dst.repeats[i])) {
       if (!eq(src.repeats[i], kSymbolOne)) {
         return af::UNSUPPORTED;
@@ -577,19 +588,12 @@ Status MarkCubeOutputBroadcast(af::AscGraph &graph, const af::AscNodePtr &load, 
   if (!has_broadcast) {
     return af::UNSUPPORTED;
   }
-  if (!eq(src.repeats[0], dst.repeats[0])) {
-    int64_t full_m = 0;
-    int64_t full_n = 0;
-    if (!dst.repeats[0].GetConstValue(full_m) || !dst.repeats[1].GetConstValue(full_n) || full_m <= 0 ||
-        full_m > std::numeric_limits<uint16_t>::max() || full_n <= 0) {
-      requires_common = true;
-      return af::UNSUPPORTED;
-    }
-  }
-  if (std::find(broadcasts.back()->attr.sched.axis.begin(), broadcasts.back()->attr.sched.axis.end(), dst.axis[1]) ==
-      broadcasts.back()->attr.sched.axis.end()) {
-    return af::UNSUPPORTED;  // No searchable N loop remains after singleton-axis normalization.
-  }
+  return af::SUCCESS;
+}
+
+Status FoldCubeOutputBroadcastChain(af::AscGraph &graph, const af::AscTensorAttr &src,
+                                    const std::vector<af::AscNodePtr> &broadcasts,
+                                    const std::vector<af::AscNodePtr> &chain) {
   if (broadcasts.size() > 1UL) {
     for (const auto &node : chain) {
       if (node->GetInControlNodesSize() != 0UL || node->GetOutControlNodesSize() != 0UL) {
@@ -619,20 +623,296 @@ Status MarkCubeOutputBroadcast(af::AscGraph &graph, const af::AscNodePtr &load, 
                                      final_broadcast, ascgen_utils::template_semantic::kBroadcastFold) != af::SUCCESS) {
     return af::FAILED;
   }
+  return af::SUCCESS;
+}
+
+// Keep the final Broadcast visible to UB allocation and tiling.
+Status MarkCubeOutputBroadcast(af::AscGraph &graph, const af::AscNodePtr &load, bool &requires_common,
+                               const std::vector<af::AxisId> &bmm_output_axes) {
+  std::vector<af::AscNodePtr> broadcasts;
+  std::vector<af::AscNodePtr> chain;
+  auto status = CollectCubeOutputBroadcastChain(load, broadcasts, chain);
+  if (status != af::SUCCESS) {
+    return status;
+  }
+  const auto &src = load->outputs[0].attr;
+  const auto &dst = broadcasts.back()->outputs[0].attr;
+  status = ValidateCubeOutputBroadcastShape(src, dst, requires_common, bmm_output_axes);
+  if (status != af::SUCCESS) {
+    return status;
+  }
+  const size_t m_index = src.axis.size() - 2UL;
+  const size_t n_index = src.axis.size() - 1UL;
+  if (af::SymbolicUtils::StaticCheckEq(src.repeats[m_index], dst.repeats[m_index]) != af::TriBool::kTrue) {
+    int64_t full_m = 0;
+    int64_t full_n = 0;
+    if (!dst.repeats[m_index].GetConstValue(full_m) || !dst.repeats[n_index].GetConstValue(full_n) || full_m <= 0 ||
+        full_m > std::numeric_limits<uint16_t>::max() || full_n <= 0) {
+      requires_common = true;
+      return af::UNSUPPORTED;
+    }
+  }
+  if (std::find(broadcasts.back()->attr.sched.axis.begin(), broadcasts.back()->attr.sched.axis.end(),
+                dst.axis[n_index]) == broadcasts.back()->attr.sched.axis.end()) {
+    return af::UNSUPPORTED;  // No searchable N loop remains after singleton-axis normalization.
+  }
+  status = FoldCubeOutputBroadcastChain(graph, src, broadcasts, chain);
+  if (status != af::SUCCESS) {
+    return status;
+  }
+  const auto final_broadcast = broadcasts.back();
+  const std::vector<af::Expression> target_shape{dst.repeats[m_index], dst.repeats[n_index]};
+  const std::vector<af::Expression> source_shape{src.repeats[m_index], src.repeats[n_index]};
+  const std::vector<af::AxisId> batch_axes(src.axis.begin(), src.axis.begin() + m_index);
   for (const auto &node : {load, final_broadcast}) {
-    if (ascir::SetCvBroadcastShape(node, dst.repeats, dst.axis[1], src.repeats, dst.axis[0]) != af::SUCCESS) {
-      return af::FAILED;
+    GE_ASSERT_SUCCESS(
+        ascir::SetCvBroadcastShape(node, target_shape, dst.axis[n_index], source_shape, dst.axis[m_index], batch_axes));
+  }
+  return af::SUCCESS;
+}
+
+bool IsSingleUseFloatNode(const af::AscNodePtr &node) {
+  return node != nullptr && node->outputs().size() == 1UL && node->outputs[0].attr.dtype == af::DT_FLOAT &&
+         node->GetOutDataAnchor(0)->GetPeerInDataAnchors().size() == 1UL && node->GetInControlNodesSize() == 0UL &&
+         node->GetOutControlNodesSize() == 0UL;
+}
+
+af::AscNodePtr InputProducer(const af::AscNodePtr &node, int32_t index) {
+  const auto input = node->GetInDataAnchor(index);
+  return input == nullptr || input->GetPeerOutAnchor() == nullptr
+             ? nullptr
+             : std::dynamic_pointer_cast<af::AscNode>(input->GetPeerOutAnchor()->GetOwnerNode());
+}
+
+// Abs and Broadcast preserve half values exactly. A single Sub or Mul followed
+// by round-to-nearest half has the same result as the half operation: a product
+// of two half values fits exactly in float. Arithmetic chains must retain their
+// float intermediates because rounding between operations changes the result.
+bool CollectExactHalfBinaryInput(af::AscNodePtr node, std::vector<af::AscNodePtr> &unary_nodes,
+                                 std::vector<af::AscNodePtr> &upcasts, bool &has_broadcast) {
+  while (IsSingleUseFloatNode(node) && node->inputs().size() == 1UL) {
+    if (af::ops::IsOps<af::ascir_op::Cast>(node)) {
+      if (node->inputs[0].attr.dtype != af::DT_FLOAT16) {
+        return false;
+      }
+      upcasts.push_back(node);
+      return true;
+    }
+    if (!af::ops::IsOps<af::ascir_op::Abs>(node) && !af::ops::IsOps<af::ascir_op::Broadcast>(node)) {
+      return false;
+    }
+    has_broadcast = has_broadcast || !ascir::GetCvBroadcastShape(*node).empty();
+    unary_nodes.push_back(node);
+    node = InputProducer(node, 0);
+  }
+  return false;
+}
+
+bool IsHalfDowncastWithoutControlEdges(const af::AscNodePtr &cast) {
+  return !(!af::ops::IsOps<af::ascir_op::Cast>(cast) || cast->inputs().size() != 1UL || cast->outputs().size() != 1UL ||
+           cast->inputs[0].attr.dtype != af::DT_FLOAT || cast->outputs[0].attr.dtype != af::DT_FLOAT16 ||
+           cast->GetInControlNodesSize() != 0UL || cast->GetOutControlNodesSize() != 0UL);
+}
+
+bool IsStaticCvNExpansion(const std::vector<af::Expression> &source, const std::vector<af::Expression> &target) {
+  int64_t full_n = 0;
+  return !(source.size() < 2UL || target.size() != source.size() ||
+           af::SymbolicUtils::StaticCheckEq(source.back(), kSymbolOne) != af::TriBool::kTrue ||
+           !target.back().GetConstValue(full_n) || full_n <= 1 ||
+           !std::all_of(target.begin(), target.end(), [](const af::Expression &dim) { return dim.IsConstExpr(); }));
+}
+
+bool IsCvNFloatBroadcast(const af::AscNodePtr &broadcast) {
+  return !(!af::ops::IsOps<af::ascir_op::Broadcast>(broadcast) || !IsSingleUseFloatNode(broadcast) ||
+           broadcast->inputs().size() != 1UL || ascir::GetCvBroadcastShape(*broadcast).empty() ||
+           ascir::IsCvMBroadcast(*broadcast));
+}
+
+Status FoldExactHalfBinaryCasts(ascir::ImplGraph &graph) {
+  for (const auto &cast : graph.GetAllNodes()) {
+    if (!IsHalfDowncastWithoutControlEdges(cast)) {
+      continue;
+    }
+    const auto binary = InputProducer(cast, 0);
+    if (!IsSingleUseFloatNode(binary) ||
+        (!af::ops::IsOps<af::ascir_op::Sub>(binary) && !af::ops::IsOps<af::ascir_op::Mul>(binary)) ||
+        binary->inputs().size() != 2UL) {
+      continue;
+    }
+    std::vector<af::AscNodePtr> unary_nodes;
+    std::vector<af::AscNodePtr> upcasts;
+    bool has_broadcast = false;
+    if (!CollectExactHalfBinaryInput(InputProducer(binary, 0), unary_nodes, upcasts, has_broadcast) ||
+        !CollectExactHalfBinaryInput(InputProducer(binary, 1), unary_nodes, upcasts, has_broadcast) || !has_broadcast) {
+      continue;
+    }
+    unary_nodes.push_back(binary);
+    for (const auto &node : unary_nodes) {
+      node->outputs[0].attr.dtype = af::DT_FLOAT16;
+      const auto op_desc = node->GetOpDesc();
+      GE_ASSERT_NOTNULL(op_desc);
+      GE_ASSERT_NOTNULL(op_desc->MutableOutputDesc(0));
+      op_desc->MutableOutputDesc(0)->SetDataType(af::DT_FLOAT16);
+      for (uint32_t i = 0U; i < op_desc->GetAllInputsSize(); ++i) {
+        GE_ASSERT_NOTNULL(op_desc->MutableInputDesc(i));
+        op_desc->MutableInputDesc(i)->SetDataType(af::DT_FLOAT16);
+      }
+    }
+    for (const auto &upcast : upcasts) {
+      GE_ASSERT_SUCCESS(ScheduleUtils::RemoveNode(graph, upcast, upcast->GetInDataAnchor(0)->GetPeerOutAnchor()));
+    }
+    bool folded_broadcast = false;
+    for (const auto &node : unary_nodes) {
+      if (af::ops::IsOps<af::ascir_op::Broadcast>(node) && !ascir::GetCvBroadcastShape(*node).empty() &&
+          !ascir::IsCvMBroadcast(*node)) {
+        // The CV VF load already supports a padded narrow Cube tensor through
+        // DIST_BRC. Abs commutes with broadcast, so its full-width register
+        // result can feed the binary operation without materializing a full-width UB tensor.
+        GE_ASSERT_SUCCESS(ScheduleUtils::RemoveNode(graph, node, node->GetInDataAnchor(0)->GetPeerOutAnchor()));
+        folded_broadcast = true;
+      }
+    }
+    GE_ASSERT_SUCCESS(ScheduleUtils::RemoveNode(graph, cast, binary->GetOutDataAnchor(0)));
+    // Record the successful Cast transformation on this candidate. Common keeps
+    // its original broadcast layout; only the UB callback supports DIST_BRC here.
+    GE_ASSERT_SUCCESS(ascgen_utils::SetTemplateSemanticTransform(binary, ascgen_utils::template_semantic::kCast));
+    if (folded_broadcast) {
+      GE_ASSERT_SUCCESS(
+          ascgen_utils::SetTemplateSemanticTransform(binary, ascgen_utils::template_semantic::kBroadcastFold));
     }
   }
   return af::SUCCESS;
 }
 
+// An exact Half upcast commutes with N broadcast. Keep every Float operation
+// and Cast, and let the VF load broadcast the narrow Cube fragment in registers.
+// This avoids the standalone upcast/broadcast buffers without rounding a chain
+// such as Mul -> Sub to Half between its operations.
+Status FoldCvNUpcastBroadcast(ascir::ImplGraph &graph) {
+  for (const auto &broadcast : graph.GetAllNodes()) {
+    if (!IsCvNFloatBroadcast(broadcast)) {
+      continue;
+    }
+    const auto cast = InputProducer(broadcast, 0);
+    if (cast == nullptr || !af::ops::IsOps<af::ascir_op::Cast>(cast) || !IsSingleUseFloatNode(cast) ||
+        cast->inputs().size() != 1UL || cast->inputs[0].attr.dtype != af::DT_FLOAT16) {
+      continue;
+    }
+    const auto load = InputProducer(cast, 0);
+    if (load == nullptr || !af::ops::IsOps<af::ascir_op::Load>(load) || load->outputs().size() != 1UL ||
+        load->GetOutDataAnchor(0)->GetPeerInDataAnchors().size() != 1UL || load->GetInControlNodesSize() != 0UL ||
+        load->GetOutControlNodesSize() != 0UL || ascir::GetCvBroadcastShape(*load).empty() ||
+        ascir::IsCvMBroadcast(*load)) {
+      continue;
+    }
+    const auto &source = cast->inputs[0].attr.repeats;
+    const auto &target = broadcast->outputs[0].attr.repeats;
+    if (!IsStaticCvNExpansion(source, target)) {
+      continue;
+    }
+    const auto consumer = std::dynamic_pointer_cast<af::AscNode>(broadcast->GetOutDataNodes().at(0));
+    if (consumer == nullptr || consumer->attr.api.compute_type != af::ComputeType::kComputeElewise) {
+      continue;
+    }
+    // A Cast itself has no broadcasting semantics. Give it a full logical
+    // input view, whose zero N stride still addresses only the narrow Cube
+    // fragment. CV source-shape metadata keeps the physical Cube storage intact.
+    load->attr.sched = broadcast->attr.sched;
+    load->outputs[0].attr.axis = broadcast->outputs[0].attr.axis;
+    load->outputs[0].attr.repeats = target;
+    load->outputs[0].attr.strides.back() = kSymbolZero;
+    cast->attr.sched = broadcast->attr.sched;
+    cast->outputs[0].attr = broadcast->outputs[0].attr;
+    GE_ASSERT_SUCCESS(ScheduleUtils::RemoveNode(graph, broadcast, cast->GetOutDataAnchor(0)));
+    GE_ASSERT_SUCCESS(
+        ascgen_utils::SetTemplateSemanticTransform(cast, ascgen_utils::template_semantic::kBroadcastFold));
+  }
+  return af::SUCCESS;
+}
+
+// Binary Float operations support inline broadcast directly. Unlike a Cast,
+// they can keep the Cube Load's narrow physical view and let the CV VF load
+// splat each Float value in registers without a full-width intermediate.
+Status FoldCvNDirectFloatBroadcast(ascir::ImplGraph &graph) {
+  for (const auto &broadcast : graph.GetAllNodes()) {
+    if (!IsCvNFloatBroadcast(broadcast)) {
+      continue;
+    }
+    const auto load = InputProducer(broadcast, 0);
+    if (load == nullptr || !af::ops::IsOps<af::ascir_op::Load>(load) || !IsSingleUseFloatNode(load) ||
+        ascir::GetCvBroadcastShape(*load).empty() || ascir::IsCvMBroadcast(*load)) {
+      continue;
+    }
+    const auto &source = load->outputs[0].attr.repeats;
+    const auto &target = broadcast->outputs[0].attr.repeats;
+    if (!IsStaticCvNExpansion(source, target) || !std::equal(source.begin(), source.end() - 1, target.begin(),
+                                                             [](const af::Expression &lhs, const af::Expression &rhs) {
+                                                               return af::SymbolicUtils::StaticCheckEq(lhs, rhs) ==
+                                                                      af::TriBool::kTrue;
+                                                             })) {
+      continue;
+    }
+    const auto binary = std::dynamic_pointer_cast<af::AscNode>(broadcast->GetOutDataNodes().at(0));
+    if (binary == nullptr ||
+        (!af::ops::IsOps<af::ascir_op::Mul>(binary) && !af::ops::IsOps<af::ascir_op::Sub>(binary)) ||
+        binary->outputs().size() != 1UL || binary->outputs[0].attr.dtype != af::DT_FLOAT) {
+      continue;
+    }
+    GE_ASSERT_SUCCESS(ScheduleUtils::RemoveNode(graph, broadcast, load->GetOutDataAnchor(0)));
+    GE_ASSERT_SUCCESS(
+        ascgen_utils::SetTemplateSemanticTransform(binary, ascgen_utils::template_semantic::kBroadcastFold));
+  }
+  return af::SUCCESS;
+}
+
+bool PopulateCvBroadcastBatchShape(const af::AscNodePtr &node, std::vector<af::Expression> &shape,
+                                   std::vector<af::AxisId> &batch_axes) {
+  batch_axes = ascir::GetCvBroadcastBatchAxes(*node);
+  if (!batch_axes.empty()) {
+    if (node->outputs().size() != 1UL || node->outputs[0].attr.repeats.size() != batch_axes.size() + 2UL ||
+        node->outputs[0].attr.axis.size() != batch_axes.size() + 2UL ||
+        !std::equal(batch_axes.begin(), batch_axes.end(), node->outputs[0].attr.axis.begin())) {
+      return false;
+    }
+    const auto &repeats = node->outputs[0].attr.repeats;
+    shape.insert(shape.begin(), repeats.begin(), repeats.begin() + batch_axes.size());
+  }
+  return true;
+}
+
+bool HasDenseCvBroadcastLayout(const af::AscNodePtr &node, const std::vector<af::Expression> &shape,
+                               const std::vector<af::AxisId> &batch_axes) {
+  const auto &attr = node->outputs[0].attr;
+  if (attr.repeats.size() != shape.size() || attr.strides.size() != shape.size() ||
+      (!batch_axes.empty() &&
+       (attr.axis.size() != shape.size() || !std::equal(batch_axes.begin(), batch_axes.end(), attr.axis.begin())))) {
+    return false;
+  }
+  const auto eq = [](const af::Expression &lhs, const af::Expression &rhs) {
+    return af::SymbolicUtils::StaticCheckEq(lhs, rhs) == af::TriBool::kTrue;
+  };
+  af::Expression dense_stride = kSymbolOne;
+  for (size_t i = shape.size(); i > 0UL; --i) {
+    const size_t index = i - 1UL;
+    if (!eq(attr.repeats[index], shape[index]) ||
+        (!eq(shape[index], kSymbolOne) && !eq(attr.strides[index], dense_stride))) {
+      return false;
+    }
+    dense_stride = dense_stride * shape[index];
+  }
+  return true;
+}
+
 bool IsSupportedOutputBroadcastGraph(const ascir::ImplGraph &graph) {
   std::vector<af::Expression> shape;
+  std::vector<af::AxisId> batch_axes;
   for (const auto &node : graph.GetAllNodes()) {
     const auto tagged_shape = ascir::GetCvBroadcastShape(*node);
     if (!tagged_shape.empty()) {
       shape = tagged_shape;
+      if (!PopulateCvBroadcastBatchShape(node, shape, batch_axes)) {
+        return false;
+      }
       break;
     }
   }
@@ -653,15 +933,7 @@ bool IsSupportedOutputBroadcastGraph(const ascir::ImplGraph &graph) {
       if (af::SymbolicUtils::StaticCheckEq(offset, kSymbolZero) != af::TriBool::kTrue) {
         return false;
       }
-      const auto &attr = node->outputs[0].attr;
-      if (attr.repeats.size() != 2UL || attr.strides.size() != 2UL) {
-        return false;
-      }
-      const auto eq = [](const af::Expression &lhs, const af::Expression &rhs) {
-        return af::SymbolicUtils::StaticCheckEq(lhs, rhs) == af::TriBool::kTrue;
-      };
-      if (!eq(attr.repeats[0], shape[0]) || !eq(attr.repeats[1], shape[1]) || !eq(attr.strides[0], shape[1]) ||
-          !eq(attr.strides[1], kSymbolOne)) {
+      if (!HasDenseCvBroadcastLayout(node, shape, batch_axes)) {
         return false;
       }
       continue;
@@ -864,6 +1136,16 @@ af::Status CubeFusionCaseGenerator::SwapCastBrcAndGenNddma(const af::AscNodePtr 
 Status CubeFusionCaseGenerator::GeneratorUbTask(const std::vector<::ascir::ImplGraph> &grouped_graphs,
                                                 ScheduleTask &ub_task, std::vector<ScheduleTask> &tasks) {
   std::vector<::ascir::ImplGraph> tmp_grouped_graphs;
+  constexpr size_t kMatMulOutputCount = 1UL;
+  std::vector<af::AxisId> bmm_output_axes;
+  for (const auto &grouped_graph : grouped_graphs) {
+    for (const auto &node : grouped_graph.GetAllNodes()) {
+      if (af::ops::IsOps<af::ascir_op::BatchMatMul>(node) && node->outputs().size() == kMatMulOutputCount) {
+        // Consumer padding must not create new native batch or matrix axes.
+        bmm_output_axes = node->outputs[0].attr.axis;
+      }
+    }
+  }
   for (auto &grouped_graph : grouped_graphs) {
     ascir::ImplGraph optimize_graph((grouped_graph.GetName() + "_ub").c_str());
     if (!optimize_graph.CopyFrom(grouped_graph)) {
@@ -883,8 +1165,8 @@ Status CubeFusionCaseGenerator::GeneratorUbTask(const std::vector<::ascir::ImplG
       if (input_anchor != nullptr && input_anchor->GetPeerOutAnchor() != nullptr &&
           af::ops::IsOps<af::ascir_op::Workspace>(input_anchor->GetPeerOutAnchor()->GetOwnerNode())) {
         bool requires_common = false;
-        const auto status =
-            MarkCubeOutputBroadcast(optimize_graph, std::dynamic_pointer_cast<af::AscNode>(node), requires_common);
+        const auto status = MarkCubeOutputBroadcast(optimize_graph, std::dynamic_pointer_cast<af::AscNode>(node),
+                                                    requires_common, bmm_output_axes);
         if (requires_common) {
           return af::SUCCESS;  // M broadcast without a valid full-M extent has no UB candidate.
         }
@@ -922,6 +1204,9 @@ Status CubeFusionCaseGenerator::GeneratorUbTask(const std::vector<::ascir::ImplG
         }
       }
     }
+    GE_ASSERT_SUCCESS(FoldExactHalfBinaryCasts(optimize_graph));
+    GE_ASSERT_SUCCESS(FoldCvNUpcastBroadcast(optimize_graph));
+    GE_ASSERT_SUCCESS(FoldCvNDirectFloatBroadcast(optimize_graph));
     tmp_grouped_graphs.emplace_back(optimize_graph);
     if (HasBroadCastNode(optimize_graph) || !IsSupportedOutputBroadcastGraph(optimize_graph)) {
       GELOGW("The graph %s still contains broadcast nodes and does not support generating ub task.",

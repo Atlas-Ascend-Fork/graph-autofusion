@@ -11,8 +11,11 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <functional>
 #include <cstring>
+#include <initializer_list>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1626,6 +1629,52 @@ af::AscGraph BuildPostReduceDynamicIndexExprDivGraph() {
   return graph;
 }
 
+// gather → truediv(IndexExpr 除数) → add → store，无 Reduce。
+// 复现 tc_af_inductor_RmsNorm_decompose_iter4_0021_dyn 的第二个融合图形态：
+// IndexExpr 在输出链上，output_store 回溯会经过它。
+af::AscGraph BuildNoReduceDynamicIndexExprDivGraph() {
+  af::AscGraph graph("indirect_load_noreduce_dynamic_div_ut_graph");
+  const af::Expression rows = graph.CreateSizeVar("rows");
+  const af::Expression cols = graph.CreateSizeVar("cols");
+  const af::Expression src_cols = graph.CreateSizeVar("src_cols");
+  const auto a0 = graph.CreateAxis("a0", rows);
+  const auto a1 = graph.CreateAxis("a1", cols);
+  const std::vector<af::AxisId> sched_axes = {a0.id, a1.id};
+  const std::vector<af::Expression> gather_repeats = {rows, cols};
+  const std::vector<af::Expression> gather_strides = {cols, af::sym::kSymbolOne};
+  const std::vector<af::Expression> source_repeats = {rows, src_cols};
+  const std::vector<af::Expression> source_strides = {src_cols, af::sym::kSymbolOne};
+
+  af::ascir_op::Data x("x", graph);
+  x.ir_attr.SetIndex(0);
+  SetNodeView(x, af::DT_FLOAT, sched_axes, source_repeats, source_strides);
+  af::ascir_op::Load input_load("input_load");
+  input_load.x = x.y;
+  SetNodeView(input_load, af::DT_FLOAT, sched_axes, source_repeats, source_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, sched_axes, gather_repeats, gather_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, sched_axes, gather_repeats, gather_strides);
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_load.y;
+  indirect_load.ir_attr.SetAxis(1);
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(src_cols);
+  SetNodeView(indirect_load, af::DT_FLOAT, sched_axes, gather_repeats, gather_strides);
+
+  af::ascir_op::TrueDiv true_div("true_div");
+  true_div.x1 = indirect_load.y;
+  SetNodeView(true_div, af::DT_FLOAT, sched_axes, gather_repeats, gather_strides);
+  SetVectorApi(true_div);
+  BuildDynamicIndexExprDivisorChain(graph, cols, sched_axes, gather_repeats, gather_strides, true_div);
+  BuildPostDivAddStoreTail(graph, true_div.y, sched_axes, gather_repeats, gather_strides);
+  return graph;
+}
+
 af::AscGraph BuildShapeEnlargingInputPreGraph() {
   af::AscGraph graph("indirect_load_shape_enlarging_input_pre_ut_graph");
   const af::Expression x_s0 = graph.CreateSizeVar(2);
@@ -2147,6 +2196,147 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsTransposedZeroStrideBroadcast
   EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
 }
 
+// 转置 + 切片间隙复合视图（rand_fuzz_0136 形态）：gather 轴（stride=1）位于逻辑 dim0，
+// 其余轴为非稠密切片（strides 为原张量 [100,100,39,71] 的维度乘积），行主序单调与倍数链
+// 证明均断裂。仅 allow_non_overlapping_permuted=true（SIMT）时按 stride 升序逐维跨度检查
+// （1→71→2769→276900）判 kStrided，物理重复等于逻辑 sizes（每个逻辑元素是独立物理地址）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesPermutedGappedLayoutForSimt) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1, 2, 3},
+      {af::Symbol(71), af::Symbol(51), af::Symbol(51), af::Symbol(20)},
+      {af::Symbol(1), af::Symbol(276900), af::Symbol(2769), af::Symbol(71)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  // 既有两个放行旗标不覆盖该布局。
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, true, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, false, false, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats, view.sizes);
+}
+
+// 升序跨度证明对物理重叠、互质混洗与非法维维持拒绝：某维 stride < 已覆盖跨度即断；
+// size<=0 / 负 stride 的维位于单调断裂点之外时同样拒绝。
+TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsOverlappingLayoutWithPermutedFlag) {
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  // 物理重叠：strides=[1,1] 时元素 (i,j)->i+j 交叠。
+  const ascgen_utils::indirect_load::LogicalTensorView overlapping = {
+      {0, 1}, {af::Symbol(2), af::Symbol(3)}, {af::Symbol(1), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(overlapping, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  // stride 互质混洗：[2,3] strides=[3,2]，stride=3 落在已覆盖跨度 [0,5) 内。
+  const ascgen_utils::indirect_load::LogicalTensorView coprime_shuffle = {
+      {0, 1}, {af::Symbol(2), af::Symbol(3)}, {af::Symbol(3), af::Symbol(2)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(coprime_shuffle, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  // 行间物理重叠：(2,3,4)/[10,4,1] 第二行起点 10 落在首行跨度 [0,12) 内。
+  const ascgen_utils::indirect_load::LogicalTensorView overlapping_rows = {
+      {0, 1, 2}, {af::Symbol(2), af::Symbol(3), af::Symbol(4)}, {af::Symbol(10), af::Symbol(4), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(overlapping_rows, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  // 非法维位于单调断裂点之外：dim0 size=0 / stride<0 在单调循环中未被检查，由升序跨度证明拒绝。
+  const ascgen_utils::indirect_load::LogicalTensorView empty_outer_dim = {
+      {0, 1, 2}, {af::Symbol(0), af::Symbol(3), af::Symbol(4)}, {af::Symbol(100), af::Symbol(2), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(empty_outer_dim, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+
+  const ascgen_utils::indirect_load::LogicalTensorView negative_outer_stride = {
+      {0, 1, 2}, {af::Symbol(2), af::Symbol(3), af::Symbol(4)}, {af::Symbol(-100), af::Symbol(2), af::Symbol(1)}};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(negative_outer_stride, layout, false, false, true),
+            af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+}
+
+// 转置 + 间隙 + 零步长广播轴：倍数链断裂（13 != 12）但 13 >= 已覆盖跨度 12，升序跨度证明
+// 成立；零步长轴仍受 allow_transposed_zero_stride_broadcast 门控，physical_repeats 置 1。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesPermutedGappedZeroStrideLayoutForSimt) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1, 2, 3},
+      {af::Symbol(2), af::Symbol(3), af::Symbol(4), af::Symbol(5)},
+      {af::Symbol(13), af::Symbol(1), af::Symbol(3), af::Symbol(0)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, false, false, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, false, true, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats,
+            (std::vector<af::Expression>{af::Symbol(2), af::Symbol(3), af::Symbol(4), af::Symbol(1)}));
+}
+
+// rand_fuzz_0136 形态：gather 数据表视图 (71,51,51,20)/strides=[1,276900,2769,71]，gather 轴
+// （stride=1）位于逻辑 dim0，其余轴为非稠密切片（Inductor 把 slice/amin 折进 index_select）。
+af::AscGraph BuildPermutedGappedIndirectLoadGraph() {
+  af::AscGraph graph("indirect_load_permuted_gapped_ut_graph");
+  const std::vector<af::Expression> input_sizes = {af::Symbol(71L), af::Symbol(51L), af::Symbol(51L), af::Symbol(20L)};
+  const std::vector<af::Expression> input_strides = {af::Symbol(1L), af::Symbol(276900L), af::Symbol(2769L),
+                                                     af::Symbol(71L)};
+  const std::vector<af::Expression> output_sizes = {af::Symbol(4L), af::Symbol(51L), af::Symbol(51L), af::Symbol(20L)};
+  const std::vector<af::Expression> output_strides = {af::Symbol(52020L), af::Symbol(1020L), af::Symbol(20L),
+                                                      af::Symbol(1L)};
+  std::vector<af::AxisId> input_axes;
+  std::vector<af::AxisId> output_axes;
+  for (size_t dim = 0UL; dim < input_sizes.size(); ++dim) {
+    input_axes.push_back(graph.CreateAxis(("permuted_input" + std::to_string(dim)).c_str(), input_sizes[dim]).id);
+    output_axes.push_back(graph.CreateAxis(("permuted_output" + std::to_string(dim)).c_str(), output_sizes[dim]).id);
+  }
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetNodeView(data, af::DT_FLOAT, input_axes, input_sizes, input_strides);
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  SetNodeView(load, af::DT_FLOAT, input_axes, input_sizes, input_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, output_axes, output_sizes, output_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, output_axes, output_sizes, output_strides);
+  af::ascir_op::IndirectLoad il("indirect_load");
+  il.x1 = load.y;
+  il.x2 = index_load.y;
+  il.ir_attr.SetAxis(0L);
+  SetNodeView(il, af::DT_FLOAT, output_axes, output_sizes, output_strides);
+  af::ascir_op::Store store("store");
+  store.x = il.y;
+  SetNodeView(store, af::DT_FLOAT, output_axes, output_sizes, output_strides);
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, output_axes, output_sizes, output_strides);
+  return graph;
+}
+
+// [转置+切片复合视图] rand_fuzz_0136 图级回归：修复前 SIMD/SIMT/SK 候选全部因输入布局不支持
+// 被拒、图零候选显式失败。修复后仅 SIMT 候选生成（SIMD/SK 的批量搬运假设未验证，维持拒绝），
+// 候选保留原视图。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtAcceptsPermutedGappedInputLayout) {
+  auto graph = BuildPermutedGappedIndirectLoadGraph();
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  const auto simt = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt, graphs.end());
+  EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimd), graphs.end());
+  EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSK), graphs.end());
+  ascgen_utils::indirect_load::TemplateLogicalView logical_view;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(simt->FindNode("indirect_load"), logical_view),
+            af::SUCCESS);
+  EXPECT_EQ(logical_view.input.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(logical_view.input.strides,
+            (std::vector<af::Expression>{af::Symbol(1L), af::Symbol(276900L), af::Symbol(2769L), af::Symbol(71L)}));
+  EXPECT_EQ(logical_view.input.physical_repeats,
+            (std::vector<af::Expression>{af::Symbol(71L), af::Symbol(51L), af::Symbol(51L), af::Symbol(20L)}));
+}
+
 TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsInvalidLogicalLayout) {
   ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
   const ascgen_utils::indirect_load::LogicalTensorView rank_mismatch = {
@@ -2546,21 +2736,46 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkBuildsInputInnerAxisFromInputBound
   ExpectAxisNames(sk_graph, input_inner_axis->from, {"z2", "z3"});
 }
 
-// SK 模板 boundary 随输出视图连续性取值：axis=0 且输出视图行主序连续时取输出 rank（outer=
-// 完整输出，避免合成单轴使 IL 全量驻留被 UB filter 淘汰）；首轴尺寸为 1、stride 为 0 的不连续
-// 视图（torchair embedding 产物 [1, N]/[0, 1]）调度期无法合并到模板 outer 轴，保持 gather 轴位置。
+// SK 模板 boundary 随输出视图连续性与 index 形态取值：axis=0、输出视图行主序连续且 index 逻辑视图
+// 为纯标量广播（各轴 stride 全 0）时取输出 rank（outer=完整输出，避免合成单轴使 IL 全量驻留被 UB
+// filter 淘汰）；首轴尺寸为 1、stride 为 0 的不连续视图（torchair embedding 产物 [1, N]/[0, 1]）
+// 调度期无法合并到模板 outer 轴，保持 gather 轴位置。连续视图下 index 非标量广播（多行 embedding
+// 的 [rows, width]/[1, 0] 广播视图、稠密 index）同样保持 gather 轴位置：逐元素 outer 使 index
+// 边界 Load 的 GM 偏移随元素滑动，与 IndirectLoadSk 的 index 全量驻留契约冲突。
 TEST(IndirectLoadScheduleCaseGeneratorTest, SkBoundaryFollowsOutputViewContinuity) {
   af::AscGraph graph("sk_boundary_view_ut_graph");
   const auto rows = graph.CreateSizeVar(1L);
   const auto width = graph.CreateSizeVar(64L);
   const auto out_axis0 = graph.CreateAxis("out0", rows);
   const auto out_axis1 = graph.CreateAxis("out1", width);
+  const std::vector<af::AxisId> out_axes = {out_axis0.id, out_axis1.id};
+  const std::vector<af::Expression> out_repeats = {rows, width};
   af::ascir_op::IndirectLoad indirect_load("indirect_load");
   const auto il_node = graph.AddNode(indirect_load);
   ASSERT_NE(il_node, nullptr);
-  SetNodeView(indirect_load, af::DT_FLOAT, {out_axis0.id, out_axis1.id}, {rows, width}, {af::ops::Zero, af::ops::One});
+  SetNodeView(indirect_load, af::DT_FLOAT, out_axes, out_repeats, {af::ops::Zero, af::ops::One});
 
+  // index 逻辑视图与输出同形 [rows, width]，strides 按用例设置（input/output 取 dense 连续布局）。
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  view.input.axis_ids = out_axes;
+  view.input.sizes = out_repeats;
+  view.input.strides = {width, af::ops::One};
+  view.index.axis_ids = out_axes;
+  view.index.sizes = out_repeats;
+  view.output.axis_ids = out_axes;
+  view.output.sizes = out_repeats;
+  view.output.strides = {width, af::ops::One};
+  const auto set_index_strides = [&view, &il_node](const std::vector<af::Expression> &strides) {
+    view.index.strides = strides;
+    ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view.input, view.input), af::SUCCESS);
+    ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view.index, view.index), af::SUCCESS);
+    ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateLogicalView(il_node, view), af::SUCCESS);
+  };
+
+  // 标量广播 index + 不连续输出视图：保持 gather 轴位置。
+  set_index_strides({af::ops::Zero, af::ops::Zero});
   EXPECT_FALSE(optimize::indirect_load_detail::IsOutputViewContinuous(il_node));
+  EXPECT_TRUE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
   EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
 
   // 尺寸为 1 的首轴 stride 须等于后续轴跨度（repeats[a1] * strides[a1]）才视为连续。
@@ -2569,6 +2784,15 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkBoundaryFollowsOutputViewContinuit
   EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 2UL);
   // gather 轴不在首维时 boundary 始终取 gather 轴位置。
   EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 1UL), 1UL);
+
+  // 连续视图但 index 沿 a1 广播（多行 embedding 的 [rows, width]/[1, 0]）：保持 gather 轴位置。
+  set_index_strides({af::ops::One, af::ops::Zero});
+  EXPECT_FALSE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
+  // 稠密 index（[rows, width]/[width, 1]）同理。
+  set_index_strides({width, af::ops::One});
+  EXPECT_FALSE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, GeneratorTaskKeepsSkPartitionOrder) {
@@ -2751,7 +2975,141 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, StaticDirectGmSimtPrebuildsWarpGroup
     EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(group_size)), af::TriBool::kTrue);
     EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(groups->size, af::Symbol((total + group_size - 1L) / group_size)),
               af::TriBool::kTrue);
+    EXPECT_EQ(axes.tile_group_elements, 0L);
   }
+}
+
+// [动态 shape 直出 SIMT 分组] 外层尺寸为运行期符号时无法取总长：tile 外层轴按 32 个元素一组计数
+// （tiling 据此求出块数），tile 内层保持 1 个元素使通用的「tile 不超过轴长」约束对任意运行期尺寸成立；
+// 分组大小记入 TemplateAxes，供调用生成层把块号换算成元素范围。
+TEST(IndirectLoadScheduleCaseGeneratorTest, RuntimeDirectGmSimtCountsWarpSizedGroups) {
+  af::AscGraph graph("simt_runtime_group_ut_graph");
+  const af::Expression rows = graph.CreateSizeVar("s0");
+  const auto a = graph.CreateAxis("a", rows);
+  const auto table = graph.CreateAxis("table", af::Symbol(1024L));
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetNodeView(data, af::DT_FLOAT, {table.id}, {table.size}, {af::ops::One});
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  SetNodeView(load, af::DT_FLOAT, {table.id}, {table.size}, {af::ops::One});
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::IndirectLoad il("indirect_load");
+  il.x1 = load.y;
+  il.x2 = index_load.y;
+  il.ir_attr.SetAxis(0L);
+  SetNodeView(il, af::DT_FLOAT, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::Store store("store");
+  store.x = il.y;
+  SetNodeView(store, af::DT_FLOAT, {a.id}, {a.size}, {af::ops::One});
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, {a.id}, {a.size}, {af::ops::One});
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  const auto candidate = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(candidate, graphs.end());
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(candidate->FindNode("indirect_load"), axes), af::SUCCESS);
+  const auto *inner = candidate->FindAxis(axes.tile_inner_axis);
+  const auto *groups = candidate->FindAxis(axes.tile_outer_axis);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_NE(groups, nullptr);
+  EXPECT_EQ(axes.tile_group_elements, 32L);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(1L)), af::TriBool::kTrue);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(groups->size, af::sym::Ceiling(rows / af::Symbol(32L))),
+            af::TriBool::kTrue);
+}
+
+// 二维 gather 图：输出 `{行数, 行宽}`（行数为 0 时取运行期尺寸，否则为常量），索引视图与输出同形状，
+// gather 轴以外的维度零步长。
+af::AscGraph BuildRowGatherGraph(int64_t gather_axis, int64_t row_width, int64_t rows) {
+  af::AscGraph graph("simt_runtime_row_group_ut_graph");
+  const af::Expression row_count = rows > 0L ? af::Expression(af::Symbol(rows)) : graph.CreateSizeVar("s0");
+  const auto a = graph.CreateAxis("a", row_count);
+  const auto w = graph.CreateAxis("w", af::Symbol(row_width));
+  const auto table = graph.CreateAxis("table", af::Symbol(1024L));
+  const std::vector<af::Expression> index_strides = gather_axis == 0L
+                                                        ? std::vector<af::Expression>{af::ops::One, af::ops::Zero}
+                                                        : std::vector<af::Expression>{af::ops::Zero, af::ops::One};
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetNodeView(data, af::DT_FLOAT, {table.id, w.id}, {table.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  SetNodeView(load, af::DT_FLOAT, {table.id, w.id}, {table.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, {a.id, w.id}, {a.size, w.size}, index_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, {a.id, w.id}, {a.size, w.size}, index_strides);
+  af::ascir_op::IndirectLoad il("indirect_load");
+  il.x1 = load.y;
+  il.x2 = index_load.y;
+  il.ir_attr.SetAxis(gather_axis);
+  SetNodeView(il, af::DT_FLOAT, {a.id, w.id}, {a.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Store store("store");
+  store.x = il.y;
+  SetNodeView(store, af::DT_FLOAT, {a.id, w.id}, {a.size, w.size}, {w.size, af::ops::One});
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, {a.id, w.id}, {a.size, w.size}, {w.size, af::ops::One});
+  return graph;
+}
+
+// [动态 shape 直出 SIMT 分组·二维] 沿轴 0 gather 的二维输出按整行分组（至多 8 行，每组不超过 1024 个元素；
+// 单行超过 1024 个元素时不分组），
+// 块边界不切行；沿其他轴 gather 的输出不分组，保持逐元素 tile。
+TEST(IndirectLoadScheduleCaseGeneratorTest, RuntimeDirectGmSimtGroupsWholeRowsForAxis0Gather) {
+  // (gather 轴, 行宽, 期望的每组元素数)
+  for (const auto &[gather_axis, row_width, group_elements] :
+       std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
+           {0L, 1L, 32L}, {0L, 128L, 1024L}, {0L, 256L, 1024L}, {0L, 1024L, 1024L}, {0L, 4096L, 0L}, {1L, 128L, 0L}}) {
+    af::AscGraph graph = BuildRowGatherGraph(gather_axis, row_width, 0L);
+    optimize::IndirectLoadScheduleCaseGenerator generator;
+    std::vector<af::AscGraph> graphs;
+    std::vector<std::string> scores;
+    ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+    const auto candidate = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+    ASSERT_NE(candidate, graphs.end());
+    ascgen_utils::indirect_load::TemplateAxes axes;
+    ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(candidate->FindNode("indirect_load"), axes), af::SUCCESS);
+    const auto *inner = candidate->FindAxis(axes.tile_inner_axis);
+    ASSERT_NE(inner, nullptr);
+    EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(1L)), af::TriBool::kTrue);
+    EXPECT_EQ(axes.tile_group_elements, group_elements);
+  }
+}
+
+// [静态 shape 直出 SIMT 分组·二维] 行宽不超过 1024 的静态输出同样按整行分组：128 行 x 128 列分为 16 组，
+// 每块至少处理 8 整行，而不是固定每组 32 个元素。
+TEST(IndirectLoadScheduleCaseGeneratorTest, StaticDirectGmSimtGroupsWholeRows) {
+  af::AscGraph graph = BuildRowGatherGraph(0L, 128L, 128L);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  const auto candidate = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(candidate, graphs.end());
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(candidate->FindNode("indirect_load"), axes), af::SUCCESS);
+  const auto *inner = candidate->FindAxis(axes.tile_inner_axis);
+  const auto *groups = candidate->FindAxis(axes.tile_outer_axis);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_NE(groups, nullptr);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(8L * 128L)), af::TriBool::kTrue);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(groups->size, af::Symbol(16L)), af::TriBool::kTrue);
+  EXPECT_EQ(axes.tile_group_elements, 0L);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, SkRestoresWindowReuseInfoAfterPartition) {
@@ -3270,6 +3628,16 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, PostReduceDynamicIndexExprDivisorKee
   std::vector<std::string> score_functions;
   // 修复前：SIMT lowering 反向 walk 到无输入的 IndexExpr 除数节点触发缺输入断言，
   // Generate 整体失败（tc_af_inductor_gather_reduce_dy_0028 的 Optimize fail）。
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  EXPECT_NE(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt), graphs.end());
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, NoReduceDynamicIndexExprDivisorKeepsSimtCandidate) {
+  auto graph = BuildNoReduceDynamicIndexExprDivGraph();
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+
   ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
   EXPECT_NE(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt), graphs.end());
 }
@@ -8133,4 +8501,167 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, KeepsAxisWhenMaxMatchesGatherDim) {
   const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
   ASSERT_NE(simt_iter, graphs.end());
   EXPECT_EQ(GetIndirectLoadAxisAttr(*simt_iter, "indirect_load"), 1);
+}
+
+// [embedding-bag 规约直出·调度层] Rank3 embedding-bag（表 [rows,128] f32、索引 [batch,tail]
+// i32、IL axis=0 输出 [batch,payload,tail]、尾轴 Sum 直出）：SIMT 默认候选须被
+// TryMarkEmbeddingBagReduce 标记为 kEmbeddingBagReduce（专用 RA 行主布局实现），
+// 且候选数/模板角色不受影响。
+struct EmbeddingBagAxes {
+  af::Expression s0;
+  af::Expression s1;
+  af::Expression s2;
+  af::Expression s3;
+  af::Axis x0;
+  af::Axis x1;
+  af::Axis y2;
+  af::Axis y1;
+  af::Axis y3;
+};
+
+// 数据与负载节点：表 [rows,payload] f32、索引 [batch,tail] i32 及两个 MTE2 load。
+EmbeddingBagAxes BuildEmbeddingBagDataNodes(af::AscGraph &graph, af::ascir_op::Load &input_load,
+                                            af::ascir_op::Load &index_load) {
+  EmbeddingBagAxes a;
+  a.s0 = graph.CreateSizeVar(11734);
+  a.s1 = af::Expression(af::Symbol(128));
+  a.s2 = graph.CreateSizeVar(128);
+  a.s3 = graph.CreateSizeVar(50);
+  a.x0 = graph.CreateAxis("x0", a.s0);
+  a.x1 = graph.CreateAxis("x1", a.s1);
+  a.y2 = graph.CreateAxis("y2", a.s2);
+  a.y1 = graph.CreateAxis("y1", a.s1);
+  a.y3 = graph.CreateAxis("y3", a.s3);
+  af::ascir_op::Data x("x", graph);
+  x.ir_attr.SetIndex(0);
+  SetNodeView(x, af::DT_FLOAT, {a.x0.id, a.x1.id}, {a.s0, a.s1}, {a.s1, af::sym::kSymbolOne});
+  x.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  x.attr.api.type = af::ApiType::kAPITypeBuffer;
+  input_load.x = x.y;
+  // 表视图按 IL 输出轴投影 [rows, payload, tail]：gather 轴 repeat 为表行数，行 stride=payload、
+  // payload stride=1、尾轴 stride=0（行主表 [rows,payload] 沿尾轴广播），分类为 kZeroStrideCompact。
+  // gather 轴 repeat 不得写成 1 且 payload stride 不得写成行 stride——{0,payload,0} 非单调带空洞，
+  // 严格分类为 kUnsupported，全部模板候选在 PreparePhysicalViews 即被淘汰。
+  SetNodeView(input_load, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s0, a.s1, a.s3},
+              {a.s1, af::sym::kSymbolOne, af::ops::Zero});
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, {a.y2.id, a.y3.id}, {a.s2, a.s3}, {a.s3, af::sym::kSymbolOne});
+  index.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  index.attr.api.type = af::ApiType::kAPITypeBuffer;
+  index_load.x = index.y;
+  // 索引视图广播到 IL 输出逻辑空间 [batch, payload(广播), tail]：ValidateIndirectLoadNode 要求
+  // index 各维 repeat 等于 IL 输出，payload 维以 stride=0 表达广播。
+  SetNodeView(index_load, af::DT_INT32, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, a.s3},
+              {a.s3, af::ops::Zero, af::sym::kSymbolOne});
+  return a;
+}
+
+// 计算与输出节点：IL（axis=0）、可选 Abs、尾轴 Sum、Store、Output。
+void BuildEmbeddingBagComputeNodes(af::AscGraph &graph, const EmbeddingBagAxes &a, af::ascir_op::Load &input_load,
+                                   af::ascir_op::Load &index_load, bool with_abs) {
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_load.y;
+  indirect_load.ir_attr.SetAxis(0);
+  SetNodeView(indirect_load, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, a.s3},
+              {a.s1 * a.s3, a.s3, af::sym::kSymbolOne});
+  af::ascir_op::Sum sum("sum");
+  if (with_abs) {
+    af::ascir_op::Abs abs_node("abs_node");
+    abs_node.x = indirect_load.y;
+    SetNodeView(abs_node, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, a.s3},
+                {a.s1 * a.s3, a.s3, af::sym::kSymbolOne});
+    SetVectorApi(abs_node);
+    sum.x = abs_node.y;
+  } else {
+    sum.x = indirect_load.y;
+  }
+  sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  SetNodeView(sum, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, af::sym::kSymbolOne},
+              {a.s1, af::sym::kSymbolOne, af::ops::Zero});
+  af::ascir_op::Store store("store");
+  store.x = sum.y;
+  SetNodeView(store, af::DT_FLOAT, {a.y2.id, a.y1.id}, {a.s2, a.s1}, {a.s1, af::sym::kSymbolOne});
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+  af::ascir_op::Output y_out("y");
+  y_out.ir_attr.SetIndex(0);
+  y_out.x = store.y;
+  SetNodeView(y_out, af::DT_FLOAT, {a.y2.id, a.y1.id}, {a.s2, a.s1}, {a.s1, af::sym::kSymbolOne});
+  y_out.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  y_out.attr.api.type = af::ApiType::kAPITypeBuffer;
+}
+
+af::AscGraph BuildEmbeddingBagReduceGraph(bool with_abs = false) {
+  af::AscGraph graph("embedding_bag_reduce_ut_graph");
+  af::ascir_op::Load input_load("input_load");
+  af::ascir_op::Load index_load("index_load");
+  const auto axes = BuildEmbeddingBagDataNodes(graph, input_load, index_load);
+  BuildEmbeddingBagComputeNodes(graph, axes, input_load, index_load, with_abs);
+  return graph;
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, EmbeddingBagReduceMarksSimtCandidate) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  auto graph = BuildEmbeddingBagReduceGraph();
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto indirect_load = simt_iter->FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  // 形态判定命中：SIMT 默认候选标记专用实现（RA 行主布局）。
+  ascgen_utils::indirect_load::Implementation implementation = ascgen_utils::indirect_load::Implementation::kDefault;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetImplementation(indirect_load, implementation), af::SUCCESS);
+  EXPECT_EQ(implementation, ascgen_utils::indirect_load::Implementation::kEmbeddingBagReduce);
+  // 访问分析：embedding-bag 形态（can_use_simt_structured）。
+  ascgen_utils::indirect_load::IndirectLoadAccessInfo access_info;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetIndirectLoadAccessInfo(indirect_load, access_info), af::SUCCESS);
+  EXPECT_TRUE(access_info.can_use_simt_structured);
+  // 命中后 gather 轴分块出的 tile 内轴对齐到 payload（块边界只落在整组边界）。
+  const af::AxisId gather_axis_id = indirect_load->outputs()[0]->attr.axis[0];
+  const std::function<bool(int64_t)> descends_from_gather = [&](const int64_t axis_id) -> bool {
+    if (axis_id == static_cast<int64_t>(gather_axis_id)) {
+      return true;
+    }
+    const auto *axis = simt_iter->FindAxis(axis_id);
+    return axis != nullptr && std::any_of(axis->from.begin(), axis->from.end(), descends_from_gather);
+  };
+  // Generate 之后 gather 轴与 payload 轴已合并（Merged），每核分块/tile 轴在 tiling 阶段才由它
+  // 切分得到：对齐要求落在沿 gather 轴继承的合并轴上。
+  int64_t aligned_tile_axes = 0L;
+  for (const auto &axis : simt_iter->GetAllAxis()) {
+    if (axis == nullptr || axis->type != af::Axis::Type::kAxisTypeMerged || !descends_from_gather(axis->id)) {
+      continue;
+    }
+    int64_t align = 0L;
+    ASSERT_TRUE(axis->align.GetConstValue(align));
+    EXPECT_EQ(align, 128L);
+    ++aligned_tile_axes;
+  }
+  EXPECT_EQ(aligned_tile_axes, 1L);
+}
+
+// [embedding-bag 规约直出·调度层·负例] 索引与 Sum 间插入非直接消费者（Abs）时，SIMT 候选
+// 保持默认实现（TryMarkEmbeddingBagReduce 拒绝非直接 post-Reduce）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, EmbeddingBagReduceRejectsNonDirectConsumer) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  auto graph = BuildEmbeddingBagReduceGraph(/*with_abs=*/true);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto simt_il = simt_iter->FindNode("indirect_load");
+  ASSERT_NE(simt_il, nullptr);
+  ascgen_utils::indirect_load::Implementation implementation = ascgen_utils::indirect_load::Implementation::kDefault;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetImplementation(simt_il, implementation), af::SUCCESS);
+  EXPECT_EQ(implementation, ascgen_utils::indirect_load::Implementation::kDefault);
 }

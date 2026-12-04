@@ -337,9 +337,9 @@ std::vector<std::vector<int64_t>> MergedGroups(ascir::ImplGraph &impl_graph,
   return LimitContinuousGroupsForGather(merged_groups, loop_axis_count);
 }
 
-bool HasCvMBroadcast(const ascir::ImplGraph &impl_graph) {
+bool HasCvBroadcastWithFixedAxes(const ascir::ImplGraph &impl_graph) {
   for (const auto &node : impl_graph.GetAllNodes()) {
-    if (ascir::IsCvMBroadcast(*node)) {
+    if (ascir::IsCvMBroadcast(*node) || !ascir::GetCvBroadcastBatchAxes(*node).empty()) {
       return true;
     }
   }
@@ -1359,7 +1359,7 @@ Status Optimizer::RemoveAllZeroStrideLoopAxis(ascir::ImplGraph &owner_graph) {
 }
 
 Status Optimizer::MergeContinuousAxis(ascir::ImplGraph &impl_graph, ascir::CubeTemplateType cube_type) {
-  if (HasCvMBroadcast(impl_graph)) {
+  if (HasCvBroadcastWithFixedAxes(impl_graph)) {
     return af::SUCCESS;
   }
   auto all_axis = impl_graph.GetAllAxis();

@@ -209,7 +209,12 @@ std::string GenCvUbFuseAddrOffset(const TPipe &tpipe, const Tensor &ub_tensor) {
     enable_m_offset = false;
     enable_n_offset = false;
   }
-  if (tpipe.cv_n_batch && tpipe.IsCvNarrowTensor(ub_tensor)) {
+  if (tpipe.cv_output_broadcast && ub_tensor.id == tpipe.cube_output_tensor_id) {
+    // The Cube fragment keeps its physical M/N domain even when an exact
+    // upcast exposes a full logical view with only the tail vectorized.
+    enable_m_offset = !tpipe.cv_m_broadcast;
+    enable_n_offset = !tpipe.cv_broadcast_n;
+  } else if (tpipe.cv_n_batch && tpipe.IsCvNarrowTensor(ub_tensor)) {
     enable_m_offset = !tpipe.IsCvSingletonAxis(ub_tensor, tpipe.cv_m_axis);
     enable_n_offset = false;
   }
@@ -423,6 +428,37 @@ Status VFLoop::Generate(const TPipe &tpipe, const TensorManager &tensor_mgr, int
   return af::SUCCESS;
 }
 
+static std::set<const MicroApiCall *> GetCvRowInvariantCalls(
+    const TPipe &tpipe, const std::vector<std::pair<VFLoopBody, std::string>> &calls) {
+  std::map<ascir::TensorId, size_t> writes;
+  for (const auto &entry : calls) {
+    for (uint32_t i = 0U; i < entry.first.call_->GetOutputSize(); ++i) {
+      ++writes[entry.first.call_->GetOutputTensorIdByIndex(i)];
+    }
+  }
+  std::set<ascir::TensorId> invariant_regs;
+  std::set<const MicroApiCall *> hoisted;
+  for (const auto &entry : calls) {
+    const auto *call = entry.first.call_;
+    if (!tpipe.cv_n_batch || call->GetInputSize() != 1UL || call->GetOutputSize() != 1UL ||
+        writes[call->GetOutputTensorIdByIndex(0)] != 1UL) {
+      continue;
+    }
+    bool invariant = false;
+    if (call->GetMicroApiName() == "Load") {
+      const auto *tensor = tpipe.GetTensor(call->GetInputTensorIdByIndex(0));
+      invariant = tensor != nullptr && tpipe.IsCvNarrowTensor(*tensor);
+    } else if (call->GetMicroApiName() == "Abs") {
+      invariant = invariant_regs.count(call->GetInputTensorIdByIndex(0)) != 0UL;
+    }
+    if (invariant) {
+      invariant_regs.insert(call->GetOutputTensorIdByIndex(0));
+      hoisted.insert(call);
+    }
+  }
+  return hoisted;
+}
+
 Status VFLoop::GenerateCvUbFuse(const TPipe &tpipe, const TensorManager &tensor_mgr, std::string &result,
                                 std::string &loop_size_result) const {
   std::stringstream ss;
@@ -430,13 +466,32 @@ Status VFLoop::GenerateCvUbFuse(const TPipe &tpipe, const TensorManager &tensor_
   loop_size_ss << "  uint16_t cv_m_loop_size = static_cast<uint16_t>(curAivM);\n";
   loop_size_ss << "  uint16_t cv_n_loop_size = loop_times;\n";
 
+  std::vector<std::pair<VFLoopBody, std::string>> calls;
+  CollectCvUbFuseCalls(calls);
+  const auto hoisted = GetCvRowInvariantCalls(tpipe, calls);
+
   ss << "for (uint16_t cv_m = 0; cv_m < cv_m_loop_size; cv_m++) {" << std::endl;
+  if (!hoisted.empty()) {
+    ss << "  auto cv_invariant_mask = AscendC::MicroAPI::CreateMask<" << this->max_dtype_size_ << ">();\n";
+    for (const auto &entry : calls) {
+      if (hoisted.count(entry.first.call_) != 0UL) {
+        std::string preg_name = "cv_invariant_mask";
+        GE_CHK_STATUS_RET(GenerateMicroApiCall(tpipe, tensor_mgr, entry.first, entry.second, preg_name, ss),
+                          "Generate CV row-invariant MicroAPI call failed");
+      }
+    }
+  }
   ss << "  AscendC::MicroAPI::MaskReg preg_0;" << std::endl;
   ss << "  for (uint16_t cv_n = 0; cv_n < cv_n_loop_size; cv_n++) {" << std::endl;
   ss << "    uint32_t sreg_0 = curAivN - cv_n * ELEMENT_PER_VECTOR_LENGTH;" << std::endl;
   ss << "    preg_0 = AscendC::MicroAPI::UpdateMask<" << this->max_dtype_size_ << ">(sreg_0);\n";
-  std::vector<ascir::AxisId> current_axis = {af::kIdNone};
-  GE_CHK_STATUS_RET(GenerateCvUbFuseBody(tpipe, tensor_mgr, current_axis, ss), "Generate CV UBFuse body failed");
+  for (const auto &entry : calls) {
+    if (hoisted.count(entry.first.call_) == 0UL) {
+      std::string preg_name = "preg_0";
+      GE_CHK_STATUS_RET(GenerateMicroApiCall(tpipe, tensor_mgr, entry.first, entry.second, preg_name, ss),
+                        "Generate CV UBFuse body failed");
+    }
+  }
   ss << "  }" << std::endl;
   ss << "}" << std::endl;
 
@@ -595,23 +650,14 @@ Status VFLoop::RewriteBoundaryLoadInputs(const std::map<ascir::TensorId, ascir::
   return af::SUCCESS;
 }
 
-Status VFLoop::GenerateCvUbFuseBody(const TPipe &tpipe, const TensorManager &tensor_mgr,
-                                    std::vector<ascir::AxisId> &current_axis, std::stringstream &ss) const {
+void VFLoop::CollectCvUbFuseCalls(std::vector<std::pair<VFLoopBody, std::string>> &calls) const {
   for (const auto &body : this->bodys_) {
     if (body.type_ == LoopType::LOOP) {
-      GE_CHK_STATUS_RET(body.loop_->GenerateCvUbFuseBody(tpipe, tensor_mgr, current_axis, ss),
-                        "Generate CV UBFuse loop body failed");
-      continue;
+      body.loop_->CollectCvUbFuseCalls(calls);
+    } else if (body.type_ == LoopType::CALL && body.call_->unit != ge::ComputeUnit::kUnitNone) {
+      calls.emplace_back(body, this->max_dtype_size_);
     }
-    if (body.type_ != LoopType::CALL || body.call_->unit == ge::ComputeUnit::kUnitNone) {
-      continue;
-    }
-
-    std::string preg_name = GetOriginPregName(current_axis, 0);
-    GE_CHK_STATUS_RET(GenerateMicroApiCall(tpipe, tensor_mgr, body, this->max_dtype_size_, preg_name, ss),
-                      "Generate CV UBFuse MicroAPI call failed");
   }
-  return af::SUCCESS;
 }
 
 void VFLoop::CollectMaskRegTempTensors(const TPipe &tpipe, const TensorManager &tensor_mgr,

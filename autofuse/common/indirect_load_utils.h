@@ -29,6 +29,7 @@ constexpr size_t kIndexTensorIndex = 1UL;
 constexpr char kTemplateLogicalViewAttr[] = "af.internal.indirect_load.logical_view";
 constexpr char kAccessInfoAttr[] = "af.internal.indirect_load.access_info";
 constexpr char kLoweringMetadataAttr[] = "af.internal.indirect_load.lowering_metadata";
+constexpr char kNegativeIndexSupportAttr[] = "negative_index_support";
 
 enum class TemplateRole : int64_t {
   kNone,
@@ -48,6 +49,10 @@ enum class Implementation : int64_t {
   // The default SIMD implementation uses MicroAPI.
   kDefault,
   kGatherApi,
+  // [embedding-bag 规约直出] Rank3 embedding-bag（gather axis=0、index 沿 payload 维
+  // 广播、表行内列 dense）+ 尾轴单 Sum 的 post-Reduce 专用实现：IL 行槽制写 RA 布局
+  // UB（每槽一行、行内 32 lane 并行读表，coalesced），reduce 段按 RA 分组规约。
+  kEmbeddingBagReduce,
 };
 
 struct TemplateBehavior {
@@ -69,6 +74,9 @@ struct TemplateAxes {
   af::AxisId tile_inner_axis = af::kIdNone;
   std::vector<af::AxisId> vectorized_axes;
   bool synthetic_outer = false;
+  // Tile-outer units of a runtime-sized single-axis SIMT region count this many elements each
+  // (the tile inner stays one element). 0 when the tile axes count elements.
+  int64_t tile_group_elements = 0;
 };
 
 struct LogicalTensorView {
@@ -541,6 +549,13 @@ bool IsIndexSourceConverged(const af::AscNodePtr &indirect_load);
 af::Status SetLoweringMetadata(const af::AscNodePtr &node, const IndirectLoadLoweringMetadata &metadata);
 af::Status GetLoweringMetadata(const af::AscNodePtr &node, IndirectLoadLoweringMetadata &metadata);
 bool HasLoweringMetadata(const af::AscNodePtr &node);
+// [负索引支持] 读取 IndirectLoad 的 negative_index_support 开关（属性名与单算子 Gather 一致）。
+// 属性缺失、ir_attr 为空或读取失败时统一按 false 处理，不中断编译（缺省零行为变化）。
+bool GetNegativeIndexSupport(const af::AscNodePtr &node);
+// [负索引语义] fused 组以 primary 单 evaluator 发射全组，任一成员开启负索引即改变组级 API 集：
+// 语义身份按「本节点或任一成员开启」判定（SIMT fused primary 专用；非 primary 节点退化为
+// 自身开关），供 semantic_name 构造点区分 ON/OFF 变体，避免 ATT/TopN/cache/PGO 互撞。
+bool HasIndirectLoadNegativeSupport(const af::AscNodePtr &node);
 af::Status FinalizeLoweringMetadata(const af::AscNodePtr &node, bool &is_supported);
 // [共享 side-input 外部 store] 调度侧 SIMT 区域折叠：输出链侧节点被 IL 前向闭包外直连
 // Store 消费（融合 kernel 的另一路输出）且该 Store 消费者全部为 Output（kernel 输出汇聚
@@ -556,9 +571,20 @@ af::Status AnalyzeIndirectLoadAccess(const af::AscNodePtr &node, const TemplateL
                                      IndirectLoadAccessInfo &info);
 af::Status SetImplementation(const af::AscNodePtr &node, Implementation implementation);
 af::Status GetImplementation(const af::AscNodePtr &node, Implementation &implementation);
+// 实现标记在节点 OpDesc 上的扩展属性 key。实现声明方（IndirectLoadAscIrCodegenImplV2 属于
+// 内置算子库，不链接定义 GetImplementation 的库）按 key 直接读属性，避免跨库符号依赖。
+inline constexpr char kImplementationAttr[] = "af.internal.indirect_load.implementation";
+// [embedding-bag 规约直出] 判定 IL(+其 post Reduce) 是否 embedding-bag 形态并标记
+// kEmbeddingBagReduce 实现（幂等）。判定要素全部来自静态可证的布局特征。
+bool TryMarkEmbeddingBagReduce(const af::AscNodePtr &indirect_load);
+// allow_non_overlapping_permuted：行主序单调与转置稠密（倍数链）证明均失败后，是否再按
+// stride 升序逐维跨度检查证明非重叠（转置 + 切片间隙复合视图，如 gather 轴位于逻辑 dim0
+// 且其余轴为非稠密切片）。该布局仅 SIMT 直读 GM 逐元素按 strides 寻址可安全消费，SIMD 的
+// UB staging 与 SK workspace 的 store 段按行主序批量搬运，未验证前不得放行。
 af::Status ClassifyIndirectLoadLayout(const LogicalTensorView &logical, IndirectLoadTensorLayout &layout,
                                       bool allow_non_overlapping_zero_stride = false,
-                                      bool allow_transposed_zero_stride_broadcast = false);
+                                      bool allow_transposed_zero_stride_broadcast = false,
+                                      bool allow_non_overlapping_permuted = false);
 af::Status ValidateIndirectLoadOutputLayout(const LogicalTensorView &output);
 // 判断 load 的物理视图是否与输出逻辑视图覆盖同一 dense 连续区域（语义等价）：
 // 1) load 视图各有效轴（size!=1 且 stride!=0）的 stride 满足后缀乘积连续性；

@@ -32,6 +32,7 @@ constexpr char kCvNBroadcastShapeAttr[] = "af.internal.cv.n_broadcast_shape";
 constexpr char kCvNBroadcastAxisAttr[] = "af.internal.cv.n_broadcast_axis";
 constexpr char kCvBroadcastSourceShapeAttr[] = "af.internal.cv.broadcast_source_shape";
 constexpr char kCvBroadcastMAxisAttr[] = "af.internal.cv.broadcast_m_axis";
+constexpr char kCvBroadcastBatchAxesAttr[] = "af.internal.cv.broadcast_batch_axes";
 }  // namespace
 
 namespace ascir {
@@ -54,7 +55,7 @@ enum class CubeTemplateType : int32_t {
 // Record logical axes before tiling so Cube and Vector keep their respective shapes.
 inline af::Status SetCvBroadcastShape(const af::AscNodePtr &node, const std::vector<af::Expression> &shape,
                                       af::AxisId n_axis, const std::vector<af::Expression> &source_shape = {},
-                                      af::AxisId m_axis = af::kIdNone) {
+                                      af::AxisId m_axis = af::kIdNone, const std::vector<af::AxisId> &batch_axes = {}) {
   GE_ASSERT_NOTNULL(node);
   GE_ASSERT_NOTNULL(node->GetOpDesc());
   GE_ASSERT_EQ(shape.size(), 2UL);
@@ -64,7 +65,44 @@ inline af::Status SetCvBroadcastShape(const af::AscNodePtr &node, const std::vec
   GE_ASSERT_TRUE(node->GetOpDesc()->SetExtAttr(kCvBroadcastMAxisAttr, static_cast<int64_t>(m_axis)));
   GE_ASSERT_TRUE(node->GetOpDesc()->SetExtAttr(kCvNBroadcastShapeAttr, shape));
   GE_ASSERT_TRUE(node->GetOpDesc()->SetExtAttr(kCvNBroadcastAxisAttr, static_cast<int64_t>(n_axis)));
+  for (const auto axis : batch_axes) {
+    GE_ASSERT_TRUE(axis != af::kIdNone && axis != m_axis && axis != n_axis);
+  }
+  GE_ASSERT_TRUE(node->GetOpDesc()->SetExtAttr(kCvBroadcastBatchAxesAttr, batch_axes));
   return af::SUCCESS;
+}
+
+inline std::vector<af::AxisId> GetCvBroadcastBatchAxes(const af::AscNode &node) {
+  const auto *desc = node.GetOpDescBarePtr();
+  return desc == nullptr ? std::vector<af::AxisId>{}
+                         : desc->TryGetExtAttr(kCvBroadcastBatchAxesAttr, std::vector<af::AxisId>{});
+}
+
+// CV tiling keeps matrix and batch identities through block/tile axis splits.
+inline bool IsCvAxisDerivedFrom(const af::AscGraph &graph, af::AxisId axis_id, af::AxisId origin_id) {
+  if (origin_id == af::kIdNone) {
+    return false;
+  }
+  const auto axes = graph.GetAllAxis();
+  std::vector<af::AxisId> pending{axis_id};
+  std::unordered_set<af::AxisId> visited;
+  while (!pending.empty()) {
+    const auto current = pending.back();
+    pending.pop_back();
+    if (current == origin_id) {
+      return true;
+    }
+    if (!visited.insert(current).second) {
+      continue;
+    }
+    for (const auto &axis : axes) {
+      if (axis != nullptr && axis->id == current) {
+        pending.insert(pending.end(), axis->from.begin(), axis->from.end());
+        break;
+      }
+    }
+  }
+  return false;
 }
 
 inline af::AxisId GetCvBroadcastAxis(const af::AscNode &node) {
@@ -131,6 +169,33 @@ struct FusedScheduledResult {
   std::vector<std::vector<ScheduledResult>> node_idx_to_scheduled_results;
   GmTensorSizes gm_tensor_sizes;
 };
+
+template <typename Predicate>
+inline bool AnyCvUbGraph(const ScheduledResult &scheduled, const Predicate &predicate) {
+  if (scheduled.cube_type != CubeTemplateType::kUBFuse) {
+    return false;
+  }
+  for (const auto &group : scheduled.schedule_groups) {
+    for (const auto &graph : group.impl_graphs) {
+      if (predicate(graph)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+template <typename Predicate>
+inline bool AnyCvUbGraph(const FusedScheduledResult &result, const Predicate &predicate) {
+  for (const auto &results : result.node_idx_to_scheduled_results) {
+    for (const auto &scheduled : results) {
+      if (AnyCvUbGraph(scheduled, predicate)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 inline bool HasCvBroadcast(const FusedScheduledResult &result) {
   for (const auto &results : result.node_idx_to_scheduled_results) {

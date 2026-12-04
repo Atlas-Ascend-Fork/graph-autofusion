@@ -10,6 +10,7 @@
 
 #include "codegen_tiling_utils.h"
 #include "ascir_ops.h"
+#include "ascir_ops_utils.h"
 #include "common_utils.h"
 #include "common/platform_context.h"
 #include "optimize/pre_process/pre_process.h"
@@ -19,6 +20,20 @@
 #include <limits>
 
 namespace codegen {
+std::vector<ge::Expression> GetCvBroadcastOutputShape(const ascir::FusedScheduledResult &result) {
+  std::vector<ge::Expression> output_shape;
+  ascir::AnyCvUbGraph(result, [&output_shape](const ascir::ImplGraph &graph) {
+    for (const auto &node : graph.GetAllNodes()) {
+      const auto shape = ascir::GetCvBroadcastShape(*node);
+      if (shape.size() == 2UL) {
+        output_shape = shape;
+        return true;
+      }
+    }
+    return false;
+  });
+  return output_shape;
+}
 
 namespace {
 bool HasFixpipeRelu(const ascir::ImplGraph &graph, bool is_inductor) {
@@ -384,12 +399,32 @@ void AppendCvSafetyMixModeHelperDefs(std::stringstream &ss, bool is_batch, bool 
         "}\n";
 }
 
-void AppendCvUbSupportedKeyHelperDef(std::stringstream &ss, const std::string &tensor_b_full_load, bool is_device) {
+void AppendCvUbSupportedKeyHelperDef(std::stringstream &ss, const std::string &tensor_b_full_load, bool is_device,
+                                     bool native_iterbatch) {
   ss << "static inline " << (is_device ? "__aicore__ " : "")
      << "constexpr bool is_cv_ub_supported_key(int64_t tiling_key) {\n"
         "  const int64_t key = tiling_key & ~0xF0LL;\n"
         "  return (key == 1) || (key == 2) || (key == 0x20001) || (("
-     << tensor_b_full_load << ") && (key == 0x20002));\n}\n";
+     << tensor_b_full_load << ") && (key == 0x20002))";
+  if (native_iterbatch) {
+    ss << " || (key == 258)";
+  }
+  ss << ";\n}\n";
+}
+
+void AppendCvIterBatchUbStageSize(std::stringstream &ss, const std::string &tiling_pointer,
+                                  const std::string &failure_return) {
+  ss << "  if ((cube_tiling_key & ~0xF0LL) == 258) {\n"
+        "    const auto *native = reinterpret_cast<const BatchMatMulV3IterBatchBasicTilingData *>("
+     << tiling_pointer
+     << "->matmul_tiling_data);\n"
+        "    const uint64_t rows = static_cast<uint64_t>(native->baseM) * native->iterBatchL0 + 1U;\n"
+        "    if (native->baseM == 0U || native->iterBatchL0 == 0U || basen_align <= 0 ||\n"
+        "        rows > static_cast<uint64_t>(INT32_MAX / basen_align)) { "
+     << failure_return
+     << "; }\n"
+        "    basen_basem_align = static_cast<int32_t>(rows * basen_align);\n"
+        "  }\n";
 }
 
 }  // namespace codegen

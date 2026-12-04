@@ -693,7 +693,6 @@ bool TilingLib::ShouldFallbackPgo(const ascir::FusedScheduledResult &fused_sched
 }
 
 static void AlignCvNRowBatchTile(const ascir::FusedScheduledResult &result) {
-  constexpr int32_t kNRowBatchTileAlignment = 32;
   for (const auto &results : result.node_idx_to_scheduled_results) {
     for (const auto &scheduled : results) {
       if (scheduled.cube_type != ascir::CubeTemplateType::kUBFuse) {
@@ -711,12 +710,13 @@ static void AlignCvNRowBatchTile(const ascir::FusedScheduledResult &result) {
           if (!has_cv_broadcast) {
             continue;
           }
-          // GetCvUbStageSize uses the last inner axis as the N tile width.
+          // The host selector supplies the minimum N alignment. It normally
+          // uses one block and may request a full row for a static CV callback.
           const auto axes = graph.GetAllAxis();
           const auto axis = std::find_if(axes.rbegin(), axes.rend(),
                                          [](const auto &a) { return a->type == af::Axis::Type::kAxisTypeTileInner; });
           if (axis != axes.rend()) {
-            (*axis)->align = af::Symbol(kNRowBatchTileAlignment);
+            (*axis)->align = af::Symbol(ascgen_utils::kRuntimeAlignFuncName);
             (*axis)->allow_oversize_axis = true;
           }
         }
@@ -862,7 +862,7 @@ std::map<std::string, std::string> TilingLib::GenerateCVFusion(const ascir::Fuse
     return {};
   }
   CommonOutputReusePlan::PreserveShapeVars(fused_schedule_result, elemwise_schedule_result);
-  if (is_static && UseCvNRowBatch(fused_schedule_result)) {
+  if ((is_static || HasOnlyBmmNBroadcast(fused_schedule_result)) && UseCvNRowBatch(fused_schedule_result)) {
     AlignCvNRowBatchTile(elemwise_schedule_result);
   }
   tiling_file_name_to_content = GetTilingHeaders(elemwise_schedule_result, false, true);
@@ -1430,11 +1430,89 @@ std::string TilingLib::GenFp32LargeKCondition(const MatMulCubeInfo &cube_info) c
   return "(static_cast<int64_t>(" + k_var + ") >= " + std::to_string(kFp32LargeKThreshold) + ")";
 }
 
+static std::string GetCvBroadcastFullNExpr(const ascir::FusedScheduledResult &result) {
+  const auto shape = GetCvBroadcastOutputShape(result);
+  if (shape.size() != 2UL) {
+    return "";
+  }
+  int64_t width = 0;
+  if (shape[1].GetConstValue(width)) {
+    return width > 0 ? std::to_string(width) : "";
+  }
+  // Emit a runtime width only when it is a declared frontend symbol. Compound
+  // expressions keep the original tiling until their bindings are supported.
+  const std::string name = shape[1].Str().get();
+  for (const auto &var : GetFrontendShapeVars(result)) {
+    if (!var.IsConstExpr() && name == var.Str().get()) {
+      return name;
+    }
+  }
+  return "";
+}
+
+static void AppendCvUbRowSelectionCode(std::stringstream &ss, const std::string &tiling_entry, bool bmm_n_rows,
+                                       bool full_n_retry, const std::string &full_n) {
+  ss << "      " << (full_n_retry ? "uint32_t" : "const uint32_t")
+     << " cv_width = GetCvUbStageSize(tiling->tiling_data, ub_case);\n";
+  ss << "      if (cv_width == 0U || cv_width % 32U != 0U || cv_width > INT32_MAX / cv_row_capacity) {continue;}\n";
+  if (full_n_retry) {
+    ss << "      uint32_t cv_selected_rows = cv_row_capacity;\n";
+    ss << "      const int64_t cv_full_n = " << full_n << ";\n";
+    ss << R"(      if (cv_full_n > 0 && cv_full_n <= INT32_MAX - 31 && cv_width < static_cast<uint64_t>(cv_full_n)) {
+        const auto original_data = tiling->tiling_data;
+        set_g_basen_basem_align(static_cast<int32_t>((cv_full_n + 31) / 32 * 32));
+        // Match static GE: try one full N row within the actual row budget.
+        // An unsuccessful retry leaves the original UB candidate intact.
+        for (uint32_t rows = cv_row_capacity; rows > 0U; rows /= 2U) {
+          auto candidate = original_data;
+          candidate.set_ub_size((limit->ub_size - 256U - cv_cube_reserve) / rows);
+)";
+    ss << "          if (!optiling::" << tiling_entry << "(candidate, ub_case)) {continue;}\n";
+    ss << R"(          const uint32_t width = GetCvUbStageSize(candidate, ub_case);
+          if (width >= static_cast<uint64_t>(cv_full_n) && width % 32U == 0U && width <= INT32_MAX / rows) {
+            tiling->tiling_data = candidate;
+            cv_width = width;
+            cv_selected_rows = rows;
+            break;
+          }
+        }
+        set_g_basen_basem_align(32);
+      }
+)";
+  }
+  GenCvTilingDataReset(ss, "      ", "(non_db ? 0U : 1U)", "cv_width");
+  if (bmm_n_rows) {
+    // ATT is constrained by the per-row share of this full capacity. Use the
+    // same capacity for BMM callbacks instead of deriving rows from N width.
+    ss << "      tiling->cube_m_stage_size = " << (full_n_retry ? "cv_selected_rows" : "cv_row_capacity") << ";\n";
+  } else {
+    ss << "      tiling->cube_m_stage_size = std::min(tiling->cube_m_stage_size, cv_row_capacity);\n";
+  }
+  ss << "      tiling->stage_size_name = cv_width * tiling->cube_m_stage_size;\n";
+}
+
+static void AppendCvUbRowCapacityCode(std::stringstream &ss, bool batch_n_rows, bool bmm_n_rows) {
+  if (batch_n_rows) {
+    // ATT models one Vector row. Bound the search by the per-row share of the
+    // Vector budget, even when the Cube callback exposes its full fragment.
+    if (bmm_n_rows) {
+      // Split the native row fragment into two Vector stages, allowing wider
+      // N tiles. The solver and callback use the same capacity and UB budget.
+      ss << "    const uint32_t cv_row_capacity = static_cast<uint32_t>("
+            "std::max(1, (basen_basem_align / basen_align) / 2));\n";
+    } else {
+      ss << "    const uint32_t cv_row_capacity = static_cast<uint32_t>(std::max(1, basen_basem_align / "
+            "basen_align));\n";
+    }
+  }
+}
+
 static void AppendCubeFusionUbSelectionCode(std::stringstream &ss, const MatMulCubeInfo &cube_info,
                                             const std::vector<bool> &non_db_cases, uint64_t count,
                                             const std::string &tiling_entry = "GetTiling",
                                             const std::string &final_tiling_call = "", bool reserve_cube_always = false,
-                                            bool batch_n_rows = false);
+                                            bool batch_n_rows = false, bool bmm_n_rows = false,
+                                            const std::string &full_n = "");
 
 // 生成 inductor 场景 CallCubeTiling 调用与 basen/basem 对齐常量代码，同时提取 MatMul 元信息与 tiling key 数量。
 bool TilingLib::AppendCvInductorCubeTilingCall(const ascir::FusedScheduledResult &fused_schedule_result,
@@ -1469,12 +1547,15 @@ bool TilingLib::AppendCvInductorCubeTilingCall(const ascir::FusedScheduledResult
   return true;
 }
 
-static void AppendInductorCubeVectorInitialization(std::stringstream &ss) {
+static void AppendInductorCubeVectorInitialization(std::stringstream &ss, bool native_iterbatch) {
   // 32元素对齐: 最坏dtype(bool)的32B行对齐行宽也是basen_align, 保证按行宽申请的
   // queue tensor在任何dtype下都不超过求解器按STAGE_SIZE_NAME给出的UB元素预算
   ss << "  const int32_t ub_align_value = 32;" << std::endl;
   ss << "  const int32_t basen_align = (basen + ub_align_value - 1) / ub_align_value * ub_align_value;" << std::endl;
-  ss << "  const int32_t basen_basem_align = (basem * basen_align) / 2 + basen_align;" << std::endl;
+  ss << "  int32_t basen_basem_align = (basem * basen_align) / 2 + basen_align;" << std::endl;
+  if (native_iterbatch) {
+    AppendCvIterBatchUbStageSize(ss, "tiling", "return -1");
+  }
   ss << "  set_g_basen_basem_align(basen_basem_align);" << std::endl;
   ss << "  tiling->cube_ub_stage_size = (uint32_t)basen_basem_align;" << std::endl;
   // 兜底默认值(容量行数); 求解成功后在GenCvTilingDataReset中按预算行数覆盖
@@ -1540,7 +1621,7 @@ std::string TilingLib::GenCubeFusionTilingBodyInductor(const ascir::FusedSchedul
   }
   AppendInductorFixpipeReluSelection(ss, fused_schedule_result, launch_decouple);
   ss << GenBmmInputPackSemanticLog(fused_schedule_result);
-  AppendInductorCubeVectorInitialization(ss);
+  AppendInductorCubeVectorInitialization(ss, cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));
 
   const bool use_att_codegen = UseAttCodegen(elemwise_schedule_result);
   std::string fallback_final_tiling_call;
@@ -1569,7 +1650,9 @@ std::string TilingLib::GenCubeFusionTilingBodyInductor(const ascir::FusedSchedul
 
   if (n_broadcast) {
     AppendCubeFusionUbSelectionCode(ss, cube_info, buffer_policies, count, tiling_entry, fallback_final_tiling_call,
-                                    true, UseCvNRowBatch(fused_schedule_result));
+                                    true, UseCvNRowBatch(fused_schedule_result),
+                                    HasOnlyBmmNBroadcast(fused_schedule_result),
+                                    GetCvBroadcastFullNExpr(fused_schedule_result));
   } else {
     GenInductorGetTilingBranch(ss, count, cube_info.type_size, fallback_final_tiling_call, tiling_entry,
                                use_att_codegen && ascgen_utils::IsSingleGroup(elemwise_schedule_result));
@@ -1603,7 +1686,8 @@ std::string TilingLib::GenCallCubeTilingForInductor(const ascir::FusedScheduledR
   AppendCvBaseAlignHelperDefs(ss);
   AppendCvCoreLimitHelperDefs(ss, fused_schedule_result);
   AppendCvSafetyMixModeHelperDefs(ss, cube_info.is_batch);
-  AppendCvUbSupportedKeyHelperDef(ss, (!cube_info.is_batch && cube_info.type_size == sizeof(float)) ? "true" : "false");
+  AppendCvUbSupportedKeyHelperDef(ss, (!cube_info.is_batch && cube_info.type_size == sizeof(float)) ? "true" : "false",
+                                  false, cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));
 
   if (FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr) {
     ss << "constexpr bool is_cv_fixpipe_relu_key(int64_t key) { return "
@@ -2068,7 +2152,8 @@ static std::string GenTilingKeyComponentLog(const ascir::FusedScheduledResult &f
   return ss.str();
 }
 
-static void AppendCubeFusionInitCode(std::stringstream &ss, const std::string &shape_dim_param, bool is_ub_fused) {
+static void AppendCubeFusionInitCode(std::stringstream &ss, const std::string &shape_dim_param, bool is_ub_fused,
+                                     bool native_iterbatch) {
   ss << "  auto tiling_data =  context->GetTilingData<CVAutofuseTilingData>();" << std::endl;
   ss << "  int64_t ws_size = 0;" << std::endl;
   ss << "  int64_t cube_tiling_key = 0;" << std::endl;
@@ -2088,7 +2173,10 @@ static void AppendCubeFusionInitCode(std::stringstream &ss, const std::string &s
   }
   ss << "  const int32_t ub_align_value = 32;" << std::endl;
   ss << "  const int32_t basen_align = (basen + ub_align_value - 1) / ub_align_value * ub_align_value;" << std::endl;
-  ss << "  const int32_t basen_basem_align = (basem * basen_align) / 2 + basen_align;" << std::endl;
+  ss << "  int32_t basen_basem_align = (basem * basen_align) / 2 + basen_align;" << std::endl;
+  if (native_iterbatch) {
+    AppendCvIterBatchUbStageSize(ss, "tiling_data", "return ge::GRAPH_FAILED");
+  }
   ss << "  tiling_data->cube_ub_stage_size = (uint32_t)basen_basem_align;" << std::endl;
   ss << "  tiling_data->cube_m_stage_size = (uint32_t)(basen_basem_align / basen_align);" << std::endl;
 }
@@ -2109,23 +2197,29 @@ static void AppendCubeFusionTilingKeyCode(std::stringstream &ss,
 static void AppendCubeFusionUbSelectionCode(std::stringstream &ss, const MatMulCubeInfo &cube_info,
                                             const std::vector<bool> &non_db_cases, uint64_t count,
                                             const std::string &tiling_entry, const std::string &final_tiling_call,
-                                            bool reserve_cube_always, bool batch_n_rows) {
+                                            bool reserve_cube_always, bool batch_n_rows, bool bmm_n_rows,
+                                            const std::string &full_n) {
   const uint64_t ub_count = non_db_cases.size();
+  const bool full_n_retry = bmm_n_rows && reserve_cube_always && !full_n.empty();
   // Keep the optimizer candidate order and the corresponding buffer policy unchanged.
   ss << "    const bool non_db_cases[] = {";
   for (size_t i = 0; i < non_db_cases.size(); ++i) {
     ss << (i == 0U ? "" : ", ") << (non_db_cases[i] ? "true" : "false");
   }
   ss << "};\n";
-  if (batch_n_rows) {
-    // ATT models one Vector row. Bound the search by the per-row share of the
-    // Vector budget, even when the Cube callback exposes its full fragment.
-    ss << "    const uint32_t cv_row_capacity = static_cast<uint32_t>(std::max(1, basen_basem_align / basen_align));\n";
-  }
+  AppendCvUbRowCapacityCode(ss, batch_n_rows, bmm_n_rows);
   ss << "    bool ub_selected = false;\n";
   ss << "    for (uint32_t ub_case = 0; ub_case < " << ub_count << "U; ++ub_case) {\n";
   ss << "      const bool non_db = non_db_cases[ub_case];\n";
-  ss << "      set_g_basen_basem_align(non_db ? basen_basem_align : basen_align);\n";
+  if (cube_info.is_batch) {
+    // IterBatch owns the Cube pipeline and UB routing; its CV consumer uses the non-DB callback.
+    ss << "      if ((cube_tiling_key & ~0xF0LL) == 258 && !non_db) {continue;}\n";
+  }
+  if (batch_n_rows) {
+    ss << "      set_g_basen_basem_align(32);\n";
+  } else {
+    ss << "      set_g_basen_basem_align(non_db ? basen_basem_align : basen_align);\n";
+  }
   if (reserve_cube_always) {
     ss << "      const uint64_t cv_cube_reserve = static_cast<uint64_t>(basen_basem_align) * " << cube_info.type_size
        << "U;\n";
@@ -2141,11 +2235,7 @@ static void AppendCubeFusionUbSelectionCode(std::stringstream &ss, const MatMulC
   }
   ss << "      if (!optiling::" << tiling_entry << "(tiling->tiling_data, ub_case)) {continue;}\n";
   if (batch_n_rows) {
-    ss << "      const uint32_t cv_width = GetCvUbStageSize(tiling->tiling_data, ub_case);\n";
-    ss << "      if (cv_width == 0U || cv_width % 32U != 0U || cv_width > INT32_MAX / cv_row_capacity) {continue;}\n";
-    GenCvTilingDataReset(ss, "      ", "(non_db ? 0U : 1U)", "cv_width");
-    ss << "      tiling->cube_m_stage_size = std::min(tiling->cube_m_stage_size, cv_row_capacity);\n";
-    ss << "      tiling->stage_size_name = cv_width * tiling->cube_m_stage_size;\n";
+    AppendCvUbRowSelectionCode(ss, tiling_entry, bmm_n_rows, full_n_retry, full_n);
   } else {
     ss << "      if (GetCvUbStageSize(tiling->tiling_data, ub_case) == 0U) {continue;}\n";
     GenCvTilingDataReset(ss, "      ", "(non_db ? 0U : 1U)", "GetCvUbStageSize(tiling->tiling_data, ub_case)");
@@ -2184,8 +2274,10 @@ void TilingLib::AppendCubeFusionUbModeCode(std::stringstream &ss,
      << std::endl;
   GenInductorCvSafetyFallback(ss, count, "      ", "", "GetTiling", ub_count);
   ss << "    }" << std::endl;
-  AppendCubeFusionUbSelectionCode(ss, cube_info, non_db_cases, count, "GetTiling", "",
-                                  ascir::HasCvBroadcast(elemwise_schedule_result));
+  AppendCubeFusionUbSelectionCode(
+      ss, cube_info, non_db_cases, count, "GetTiling", "", ascir::HasCvBroadcast(elemwise_schedule_result),
+      HasOnlyBmmNBroadcast(elemwise_schedule_result), HasOnlyBmmNBroadcast(elemwise_schedule_result),
+      GetCvBroadcastFullNExpr(elemwise_schedule_result));
   ss << "    *blockDim = cube_block_dim;" << std::endl;
   ss << "    uint64_t vector_workspace_size = 0U;" << std::endl;
   ss << "    if (!GetWorkspaceSize(tiling->tiling_data, vector_workspace_size) ||" << std::endl;
@@ -2272,7 +2364,8 @@ std::string TilingLib::GenCubeFusionTilingBody(const ascir::FusedScheduledResult
   GE_ASSERT_SUCCESS(ExtractMatMulCubeInfoFromFusedResult(fused_schedule_result, cube_info),
                     "[Extract][MatMulCubeInfo]Failed to extract MatMul cube info from FusedScheduledResult");
   const bool is_ub_fused = ascgen_utils::IsCubeUBFusedScheduled(fused_schedule_result);
-  AppendCubeFusionInitCode(ss, shape_dim_param, is_ub_fused);
+  AppendCubeFusionInitCode(ss, shape_dim_param, is_ub_fused,
+                           cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));
   if (FindFixpipeReluCube(fused_schedule_result, false).impl != nullptr) {
     AppendGeDynamicFixpipeTiling(ss, fused_schedule_result);
   }

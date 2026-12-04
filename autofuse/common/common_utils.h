@@ -79,6 +79,7 @@ inline constexpr char kCast[] = "Cast";
 inline constexpr char kOffset32[] = "Offset32";
 inline constexpr char kOffset64[] = "Offset64";
 inline constexpr char kGatherOnly[] = "GatherOnly";
+inline constexpr char kNegIndex[] = "NegIndex";
 inline constexpr char kNddma[] = "NDDMA";
 inline constexpr char kNddmaSlice[] = "NDDMA.Slice";
 inline constexpr char kNddmaTranspose[] = "NDDMA.Transpose";
@@ -270,8 +271,10 @@ const char *GetSimtSemanticRole(indirect_load::SimtAddressPolicy policy);
 // [边界化语义] SIMT 形态的 API feature：地址策略 + offset 宽度 +（边界化）gather-only 维度。
 // 同一 policy/offset 下，全链折叠形态与边界化形态（仅 gather、输出链交 VF）必须是不同身份，
 // 否则 ATT/TopN/cache 无法区分实现。
+// [负索引语义] negative_index_support 开启时发射体新增回绕指令序列，与关闭态必须不同身份
+// （缺省 false 保持既有调用与名称不变）。
 std::string BuildSimtSemanticFeature(indirect_load::SimtAddressPolicy policy, bool use_uint32_offset,
-                                     bool boundary_fusion);
+                                     bool boundary_fusion, bool negative_index_support = false);
 std::string MakeTemplateSemanticName(const std::string &family, const std::string &strategy = "",
                                      const std::string &role = "", const std::vector<std::string> &api_features = {},
                                      const std::vector<std::string> &transforms = {});
@@ -358,6 +361,26 @@ bool IsFrontendStaticSchedResult(const ascir::FusedScheduledResult &fused_schedu
 inline bool UseCvNRowBatch(const ascir::FusedScheduledResult &result) {
   return ascir::HasCvBroadcast(result) && !ascir::HasCvMBroadcast(result);
 }
+inline bool HasOnlyBmmNBroadcast(const ascir::FusedScheduledResult &result) {
+  if (!UseCvNRowBatch(result)) {
+    return false;
+  }
+  bool has_bmm_broadcast = false;
+  const bool has_non_bmm_broadcast = ascir::AnyCvUbGraph(result, [&has_bmm_broadcast](const ascir::ImplGraph &graph) {
+    for (const auto &node : graph.GetAllNodes()) {
+      if (ascir::GetCvBroadcastShape(*node).empty()) {
+        continue;
+      }
+      if (ascir::GetCvBroadcastBatchAxes(*node).empty()) {
+        return true;
+      }
+      has_bmm_broadcast = true;
+    }
+    return false;
+  });
+  return !has_non_bmm_broadcast && has_bmm_broadcast;
+}
+
 af::Status ScalarValuePreProcess(const std::string &ori_value, const std::string &dtype,
                                  std::string &after_pre_pro_value);
 void MergeBrcAxisRepeats(const std::vector<af::Expression> &input0_repeats,  // 输入0的vector_repeats, 带广播

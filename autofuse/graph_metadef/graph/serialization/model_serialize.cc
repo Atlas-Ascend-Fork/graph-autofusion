@@ -896,8 +896,8 @@ static bool ReadProtoFromBinaryFile(const uint8_t *const data, const size_t len,
   // 2048M -1
   coded_stream.SetTotalBytesLimit(INT32_MAX);
   if (!proto->ParseFromCodedStream(&coded_stream)) {
-    REPORT_INNER_ERR_MSG("E18888", "Read proto from BinaryFile failed, len %zu", len);
-    GELOGE(GRAPH_FAILED, "[Read][Proto] from BinaryFile failed, len %zu", len);
+    REPORT_INNER_ERR_MSG("E18888", "Read proto from BinaryFile failed, len %zu bytes", len);
+    GELOGE(GRAPH_FAILED, "[Read][Proto] from BinaryFile failed, len %zu bytes", len);
     return false;
   }
 

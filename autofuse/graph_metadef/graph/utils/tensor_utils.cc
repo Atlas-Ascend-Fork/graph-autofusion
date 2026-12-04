@@ -118,7 +118,8 @@ static graphStatus GetMaxShapeDimsFromNoTilingTensor(const GeTensorDesc &tensor_
       output_dims = std::move(max_shape_list);
       return GRAPH_SUCCESS;
     }
-    REPORT_INNER_ERR_MSG("E18888", "invalid input shape range.");
+    REPORT_INNER_ERR_MSG("E18888", "invalid input shape range, max_shape_list size[%zu], dim size[%zu].",
+                         max_shape_list.size(), dims.size());
     GELOGE(PARAM_INVALID, "[Check][Param]tensor invalid max_shape_list size[%zu], dim size[%zu].",
            max_shape_list.size(), dims.size());
     return PARAM_INVALID;
@@ -132,7 +133,7 @@ static graphStatus GetMaxShapeDimsFromNoTilingTensor(const GeTensorDesc &tensor_
     return graph_status;
   }
   if (dims.size() != range.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "Error shape range size.");
+    REPORT_INNER_ERR_MSG("E18888", "shape range size[%zu] does not match dims size[%zu].", range.size(), dims.size());
     GELOGE(PARAM_INVALID, "[Check][Param] size not matched dims_size[%zu] range_size[%zu].", dims.size(), range.size());
     return PARAM_INVALID;
   }

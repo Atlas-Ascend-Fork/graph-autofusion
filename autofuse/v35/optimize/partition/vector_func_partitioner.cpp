@@ -29,6 +29,34 @@ constexpr size_t kMaxIONum = 8UL;
 constexpr int32_t kMaxBitWidthGap = 2;
 constexpr int64_t kOutLoopAxisId = -1L;
 constexpr size_t kMinVfNodesNum = 2UL;
+// A CV Cube row is a padded UB tensor, even when its N extent is one.
+// A binary operation expanding that row needs VF broadcast loads; the regular
+// scalar heuristic can otherwise leave it to a contiguous binary API.
+bool HasCvNarrowBroadcastInput(const af::AscNodePtr &node) {
+  if (node->inputs().size() != 2UL || node->outputs().size() != 1UL) {
+    return false;
+  }
+  const auto &output_repeats = node->outputs[0].attr.repeats;
+  for (const auto &input : node->GetInDataNodes()) {
+    const auto producer = std::dynamic_pointer_cast<af::AscNode>(input);
+    if (producer == nullptr || producer->outputs().size() != 1UL || ascir::GetCvBroadcastShape(*producer).empty() ||
+        ascir::IsCvMBroadcast(*producer)) {
+      continue;
+    }
+    const auto &input_repeats = producer->outputs[0].attr.repeats;
+    if (input_repeats.size() != output_repeats.size()) {
+      continue;
+    }
+    for (size_t i = 0UL; i < input_repeats.size(); ++i) {
+      if (af::SymbolicUtils::StaticCheckEq(input_repeats[i], af::sym::kSymbolOne) == af::TriBool::kTrue &&
+          af::SymbolicUtils::StaticCheckEq(output_repeats[i], af::sym::kSymbolOne) != af::TriBool::kTrue) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 af::Status ValidateUniqueNodeNames(const af::AscGraph &graph) {
   std::unordered_set<std::string> node_names;
   for (const auto &node : graph.GetAllNodes()) {
@@ -1611,8 +1639,11 @@ af::Status VectorFuncPartitioner::BuildSubgraphs() {
       return af::FAILED;
     }
     const bool is_arange_singleton = is_arange_single_node && !out_data_nodes.empty();
-    if (!cluster->meta_data_.enable_vf || (cluster->Nodes().size() < kMinVfNodesNum && !is_arange_singleton &&
-                                           !ascgen_utils::IsNodeContainsBrcInline(cluster->Nodes().back()))) {
+    const bool is_cv_broadcast_singleton =
+        cluster->Nodes().size() == 1UL && HasCvNarrowBroadcastInput(cluster->Nodes().front());
+    if (!cluster->meta_data_.enable_vf ||
+        (cluster->Nodes().size() < kMinVfNodesNum && !is_arange_singleton && !is_cv_broadcast_singleton &&
+         !ascgen_utils::IsNodeContainsBrcInline(cluster->Nodes().back()))) {
       continue;
     }
     // 1. create vf op && subgraph

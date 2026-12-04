@@ -1162,6 +1162,47 @@ TEST(CodegenKernel, CvUbFuseVfLayoutHelperUsesPhysicalRowStride) {
   EXPECT_EQ(codegen::GenCvUbFuseAddrOffset(tpipe, broadcast_input), "0");
 }
 
+TEST(CodegenKernel, CvBroadcastCubeAddressUsesPhysicalDomainDespiteFullLogicalView) {
+  af::AscGraph graph("cv_physical_domain");
+  const auto m = graph.CreateAxis("m", af::Symbol(4096));
+  const auto n = graph.CreateAxis("n", af::Symbol(2));
+  Data data("x", graph);
+  codegen::Tiler tiler;
+  ASSERT_EQ(tiler.AddAxis(m), af::SUCCESS);
+  ASSERT_EQ(tiler.AddAxis(n), af::SUCCESS);
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.cv_fusion_type = ::ascir::CubeTemplateType::kUBFuse;
+  tpipe.cv_output_broadcast = true;
+  tpipe.cv_m_axis = m.id;
+  tpipe.cv_n_axis = n.id;
+  tpipe.cube_output_tensor_id = 0;
+  auto cube = MakeCvUbFuseTensor(graph, af::DT_FLOAT16, 0, {Zero}, "local_0");
+  cube.axis = {m.id, n.id};
+  cube.axis_size = {af::Symbol(4096), af::Symbol(2)};
+  // Tiling may keep only the broadcast tail in vectorized_strides. The
+  // logical view must not hide the physical Cube row from the CV VF loop.
+  for (const bool batch_n : {false, true}) {
+    tpipe.cv_n_batch = batch_n;
+    for (int mask : {1, 2, 3}) {
+      SCOPED_TRACE(batch_n);
+      SCOPED_TRACE(mask);
+      tpipe.cv_m_broadcast = (mask & 2) != 0;
+      tpipe.cv_broadcast_n = (mask & 1) != 0;
+      const std::string expected = mask == 1   ? "0 + cv_m * curAlignN"
+                                   : mask == 2 ? "0 + cv_n * ELEMENT_PER_VECTOR_LENGTH"
+                                               : "0";
+      for (const auto &strides : std::vector<std::vector<af::Expression>>{{Zero}, {One, Zero}, {Zero, One, Zero}}) {
+        cube.vectorized_strides = strides;
+        EXPECT_EQ(codegen::GenCvUbFuseAddrOffset(tpipe, cube), expected);
+      }
+      auto other = cube;
+      other.id = 1;
+      other.vectorized_strides = {Zero};
+      EXPECT_EQ(codegen::GenCvUbFuseAddrOffset(tpipe, other), "0");
+    }
+  }
+}
+
 TEST(CodegenKernel, CvUbFuseFlatLoopRequiresDenseSameShapeTensors) {
   codegen::Tiler tiler;
   codegen::TPipe tpipe("tpipe", tiler);
