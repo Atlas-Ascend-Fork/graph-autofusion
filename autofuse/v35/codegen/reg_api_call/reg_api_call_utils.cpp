@@ -368,7 +368,9 @@ Status BuildDataCopyApiParamInNormal(const TPipe &tpipe, CodegenApiParam &api_pa
   size_t total_len = data_copy_param.repeats.size();
   const Tensor &ub_tensor = copy_in ? dst : src;
   std::string padding_mode = GetPaddingMode(ub_tensor, data_copy_param, has_transpose);
-  if (padding_mode == kCompactPddingMode) {
+  // Transpose uses actual extents for its compact UB strides, including tail tiles.
+  // Keep the matching DMA layout instead of inserting a full-tile row pitch.
+  if (padding_mode == kCompactPddingMode && !has_transpose) {
     const auto &row = data_copy_param.repeats.back();
     const auto dtype_size = ge::GetSizeByDataType(src.dtype);
     // A tile-dependent row can have a tail with a shorter block length but the same UB pitch.
