@@ -664,13 +664,11 @@ void BufQueAllocator::InitTensorReuseInfo(const ascir::NodeView &node, const af:
     tensor_info.is_can_reuse_others = false;
   }
   if (is_node_cached) {
-    const auto &next_in_anchors = output->anchor.GetPeerInDataAnchorsPtr();
-    for (auto &next_in_anchor : next_in_anchors) {
-      if (next_in_anchor->GetOwnerNode() != nullptr && !ascgen_utils::IsNodeCacheable(next_in_anchor->GetOwnerNode())) {
-        tensor_info.is_reusable = false;
-        tensor_info.is_can_reuse_others = false;
-      }
-    }
+    // Cached outputs must survive iterations where their producer is skipped.
+    // A cached consumer can have a different A/R refresh condition, so matching
+    // static cache annotations do not make in-place reuse safe.
+    tensor_info.is_reusable = false;
+    tensor_info.is_can_reuse_others = false;
   }
 }
 
