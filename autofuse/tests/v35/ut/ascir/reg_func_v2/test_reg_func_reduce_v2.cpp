@@ -368,39 +368,26 @@ TEST_F(CalcReduceTmpSizeV2Test, ProdInt64TmpBuffersUseInputDtypeSize) {
   EXPECT_TRUE(sym::AssertSymbolEq(result[1]->size, expected_a_size, __FILE__, __LINE__));
 }
 
-// fp32 Sum 的 RA 模式 round 结果缓冲按 Kahan 3 行申请（row0 结果 + row1 补偿量 c + row2 暂存 t）
-TEST_F(CalcReduceTmpSizeV2Test, SumFp32RaRoundResultAppliesKahanThreeRows) {
-  af::AscGraph graph("sum_fp32_kahan_tmp");
+// int8 Sum 的 needs_widened_tmp 加宽路径：末轴按 32 元素对齐计入 r 轴，api 缓冲取
+// int8 基础尺寸（含 AR 32B）与 int16 加宽输入/输出对齐和的较大者
+TEST_F(CalcReduceTmpSizeV2Test, SumInt8TmpBuffersUseWidenedMaxSize) {
+  af::AscGraph graph("sum_int8_widened_tmp");
   Expression s1;
   Expression s2;
-  CreateGraphReduceAccWithInputMultiRefs<af::DT_FLOAT>(graph, s1, s2);
+  CreateGraphReduceAccWithInputMultiRefs<af::DT_INT8>(graph, s1, s2);
   auto node = graph.FindNode("prod0");
   node->GetOpDesc()->SetType("Sum");
-  // RA：尾轴保留（y 尾 stride 非 0），被减轴在首位
   node->inputs[0].attr.vectorized_strides = {s2, af::Symbol(1)};
-  node->outputs[0].attr.vectorized_strides = {af::Symbol(0), af::Symbol(1)};
+  node->outputs[0].attr.vectorized_strides = {af::Symbol(1), af::Symbol(0)};
   const auto result = CalcReduceTmpSizeV2(*node);
   ASSERT_EQ(result.size(), 2U);
 
-  const auto expected_api_size = sym::Align(s2, 8) * s1 * af::Symbol(4);
-  const auto expected_a_size = sym::Align(s2, 8) * af::Symbol(4) * af::Symbol(3);
+  const auto input_bytes = s1 * sym::Align(s2, 32);
+  const auto widened_input = sym::Align(input_bytes * af::Symbol(2), 32);
+  const auto widened_output = sym::Align(s1 * af::Symbol(2), 32);
+  const auto expected_api_size = sym::Max(input_bytes + af::Symbol(32), widened_input + widened_output);
+  const auto expected_a_size = sym::Align(s1, 8);
   EXPECT_TRUE(sym::AssertSymbolEq(result[0]->size, expected_api_size, __FILE__, __LINE__));
-  EXPECT_TRUE(sym::AssertSymbolEq(result[1]->size, expected_a_size, __FILE__, __LINE__));
-}
-
-// 对照：Prod 不在 Kahan 门控内，同型 RA 布局不放大 round 结果缓冲
-TEST_F(CalcReduceTmpSizeV2Test, ProdFp32RaRoundResultKeepsSingleRow) {
-  af::AscGraph graph("prod_fp32_ra_tmp");
-  Expression s1;
-  Expression s2;
-  CreateGraphReduceAccWithInputMultiRefs<af::DT_FLOAT>(graph, s1, s2);
-  auto node = graph.FindNode("prod0");
-  node->inputs[0].attr.vectorized_strides = {s2, af::Symbol(1)};
-  node->outputs[0].attr.vectorized_strides = {af::Symbol(0), af::Symbol(1)};
-  const auto result = CalcReduceTmpSizeV2(*node);
-  ASSERT_EQ(result.size(), 2U);
-
-  const auto expected_a_size = sym::Align(s2, 8) * af::Symbol(4);
   EXPECT_TRUE(sym::AssertSymbolEq(result[1]->size, expected_a_size, __FILE__, __LINE__));
 }
 

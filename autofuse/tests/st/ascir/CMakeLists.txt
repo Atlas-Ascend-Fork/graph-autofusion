@@ -41,6 +41,8 @@ add_executable(test_ascir_st
     ${CODE_ROOT_DIR}/tests/v35/ut/ascir/reg_func_v2/test_reg_func_modified_bessel_v2.cpp
     ${CODE_ROOT_DIR}/tests/v35/ut/ascir/reg_func_v2/test_reg_func_polygamma_v2.cpp
     ${CODE_ROOT_DIR}/tests/v35/ut/ascir/reg_func_v2/test_reg_func_scaled_modified_bessel_v2.cpp
+    # reduce tmp 尺寸（含 int8 加宽分支）用例由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖 CalcReduceTmpSizeV2
+    ${CODE_ROOT_DIR}/tests/v35/ut/ascir/reg_func_v2/test_reg_func_reduce_v2.cpp
     reg_func_v2/test_reg_func_erf_v2.cpp
     reg_func_v2/test_reg_func_gelu_v2.cpp
     reg_func_v2/test_reg_func_mod_v2.cpp
