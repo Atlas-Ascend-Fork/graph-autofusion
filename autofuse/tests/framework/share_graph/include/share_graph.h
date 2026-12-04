@@ -183,6 +183,7 @@ struct ShareGraph {
   static af::ComputeGraphPtr MatMulFusedGraph(size_t dims_size);
   static af::ComputeGraphPtr GatherReduceStore(int64_t gather_axis, af::DataType data_type);
   static af::ComputeGraphPtr LoadAnyReduceStoreFusedGraph(af::DataType dtype);
+  static af::ComputeGraphPtr LoadBoolSelectCastAnyReduceStoreFusedGraph();
   static af::ComputeGraphPtr LoadAllReduceStoreFusedGraph(af::DataType dtype);
   static af::ComputeGraphPtr LoadProdReduceStoreFusedGraph(af::DataType dtype);
   static af::ComputeGraphPtr LoadProdReduceStoreRaFusedGraph(af::DataType dtype);

@@ -29,6 +29,9 @@ super_kernel/kernel_meta
 
 # ST temporary files
 super_kernel/generated/
+/*_store_test_kernel.cpp
+/*_store_test_tiling.cpp
+/autofuse_tiling_data.h
 
 # UT temporary files
 super_kernel/tests/aot/third_party/boost/

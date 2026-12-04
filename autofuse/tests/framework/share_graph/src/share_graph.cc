@@ -11135,6 +11135,185 @@ af::ComputeGraphPtr ShareGraph::LoadAnyReduceStoreFusedGraph(af::DataType dtype)
   return compute_graph;
 }
 
+struct BoolSelectCastAnyGraphContext {
+  af::ascir_op::Data x;
+  af::Expression s0;
+  af::Expression s1;
+  af::Axis z0;
+  af::Axis z1;
+};
+
+// 复刻前端 bool->数值 lowering 的 any 融合图(tc_af_inductor_any_0019 真实形态):
+//   data(bool) -> load -> select(brc(1.0), brc(0.0), load) -> cast(u8) -> any -> store -> output
+// 用于验证 BoolSelectCastEliminationPass 消除该链后, codegen 生成 BOOL 直连 kernel(ReinterpretCast<uint8_t>)。
+static BoolSelectCastAnyGraphContext CreateBoolSelectCastAnyGraphAxis(af::AscGraph &graph) {
+  auto s0 = graph.CreateSizeVar("s0");
+  auto s1 = graph.CreateSizeVar("s1");
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  return {af::ascir_op::Data("data0", graph), s0, s1, z0, z1};
+}
+
+template <typename OperatorType>
+static void SetBoolSelectCastAnyVectorLayout(OperatorType &op, const BoolSelectCastAnyGraphContext &context) {
+  op.attr.sched.axis = {context.z0.id, context.z1.id};
+  *op.y.axis = {context.z0.id, context.z1.id};
+  *op.y.repeats = {context.s0, context.s1};
+  *op.y.strides = {context.s1, af::ops::One};
+}
+
+template <typename OperatorType>
+static void SetBoolSelectCastAnyReduceLayout(OperatorType &op, const BoolSelectCastAnyGraphContext &context) {
+  op.attr.sched.axis = {context.z0.id, context.z1.id};
+  *op.y.axis = {context.z0.id, context.z1.id};
+  *op.y.repeats = {context.s0, af::ops::One};
+  *op.y.strides = {af::ops::One, af::ops::Zero};
+}
+
+template <typename OperatorType>
+static void AddBoolSelectCastAnyNode(af::AscGraph &graph, OperatorType &op) {
+  graph.AddNode(op);
+}
+
+static void InitBoolSelectCastAnyData(BoolSelectCastAnyGraphContext &context) {
+  context.x.ir_attr.SetIndex(0);
+  context.x.y.dtype = af::DT_BOOL;
+  SetBoolSelectCastAnyVectorLayout(context.x, context);
+}
+
+template <typename OperatorType>
+static void AddBoolSelectCastAnyLoad(af::AscGraph &graph, OperatorType &op,
+                                     const BoolSelectCastAnyGraphContext &context) {
+  AddBoolSelectCastAnyNode(graph, op);
+  op.x = context.x.y;
+  op.attr.api.compute_type = ComputeType::kComputeLoad;
+  op.attr.api.type = af::ApiType::kAPITypeCompute;
+  SetBoolSelectCastAnyVectorLayout(op, context);
+  op.attr.api.unit = ComputeUnit::kUnitMTE2;
+  op.y.dtype = af::DT_BOOL;
+}
+
+template <typename OperatorType>
+static void AddBoolSelectCastAnyScalar(af::AscGraph &graph, OperatorType &op, const char *value) {
+  AddBoolSelectCastAnyNode(graph, op);
+  op.ir_attr.SetValue(value);
+  op.y.dtype = af::DT_INT64;
+}
+
+template <typename OperatorType>
+static void AddBoolSelectCastAnyBroadcast(af::AscGraph &graph, OperatorType &op, const af::AscOpOutput &input,
+                                          const BoolSelectCastAnyGraphContext &context) {
+  AddBoolSelectCastAnyNode(graph, op);
+  op.x = input;
+  op.attr.api.compute_type = ComputeType::kComputeBroadcast;
+  op.attr.api.type = af::ApiType::kAPITypeCompute;
+  SetBoolSelectCastAnyVectorLayout(op, context);
+  op.y.dtype = af::DT_INT64;
+  op.attr.api.unit = ComputeUnit::kUnitVector;
+}
+
+static void AddBoolSelectCastAnySelect(af::AscGraph &graph, af::ascir_op::Select &op, const af::AscOpOutput &load,
+                                       const af::AscOpOutput &one, const af::AscOpOutput &zero,
+                                       const BoolSelectCastAnyGraphContext &context) {
+  graph.AddNode(op);
+  op.x1 = load;
+  op.x2 = one;
+  op.x3 = zero;
+  SetBoolSelectCastAnyVectorLayout(op, context);
+  op.y.dtype = af::DT_INT64;
+}
+
+static void AddBoolSelectCastAnyCast(af::AscGraph &graph, af::ascir_op::Cast &op, const af::AscOpOutput &select,
+                                     const BoolSelectCastAnyGraphContext &context) {
+  graph.AddNode(op);
+  op.x = select;
+  SetBoolSelectCastAnyVectorLayout(op, context);
+  op.y.dtype = af::DT_BOOL;
+}
+
+static void AddBoolSelectCastAnyOutput(af::AscGraph &graph, af::ascir_op::Output &op, const af::AscOpOutput &store) {
+  graph.AddNode(op);
+  op.x = store;
+  op.attr.api.compute_type = ComputeType::kComputeInvalid;
+  op.attr.api.type = af::ApiType::kAPITypeBuffer;
+  op.y.dtype = af::DT_BOOL;
+  op.ir_attr.SetIndex(0);
+}
+
+static void CreateLoadBoolSelectCastAnyReduceStoreAscGraph(af::AscGraph &graph) {
+  auto context = CreateBoolSelectCastAnyGraphAxis(graph);
+  InitBoolSelectCastAnyData(context);
+
+  af::ascir_op::Load load("load0");
+  AddBoolSelectCastAnyLoad(graph, load, context);
+
+  af::ascir_op::Scalar one("scalar_one", graph);
+  AddBoolSelectCastAnyScalar(graph, one, "1");
+
+  af::ascir_op::Scalar zero("scalar_zero", graph);
+  AddBoolSelectCastAnyScalar(graph, zero, "0");
+
+  af::ascir_op::Broadcast brc_one_base("broadcast_one_base");
+  AddBoolSelectCastAnyBroadcast(graph, brc_one_base, one.y, context);
+
+  af::ascir_op::Broadcast brc_zero_base("broadcast_zero_base");
+  AddBoolSelectCastAnyBroadcast(graph, brc_zero_base, zero.y, context);
+
+  af::ascir_op::Broadcast brc_one("broadcast_one");
+  AddBoolSelectCastAnyBroadcast(graph, brc_one, brc_one_base.y, context);
+
+  af::ascir_op::Broadcast brc_zero("broadcast_zero");
+  AddBoolSelectCastAnyBroadcast(graph, brc_zero, brc_zero_base.y, context);
+
+  af::ascir_op::Select select("select");
+  AddBoolSelectCastAnySelect(graph, select, load.y, brc_one.y, brc_zero.y, context);
+
+  af::ascir_op::Cast cast("cast");
+  AddBoolSelectCastAnyCast(graph, cast, select.y, context);
+
+  af::ascir_op::Any any("any0");
+  graph.AddNode(any);
+  any.x = cast.y;
+  SetBoolSelectCastAnyReduceLayout(any, context);
+  any.y.dtype = af::DT_BOOL;
+
+  af::ascir_op::Store store("store0");
+  graph.AddNode(store);
+  store.x = any.y;
+  store.attr.api.compute_type = ComputeType::kComputeStore;
+  store.attr.api.type = af::ApiType::kAPITypeCompute;
+  SetBoolSelectCastAnyReduceLayout(store, context);
+  store.attr.api.unit = ComputeUnit::kUnitMTE3;
+  store.y.dtype = af::DT_BOOL;
+
+  af::ascir_op::Output y("output0");
+  AddBoolSelectCastAnyOutput(graph, y, store.y);
+}
+
+af::ComputeGraphPtr ShareGraph::LoadBoolSelectCastAnyReduceStoreFusedGraph() {
+  auto builder = GraphBuilder("load_logical_reduce_store_test");
+  auto data0 = builder.AddNode("data0", "Data", 0, 1);
+  af::AttrUtils::SetInt(data0->GetOpDescBarePtr(), "_parent_node_index", 0);
+
+  auto ascbc = builder.AddNode("ascbc", "AscGraph", 1, 1);
+  auto netoutput = builder.AddNode("netoutput1", af::NETOUTPUT, 1, 0);
+
+  builder.AddDataEdge(data0, 0, ascbc, 0);
+  builder.AddDataEdge(ascbc, 0, netoutput, 0);
+  ComputeGraphPtr compute_graph = builder.GetGraph();
+  if (compute_graph == nullptr) {
+    return nullptr;
+  }
+  auto ascbc_node = compute_graph->FindNode("ascbc");
+  af::AscGraph sub_graph("load_logical_reduce_store");
+  CreateLoadBoolSelectCastAnyReduceStoreAscGraph(sub_graph);
+
+  std::string sub_graph_str;
+  af::AscGraphUtils::SerializeToReadable(sub_graph, sub_graph_str);
+  af::AttrUtils::SetStr(ascbc_node->GetOpDescBarePtr(), "ascgraph", sub_graph_str);
+  return compute_graph;
+}
+
 af::ComputeGraphPtr ShareGraph::LoadAllReduceStoreFusedGraph(af::DataType dtype) {
   auto builder = GraphBuilder("load_logical_reduce_store_test");
   auto data0 = builder.AddNode("data0", "Data", 0, 1);

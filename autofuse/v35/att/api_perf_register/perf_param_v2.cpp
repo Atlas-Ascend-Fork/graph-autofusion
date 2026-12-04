@@ -228,7 +228,7 @@ const std::map<std::string, std::vector<VfInstructPerf>> &PerfParamTableV2::GetV
       {
           kOr,
           {
-              {VfInstructPerf{{kUInt8, kInt16, kInt32, kFloat16, kFloat32}, 3, 1}},
+              {VfInstructPerf{{kUInt8, kUInt64, kInt16, kInt32, kFloat16, kFloat32}, 3, 1}},
           },
       },
       {
