@@ -48,6 +48,6 @@ TEST_F(TestBackendScalarCastAddE2e, ScalarCastAddE2eCodegen) {
   auto graph = ascir::ShareGraph::ScalarCastAddFusedGraph(3, af::DT_FLOAT16, af::DT_FLOAT);
   GenerateBackendKernelWithCheck(graph, shape_info, tilig_stub, [](const std::string &kernel) {
     EXPECT_NE(kernel.find("Duplicate(local_3[0], static_cast<float>(1.0), local_3_actual_size);"), std::string::npos);
-    EXPECT_NE(kernel.find("Add(local_5[0], local_4[0], local_3[0], local_4_actual_size);"), std::string::npos);
+    EXPECT_NE(kernel.find("Add(local_5[0], local_4[0], local_3[0], local_5_actual_size);"), std::string::npos);
   });
 }

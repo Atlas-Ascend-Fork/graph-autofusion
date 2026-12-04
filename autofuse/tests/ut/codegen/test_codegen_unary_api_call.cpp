@@ -102,7 +102,7 @@ TEST(CodegenKernel, CvUbPointwiseFlatCallRetainsPaddingFallback) {
   ASSERT_EQ(unary.Generate(tpipe, {}, {input}, {output}, result), af::SUCCESS);
   EXPECT_EQ(result, "Abs(local_2[0], local_0[0], local_0_actual_size);\n");
   ASSERT_EQ(binary.Generate(tpipe, {}, {input, rhs}, {output}, result), af::SUCCESS);
-  EXPECT_EQ(result, "Sub(local_2[0], local_0[0], local_1[0], local_0_actual_size);\n");
+  EXPECT_EQ(result, "Sub(local_2[0], local_0[0], local_1[0], local_2_actual_size);\n");
 }
 
 TEST(CodegenKernel, CvUnaryTmpCallUsesStageRowLayout) {

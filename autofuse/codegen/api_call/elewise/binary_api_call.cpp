@@ -125,9 +125,12 @@ Status BinaryApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
       result = ss.str();
       return af::SUCCESS;
     }
+    // 计数必须取输出 y 的 actual_size。输入可能是跨循环缓存的 Broadcast 张量, 其 actual_size 符号只在
+    // 首次生成的循环作用域内定义, 在本趟循环引用会越界; y 由本调用的 AllocOutputs 就地定义。
+    // 逐元素二元 API 的输入与输出逻辑形状一致, 同 dtype 下 y.actual_size 与 x1.actual_size 等值。
     ss << this->api_name_ << "(" << y << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, y) << "], " << x1
        << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, x1) << "], " << x2 << "["
-       << tpipe.tiler.TensorVectorizedOffset(current_axis, x2) << "], " << x1.actual_size << ");" << std::endl;
+       << tpipe.tiler.TensorVectorizedOffset(current_axis, x2) << "], " << y.actual_size << ");" << std::endl;
   }
   result = ss.str();
   return af::SUCCESS;

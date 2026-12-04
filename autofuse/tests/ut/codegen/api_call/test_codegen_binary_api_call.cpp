@@ -1567,7 +1567,7 @@ TEST(CodegenKernel, BinaryApiCallLogicalOrWhenBothAreTensor) {
 
   std::string result;
   call.Generate(tpipe, current_axis, result);
-  EXPECT_EQ(result, std::string{"LogicalOrExtend(local_3[0], local_0[0], local_1[0], local_0_actual_size);\n"});
+  EXPECT_EQ(result, std::string{"LogicalOrExtend(local_3[0], local_0[0], local_1[0], local_3_actual_size);\n"});
 }
 
 TEST(CodegenKernel, BinaryApiCallLogicalOrWithFloatUbScalar) {
@@ -1788,7 +1788,7 @@ TEST(CodegenKernel, BinaryApiCallLogicalAndWhenBothAreTensor) {
 
   std::string result;
   call.Generate(tpipe, current_axis, result);
-  EXPECT_EQ(result, std::string{"LogicalAndExtend(local_3[0], local_0[0], local_1[0], local_0_actual_size);\n"});
+  EXPECT_EQ(result, std::string{"LogicalAndExtend(local_3[0], local_0[0], local_1[0], local_3_actual_size);\n"});
 }
 
 TEST(CodegenKernel, BinaryApiCallLogicalAndWithFloatUbScalar) {
