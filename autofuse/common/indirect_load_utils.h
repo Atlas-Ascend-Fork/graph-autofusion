@@ -567,6 +567,9 @@ af::Status FinalizeLoweringMetadata(const af::AscNodePtr &node, bool &is_support
 void FoldSimtSharedValueStores(const af::AscNodePtr &indirect_load, const af::AscNodePtr &index_root,
                                const std::vector<af::AscNodePtr> &terminal_stores,
                                std::unordered_set<const af::AscNode *> &region);
+// SIMT 轴局部取表缓存的 UB 字节数（不适用返回 0）：取表的不同取值个数可静态确定且不超过 4KB。
+uint32_t CalcSimtGatherCacheBytes(const af::AscNodePtr &node);
+
 af::Status AnalyzeIndirectLoadAccess(const af::AscNodePtr &node, const TemplateLogicalView &logical_view,
                                      IndirectLoadAccessInfo &info);
 af::Status SetImplementation(const af::AscNodePtr &node, Implementation implementation);

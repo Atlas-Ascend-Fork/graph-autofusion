@@ -71,6 +71,7 @@ target_sources(codegen_st PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_broadcast_reg_api_call.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_indirect_load_simt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_indirect_load_embedding_bag.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ut/codegen/test_codegen_indirect_load_gather_cache_vector_tail.cpp
 )
 
 target_include_directories(codegen_st PRIVATE
