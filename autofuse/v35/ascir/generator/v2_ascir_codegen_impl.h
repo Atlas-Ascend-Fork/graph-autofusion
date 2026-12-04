@@ -6080,10 +6080,10 @@ class TruncDivAscIrCodegenImplV2 : public AscIrCodegenV2 {
 class SquareAscIrCodegenImplV2 : public AscIrCodegenV2 {
  public:
   [[nodiscard]] std::string GetApiCallName() const override {
-    return "SquareApiCall";
+    return "UnaryApiCall";
   }
   [[nodiscard]] std::string GetApiName() const override {
-    return "Square";
+    return "SquareExtend";
   }
   [[nodiscard]] bool IsSimtScalarSupported(const AscNode &node) const override {
     const ge::DataType dtype = GetSimtInputDtype(node);
@@ -6102,7 +6102,7 @@ class SquareAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return ge::GRAPH_SUCCESS;
   }
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
-    return {"scalar_mul.h"};
+    return {"square_reg_base.h"};
   }
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {

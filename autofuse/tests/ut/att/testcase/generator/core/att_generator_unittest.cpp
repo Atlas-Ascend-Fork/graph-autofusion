@@ -1719,6 +1719,10 @@ TEST(GeneratorUT, TilingCodeGenImplPGO) {
     }
     DoApiTiling(tiling_data);
     GeneralTiling(tiling_data);
+    if (tiling_data.get_block_dim() == 0U) {
+      OP_LOGW(OP_NAME, "Generated block_dim is zero, skip invalid tiling result.");
+      return false;
+    }
     if (tiling_data.get_block_dim() > corenum_) {
       OP_LOGW(OP_NAME, "Generated block_dim %u exceeds core budget %u.", static_cast<unsigned>(tiling_data.get_block_dim()), corenum_);
       return false;
@@ -1934,6 +1938,39 @@ TEST(GeneratorUT, PGOByCoreNumSerialGroupsUseMaximumBlockDim) {
   EXPECT_EQ(output.find("result_block_dim = std::min(result_block_dim, block_dim_i);"), std::string::npos);
   EXPECT_EQ(output.find("result_block_dim += tiling_data_tmp.group1_tiling_data.get_block_dim();"), std::string::npos);
   EXPECT_NE(output.find("ret = !tiling_data_list.empty();"), std::string::npos);
+}
+
+TEST(GeneratorUT, GetTilingRejectsZeroBlockDim) {
+  TilingCodeGenConfig config;
+  TilingModelInfo tiling_model_info;
+  ScoreFuncs score_funcs;
+  ModelInfo model_info;
+  model_info.hardware_cons[HardwareDef::CORENUM] = CreateExpr("128");
+  tiling_model_info.push_back(model_info);
+
+  MockHighPerfTilingCodeGenImpl genImpl("test", config, tiling_model_info, score_funcs, true);
+  ASSERT_EQ(genImpl.GenGetTiling(), af::SUCCESS);
+  const std::string output = genImpl.tiling_func_.GetOutputStr();
+  EXPECT_NE(output.find("tiling_data.get_block_dim() == 0U"), std::string::npos);
+  EXPECT_NE(output.find("Generated block_dim is zero, skip invalid tiling result."), std::string::npos);
+}
+
+TEST(GeneratorUT, PGOByCoreNumSkipsZeroBlockDimCandidates) {
+  TilingCodeGenConfig config;
+  TilingModelInfo tiling_model_info;
+  ScoreFuncs score_funcs;
+  MockHighPerfTilingCodeGenImpl genImpl("test", config, tiling_model_info, score_funcs, false);
+  genImpl.config_.enable_autofuse_pgo = true;
+  std::map<size_t, std::map<size_t, std::map<size_t, std::pair<std::string, std::string>>>> namespace_map;
+  namespace_map[0][0][0] = {"ScheduleResult0", "group0"};
+  genImpl.enable_group_parallels_[0][0] = true;
+
+  EXPECT_EQ(genImpl.GenPGOByCoreNumFusedScheduleResultsGetTilingDefine(namespace_map), af::SUCCESS);
+  const std::string output = genImpl.tiling_func_.GetOutputStr();
+  EXPECT_NE(output.find("if (tiling_data_tmp.get_block_dim() != 0U) {"), std::string::npos);
+  EXPECT_NE(output.find("Skip PGO candidate with zero block_dim."), std::string::npos);
+  EXPECT_NE(output.find("tiling_data_list.push_back({tiling_data_tmp, DBL_MAX, GetFinalTilingSelectionSnapshots()});"),
+            std::string::npos);
 }
 
 TEST(GeneratorUT, GetTilingRejectsBlockDimAboveCoreBudget) {

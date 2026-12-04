@@ -50,6 +50,9 @@ __attribute__((visibility("hidden"))) ge::AscNodePtr FindBmmInputView(const asci
 __attribute__((visibility("hidden"))) bool IsRegisterBmmInputPackSupported();
 __attribute__((visibility("hidden"))) bool CanPackBmmInput(const ge::AscNodePtr &view);
 
+// Emit a fail-fast guard after the host ABI writes *blockDim. A zero value
+// would request zero cores at launch and is never a valid tiling result.
+void AppendTilingBlockDimExportGuard(std::stringstream &ss);
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &result);
 __attribute__((visibility("hidden"))) void AppendCvCoreLimitHelperDefs(std::stringstream &ss,
                                                                        const ascir::FusedScheduledResult &result);

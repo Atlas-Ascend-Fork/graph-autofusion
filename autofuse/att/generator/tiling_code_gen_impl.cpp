@@ -1477,6 +1477,10 @@ af::Status TilingCodeGenImpl::GenGetTiling() {
   tiling_func_.AddLine("    }");
   tiling_func_.AddLine("    DoApiTiling(tiling_data);");
   tiling_func_.AddLine("    GeneralTiling(tiling_data);");
+  tiling_func_.AddLine("    if (tiling_data.get_block_dim() == 0U) {");
+  tiling_func_.AddLine("      OP_LOGW(OP_NAME, \"Generated block_dim is zero, skip invalid tiling result.\");");
+  tiling_func_.AddLine("      return false;");
+  tiling_func_.AddLine("    }");
   tiling_func_.AddLine("    if (tiling_data.get_block_dim() > corenum_) {");
   tiling_func_.AddLine(
       "      OP_LOGW(OP_NAME, \"Generated block_dim %u exceeds core budget %u.\", "
@@ -3729,8 +3733,12 @@ af::Status TilingCodeGenImpl::GenPGOByCoreNumSearchTilingKeyCollectTilingData(Fu
 
   GenPGONormalizeBlockDim(namespace_map);
 
+  tiling_func_.AddLine("      if (tiling_data_tmp.get_block_dim() != 0U) {");
   tiling_func_.AddLine(
-      "      tiling_data_list.push_back({tiling_data_tmp, DBL_MAX, GetFinalTilingSelectionSnapshots()});");
+      "        tiling_data_list.push_back({tiling_data_tmp, DBL_MAX, GetFinalTilingSelectionSnapshots()});");
+  tiling_func_.AddLine("      } else {");
+  tiling_func_.AddLine("        OP_LOGW(OP_NAME, \"Skip PGO candidate with zero block_dim.\");");
+  tiling_func_.AddLine("      }");
   for ([[maybe_unused]] size_t i = 0; i < namespace_map.size(); ++i) {
     tiling_func_.AddLine("    }");
   }
@@ -3745,8 +3753,12 @@ af::Status TilingCodeGenImpl::GenPGOByCoreNumSearchTilingKeySingleGroup() {
     tiling_func_.AddLine("    tiling_data->set_tiling_key(tiling_case);");
     tiling_func_.AddLine("    if (GetTilingKey(*tiling_data, tiling_case)) {");
     tiling_func_.AddLine("      tiling_data_tmp = *tiling_data;");
+    tiling_func_.AddLine("      if (tiling_data_tmp.get_block_dim() != 0U) {");
     tiling_func_.AddLine(
-        "      tiling_data_list.push_back({tiling_data_tmp, DBL_MAX, GetFinalTilingSelectionSnapshots()});");
+        "        tiling_data_list.push_back({tiling_data_tmp, DBL_MAX, GetFinalTilingSelectionSnapshots()});");
+    tiling_func_.AddLine("      } else {");
+    tiling_func_.AddLine("        OP_LOGW(OP_NAME, \"Skip PGO candidate with zero block_dim.\");");
+    tiling_func_.AddLine("      }");
     tiling_func_.AddLine("    }");
   }
   return af::SUCCESS;

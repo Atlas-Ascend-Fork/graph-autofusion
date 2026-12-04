@@ -1787,6 +1787,7 @@ std::string TilingLib::GenPlainInductorTilingTail(const ascir::FusedScheduledRes
   ss << "  tiling->set_ub_size(limit->ub_size - 256);" << std::endl;
   ss << "  if (!optiling::GetTiling(*tiling, -1, nullptr)) {return -1;}" << std::endl;
   ss << "  *blockDim = tiling->get_block_dim();" << std::endl;  // Only consider 48 for now
+  AppendTilingBlockDimExportGuard(ss);
   ss << "  using namespace optiling;" << std::endl;
   ss << "  if (!GetWorkspaceSize(*tiling, *workspaceSize)) {" << std::endl;
   ss << "    return -1;" << std::endl;
@@ -1916,6 +1917,7 @@ std::string TilingLib::GenTilingFunc(const std::map<std::string, std::string> &s
     ss << "  }" << std::endl;
   }
   ss << "  *blockDim = tiling->get_block_dim();" << std::endl;  // Only consider 48 for now
+  AppendTilingBlockDimExportGuard(ss);
   ss << "  if (!GetWorkspaceSize(*tiling, *workspaceSize) ||" << std::endl;
   ss << "      !CheckedWorkspaceAdd(*workspaceSize, 16ULL * 1024ULL * 1024ULL, *workspaceSize)) {" << std::endl;
   ss << "    return -1;" << std::endl;
