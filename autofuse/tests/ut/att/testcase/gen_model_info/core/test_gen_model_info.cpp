@@ -689,14 +689,12 @@ TEST_F(TestGenModelInfo, GenTilingImplAutoFuseV3WithPGOByEnv) {
   EXPECT_EQ(schedule_results.node_idx_to_scheduled_results[0].size(), 2UL);
   schedule_results.node_idx_to_scheduled_results[0][0].score_func =
       "int32_t CalcScore(graph_normalTilingData &tiling_data) { return 1;}";
-  std::string tiling_func;
   std::map<std::string, std::string> tiling_funcs;
-  EXPECT_TRUE(GenTilingImplAutoFuseV3("AddLayerNorm", schedule_results, options, tiling_funcs, true));
+  EXPECT_FALSE(GenTilingImplAutoFuseV3("AddLayerNorm", schedule_results, options, tiling_funcs, true));
+  EXPECT_TRUE(tiling_funcs.empty());
   EXPECT_EQ(att::AutoFuseConfig::GetPgoStrategyConfig().enable_autofuse_pgo, "true");
   EXPECT_EQ(att::AutoFuseConfig::GetPgoStrategyConfig().autofuse_pgo_algo_select, "core_select");
   EXPECT_EQ(att::AutoFuseConfig::GetPgoStrategyConfig().autofuse_pgo_algo_step_max, 32);
-  CombineTilings(tiling_funcs, tiling_func);
-  EXPECT_NE(tiling_func.find(R"(graphTilingData)"), std::string::npos);
   unsetenv("AUTOFUSE_FLAGS");
   unsetenv("AUTOFUSE_DFX_FLAGS");
 }

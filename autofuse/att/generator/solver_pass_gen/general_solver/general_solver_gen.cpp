@@ -269,7 +269,7 @@ std::string GeneralSolverGen::GenArgDef(std::vector<Expr> args) const {
       if (key_arg != Str(arg)) {
         codes += "        uint64_t " + Str(arg) + ";\n";
       } else {
-        codes += "        uint64_t " + Str(arg) + "{0};\n";
+        codes += "        double " + Str(arg) + "{0};\n";
       }
     }
   }
@@ -1135,7 +1135,7 @@ std::string GeneralSolverGen::GenSolverClassImpl() {
   GenMapVarVal();
   GenInit();
   GenGetResult();
-  return impl_codes_;
+  return ascgen_utils::RuntimeAlignExprToCode(impl_codes_);
 }
 
 std::string GeneralSolverGen::GenSolverFuncInvoke() {
@@ -1167,7 +1167,7 @@ std::string GeneralSolverGen::GenSolverFuncImpl() {
   invoke_codes_ += "    OP_LOGW(OP_NAME, \"The solver execution failed.\");\n";
   invoke_codes_ += "    return false;\n";
   invoke_codes_ += "  }\n";
-  return invoke_codes_;
+  return ascgen_utils::RuntimeAlignExprToCode(invoke_codes_);
 }
 
 std::string GeneralSolverGen::GenSolverDTImpl() {
@@ -1179,6 +1179,6 @@ std::string GeneralSolverGen::GenSolverDTImpl() {
   invoke_codes_ += "    OP_LOGW(OP_NAME, \"The solver for decision tree execution failed.\");\n";
   invoke_codes_ += "    return false;\n";
   invoke_codes_ += "  }\n";
-  return invoke_codes_;
+  return ascgen_utils::RuntimeAlignExprToCode(invoke_codes_);
 }
 }  // namespace att
