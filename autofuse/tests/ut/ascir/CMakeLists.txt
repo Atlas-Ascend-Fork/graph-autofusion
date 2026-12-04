@@ -42,7 +42,6 @@ add_library(test_ascir_ut OBJECT
     reg_func/test_reg_func_welford.cpp
     reg_func/test_reg_func_abs.cpp
     reg_func/test_reg_func_reduce_max.cpp
-    reg_func/test_reg_func_ub2ub.cpp
     test_ascir_codegen_impl.cpp
     test_ascir_att_impl.cpp
     test_ascir_common.cpp

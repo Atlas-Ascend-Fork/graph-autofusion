@@ -26,11 +26,6 @@ namespace mlir::ascend::kernel {
 LogicalResult registerUnaryElementwiseImplementations(ascend::instruction::ImplementationRegistry &registry,
                                                       ascend::instruction::SelectionPolicyRegistry *policies = nullptr);
 
-// Register `afir.ub2ub` separately from the unary batch above so the large batch
-// function stays within the CodeCheck nbnc / cyclomatic-complexity limits.
-LogicalResult registerUb2ubImplementations(ascend::instruction::ImplementationRegistry &registry,
-                                           ascend::instruction::SelectionPolicyRegistry *policies = nullptr);
-
 }  // namespace mlir::ascend::kernel
 
 #endif  // AUTOFUSE_MLIR_CONVERSION_AFIRTOASCENDC_IMPLEMENTATIONS_UNARYELEMENTWISE_H

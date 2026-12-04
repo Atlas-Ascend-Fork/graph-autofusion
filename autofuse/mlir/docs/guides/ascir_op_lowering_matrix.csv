@@ -168,7 +168,7 @@ TrueDiv,elementwise,D2,API 名 `TrueDivExtend` vs `DivExtend`；扩展头 scalar
 Trunc,other,D3,仅 reg-based,0,,,,,no,,1,Trunc,UnaryApiTmpCall,,CalcTruncTmpSizeV2,no,f16;f32;bf16
 TruncDiv,other,D3,仅 reg-based,0,,,,,no,,1,TruncDivExtend,BinaryApiCallV2,trunc_div_reg_base.h,,no,f16;f32;bf16
 TruncToInt,other,D3,仅 reg-based,0,,,,,no,,1,TruncToInt,TruncToIntApiCall,cast_reg_base.h,CalcVoidTmpSizeV2,no,f16;f32;bf16
-Ub2ub,layout,D0,两侧一致且不依赖扩展头,1,DataCopy,Ub2ubApiCall,,,no,f16;f32;i16;i32;ui8;ui16;bf16;i8;ui32;ui64,1,DataCopy,Ub2ubApiCall,,,no,f16;f32;i16;i32;ui8;ui16;bf16;i8;i64;ui32;ui64
+Ub2ub,layout,D0,两侧一致且不依赖扩展头,1,DataCopy,Ub2ubApiCall,,,no,f16;f32;i16;i32;ui8;ui16;i8;ui32;ui64,1,DataCopy,Ub2ubApiCall,,,no,f16;f32;i16;i32;ui8;ui16;i8;i64;ui32;ui64
 Unsupported,structural,D0,两侧一致且不依赖扩展头,1,Unsupported,,,,no,n/a,1,Unsupported,,,,no,n/a
 VectorFunc,structural,D2,扩展头 - vs utils_reg_base.h,1,,,,,no,all,1,,VfCall,utils_reg_base.h,,no,all
 Where,elementwise,D2,API 名 `Where` vs `WhereExtend`；扩展头 duplicate.h/where.h vs where_reg_base.h；tmp 要 vs 不要,1,Where,WhereApiCall,duplicate.h;where.h,CalcWhereTmpSize,is_scalar_list[0] == false,f16;f32;i16;i32;i64,1,WhereExtend,WhereRegApiCall,where_reg_base.h,,!is_scalar_list[0],f16;f32;i16;i32;ui8;ui16;bf16;i8;i64;ui32;ui64

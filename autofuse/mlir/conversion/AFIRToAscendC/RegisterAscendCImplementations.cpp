@@ -47,7 +47,6 @@ constexpr Registrar kCapabilityRegistrars[] = {
     registerTilingParamImplementations,
     registerTransposeImplementations,
     registerUnaryElementwiseImplementations,
-    registerUb2ubImplementations,
 };
 
 }  // namespace

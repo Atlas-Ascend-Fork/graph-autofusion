@@ -213,7 +213,7 @@ mem-based = `NpuArch 2201`（v1，soc `2201`）；reg-based = `NpuArch 3510`（v
 | `Trunc` | other | **D3** | — | — | — | — | — | Trunc | — | CalcTruncTmpSizeV2 | no | f16/f32/bf16 | 仅 reg-based |
 | `TruncDiv` | other | **D3** | — | — | — | — | — | TruncDivExtend | trunc_div_reg_base.h | — | no | f16/f32/bf16 | 仅 reg-based |
 | `TruncToInt` | other | **D3** | — | — | — | — | — | TruncToInt | cast_reg_base.h | CalcVoidTmpSizeV2 | no | f16/f32/bf16 | 仅 reg-based |
-| `Ub2ub` | layout | **D0** | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/bf16/i8/ui32/ui64 | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/bf16/i8/i64/ui32/ui64 | 两侧一致且不依赖扩展头 |
+| `Ub2ub` | layout | **D0** | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/i8/ui32/ui64 | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/i8/i64/ui32/ui64 | 两侧一致且不依赖扩展头 |
 | `Unsupported` | structural | **D0** | Unsupported | — | — | no | n/a | Unsupported | — | — | no | n/a | 两侧一致且不依赖扩展头 |
 | `VectorFunc` | structural | **D2** | — | — | — | no | all | — | utils_reg_base.h | — | no | all | 扩展头 - vs utils_reg_base.h |
 | `Where` | elementwise | **D2** | Where | duplicate.h/where.h | CalcWhereTmpSize | is_scalar_list[0] == false | f16/f32/i16/i32/i64 | WhereExtend | where_reg_base.h | — | !is_scalar_list[0] | f16/f32/i16/i32/ui8/ui16/bf16/i8/i64/ui32/ui64 | API 名 `Where` vs `WhereExtend`；扩展头 duplicate.h/where.h vs where_reg_base.h；tmp 要 vs 不要 |
