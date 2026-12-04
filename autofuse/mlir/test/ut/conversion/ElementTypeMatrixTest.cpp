@@ -304,16 +304,6 @@ constexpr KnownNarrowerRow kKnownNarrower[] = {
      "走 GetConversionDtype 先 cast 成 f16/f32 再调，AFIR 无输入转换机制。恢复需先建 cast 路径"},
     {"transpose.ub_ub_reg_base", kF16 | kF32 | kI16 | kI32 | kUI16 | kBF16 | kUI32,
      kF16 | kF32 | kI16 | kI32 | kUI16 | kBF16 | kI64 | kUI32, "RegBased Transpose 使用不支持 8 字节元素的 Gather"},
-    // mem 档**有意**摘除 i32（连带无位的 ui32 同摘）：v1 布局对非 float 的 transpose 只给
-    // 32B（4 字节整型折 8 元素），而 ConfusionTranspose 公式写死尾轴 16 元素对齐——布局
-    // 与公式错位，数值必错（legacy 生产同错，其 ST 因手搓布局掩盖且无 int32 用例；实测
-    // 1700/1702）。reg 档不受影响（regbase 显式传 strides）。根因链、实测证据与恢复条件
-    // 见 `Implementations/Transpose.cpp` 的「口径 A 修订」注释与设计文档
-    // `2026-10-19-afir-transpose-e2e-design.md` 收尾结论。补齐 = v1 布局/公式口径对齐后，
-    // 把 `kTransposeMemElementTypes` 加回 kI32 并删本行。
-    {"transpose.ub_ub_extend", kF16 | kF32 | kI16 | kUI16, kF16 | kF32 | kI16 | kI32 | kUI16 | kUI32,
-     "i32/ui32 在 mem 档因 v1 布局(8元素)与 ConfusionTranspose 公式(写死16元素)错位而摘除，"
-     "legacy 生产同错；reg 档保留（regbase 显式传 strides）"},
 };
 
 // ODS 比 legacy 的声明宽，且宽得有理由。这不是豁免，是快照：多出来的那几位逐位
@@ -694,9 +684,6 @@ constexpr FormCoverageGap kFormCoverageGaps[] = {
     {"afir.broadcast", "mem", "scalar", kI64 | kUI64,
      "i64/ui64 是四参带 tmp 尾参调用，三参 duplicate 档发不出；segmented 档只收 tile 源"},
     {"afir.broadcast", "reg", "scalar", kUI8 | kI8, "duplicate.h 的 1 字节重载未接进这档"},
-    {"afir.transpose", "mem", "tensor", kI32 | kUI32,
-     "v1 布局（非 float 折 8 元素）与 ConfusionTranspose 公式（写死 16 元素）错位，数值必错；"
-     "legacy 生产同错"},
     {"afir.transpose", "reg", "tensor", kI64, "RegBased Transpose 的 Gather 不支持 8 字节元素"},
     {"afir.eq", "mem", "scalar", kI64, "compare.h i64 标量重载仅 EQ/NE 且需额外临时区"},
     {"afir.ne", "mem", "scalar", kI64, "compare.h i64 标量重载仅 EQ/NE"},

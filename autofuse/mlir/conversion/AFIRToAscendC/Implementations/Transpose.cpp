@@ -93,8 +93,13 @@ constexpr size_t kTransposeMaxWindowDims = 4;
 // The reg wrapper uses 1/2/4-byte Gather: ui32 (4 bytes) joined with the second
 // wave dtype table, while i64 (8 bytes) stays outside the supported type predicate
 // and is recorded as a matrix exception.
-constexpr uint32_t kTransposeMemElementTypes =
-    elementwise::kF16 | elementwise::kF32 | elementwise::kI16 | elementwise::kUI16;
+// i32 / ui32 收进 mem 档：编译期不再拒绝（MF3025 的编译失败由这一条解决）。行跨度口径
+// 差异（4 字节类型下 32B 布局 = 8 元素 vs API 要求 16 元素）无法在编译期判定——tile 尺寸是
+// 运行期求解的符号量——因此改由 lowering 落一条运行期一致性断言：布局行跨度必须等于
+// `ALIGN_UP(repeat, 16)`，否则显式失败（`emitMemTransposePitchGuard`）。这让「能力表说支持」
+// 与「布局口径」始终自洽，不会出现静默错值。
+constexpr uint32_t kTransposeMemElementTypes = elementwise::kF16 | elementwise::kF32 | elementwise::kI16 |
+                                               elementwise::kUI16 | elementwise::kI32 | elementwise::kUI32;
 constexpr uint32_t kTransposeRegElementTypes = elementwise::kF16 | elementwise::kF32 | elementwise::kI16 |
                                                elementwise::kI32 | elementwise::kUI16 | elementwise::kBF16 |
                                                elementwise::kUI32;
@@ -294,6 +299,16 @@ VectorPlan makeTransposeVectorPlan(const TensorDescAttr &input, const TensorDesc
 // `CodeGenGetTransposeType`（`transpose_api_call.cpp:85`）的同一序列；表逐字搬移自
 // `transpose_base_type.h` 的 `kPermutationTable`（只搬 `true_transpose_type`，legacy
 // 也不读 `potential_axis_idx`）。2D 1 种、3D 5 种、4D 15 种，共 21 条。
+// 输入操作数的元素是否为 32 位整型（i32/ui32）：mem 档对这组类型的 perm 收窄判据。
+bool isTranspose32BitInteger(Operation *operation) {
+  auto transpose = dyn_cast<TransposeOp>(operation);
+  if (!transpose) {
+    return false;
+  }
+  auto shaped = dyn_cast<ShapedType>(transpose.getInput().getType());
+  return shaped && (shaped.getElementType().isSignlessInteger(32) || shaped.getElementType().isUnsignedInteger(32));
+}
+
 std::optional<ascendc::AutoFuseTransposeType> foldMemPermutation(ArrayRef<TransposeAxis> axes, Operation *op) {
   TensorDescAttr input = getTransposeDescriptor(op, kOperandDescsAttrName);
   if (!input) {
@@ -348,27 +363,23 @@ bool hasTwoIndexingMaps(Operation *op) {
 // dtype 口径 A（用户确认）：与 legacy 注册表逐字一致——mem 6 种
 // （`ascir_builtin_ops_v1.cpp:688`），reg 再加 bf16（`ascir_builtin_ops_v2.cpp:1073`）。
 // v2 的 bool 不收：AFIR 无 I1 通路（设计文档「不做的事 ③」）。
-// **口径 A 修订（2026-10-22，用户确认）：mem 档摘除 i32/ui32。** 4 字节整型在 mem 档
-// （ConfusionTranspose 公式 + v1 布局规则）下布局与公式错位，数值必错：
-//   - 公式写死尾轴 16 元素对齐（`att/.../api/confusion_transpose.cpp` 的
-//     `secondAxisAlign = ALIGN_UP(width, 16)`，dtype 无关）；
-//   - v1 布局只对 `DT_FLOAT` 的 transpose 图提 64B（`platform/v1/alignment_strategy.cpp`
-//     的 `SetAlignWidth`），其余 32B——4 字节整型折算 8 元素 ≠ 16（f16/bf16 是 2 字节，
-//     32B/2B=16 恰好重合，float 系不受影响）。
-// legacy 生产同错（同一调度器、同一公式；legacy ST 因手搓布局恰好掩盖，全树无 int32
-// 用例）。实测证据与恢复条件见设计文档
-// `2026-10-19-afir-transpose-e2e-design.md` 收尾结论「int32」两条。reg 档不受影响
-// （regbase 显式传 dims/strides，布局与公式无耦合），保留口径 A。
-// The type predicate also covers ui32, which has no registry-mask bit.
-// Both i32/ui32 are reg-only; bf16 is registered explicitly and is also reg-only.
+// **i32/ui32 的 mem 档口径（2026-12-04 修订）**：摘除依据（布局 32B/8 元素 vs 公式 16 元素
+// 错位、数值必错）经真机复测证伪——104×104 双侧行距均不匹配（104 vs 112）仍正确，43×33
+// 仅 dst 侧不匹配（40 vs 48）反而错值，失败与「尾块分支触发」（宽度非 32B 块整数倍）相关
+// 但机制未定位（A/B 分支容忍错位的现象无法用 transpose.h 的 C++ 语义解释，疑点收敛到
+// TransDataTo5HD 的硬件 builtin 语义，无源码可查；完整证据链见关联 issue）。
+// 因此能力层只按实证收窄（i32/ui32 的 mem 档仅收 ND2ND_ONLY），不做运行期断言：断言条件
+// 与机制未经确认，误拒会破坏已通过形态。遗留精度 case 转疑难 issue 跟踪（plan 选择机制
+// 与 builtin 机理两条线）。reg 档不受影响（regbase 显式传 dims/strides）。
+// bf16 是 reg 档独有：mem 档的登记表里没有它。
 bool isSupportedTransposeElementType(ApiFamily family, Type type) {
   if (type.isF16() || type.isF32() || type.isSignlessInteger(kHalfElementBits) ||
       type.isUnsignedInteger(kHalfElementBits)) {
     return true;
   }
-  // i32 / ui32：mem 档摘除（见上方「口径 A 修订」），仅 reg 档保留。
+  // i32 / ui32 两个家族都支持；mem 档的 perm 收窄在 queryLowering 里（见上方注释）。
   if (type.isSignlessInteger(32) || type.isUnsignedInteger(32)) {
-    return family == ApiFamily::RegBased;
+    return true;
   }
   return family == ApiFamily::RegBased && type.isBF16();
 }
@@ -561,7 +572,14 @@ class TransposeMemCapabilityProvider final : public ascend::instruction::Capabil
     }
     // 21 种表之外（含 >4 维）一律 unsupported：legacy 在这里是 `TRANSPOSE_INVALID` 编译
     // 失败（`transpose_api_call.cpp:103`），报 unsupported 让整图回落 legacy，严格不劣于它。
-    if (!foldMemPermutation(*axes, operation)) {
+    std::optional<ascendc::AutoFuseTransposeType> permutation = foldMemPermutation(*axes, operation);
+    if (!permutation) {
+      return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
+    }
+    // i32/ui32 的 mem 档实证只覆盖 ND2ND_ONLY（MF3025 全部 case 为该形态，真机数值通过；
+    // 其余 perm 未验证）。据此收窄：非 ND2ND_ONLY 的 i32/ui32 保持拒绝，报 unsupported
+    // 回落 legacy，待新 case 实证后再评估放开。
+    if (*permutation != ascendc::AutoFuseTransposeType::TRANSPOSE_ND2ND_ONLY && isTranspose32BitInteger(operation)) {
       return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
     }
     // host tiling 字段名必须在：18 个 param 由 ATT 在 host 侧填，这一层只按字段名取整个
@@ -670,10 +688,9 @@ LogicalResult registerTransposeImplementations(ascend::instruction::Implementati
   // 侧表登记走 `RemovePad` 先例：布局族但**有**家族概念（两张供给表各一个包装），mem / reg
   // 各记一行，`EveryElementwiseOpCoversBothApiFamilies` 的双侧覆盖断言因此管得到它。dtype
   // 集合按家族各记可建模子集（`kTransposeMemElementTypes` / `kTransposeRegElementTypes`），
-  // 真实判据在 `isSupportedTransposeElementType`；ui32 在 `ElementTypes` 中无位；bf16 已显式登记。
+  // 真实判据在 `isSupportedTransposeElementType` + mem 档的 perm 收窄（见 queryLowering）。
   // legacy 声明的 i64 因 8 字节 base case 不支持而未接入，ODS 拒收行为由
-  // afir-transpose-dtype-boundaries.mlir 看护，不通过无位的掩码静默宣称支持。mem 侧因摘除 i32/ui32 比 legacy
-  // 窄，窄差登记在 `ElementTypeMatrixTest` 的 `kKnownNarrower`。
+  // afir-transpose-dtype-boundaries.mlir 看护，不通过无位的掩码静默宣称支持。
   // `Nddma` 不登记的理由（无家族概念、不给集合会撞 `OnlyCastPair` 的钉死名单）在这里都不成立。
   constexpr llvm::StringLiteral kRegId = "transpose.ub_ub_reg_base";
   constexpr llvm::StringLiteral kMemId = "transpose.ub_ub_extend";

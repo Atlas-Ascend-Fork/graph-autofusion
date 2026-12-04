@@ -11,10 +11,10 @@
 //   - `@bf16_tile`：**dtype 的家族分界**。bf16 在 ODS 类型集内、reg 侧收（`RangeType` 按
 //     位宽选索引），mem 侧不收（`TransDataTo5HD` 通路没有 bf16 形态）。reg 侧的正例在
 //     `afir-transpose-reg-base-bf16.mlir`；本文件只钉「mem 拒」这一半。
-//   - `@i32_tile`：**dtype 的有意摘除（2026-10-22）**。i32/ui32 在 mem 档因 v1 布局
-//     （32B→8 元素）与 ConfusionTranspose 公式（写死 16 元素）错位而摘除，legacy 生产
-//     同错（实测 1700/1702）。reg 档不受影响（regbase 显式传 strides）。详见下方分片
-//     注释与 `Implementations/Transpose.cpp` 的「口径 A 修订」。
+//   - `@i32_non_nd2nd`：**perm 收窄（2026-12-04）**。i32/ui32 在 mem 档只收
+//     ND2ND_ONLY（真机实证仅覆盖该形态）；本格用 3D perm 折成 021 钉「其余 perm 拒
+//     收」。dtype 检查已放行，拒绝发生在 `queryLowering` 的 perm 收窄。详见下方分片
+//     注释与 `Implementations/Transpose.cpp`。
 //   - `@no_tmp`：**tmp 缺席**。两个包装的形参都要 tmp（mem 的摆位区 / reg 的 Gather 索引
 //     缓冲），`checkTmpBuffer` 两档同判——950 上同样拒，所以本文件不做 950 的 run。
 //   - `@no_maps`：**索引映射缺失**。简单形态下 maps 是可选的（memref 形态缺 maps 是
@@ -49,23 +49,40 @@ module {
 
 // -----
 
-// dtype（2026-10-22 摘除）：i32 在 mem 档**有意**拒收——v1 布局对非 float 的 transpose
-// 只给 32B（i32 折 8 元素），而 ConfusionTranspose 公式写死尾轴 16 元素对齐，布局与
-// 公式错位数值必错（legacy 生产同错，实测 1700/1702；其 ST 因手搓布局掩盖且无 int32
-// 用例）。本 target（910B1）只有 mem 档可用，i32 因此「no supported」——生产链路据此
-// 回落 legacy（维持存量行为）。reg 档（950，regbase 显式传 strides）不受影响仍收
-// i32。恢复条件与证据链：`Implementations/Transpose.cpp` 的「口径 A 修订」注释、
-// `ElementTypeMatrixTest` 的 `kKnownNarrower`、设计文档收尾结论「int32」两条。
+// perm 收窄（2026-12-04）：i32 在 mem 档**只收 ND2ND_ONLY**——真机实证（MF3025）只覆盖
+// 该形态；本分片用 3D perm `[0, 2, 1]`（折成 `TRANSPOSE_ND2ND_021`）钉「其余 perm 拒
+// 收」：dtype 检查已放行（`isSupportedTransposeElementType`），拒绝发生在
+// `queryLowering` 的 perm 收窄。f16 的同 perm 是正例（`afir-transpose-mem-extend.mlir`
+// 的 `@kept_transpose_tile`），差异只剩 dtype。正例（i32 + ND2ND_ONLY）在
+// `afir-transpose-mem-extend-i32.mlir`。收窄的依据与放开条件见
+// `Implementations/Transpose.cpp` 的 `queryLowering` 注释。
 module {
-  func.func @i32_tile(%input: !ascendc.local_tensor<?xi32>, %destination: !ascendc.local_tensor<?xi32>,
-                      %tmp: !ascendc.local_tensor<?xui8>) {
+  func.func @i32_non_nd2nd(%input: !ascendc.local_tensor<?x?x?xi32>,
+                           %destination: !ascendc.local_tensor<?x?x?xi32>,
+                           %tmp: !ascendc.local_tensor<?xui8>) {
     %result = afir.transpose %input outs(%destination) tmp(%tmp) {
-      afir.operand_descs = [#afir.tensor_desc<axis = [0], role = <input>>],
-      afir.destination_descs = [#afir.tensor_desc<axis = [0], role = <compute>>],
-      afir.result_descs = [#afir.tensor_desc<axis = [0], role = <compute>>],
-      indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>]
-    } : !ascendc.local_tensor<?xi32>, !ascendc.local_tensor<?xi32>, !ascendc.local_tensor<?xui8>
-        -> !ascendc.local_tensor<?xi32>
+      afir.operand_descs = [#afir.tensor_desc<axis = [0, 1, 2],
+          repeats = [#afir.expr<"16">, #afir.expr<"8">, #afir.expr<"4">],
+          strides = [#afir.expr<"32">, #afir.expr<"4">, #afir.expr<"1">],
+          vectorized_axis = [0, 1, 2],
+          vectorized_strides = [#afir.expr<"32">, #afir.expr<"4">, #afir.expr<"1">],
+          role = <input>>],
+      afir.destination_descs = [#afir.tensor_desc<axis = [0, 2, 1],
+          repeats = [#afir.expr<"16">, #afir.expr<"4">, #afir.expr<"8">],
+          strides = [#afir.expr<"32">, #afir.expr<"4">, #afir.expr<"1">],
+          vectorized_axis = [0, 2, 1],
+          vectorized_strides = [#afir.expr<"32">, #afir.expr<"4">, #afir.expr<"1">],
+          role = <compute>>],
+      afir.result_descs = [#afir.tensor_desc<axis = [0, 2, 1],
+          repeats = [#afir.expr<"16">, #afir.expr<"4">, #afir.expr<"8">],
+          strides = [#afir.expr<"32">, #afir.expr<"4">, #afir.expr<"1">],
+          vectorized_axis = [0, 2, 1],
+          vectorized_strides = [#afir.expr<"32">, #afir.expr<"4">, #afir.expr<"1">],
+          role = <compute>>],
+      indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>,
+                       affine_map<(d0, d1, d2) -> (d0, d2, d1)>]
+    } : !ascendc.local_tensor<?x?x?xi32>, !ascendc.local_tensor<?x?x?xi32>,
+        !ascendc.local_tensor<?xui8> -> !ascendc.local_tensor<?x?x?xi32>
     return
   }
 }
