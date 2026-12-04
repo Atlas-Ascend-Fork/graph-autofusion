@@ -93,6 +93,11 @@ constexpr uint32_t kFloatElementTypes = kF16 | kF32;
 constexpr uint32_t kAbsRegElementTypes = kF16 | kF32 | kI16 | kI32 | kUI8 | kBF16;
 // `neg`：legacy 两侧都收 i16，原先注册处漏了。
 constexpr uint32_t kNegElementTypes = kF16 | kF32 | kI16 | kI32;
+// `ub2ub`：legacy 两侧都收 f16/f32/i16/i32/ui8/ui16/bf16（reg 侧另多 i8/i64/ui32/ui64，
+// 但 develop 的 AFIR 位表尚未建模，够不着也就不收）。这里一份 `Shared` implementation 服务
+// 两侧，取交集后即上面这七位；bf16 两侧现由 `REG_ASC_IR(Ub2ub)` 声明，`DataCopy` 按 16 位
+// 元素搬运，一并收下。
+constexpr uint32_t kUb2ubElementTypes = kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kBF16;
 
 // 结果元素类型与输入的关系。绝大多数是 `Same`；`Uint8Predicate` 是输入浮点、结果一个
 // 字节真值的那一类（isnan / isfinite / isinf）；`CastPair` 只有 `afir.cast`——它的输入
@@ -1082,6 +1087,19 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
   // legacy 另有一条走 `MicroAPI::Not` 的 VF 融合路，本 Op 不建模那一条。
   return registerUnary<afir::BitwiseNotOp, ascendc::BitwiseNotExtendRegBaseOp>(
       registry, "bitwise_not.tensor", ApiFamily::RegBased, ResultElementRule::Same, kUI8 | kI16 | kUI16 | kI32);
+}
+
+// `afir.ub2ub`：两侧供给表给的是同一个 `AscendC::DataCopy`，count 经
+// `KernelUtils::BlkAlign<T>` 抬到 32B 对齐（矩阵 tier D0，`Ub2ubApiCall`）。目标 op 与
+// `afir.pad` 没补位那一支共用——那条退化形态发的就是同一句调用，形参表逐字相同，所以
+// 这里不另造一份 implementation，走一元 elementwise 那条三实参的路。
+// `BlkAlign` 出自 autofuse 自己的 `utils.h`，所以家族是 `Shared` 而不是 `Any`。
+// 单独成函数注册：`registerUnaryElementwiseImplementations` 已接近 CodeCheck 的
+// nbnc / 圈复杂度上限，不能再往里加分支。
+LogicalResult registerUb2ubImplementations(ImplementationRegistry &registry,
+                                           ascend::instruction::SelectionPolicyRegistry *) {
+  return registerUnary<Ub2ubOp, ascendc::DataCopyBlkAlignedOp>(registry, "ub2ub.tensor", ApiFamily::Shared,
+                                                               ResultElementRule::Same, kUb2ubElementTypes);
 }
 
 }  // namespace mlir::ascend::kernel
