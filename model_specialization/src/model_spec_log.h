@@ -13,9 +13,9 @@
 
 #include "../../common/ascendc_dlog.h"
 
-#define MODEL_SPEC_DLOGE(format, ...) GRAPH_AUTOFUSION_DLOGE("MODEL_SPEC", format, ##__VA_ARGS__)
-#define MODEL_SPEC_DLOGW(format, ...) GRAPH_AUTOFUSION_DLOGW("MODEL_SPEC", format, ##__VA_ARGS__)
-#define MODEL_SPEC_DLOGI(format, ...) GRAPH_AUTOFUSION_DLOGI("MODEL_SPEC", format, ##__VA_ARGS__)
-#define MODEL_SPEC_DLOGD(format, ...) GRAPH_AUTOFUSION_DLOGD("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGE(format, ...) ASCENDC_DLOGE("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGW(format, ...) ASCENDC_DLOGW("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGI(format, ...) ASCENDC_DLOGI("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGD(format, ...) ASCENDC_DLOGD("MODEL_SPEC", format, ##__VA_ARGS__)
 
 #endif

@@ -52,13 +52,13 @@ typedef void *aclmdlRI;
 
 // ==================== Low-Level Log Macros (SK_DLOG*) ====================
 // These macros directly call dlog_* interfaces, used for passthrough
-#define SK_DLOGD(format, ...) GRAPH_AUTOFUSION_DLOGD("SK", format, ##__VA_ARGS__)
+#define SK_DLOGD(format, ...) ASCENDC_DLOGD("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGW(format, ...) GRAPH_AUTOFUSION_DLOGW("SK", format, ##__VA_ARGS__)
+#define SK_DLOGW(format, ...) ASCENDC_DLOGW("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGI(format, ...) GRAPH_AUTOFUSION_DLOGI("SK", format, ##__VA_ARGS__)
+#define SK_DLOGI(format, ...) ASCENDC_DLOGI("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGE(format, ...) GRAPH_AUTOFUSION_DLOGE("SK", format, ##__VA_ARGS__)
+#define SK_DLOGE(format, ...) ASCENDC_DLOGE("SK", format, ##__VA_ARGS__)
 
 // ==================== Helper Macro Definitions ====================
 #define CHECK_ACL(x)                   \

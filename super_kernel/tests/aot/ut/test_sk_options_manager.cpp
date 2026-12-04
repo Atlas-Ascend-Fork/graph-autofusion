@@ -988,21 +988,21 @@ TEST_F(SuperKernelOptionsManagerTest, ParseOptions_LargeNumberOptions) {
 //   *   - 匹配前一个字符0次或多次
 
 TEST_F(SuperKernelOptionsManagerTest, SharedPatternValidationReportsFailureReason) {
-  using graph_autofusion::KernelNamePatternStatus;
-  using graph_autofusion::TrimAndValidateKernelNamePattern;
+  using kernel_name_pattern::KernelNamePatternStatus;
+  using kernel_name_pattern::TrimAndValidateKernelNamePattern;
   std::string normalized;
   EXPECT_EQ(TrimAndValidateKernelNamePattern("*add", normalized), KernelNamePatternStatus::LeadingWildcard);
   EXPECT_EQ(TrimAndValidateKernelNamePattern("", normalized), KernelNamePatternStatus::Empty);
   EXPECT_EQ(TrimAndValidateKernelNamePattern("add[0]", normalized), KernelNamePatternStatus::InvalidCharacter);
   EXPECT_EQ(TrimAndValidateKernelNamePattern(" \tadd.*\n", normalized), KernelNamePatternStatus::Valid);
   EXPECT_EQ(normalized, "add.*");
-  EXPECT_EQ(graph_autofusion::TrimString(" \tadd.*\n"), "add.*");
+  EXPECT_EQ(kernel_name_pattern::TrimString(" \tadd.*\n"), "add.*");
 
   EXPECT_FALSE(opts_test->MatchRegex("*add", "add"));
   EXPECT_TRUE(opts_test->MatchRegex(" \tadd.*\n", "addcustom"));
   EXPECT_FALSE(opts_test->MatchRegex(" \t ", "add"));
   EXPECT_FALSE(opts_test->MatchRegex("add[0]", "add0"));
-  const auto invalidMatch = graph_autofusion::MatchKernelNamePattern("add[0]", "add[0]");
+  const auto invalidMatch = kernel_name_pattern::MatchKernelNamePattern("add[0]", "add[0]");
   EXPECT_EQ(invalidMatch.status, KernelNamePatternStatus::InvalidCharacter);
   EXPECT_FALSE(invalidMatch.matched);
 }

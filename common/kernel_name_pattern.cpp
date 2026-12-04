@@ -14,7 +14,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace graph_autofusion {
+namespace kernel_name_pattern {
 std::string TrimString(const std::string &pattern) {
   std::size_t start = 0;
   while (start < pattern.size() && std::isspace(static_cast<unsigned char>(pattern[start])) != 0) {
@@ -100,4 +100,4 @@ KernelNamePatternMatchResult MatchKernelNamePattern(const std::string &pattern, 
       result.status == KernelNamePatternStatus::Valid && MatchValidatedKernelNamePattern(result.normalized, opName);
   return result;
 }
-}  // namespace graph_autofusion
+}  // namespace kernel_name_pattern

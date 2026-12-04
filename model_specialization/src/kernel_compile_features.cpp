@@ -20,8 +20,8 @@ namespace model_spec {
 namespace detail {
 namespace {
 bool PrepareKernelNamePattern(const std::string &pattern, std::string &normalized) {
-  return graph_autofusion::TrimAndValidateKernelNamePattern(pattern, normalized) ==
-         graph_autofusion::KernelNamePatternStatus::Valid;
+  return kernel_name_pattern::TrimAndValidateKernelNamePattern(pattern, normalized) ==
+         kernel_name_pattern::KernelNamePatternStatus::Valid;
 }
 
 bool Invalid(const std::string &field, const char *reason) {
@@ -238,8 +238,8 @@ std::vector<std::string> CompileOptionFeature::Get(CompileOptionType type, std::
   }
   const std::string kernelName(entry);
   for (const auto &rule : rules->second) {
-    const auto match = graph_autofusion::MatchKernelNamePattern(rule.kernelPattern, kernelName);
-    if (match.status != graph_autofusion::KernelNamePatternStatus::Valid) {
+    const auto match = kernel_name_pattern::MatchKernelNamePattern(rule.kernelPattern, kernelName);
+    if (match.status != kernel_name_pattern::KernelNamePatternStatus::Valid) {
       MODEL_SPEC_DLOGE("invalid SuperKernel name pattern: [%s]", rule.kernelPattern.c_str());
       continue;
     }

@@ -206,7 +206,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
     return false;
   }
 
-  const std::string trimmedInput = graph_autofusion::TrimString(input);
+  const std::string trimmedInput = kernel_name_pattern::TrimString(input);
   if (trimmedInput.empty()) {
     SK_LOGW("OptionName:%s, raw extend value is empty after trim", optionName.c_str());
     return false;
@@ -215,7 +215,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
   std::unordered_map<std::string, std::vector<std::string>> tmpResult;
   const std::vector<std::string> pairs = SplitString(trimmedInput, ':');
   for (const std::string &rawPair : pairs) {
-    const std::string pair = graph_autofusion::TrimString(rawPair);
+    const std::string pair = kernel_name_pattern::TrimString(rawPair);
     if (pair.empty()) {
       SK_LOGW("OptionName:%s, extend pair is empty", optionName.c_str());
       return false;
@@ -231,7 +231,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
       return false;
     }
 
-    const std::string key = graph_autofusion::TrimString(pair.substr(0, eqPos));
+    const std::string key = kernel_name_pattern::TrimString(pair.substr(0, eqPos));
     if (!IsValidExtendOptionToken(key, false)) {
       SK_LOGW("OptionName:%s, extend key is invalid: %s, expected non-empty alphanumeric/_/-/. token",
               optionName.c_str(), key.c_str());
@@ -246,7 +246,7 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
     std::vector<std::string> valueList;
     valueList.reserve(rawValues.size());
     for (const std::string &rawSubValue : rawValues) {
-      const std::string value = graph_autofusion::TrimString(rawSubValue);
+      const std::string value = kernel_name_pattern::TrimString(rawSubValue);
       if (!IsValidExtendOptionToken(value, true)) {
         SK_LOGW(
             "OptionName:%s, extend value is invalid: %s, expected non-empty token using alphanumeric, '_', '-', '.', "
@@ -264,8 +264,8 @@ bool ParseAndValidateExtendOptionValue(const char *rawValue, const std::string &
 }
 
 bool MatchKernelNamePattern(const std::string &pattern, const std::string &opName) {
-  using graph_autofusion::KernelNamePatternStatus;
-  const auto match = graph_autofusion::MatchKernelNamePattern(pattern, opName);
+  using kernel_name_pattern::KernelNamePatternStatus;
+  const auto match = kernel_name_pattern::MatchKernelNamePattern(pattern, opName);
   const auto status = match.status;
   if (status == KernelNamePatternStatus::Empty) {
     SK_LOGE("pattern is empty after trim");

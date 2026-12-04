@@ -13,7 +13,7 @@
 
 #include <string>
 
-namespace graph_autofusion {
+namespace kernel_name_pattern {
 enum class KernelNamePatternStatus { Valid, Empty, InvalidCharacter, LeadingWildcard };
 
 std::string TrimString(const std::string &pattern);
@@ -28,6 +28,6 @@ struct KernelNamePatternMatchResult {
 
 [[nodiscard]] KernelNamePatternMatchResult MatchKernelNamePattern(const std::string &pattern,
                                                                   const std::string &opName);
-}  // namespace graph_autofusion
+}  // namespace kernel_name_pattern
 
 #endif
