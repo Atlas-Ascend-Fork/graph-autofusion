@@ -70,7 +70,7 @@ Status ConcatRegApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::A
 }
 
 std::string ConcatRegApiCall::GetSemanticFeature(const ConcatTiling &tiling) {
-  if (tiling.any_padded) {
+  if (tiling.any_padded || IsDstRowPadded(tiling)) {
     return semantic::kUbPadded;
   }
   if (tiling.can_use_gather) {
@@ -261,6 +261,7 @@ ConcatApiCall::ConcatTiling ConcatRegApiCall::B8ToB16(const ConcatTiling &tiling
 
 af::Status ConcatRegApiCall::CanUseGather(ConcatTiling &tiling) const {
   GE_CHK_BOOL_RET_SPECIAL_STATUS(tiling.any_padded, af::SUCCESS, "cannot use Gather: input is padded");
+  GE_CHK_BOOL_RET_SPECIAL_STATUS(IsDstRowPadded(tiling), af::SUCCESS, "cannot use Gather: dst row is padded");
   if (IsTile()) {
     tiling.all_inputs_shape_equal = af::TriBool::kTrue;
   } else {
@@ -300,17 +301,22 @@ void ConcatRegApiCall::NormalizeDtype(std::string &dtype_name) {
 
 std::string ConcatRegApiCall::GetTilingDataType(const ConcatTiling &tiling) {
   std::string tiling_data_type = "concat::ConcatTiling";
-  if (tiling.any_padded) {
+  if (tiling.any_padded || IsDstRowPadded(tiling)) {
     tiling_data_type += "Padded";
   }
   return tiling_data_type;
 }
 
+bool ConcatRegApiCall::IsDstRowPadded(const ConcatTiling &tiling) {
+  return af::SymbolicUtils::StaticCheckEq(tiling.dst_row_stride, tiling.dst_col_size_expr) != af::TriBool::kTrue;
+}
+
 void ConcatRegApiCall::DefineConcatTiling(const ConcatTiling &tiling, const Tiler &tiler, std::stringstream &ss) {
   auto tiling_data_type = GetTilingDataType(tiling);
+  const bool is_padded_case = tiling.any_padded || IsDstRowPadded(tiling);
   ss << "const " << tiling_data_type << "<" << tiling.src_col_size_exprs.size() << "> concat_tiling {" << std::endl;
   ss << "  .num_rows = static_cast<uint32_t>(" << tiler.ActualSize(tiling.total_rows_expr) << ")," << std::endl;
-  if (tiling.any_padded) {
+  if (is_padded_case) {
     ss << "  .dst_row_stride = " << GenSizeWithUint32Cast(tiler, tiling.dst_row_stride, true) << "," << std::endl;
   } else {
     ss << "  .num_dst_cols = " << GenSizeWithUint32Cast(tiler, tiling.dst_col_size_expr, true) << "," << std::endl;
@@ -320,7 +326,7 @@ void ConcatRegApiCall::DefineConcatTiling(const ConcatTiling &tiling, const Tile
     ss << GenSizeWithUint32Cast(tiler, src_col_size, true) << ", ";
   }
   ss << "}," << std::endl;
-  if (tiling.any_padded) {
+  if (is_padded_case) {
     ss << "  .src_row_strides = {";
     for (const auto &src_row_stride : tiling.src_row_strides) {
       ss << GenSizeWithUint32Cast(tiler, src_row_stride, true) << ", ";
