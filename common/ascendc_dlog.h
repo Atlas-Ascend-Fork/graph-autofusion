@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef GRAPH_AUTOFUSION_ASCENDC_DLOG_H
-#define GRAPH_AUTOFUSION_ASCENDC_DLOG_H
+#ifndef ASCENDC_DLOG_H
+#define ASCENDC_DLOG_H
 
 #include "dlog_pub.h"
 
