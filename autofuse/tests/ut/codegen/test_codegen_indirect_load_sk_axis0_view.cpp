@@ -13,6 +13,10 @@
 // 的形态下 outer 逐元素枚举输出而调用实参仍取整行宽（驻留与写出越出 tile）；index 张量把 tile 内轴
 // 带入向量化视图后，该轴的 loop_size 还会在同一作用域被定义两次（设备侧 redefinition）。不连续视图
 // 回退合成单轴形态；连续视图维持整输出 outer 形态。
+// 连续视图下 index 非标量广播（多行 embedding 的 [rows, width]/[1, 0] 广播视图、稠密 index）时，
+// index 边界 Load 停留在原轴空间 [a0, a1]：GM 偏移取逐元素坐标 (int64_t)a0 而长度取整条 gather 轴，
+// 第 a0 行加载 index[a0..a0+rows) 越出 index workspace，且 index[a0] 落在 local[0] 而调用侧读
+// local[a0]——同样回退合成单轴形态（单次调用、index 自偏移 0 整体驻留）。
 #include <gtest/gtest.h>
 
 #include <map>
@@ -159,13 +163,21 @@ void AddEmbeddingGatherChain(af::AscGraph &graph, const af::Expression &table_ro
   output_node.y.dtype = ge::DT_FLOAT;
 }
 
-// embedding 单 gather 片段：表 f32[98, 64]、index i64[1] 经 Load → Broadcast 成 [a0, a1] 视图
-// （a0=1，a1=64）。IL 输出与 Store 视图 [1, 64]，a0 的 stride 由参数给出：Zero 为 torchair 实际
-// 产物（首轴尺寸 1、stride 0，不连续），64 为等价的连续视图。
-std::shared_ptr<af::AscGraph> BuildEmbeddingGraph(const af::Expression &out_stride0) {
+// index 张量经 Load → Broadcast 成 [a0, a1] 视图，形态由 index_kind 给出：
+// - kSingleRow：rows=1，Load {One, One}/{Zero, Zero}，Broadcast 输出 strides {Zero, One}
+//   （torchair 单行 embedding 产物；逻辑视图归一为全 0 标量广播）。
+// - kMultiRow：rows=128，Load {rows, One}/{One, Zero}，Broadcast 输出 strides {One, Zero}
+//   （index[k] 沿 a1 广播，ETA 网络 autofused_embedding 的 SK 段形态）。
+enum class EmbeddingIndexKind { kSingleRow, kMultiRow };
+
+// embedding 单 gather 片段：表 f32[98, 64]、index i64[rows] 经 Load → Broadcast 成 [a0, a1] 视图
+// （a0=rows，a1=64）。IL 输出与 Store 视图 [rows, 64]，a0 的 stride 由参数给出：rows=1 时 Zero 为
+// torchair 实际产物（首轴尺寸 1、stride 0，不连续），64 为等价的连续视图。
+std::shared_ptr<af::AscGraph> BuildEmbeddingGraph(const af::Expression &out_stride0,
+                                                  EmbeddingIndexKind index_kind = EmbeddingIndexKind::kSingleRow) {
   auto graph = std::make_shared<af::AscGraph>("sk_axis0_view_codegen_ut_graph");
   const af::Expression table_rows = graph->CreateSizeVar(98L);
-  const af::Expression rows = graph->CreateSizeVar(1L);
+  const af::Expression rows = graph->CreateSizeVar(index_kind == EmbeddingIndexKind::kSingleRow ? 1L : 128L);
   const af::Expression width = graph->CreateSizeVar(64L);
   const auto table_axis0 = graph->CreateAxis("table0", table_rows);
   const auto table_axis1 = graph->CreateAxis("table1", width);
@@ -177,6 +189,14 @@ std::shared_ptr<af::AscGraph> BuildEmbeddingGraph(const af::Expression &out_stri
   const std::vector<af::Expression> table_strides = {width, af::ops::One};
   const std::vector<af::Expression> out_repeats = {rows, width};
   const std::vector<af::Expression> out_strides = {out_stride0, af::ops::One};
+  std::vector<af::Expression> index_load_repeats = {af::ops::One, af::ops::One};
+  std::vector<af::Expression> index_load_strides = {af::ops::Zero, af::ops::Zero};
+  std::vector<af::Expression> index_broadcast_strides = {af::ops::Zero, af::ops::One};
+  if (index_kind == EmbeddingIndexKind::kMultiRow) {
+    index_load_repeats = {rows, af::ops::One};
+    index_load_strides = {af::ops::One, af::ops::Zero};
+    index_broadcast_strides = {af::ops::One, af::ops::Zero};
+  }
 
   af::ascir_op::Data table("table", *graph);
   table.ir_attr.SetIndex(0);
@@ -191,17 +211,17 @@ std::shared_ptr<af::AscGraph> BuildEmbeddingGraph(const af::Expression &out_stri
   af::ascir_op::Data index("index", *graph);
   index.ir_attr.SetIndex(1);
   index.y.dtype = ge::DT_INT64;
-  SetView(index, out_axes, {af::ops::One, af::ops::One}, {af::ops::Zero, af::ops::Zero});
+  SetView(index, out_axes, index_load_repeats, index_load_strides);
   af::ascir_op::Load index_load("index_load");
   graph->AddNode(index_load);
   index_load.x = index.y;
   index_load.y.dtype = ge::DT_INT64;
-  SetView(index_load, out_axes, {af::ops::One, af::ops::One}, {af::ops::Zero, af::ops::Zero});
+  SetView(index_load, out_axes, index_load_repeats, index_load_strides);
   af::ascir_op::Broadcast index_broadcast("index_broadcast");
   graph->AddNode(index_broadcast);
   index_broadcast.x = index_load.y;
   index_broadcast.y.dtype = ge::DT_INT64;
-  SetView(index_broadcast, out_axes, {af::ops::One, width}, {af::ops::Zero, af::ops::One});
+  SetView(index_broadcast, out_axes, out_repeats, index_broadcast_strides);
 
   AddEmbeddingGatherChain(*graph, table_rows, table_load.y, index_broadcast.y, out_axes, out_repeats, out_strides);
   return graph;
@@ -368,7 +388,7 @@ TEST(IndirectLoadCodegenSkAxis0ViewTest, NonContinuousOutputViewFallsBackToSynth
   EXPECT_NE(sk_kernel.substr(call_begin, call_end - call_begin).find(", true>"), std::string::npos) << sk_kernel;
 }
 
-// 连续输出视图（全管线）：维持整输出 outer 形态，且无重复定义。
+// 连续输出视图 + 标量广播 index（全管线）：维持整输出 outer 形态，且无重复定义。
 TEST(IndirectLoadCodegenSkAxis0ViewTest, ContinuousOutputViewKeepsWholeOutputOuter) {
   PlatformContextReset platform_reset;
   SetPlatform();
@@ -382,6 +402,43 @@ TEST(IndirectLoadCodegenSkAxis0ViewTest, ContinuousOutputViewKeepsWholeOutputOut
   EXPECT_TRUE(FindRedefinedLoopSizes(sk_kernel).empty()) << sk_kernel;
   EXPECT_NE(sk_kernel.find("indirect_load_outert_axis_size"), std::string::npos) << sk_kernel;
   EXPECT_EQ(sk_kernel.find("indirect_load_single_outer"), std::string::npos) << sk_kernel;
+}
+
+// 连续输出视图 + 多行 index（全管线，ETA 网络 autofused_embedding 的 SK 段形态）：修复前 outer 逐
+// 元素枚举输出，index 边界 Load 停留在原轴空间——GM 偏移取逐元素坐标 `(int64_t)out0`、长度却取
+// 整条 gather 轴 128，第 out0 行加载 index[out0..out0+128) 越出 index workspace，且 index[out0] 落
+// 在 local[0] 而调用侧按 axis_coord 读 local[out0]（上板 VEC 访 UB 越界，errcode 341）。修复后回退
+// 合成单轴形态：index 自偏移 0 整体驻留，单次 IndirectLoadSk 调用覆盖整输出，不含子轴变量。
+TEST(IndirectLoadCodegenSkAxis0ViewTest, ContinuousOutputViewWithMultiRowIndexFallsBackToSyntheticOuter) {
+  PlatformContextReset platform_reset;
+  SetPlatform();
+  AscBackendGraph backend("sk_axis0_multirow_ut_host", {ge::DT_FLOAT, ge::DT_INT64}, {ge::DT_FLOAT});
+  // 连续视图：首轴 stride = repeats[a1] * strides[a1] = 64。
+  const auto graph = backend.Finalize(BuildEmbeddingGraph(af::Symbol(64), EmbeddingIndexKind::kMultiRow));
+  ASSERT_NE(graph, nullptr);
+  const std::string kernel = GenerateKernel(graph);
+  const std::string sk_kernel = FunctionContaining(kernel, "// IndirectLoad SK");
+  ASSERT_FALSE(sk_kernel.empty()) << kernel;
+  EXPECT_TRUE(FindRedefinedLoopSizes(sk_kernel).empty()) << sk_kernel;
+  EXPECT_NE(sk_kernel.find("indirect_load_single_outer_axis_size = 1;"), std::string::npos) << sk_kernel;
+  EXPECT_EQ(sk_kernel.find("indirect_load_outert"), std::string::npos) << sk_kernel;
+  // index 边界 Load：整条 gather 轴（rows=128）自偏移 0 驻留，不随子轴坐标滑动。
+  const auto index_load_begin = sk_kernel.find("DataCopyPadExtend<int64_t");
+  ASSERT_NE(index_load_begin, std::string::npos) << sk_kernel;
+  const auto index_load_end = sk_kernel.find(';', index_load_begin);
+  ASSERT_NE(index_load_end, std::string::npos) << sk_kernel;
+  const std::string index_load = sk_kernel.substr(index_load_begin, index_load_end - index_load_begin);
+  EXPECT_NE(index_load.find("indirect_load_single_outert"), std::string::npos) << index_load;
+  EXPECT_EQ(index_load.find("(int64_t)out0"), std::string::npos) << index_load;
+  EXPECT_NE(index_load.find(", 1, 128, 0, 0)"), std::string::npos) << index_load;
+  // 单次调用覆盖整输出：输出偏移不含子轴变量。
+  const auto call_begin = sk_kernel.find("AscendC::IndirectLoadSk<");
+  ASSERT_NE(call_begin, std::string::npos) << sk_kernel;
+  const auto call_end = sk_kernel.find(");", call_begin);
+  ASSERT_NE(call_end, std::string::npos) << sk_kernel;
+  const std::string call = sk_kernel.substr(call_begin, call_end - call_begin);
+  EXPECT_EQ(call.find("out0"), std::string::npos) << call;
+  EXPECT_EQ(call.find("out1"), std::string::npos) << call;
 }
 
 // 父循环已按张量向量化视图为 tile 内轴发射 actual_size/loop_size 时，

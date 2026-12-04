@@ -602,6 +602,32 @@ af::Status FinalizeGroupedGraphLoweringMetadata(std::vector<ascir::ImplGraph> &g
   }
   return af::SUCCESS;
 }
+
+// 零候选显式失败日志附带各 IndirectLoad 输入视图的 sizes/strides：候选被拒的具体原因只有
+// INFO 级日志（需开 slog 才可见），ERROR 级日志带上视图数值即可直接定位不支持的输入布局。
+std::string FormatIndirectLoadInputViews(const ascir::HintGraph &graph) {
+  std::ostringstream views;
+  for (const auto &node : ascgen_utils::indirect_load::GetAllIndirectLoadNodes(graph)) {
+    for (const auto &input : node->inputs()) {
+      views << " [" << node->GetNamePtr() << "] sizes=[";
+      for (size_t dim = 0UL; dim < input->attr.repeats.size(); ++dim) {
+        if (dim > 0UL) {
+          views << ",";
+        }
+        views << input->attr.repeats[dim];
+      }
+      views << "] strides=[";
+      for (size_t dim = 0UL; dim < input->attr.strides.size(); ++dim) {
+        if (dim > 0UL) {
+          views << ",";
+        }
+        views << input->attr.strides[dim];
+      }
+      views << "]";
+    }
+  }
+  return views.str();
+}
 }  // namespace
 
 Status IndirectLoadScheduleCaseGenerator::Generate(ascir::HintGraph &graph, std::vector<ascir::ImplGraph> &graphs,
@@ -787,8 +813,8 @@ Status IndirectLoadScheduleCaseGenerator::GeneratorTask(ascir::HintGraph &optimi
     // Recomputation 兜底会在调度期触发内部断言。此处显式失败，让上层按不支持处理。
     GELOGE(af::FAILED,
            "[IndirectLoad] Graph[%s] contains IndirectLoad but no template candidate was generated; the graph is "
-           "not supported by autofuse.",
-           optimize_graph.GetName().c_str());
+           "not supported by autofuse. Input views:%s",
+           optimize_graph.GetName().c_str(), FormatIndirectLoadInputViews(optimize_graph).c_str());
     return af::FAILED;
   }
   for (size_t i = 0UL; i < optimize_graphs.size(); ++i) {

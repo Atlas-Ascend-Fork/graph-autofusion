@@ -171,6 +171,79 @@ bool TryClassifyTransposedDenseLayout(const LogicalTensorView &logical, Indirect
   return true;
 }
 
+// 在未吸收维中选出 stride 可证最小的维度（min_dim 为出参，无未吸收维时置 rank）。
+// 并列最小仅接受 stride 可证相等（第二个随后必然因 stride < 已覆盖跨度判重叠）；
+// 两维互不可比且不可证相等时无法确定吸收序，返回 false。
+bool SelectMinStrideDim(const LogicalTensorView &logical, const std::vector<bool> &used, size_t &min_dim) {
+  const size_t rank = logical.sizes.size();
+  min_dim = rank;
+  for (size_t dim = 0UL; dim < rank; ++dim) {
+    if (used[dim]) {
+      continue;
+    }
+    bool is_min = true;
+    for (size_t other = 0UL; other < rank && is_min; ++other) {
+      is_min = other == dim || used[other] ||
+               af::SymbolicUtils::StaticCheckLt(logical.strides[other], logical.strides[dim]) != af::TriBool::kTrue;
+    }
+    if (!is_min) {
+      continue;
+    }
+    if (min_dim != rank &&
+        af::SymbolicUtils::StaticCheckEq(logical.strides[dim], logical.strides[min_dim]) != af::TriBool::kTrue) {
+      return false;
+    }
+    min_dim = dim;
+  }
+  return true;
+}
+
+// 转置 + 间隙（切片）复合视图的非重叠证明：按 stride 升序逐维吸收，每维仅要求 stride >=
+// 已覆盖跨度（不要求稠密衔接），故同时不受逻辑轴序与物理间隙限制，是倍数链证明的放宽。
+// 切片只缩小 size 不改变 stride，strides 编码的是原张量维度结构，倍数链必然断裂（如
+// (71,51,51,20)/strides=[1,276900,2769,71]）；按升序 1→71→2769→276900 逐维跨度检查
+// 可严格证明非重叠：吸收第 k 维时其 size 个副本起点间距 >= 已覆盖跨度，彼此及与历史
+// 区域均不相交。退化轴（size==1）与零步长广播轴的扫尾语义同倍数链证明。
+// 未吸收维中 stride 序不可静态证明（两维互不可比且不可证相等）时无法确定吸收序，保守拒绝。
+bool TryClassifyNonOverlappingPermutedLayout(const LogicalTensorView &logical, IndirectLoadTensorLayout &layout,
+                                             bool allow_zero_stride_broadcast) {
+  const size_t rank = logical.sizes.size();
+  std::vector<bool> used(rank, false);
+  for (size_t dim = 0UL; dim < rank; ++dim) {
+    const auto dim_kind = ClassifyTensorDim(logical.sizes[dim], logical.strides[dim]);
+    if (dim_kind == TensorDimKind::kIllegal) {
+      return false;
+    }
+    if (af::SymbolicUtils::StaticCheckEq(logical.sizes[dim], af::ops::One) == af::TriBool::kTrue) {
+      used[dim] = true;  // 退化轴（size==1）单元素，任意非负 stride 均非重叠。
+    } else if (dim_kind == TensorDimKind::kZeroStride) {
+      if (!allow_zero_stride_broadcast) {
+        return false;
+      }
+      used[dim] = true;
+      layout.physical_repeats[dim] = af::sym::kSymbolOne;  // 物理单元素重复读。
+    }
+  }
+  af::Expression physical_span = af::sym::kSymbolOne;
+  // 每轮吸收一个非退化维，至多 rank 轮；循环条件保证退出，未吸收维耗尽时提前结束。
+  for (size_t remaining = rank; remaining > 0UL; --remaining) {
+    size_t min_dim = 0UL;
+    if (!SelectMinStrideDim(logical, used, min_dim)) {
+      return false;
+    }
+    if (min_dim == rank) {
+      break;
+    }
+    if (af::SymbolicUtils::StaticCheckLt(logical.strides[min_dim], physical_span) != af::TriBool::kFalse) {
+      return false;
+    }
+    physical_span = physical_span + (logical.sizes[min_dim] - af::sym::kSymbolOne) * logical.strides[min_dim];
+    used[min_dim] = true;
+  }
+  layout.kind = IndirectLoadLayoutKind::kStrided;
+  return true;
+}
+
 bool IsValidTensorLayout(const IndirectLoadTensorLayout &layout) {
   return IsValidLogicalTensorView(layout) && layout.kind != IndirectLoadLayoutKind::kUnsupported &&
          layout.physical_repeats.size() == layout.sizes.size();
@@ -2068,7 +2141,8 @@ bool IsDenseEquivalentView(const LogicalTensorView &load_view, const LogicalTens
 
 af::Status ClassifyIndirectLoadLayout(const LogicalTensorView &logical, IndirectLoadTensorLayout &layout,
                                       bool allow_non_overlapping_zero_stride,
-                                      bool allow_transposed_zero_stride_broadcast) {
+                                      bool allow_transposed_zero_stride_broadcast,
+                                      bool allow_non_overlapping_permuted) {
   GE_ASSERT_TRUE(IsValidLogicalTensorView(logical), "IndirectLoad input layout rank is invalid.");
   static_cast<LogicalTensorView &>(layout) = logical;
   layout.kind = IndirectLoadLayoutKind::kUnsupported;
@@ -2092,8 +2166,13 @@ af::Status ClassifyIndirectLoadLayout(const LogicalTensorView &logical, Indirect
       continue;
     }
     if (af::SymbolicUtils::StaticCheckLt(logical.strides[dim], physical_span) != af::TriBool::kFalse) {
-      // 行主序单调性证明失败，尝试按转置稠密（倍数链）证明非重叠；证不出维持 kUnsupported。
-      static_cast<void>(TryClassifyTransposedDenseLayout(logical, layout, allow_transposed_zero_stride_broadcast));
+      // 行主序单调性证明失败，依次尝试转置稠密（倍数链）与转置间隙（升序跨度，仅调用方
+      // 允许时）证明非重叠；均证不出维持 kUnsupported。
+      if (!TryClassifyTransposedDenseLayout(logical, layout, allow_transposed_zero_stride_broadcast) &&
+          allow_non_overlapping_permuted) {
+        static_cast<void>(
+            TryClassifyNonOverlappingPermutedLayout(logical, layout, allow_transposed_zero_stride_broadcast));
+      }
       return af::SUCCESS;
     }
     has_physical_gap =

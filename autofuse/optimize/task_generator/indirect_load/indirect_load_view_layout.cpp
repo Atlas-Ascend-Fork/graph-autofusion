@@ -856,6 +856,24 @@ bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load) {
   return true;
 }
 
+bool IsIndexScalarBroadcast(const af::AscNodePtr &indirect_load) {
+  // 以 TemplateLogicalView 为准（与 GenerateSk 传给 IndirectLoadSk 的 index strides 同源）：Broadcast
+  // 链节点的 attr 可能仍是 [0, 1] 等物理视图，而逻辑视图已归一为全 0 的标量广播。
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  if (ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, view) != af::SUCCESS) {
+    return false;
+  }
+  if (view.index.strides.empty()) {
+    return false;
+  }
+  for (const auto &stride : view.index.strides) {
+    if (af::SymbolicUtils::StaticCheckEq(stride, af::sym::kSymbolZero) != af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  return true;
+}
+
 size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_index) {
   // axis=0 时轴前缀为空，boundary=0 会让 BuildAxisViewByBoundary 生成合成单轴（size=1），
   // IL 的输入/输出整体落入 inner 全量视图，静态全量驻留估算超平台 UB，SK 被
@@ -863,7 +881,16 @@ size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_in
   // 不连续视图（如尺寸为 1 的首轴 stride 为 0）在调度期无法合并到模板 outer 轴，输出张量
   // 停留在原轴空间：actual_size 恒为整行宽，而 outer 逐元素枚举输出，单次调用的驻留与写入
   // 都会越出 tile，此时保持 boundary=axis_index。
-  if (axis_index == 0UL && IsOutputViewContinuous(indirect_load)) {
+  // 输出 rank 作 boundary 时 SK 的固定 tile 切分使 outer 逐元素枚举（每次 IndirectLoadSk
+  // 调用 actual_size=1），而 IndirectLoadSk 要求 index 在 UB 按 gather 轴完整驻留、以
+  // axis_coord 直接寻址（index.GetValue(axis_coord * stride)）。index 逻辑视图非标量广播（多行
+  // embedding 的 [rows, width]/[1, 0] 广播视图，或稠密 index）时，index 边界 Load 停留在原轴空间
+  // [a0, a1]，GM 偏移取逐元素坐标 (int64_t)a0、长度却取整条 gather 轴：第 a0 行加载
+  // index[a0..a0+rows) 越出 index workspace，且 index[a0] 落在 local[0]，而调用侧读 local[a0]——
+  // 读到 index[2*a0] 或 workspace 越界字节，Gather 偏移越出驻留表触发 VEC 访 UB 越界（errcode 341）。
+  // 仅当 index 为纯标量广播（逻辑视图各轴 stride 全 0）时，任意输出位置的加载都落在同一元素、
+  // 偏移恒为 0，逐元素形态才成立；否则同样回退 boundary=axis_index（单次调用覆盖整输出）。
+  if (axis_index == 0UL && IsOutputViewContinuous(indirect_load) && IsIndexScalarBroadcast(indirect_load)) {
     return indirect_load->outputs()[0]->attr.axis.size();
   }
   return axis_index;
