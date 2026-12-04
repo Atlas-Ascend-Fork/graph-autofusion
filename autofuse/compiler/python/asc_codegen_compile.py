@@ -2064,6 +2064,57 @@ def build_conv_args(args_list, config):
     return _origin_inputs_, _origin_outputs_
 
 
+def _normalize_dense_bmm_batch_prefix(inputs, outputs, attrs):
+    """Use a three-dimensional native descriptor for equal dense batch prefixes."""
+    if len(inputs) != 2 or len(outputs) != 1:
+        return inputs, outputs
+    tensors = inputs + outputs
+    if any(not isinstance(tensor, dict) for tensor in tensors):
+        return inputs, outputs
+    shapes = [list(tensor.get("shape", ())) for tensor in tensors]
+    rank = len(shapes[0])
+    if rank < 3 or any(len(shape) != rank for shape in shapes):
+        return inputs, outputs
+    for tensor, shape in zip(tensors, shapes):
+        if (
+            tensor.get("format") != "ND"
+            or tensor.get("strides")
+            or tensor.get("stride")
+            or tensor.get("valid_shape")
+            or tensor.get("slice_offset")
+            or (tensor.get("ori_shape") and list(tensor["ori_shape"]) != shape)
+            or any(not isinstance(dim, int) or dim <= 0 for dim in shape)
+        ):
+            return inputs, outputs
+    prefix = shapes[0][:-2]
+    if shapes[1][:-2] != prefix or shapes[2][:-2] != prefix:
+        return inputs, outputs
+    batch = 1
+    for dim in prefix:
+        if batch > ((1 << 63) - 1) // dim:
+            return inputs, outputs
+        batch *= dim
+    flags = {attr["name"]: attr.get("value", False) for attr in attrs}
+    transpose_a = flags.get("transpose_x1", flags.get("adj_x1", False))
+    transpose_b = flags.get("transpose_x2", flags.get("adj_x2", False))
+    m, k1 = shapes[0][-1 if transpose_a else -2], shapes[0][-2 if transpose_a else -1]
+    k2, n = shapes[1][-1 if transpose_b else -2], shapes[1][-2 if transpose_b else -1]
+    if k1 != k2 or shapes[2][-2:] != [m, n]:
+        return inputs, outputs
+    result = []
+    for tensor, shape in zip(tensors, shapes):
+        folded = dict(tensor)
+        folded["shape"] = (batch, shape[-2], shape[-1])
+        folded["ori_shape"] = folded["shape"]
+        if tensor.get("total_shape"):
+            total = list(tensor["total_shape"])
+            if len(total) != rank or total[:-2] != prefix:
+                return inputs, outputs
+            folded["total_shape"] = (batch, total[-2], total[-1])
+        result.append(folded)
+    return result[:2], result[2:]
+
+
 def _process_tiling_info(
     is_batch, compile_info, origin_inputs, origin_outputs, attrs, tiling_key_list
 ):
@@ -2071,6 +2122,10 @@ def _process_tiling_info(
     op_type = "BatchMatMulV3" if is_batch else "MatMulV3"
     tiling_data_type = f"{op_type}TilingData"
 
+    if is_batch and origin_inputs and len(origin_inputs[0]["shape"]) > 6:
+        origin_inputs, origin_outputs = _normalize_dense_bmm_batch_prefix(
+            origin_inputs, origin_outputs, attrs
+        )
     run_info = do_op_tiling(
         op_type, compile_info, origin_inputs, origin_outputs, None, None, attrs
     )
@@ -2173,6 +2228,17 @@ SafetyFusionCtx = namedtuple(
 )
 
 
+def _uses_native_iterbatch_cv(tiling_info, cube_info):
+    return (
+        tiling_info is not None
+        and cube_info is not None
+        and len(cube_info) > 7
+        and cube_info[1]
+        and cube_info[7]
+        and (tiling_info.tiling_key & ~0xF0) == 258
+    )
+
+
 def _should_use_safety_fusion(
     tiling_key, cube_tiling_key_ub, tiling_info, cube_info, enable_hf32
 ):
@@ -2186,7 +2252,11 @@ def _should_use_safety_fusion(
         and cube_info[0] == 4
         and not cube_info[1]
     )
-    if cube_tiling_key_ub not in (1, 2, 0x20001) and not tensor_bfull_ub:
+    if (
+        cube_tiling_key_ub not in (1, 2, 0x20001)
+        and not tensor_bfull_ub
+        and not _uses_native_iterbatch_cv(tiling_info, cube_info)
+    ):
         return True
     return is_fp32_large_k_matmul(tiling_info, cube_info, enable_hf32)
 
@@ -2276,6 +2346,8 @@ def template_decider(
         target_machine=compile_context.target_machine,
     )
     tiling_key = static_shape_cv_compile(**compile_kwargs, cross_info=cross_info)
+    if _uses_native_iterbatch_cv(tiling_info, cube_info) and tiling_key > 0:
+        raise RuntimeError("Native IterBatch CV requires a non-DB Vector candidate")
     # Host dispatch must use the native Cube kernel entry key.
     host_tiling_content = f"#define CUBE_TILING_KEY {tiling_info.tiling_key}\n"
     logger.info("CV fusion op, get vector tilingkey(%s)", tiling_key)
@@ -2336,6 +2408,7 @@ def create_matmul_tiling_undef_header():
 #undef GET_TILING_DATA_MEMBER
 #undef GET_TILING_DATA_WITH_STRUCT
 #undef __tiling_data_ptr__
+#undef CV_NATIVE_ITERBATCH_FUSION
 #endif
 """
 
@@ -2366,6 +2439,8 @@ def _write_matmul_device_tiling_files(compile_context, tiling_info, cube_info):
 #define DTYPE_Y {map_dtype_to_string(origin_outputs[-1]["dtype"])}
 #define DTYPE_BIAS {map_dtype_to_string(origin_outputs[-1]["dtype"])}
 """
+    if _uses_native_iterbatch_cv(tiling_info, cube_info):
+        tiling_info.file_content += "\n#define CV_NATIVE_ITERBATCH_FUSION 1\n"
     tiling_info_undef = create_matmul_tiling_undef_header()
     tiling_info.file_content += device_tiling_data
     device_tiling_content = tiling_info_undef + tiling_info.file_content
@@ -2389,6 +2464,11 @@ def create_matmul_tiling_data(
     )
     data_prefix = "tmpTilingData->matMulTilingData" if is_batch else "(*tmpTilingData)"
 
+    native_iterbatch = _uses_native_iterbatch_cv(tiling_info, cube_info)
+    if native_iterbatch:
+        struct_name = "BatchMatMulV3IterBatchBasicTilingData"
+        data_prefix = "(*tmpTilingData)"
+
     # 生成host端tiling数据
     host_tiling_data = f"""
 #include "arch35/mat_mul_tiling_data.h"
@@ -2396,6 +2476,9 @@ def create_matmul_tiling_data(
 const int32_t cube_output_type_size = {cube_output_type_size};
 GET_TILING_DATA_PTR_WITH_STRUCT({struct_name}, tmpTilingData, tmpTilingGM);
 """
+
+    if native_iterbatch:
+        host_tiling_data += "#define CV_NATIVE_ITERBATCH_FUSION 1\n"
 
     # 构建class_body，使用data_prefix处理不同的数据访问路径
     # ub_align_value固定32元素: 与kernel侧de445b95的上确界行宽对齐(basen_align
@@ -2405,7 +2488,13 @@ GET_TILING_DATA_PTR_WITH_STRUCT({struct_name}, tmpTilingData, tmpTilingGM);
         f"const int32_t basen_align = ({data_prefix}.baseN + ub_align_value - 1) "
         f"/ ub_align_value * ub_align_value;\n"
     )
-    class_body += f"const int32_t basen_basem_align = ({data_prefix}.baseM * basen_align) / 2 + basen_align;\n"
+    if native_iterbatch:
+        class_body += (
+            f"const int32_t basen_basem_align = ({data_prefix}.baseM * "
+            f"{data_prefix}.iterBatchL0 + 1) * basen_align;\n"
+        )
+    else:
+        class_body += f"const int32_t basen_basem_align = ({data_prefix}.baseM * basen_align) / 2 + basen_align;\n"
     if is_matmul_relu_fixpip(tiling_info, cube_info):
         class_body += "#define CV_RELU_FIXPIP_MODE 1\n"
 
@@ -2550,6 +2639,7 @@ def create_conv_tiling_undef_header():
 #undef GET_TILING_DATA_MEMBER
 #undef GET_TILING_DATA_WITH_STRUCT
 #undef __tiling_data_ptr__
+#undef CV_NATIVE_ITERBATCH_FUSION
 #endif
 """
 
@@ -2895,6 +2985,17 @@ def ascbc_matmul_kernel_tiling_pro(
     }
     attrs.append(tiling_config)
     is_batch = cube_attributes.get("is_batch", False)
+    native_shape = tuple(_origin_outputs_[0]["shape"])
+    vector_shape = tuple(args_list[-2]["shape"])
+    output_broadcast = (
+        len(native_shape) == len(vector_shape)
+        and native_shape[:-2] == vector_shape[:-2]
+        and native_shape[-2:] != vector_shape[-2:]
+        and all(
+            src == dst or (src == 1 and dst > 1)
+            for src, dst in zip(native_shape[-2:], vector_shape[-2:])
+        )
+    )
     tiling_info, cube_block_dim = _process_tiling_info(
         is_batch,
         compile_info,
@@ -2920,6 +3021,7 @@ def ascbc_matmul_kernel_tiling_pro(
         has_relu,
         _origin_inputs_,
         _origin_outputs_,
+        output_broadcast,
     ]
     compile_context = StaticCompileContext(
         kernel_name,

@@ -85,6 +85,111 @@ TEST(CodegenKernel, NBroadCastCallbackUsesCubeOffsetAndCompletesEveryVectorTile)
   EXPECT_NE(address.str().find("t.tiling_data.nt"), std::string::npos);
 }
 
+TEST(CodegenKernel, BatchedMBroadcastCallbackPreservesIndependentOutputPlanes) {
+  for (const bool broadcast_n : {false, true}) {
+    SCOPED_TRACE(broadcast_n);
+    af::AscGraph graph("cv_batched_m_broadcast_callback");
+    const auto batch = graph.CreateAxis("batch", af::Symbol(3));
+    const auto m = graph.CreateAxis("m", af::Symbol(128));
+    const auto n = graph.CreateAxis("n", af::Symbol(256));
+    Data data("data", graph);
+    Load load("load");
+    graph.AddNode(load);
+    load.x = data.y;
+    auto node = graph.FindNode("load");
+    node->outputs[0].attr.dtype = ge::DT_FLOAT16;
+    node->outputs[0].attr.axis = {batch.id, m.id, n.id};
+    node->outputs[0].attr.repeats = {af::Symbol(3), af::Symbol(1), af::Symbol(broadcast_n ? 1 : 256)};
+    node->outputs[0].attr.strides = {af::Symbol(broadcast_n ? 1 : 256), af::Symbol(0), af::Symbol(broadcast_n ? 0 : 1)};
+    node->outputs[0].attr.mem.tensor_id = 0;
+    Kernel kernel("cv_batched_m_broadcast_callback");
+    ASSERT_EQ(kernel.tiler.AddAxis(batch), af::SUCCESS);
+    ASSERT_EQ(kernel.tiler.AddAxis(m), af::SUCCESS);
+    ASSERT_EQ(kernel.tiler.AddAxis(n), af::SUCCESS);
+    ASSERT_EQ(kernel.tpipe.AddTensor(node->outputs[0]), af::SUCCESS);
+    kernel.tpipe.cv_fusion_type = ascir::CubeTemplateType::kUBFuse;
+    kernel.tpipe.cube_output_tensor_id = 0;
+    kernel.tpipe.cv_output_broadcast = true;
+    kernel.tpipe.cv_m_broadcast = true;
+    kernel.tpipe.cv_broadcast_n = broadcast_n;
+    kernel.tpipe.cv_batch_axes = {batch.id};
+    kernel.tpipe.cv_m_axis = m.id;
+    kernel.tpipe.cv_n_axis = n.id;
+    kernel.tpipe.cv_m_size_expr = "128";
+    kernel.tpipe.cv_n_size_expr = "256";
+    kernel.tpipe.cv_n_tile_expr = "64";
+    std::stringstream ss;
+    ASSERT_EQ(kernel.GenerateVecFuncOfCVFusion(ss, false, false, true, true, "CvBatchedMBroadcastCase"), af::SUCCESS);
+    const auto text = ss.str();
+    EXPECT_NE(text.find("const int64_t source_batch = offset / shapeN / shapeM;"), std::string::npos);
+    EXPECT_NE(text.find("const int64_t vector_batch_stride = cv_m_size * cv_n_size;"), std::string::npos);
+    EXPECT_NE(text.find("source_batch * vector_batch_stride + column_begin + column"), std::string::npos);
+    EXPECT_NE(text.find("cv_m_size > INT64_MAX / cv_n_size"), std::string::npos);
+    EXPECT_NE(text.find("INT64_MAX - (vector_batch_stride - 1)"), std::string::npos);
+    EXPECT_NE(text.find("auto_fusion_vector_stage1(vector_offset, cv_m_size, width"), std::string::npos);
+    EXPECT_NE(text.find("auto_fusion_vector_stage2(vector_offset, cv_m_size, width"), std::string::npos);
+
+    // The existing two-dimensional callback retains its original address expression.
+    kernel.tpipe.cv_batch_axes.clear();
+    std::stringstream existing;
+    ASSERT_EQ(kernel.GenerateVecFuncOfCVFusion(existing, false, false, true, true, "CvMBroadcastCase"), af::SUCCESS);
+    EXPECT_EQ(existing.str().find("source_batch"), std::string::npos);
+    EXPECT_NE(existing.str().find("const int64_t vector_offset = column_begin + column;"), std::string::npos);
+  }
+}
+
+TEST(CodegenKernel, HighRankBroadcastMetadataKeepsEveryBatchCallbackExtentOne) {
+  for (size_t batch_count : {1UL, 2UL, 4UL}) {
+    af::AscGraph graph("cv_highrank_broadcast");
+    codegen::Kernel kernel("cv_highrank_broadcast");
+    std::vector<ascir::AxisId> batch_axes;
+    std::vector<af::Expression> repeats;
+    for (size_t i = 0UL; i < batch_count; ++i) {
+      const auto axis = graph.CreateAxis("batch" + std::to_string(i), af::Symbol(i + 2UL));
+      ASSERT_EQ(kernel.tiler.AddAxis(axis), af::SUCCESS);
+      batch_axes.push_back(axis.id);
+      repeats.push_back(axis.size);
+    }
+    const auto m = graph.CreateAxis("m", af::Symbol(17));
+    const auto n = graph.CreateAxis("n", af::Symbol(65));
+    ASSERT_EQ(kernel.tiler.AddAxis(m), af::SUCCESS);
+    ASSERT_EQ(kernel.tiler.AddAxis(n), af::SUCCESS);
+    Data data("data", graph);
+    Workspace workspace("workspace");
+    graph.AddNode(workspace);
+    workspace.x = data.y;
+    Load load("load");
+    graph.AddNode(load);
+    load.x = workspace.y;
+    auto node = graph.FindNode("load");
+    node->outputs[0].attr.dtype = ge::DT_FLOAT16;
+    node->outputs[0].attr.axis = batch_axes;
+    node->outputs[0].attr.axis.insert(node->outputs[0].attr.axis.end(), {m.id, n.id});
+    node->outputs[0].attr.repeats = repeats;
+    node->outputs[0].attr.repeats.insert(node->outputs[0].attr.repeats.end(), {af::Symbol(17), af::Symbol(1)});
+    node->outputs[0].attr.strides.assign(batch_count + 2UL, af::Symbol(1));
+    node->outputs[0].attr.mem.tensor_id = 0;
+    ASSERT_EQ(ascir::SetCvBroadcastShape(node, {af::Symbol(17), af::Symbol(65)}, n.id, {af::Symbol(17), af::Symbol(1)},
+                                         m.id, batch_axes),
+              af::SUCCESS);
+    ASSERT_EQ(kernel.tpipe.AddTensor(node->outputs[0]), af::SUCCESS);
+    ASSERT_EQ(kernel.tpipe.GetCVFusionCubeOutputUBTensorIdAndQueId(graph), af::SUCCESS);
+    EXPECT_EQ(kernel.tpipe.cv_batch_axes, batch_axes);
+    EXPECT_EQ(kernel.tpipe.cv_m_axis, m.id);
+    EXPECT_EQ(kernel.tpipe.cv_n_axis, n.id);
+    EXPECT_EQ(ascir::GetCvBroadcastShape(*node).size(), 2UL);
+    kernel.tpipe.cv_fusion_type = ascir::CubeTemplateType::kUBFuse;
+    codegen::Loop loop(af::kIdNone);
+    std::string text;
+    ASSERT_EQ(loop.Generate(kernel.tiler, kernel.tpipe, text, codegen::ComputeStage::kCVFuseStage1), af::SUCCESS);
+    for (auto axis_id : batch_axes) {
+      EXPECT_NE(text.find(kernel.tiler.GetAxis(axis_id).actual_size.AsArg() + " = 1;"), std::string::npos);
+    }
+    EXPECT_NE(text.find(kernel.tiler.GetAxis(m.id).actual_size.AsArg() + " = curAivM;"), std::string::npos);
+    EXPECT_NE(text.find(kernel.tiler.GetAxis(n.id).actual_size.AsArg() + " = curAivN;"), std::string::npos);
+  }
+}
+
 namespace {
 std::string ToString(const af::Expression &e) {
   return std::string(e.Str().get());
@@ -974,6 +1079,18 @@ TEST(CodegenKernel, ApiCallPostProcessLoadUbScalarInt64Test) {
                         "Duplicate(global_1[0], global_1_ub_scalar, 32/sizeof(int64_t), "
                         "int64_dup_scratch_tensor);\n"
                         "AscendC::PipeBarrier<PIPE_V>();\n"});
+  tpipe.cv_fusion_type = ascir::CubeTemplateType::kUBFuse;
+  tpipe.cube_output_tensor_id = t.id;
+  result.clear();
+  ASSERT_EQ(call.PostProcess(tpipe, current_axis, output_tensors, result), af::SUCCESS);
+  EXPECT_NE(result.find("SetFlag<HardEvent::V_S>"), std::string::npos);
+  EXPECT_NE(result.find("WaitFlag<HardEvent::V_S>"), std::string::npos);
+  EXPECT_EQ(result.find("MTE2_S"), std::string::npos);
+  EXPECT_LT(result.find("WaitFlag<HardEvent::V_S>"), result.find(".GetValue(0)"));
+  tpipe.cube_output_tensor_id = 99;
+  result.clear();
+  ASSERT_EQ(call.PostProcess(tpipe, current_axis, output_tensors, result), af::SUCCESS);
+  EXPECT_NE(result.find("MTE2_S"), std::string::npos);
 }
 
 TEST(CodegenKernel, Int64DupScratchAllocTest) {

@@ -129,6 +129,11 @@ bool IsCvUbFuseDenseTensor(const Tensor &tensor, const Tensor &reference);
 std::string GenCvUbFuseFlatApiCondition(const TPipe &tpipe,
                                         const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                                         const Tensor &output);
+// Full CV vector queues share a dtype-aligned physical row pitch. Padding lanes
+// are private and never stored to GM; narrow native Cube tensors remain excluded.
+std::string GenCvUbFusePaddedBinaryCount(const TPipe &tpipe,
+                                         const std::vector<std::reference_wrapper<const Tensor>> &inputs,
+                                         const Tensor &output);
 std::string GetCVAlignedSize(const ApiCallContext &context, const Tensor &tensor, const std::string &size_expr);
 bool ShouldIgnoreZeroAxis(const std::vector<Tensor> &inputs, const std::vector<Tensor> &outputs, int64_t cur_index);
 bool IsInputOutputStrideAllZero(const std::vector<Tensor> &inputs, const std::vector<Tensor> &outputs,

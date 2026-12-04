@@ -87,8 +87,7 @@ class VFLoop {
                       std::vector<ascir::AxisId> &current_axis, std::stringstream &ss, std::stringstream &loop_size_ss,
                       int32_t &only_loop_max_depth, std::vector<std::string> &loop_size_vec,
                       std::set<std::string> &emitted_declarations, const ArangeOffsetMap &arange_offsets) const;
-  Status GenerateCvUbFuseBody(const TPipe &tpipe, const TensorManager &tensor_mgr,
-                              std::vector<ascir::AxisId> &current_axis, std::stringstream &ss) const;
+  void CollectCvUbFuseCalls(std::vector<std::pair<VFLoopBody, std::string>> &calls) const;
 };
 
 }  // namespace codegen

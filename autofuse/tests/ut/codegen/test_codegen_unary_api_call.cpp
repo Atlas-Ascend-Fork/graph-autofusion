@@ -105,6 +105,71 @@ TEST(CodegenKernel, CvUbPointwiseFlatCallRetainsPaddingFallback) {
   EXPECT_EQ(result, "Sub(local_2[0], local_0[0], local_1[0], local_2_actual_size);\n");
 }
 
+namespace {
+void CheckCvDenseBinaryDtypes(TPipe &tpipe, codegen::Tensor &input, codegen::Tensor &rhs, codegen::Tensor &output) {
+  for (const auto dtype : {DT_FLOAT16, DT_BF16, DT_FLOAT}) {
+    input.dtype = rhs.dtype = output.dtype = dtype;
+    for (const auto *api : {"MulExtend", "SubExtend"}) {
+      BinaryApiCall call(api);
+      std::string result;
+      ASSERT_EQ(call.Generate(tpipe, {}, {input, rhs}, {output}, result), af::SUCCESS);
+      EXPECT_NE(result.find("ConvertToUint32(curAivM * " + GenBlockAlignNExpr(output, "curAivN") + ")"),
+                std::string::npos);
+      EXPECT_EQ(result.find("cv_row"), std::string::npos);
+    }
+  }
+}
+}  // namespace
+
+TEST(CodegenKernel, CvUbBinaryDenseStorageUsesPaddedCount) {
+  af::AscGraph graph("cv_binary_storage");
+  Data data("x", graph);
+  Tiler tiler;
+  for (const bool buffer_input : {false, true}) {
+    SCOPED_TRACE(buffer_input);
+    auto input = MakeCvPointwiseTensor(graph, 0);
+    auto rhs = MakeCvPointwiseTensor(graph, 1);
+    auto output = MakeCvPointwiseTensor(graph, 2);
+    TPipe tpipe("tpipe", tiler);
+    tpipe.cv_fusion_type = ascir::CubeTemplateType::kUBFuse;
+    tpipe.cv_output_broadcast = tpipe.cv_m_broadcast = true;
+    tpipe.cube_output_tensor_id = -1;
+    if (buffer_input) {
+      input.alloc_type = af::AllocType::kAllocTypeBuffer;
+      input.position = af::Position::kPositionVecCalc;
+      input.buf_id = 0;
+      input.que_id = af::kIdNone;
+      std::string position = "VECCALC";
+      tpipe.bufs.emplace(0, TBuf(0, input.position, position)).first->second.not_merge_tensors.insert(input.id);
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckCvDenseBinaryDtypes(tpipe, input, rhs, output));
+    tpipe.cv_output_broadcast = false;
+    EXPECT_TRUE(GenCvUbFusePaddedBinaryCount(tpipe, {input, rhs}, output).empty());
+    tpipe.cv_output_broadcast = true;
+    const auto dense = input;
+    BinaryApiCall call("MulExtend");
+    const auto fallback = [&]() {
+      std::string result;
+      ASSERT_EQ(call.Generate(tpipe, {}, {input, rhs}, {output}, result), af::SUCCESS);
+      EXPECT_NE(result.find("for (uint32_t cv_row"), std::string::npos);
+    };
+    input.vectorized_strides = {Zero, One};
+    fallback();
+    input.vectorized_strides = dense.vectorized_strides;
+    tpipe.cube_output_tensor_id = input.id;
+    fallback();
+    tpipe.cube_output_tensor_id = -1;
+    if (buffer_input) {
+      tpipe.is_dynamic = true;
+      fallback();
+    } else {
+      input.que_id = output.que_id;
+      input.reuse_id = output.reuse_id + 1;
+      fallback();
+    }
+  }
+}
+
 TEST(CodegenKernel, CvUnaryTmpCallUsesStageRowLayout) {
   af::AscGraph graph("test_graph");
   Data data("x", graph);

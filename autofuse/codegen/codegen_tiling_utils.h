@@ -13,10 +13,13 @@
 
 #include <sstream>
 #include <string>
+#include <vector>
 #include "ascir.h"
 #include "schedule_result.h"
 
 namespace codegen {
+__attribute__((visibility("hidden"))) std::vector<ge::Expression> GetCvBroadcastOutputShape(
+    const ascir::FusedScheduledResult &result);
 
 // Basic or Tensor API, Basic model, for-batch iteration, and on-the-fly writeback.
 // No full load, A full load, and B full load are supported.
@@ -58,7 +61,11 @@ __attribute__((visibility("hidden"))) void AppendCvSafetyMixModeHelperDefs(std::
                                                                            bool is_device = false);
 __attribute__((visibility("hidden"))) void AppendCvUbSupportedKeyHelperDef(std::stringstream &ss,
                                                                            const std::string &tensor_b_full_load,
-                                                                           bool is_device = false);
+                                                                           bool is_device = false,
+                                                                           bool native_iterbatch = false);
+__attribute__((visibility("hidden"))) void AppendCvIterBatchUbStageSize(std::stringstream &ss,
+                                                                        const std::string &tiling_pointer,
+                                                                        const std::string &failure_return);
 
 }  // namespace codegen
 

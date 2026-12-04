@@ -370,11 +370,13 @@ class TPipe : public Variable {
   bool cv_n_batch{false};
   bool cv_split_nm_columns{false};
   bool cv_broadcast_n{true};
+  std::vector<ascir::AxisId> cv_batch_axes;
   ascir::AxisId cv_m_axis{af::kIdNone};
   std::string cv_m_size_expr;
   bool IsCvSingletonAxis(const Tensor &tensor, ascir::AxisId axis) const;
   std::string CvRows(const Tensor &tensor) const;
   std::string CvColumns(const Tensor &tensor) const;
+  std::string CvAxisActualSize(ascir::AxisId axis) const;
   ascir::AxisId cv_n_axis{af::kIdNone};
   std::string cv_n_size_expr;
   std::string cv_n_tile_expr;

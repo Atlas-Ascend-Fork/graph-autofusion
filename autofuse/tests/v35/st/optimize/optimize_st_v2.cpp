@@ -2772,6 +2772,80 @@ TEST_F(OptimizerStV2, BatchMutmulAndAdd) {
   }
 }
 
+// Exercise the full optimizer, including Cast ordering before Cube candidate generation.
+af::AscGraph BuildCvNHalfArithmeticGraph(bool arithmetic_chain) {
+  constexpr int64_t kMatrixExtent = 64;
+  constexpr int64_t kRhsInput = 1;
+  constexpr int64_t kVectorInput = 2;
+  const auto extent = af::Symbol(kMatrixExtent);
+  AscGraphBuilder builder("cv_n_half_arithmetic");
+  builder.Loops({extent, extent})
+      .Data("a", 0, {extent, extent}, {extent, One}, af::DT_FLOAT16)
+      .Load("load_a", "a")
+      .Data("b", kRhsInput, {extent, One}, {One, One}, af::DT_FLOAT16)
+      .Load("load_b", "b", {extent, One}, {One, One})
+      .Op<MatMul>("matmul", {"load_a", "load_b"}, {extent, One}, {One, Zero}, af::DT_FLOAT16)
+      .Cast("cast_mm", "matmul", af::DT_FLOAT)
+      .Broadcast("broadcast", "cast_mm", std::vector<af::Expression>{extent, extent})
+      .Abs("abs", "broadcast")
+      .Data("v", kVectorInput, {extent, extent}, {extent, One}, af::DT_FLOAT16)
+      .Load("load_v", "v")
+      .Cast("cast_v", "load_v", af::DT_FLOAT);
+  if (arithmetic_chain) {
+    builder.Mul("mul", "abs", "cast_v");
+  }
+  return builder.Sub("sub", arithmetic_chain ? "mul" : "abs", "cast_v")
+      .Cast("cast_out", "sub", af::DT_FLOAT16)
+      .Store("store", "cast_out")
+      .Output("output", "store", 0, af::DT_FLOAT16)
+      .Build();
+}
+
+void CheckCvNHalfArithmetic(const ::ascir::ScheduledResult &scheduled, bool arithmetic_chain, bool &found_ub) {
+  if (scheduled.cube_type != ::ascir::CubeTemplateType::kUBFuse) {
+    return;
+  }
+  for (const auto &group : scheduled.schedule_groups) {
+    for (const auto &impl_graph : group.impl_graphs) {
+      EXPECT_EQ(impl_graph.FindNode("broadcast"), nullptr);
+      std::vector<af::AscGraph> graphs;
+      ASSERT_EQ(impl_graph.GetAllSubGraphs(graphs), af::SUCCESS);
+      graphs.push_back(impl_graph);
+      for (const auto &graph : graphs) {
+        const auto sub = graph.FindNode("sub");
+        if (sub == nullptr) {
+          continue;
+        }
+        found_ub = true;
+        EXPECT_EQ(sub->outputs[0].attr.dtype, arithmetic_chain ? af::DT_FLOAT : af::DT_FLOAT16);
+        EXPECT_EQ(graph.FindNode("cast_out") != nullptr, arithmetic_chain);
+        if (arithmetic_chain) {
+          const auto mul = graph.FindNode("mul");
+          ASSERT_NE(mul, nullptr);
+          EXPECT_EQ(mul->outputs[0].attr.dtype, af::DT_FLOAT);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(OptimizerStV2, CvNHalfArithmeticPreservesFloatChain) {
+  for (const bool arithmetic_chain : {false, true}) {
+    SCOPED_TRACE(arithmetic_chain);
+    auto graph = BuildCvNHalfArithmeticGraph(arithmetic_chain);
+    ASSERT_EQ(::optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+    ::ascir::FusedScheduledResult result;
+    ASSERT_EQ(optimizer.Optimize(graph, result), af::SUCCESS);
+    bool found_ub = false;
+    for (const auto &per_node : result.node_idx_to_scheduled_results) {
+      for (const auto &scheduled : per_node) {
+        ASSERT_NO_FATAL_FAILURE(CheckCvNHalfArithmetic(scheduled, arithmetic_chain, found_ub));
+      }
+    }
+    EXPECT_TRUE(found_ub);
+  }
+}
+
 TEST_F(OptimizerStV2, BatchMutmulAndBroadcastAdd) {
   af::AscGraph graph("mutmul");
 
