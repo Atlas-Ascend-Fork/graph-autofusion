@@ -176,18 +176,29 @@ Block::iterator sizePrologueEnd(Block &entry) {
 
 }  // namespace
 
-FailureOr<Value> materializeRuntimeSize(Block &entry, Location location, ExprAttr expression) {
+// 给物化产物打 `afir.non_negative`：调用方声明"这是尺寸/维"语义（非负），供符号下降的
+// 减法门禁识别。只对新建的 `afir.symbolic_eval` 有效——常量与已有 SSA 值不需要声明。
+void markNonNegative(Operation *definition, MLIRContext *context) {
+  if (definition != nullptr && isa<SymbolicEvalOp>(definition)) {
+    definition->setAttr(kNonNegativeAttrName, UnitAttr::get(context));
+  }
+}
+
+namespace {
+// `materializeRuntimeSize` / `materializeRuntimeValue` 的共同实现：解析表达式、把自由符号
+// 绑到入口块的 `afir.tiling_param`，在尺寸序言后物化。`declareNonNegative` 决定是否给产物
+// 打"这是尺寸"的声明——两条入口只在这一处不同。
+FailureOr<Value> materializeRuntimeExpr(Block &entry, Location location, ExprAttr expression, bool declareNonNegative) {
   Result<Expression> parsed = Expression::Parse(expression.getValue().getValue());
   if (!parsed) {
-    emitError(location) << "cannot materialize invalid runtime size expression: " << parsed.error().message;
+    emitError(location) << "cannot materialize invalid runtime expression: " << parsed.error().message;
     return failure();
   }
   Result<std::vector<std::string>> symbols = detail::ExpressionAccess::GetFreeSymbols(parsed.value());
   if (!symbols) {
-    emitError(location) << "cannot resolve runtime size expression symbols: " << symbols.error().message;
+    emitError(location) << "cannot resolve runtime expression symbols: " << symbols.error().message;
     return failure();
   }
-
   SymbolBindingMap bindings;
   for (const std::string &symbol : symbols.value()) {
     FailureOr<ExprAttr> symbolAttr = makeExprAttr(expression.getContext(), symbol);
@@ -198,7 +209,22 @@ FailureOr<Value> materializeRuntimeSize(Block &entry, Location location, ExprAtt
   }
   // 插入点在新建的那批 `afir.tiling_param` 之后取，顺序才对：它们各自插在块首。
   OpBuilder builder(&entry, sizePrologueEnd(entry));
-  return materializeSymbolicExpr(builder, location, expression, bindings, builder.getIndexType());
+  FailureOr<Value> value = materializeSymbolicExpr(builder, location, expression, bindings, builder.getIndexType());
+  if (declareNonNegative && succeeded(value)) {
+    markNonNegative(value->getDefiningOp(), builder.getContext());
+  }
+  return value;
+}
+}  // namespace
+
+FailureOr<Value> materializeRuntimeSize(Block &entry, Location location, ExprAttr expression) {
+  // 调用方语义：动态维 / extent（如 `N - Floor(N/2)` 的目的形状），非负。
+  return materializeRuntimeExpr(entry, location, expression, /*declareNonNegative=*/true);
+}
+
+FailureOr<Value> materializeRuntimeValue(Block &entry, Location location, ExprAttr expression) {
+  // 结果符号未知的通用标量（IndexExpr 的模板配置值）：不打声明，含减法时由门禁给诊断。
+  return materializeRuntimeExpr(entry, location, expression, /*declareNonNegative=*/false);
 }
 
 FailureOr<Value> materializeSizeAt(OpBuilder &builder, Block &entry, Location location, ExprAttr expression) {
@@ -247,7 +273,12 @@ FailureOr<Value> materializeDescriptorValue(Operation *op, OpBuilder &builder, E
   if (!func || func.getBody().empty()) {
     return failure();
   }
-  return materializeSizeAt(builder, func.front(), op->getLoc(), expression);
+  FailureOr<Value> value = materializeSizeAt(builder, func.front(), op->getLoc(), expression);
+  if (succeeded(value)) {
+    // 描述符的 extent / stride 语义非负（字面量下界分别是 1 和 0）。
+    markNonNegative(value->getDefiningOp(), builder.getContext());
+  }
+  return value;
 }
 }  // namespace
 

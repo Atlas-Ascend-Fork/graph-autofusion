@@ -10,6 +10,7 @@
 
 #include "dialect/AFIR/Analysis/ComputeExtent.h"
 #include "dialect/AFIR/Support/SymbolicExpression.h"
+#include "dialect/AFIR/IR/SymbolicBuilder.h"
 #include "dialect/AFIR/Support/SymbolicExpressionDetail.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Dominance.h"
@@ -219,7 +220,12 @@ FailureOr<Value> materializeExpression(OpBuilder &builder, Location location, Ex
     }
     resolved[*key] = getOrCreateTilingParam(builder, func.getBody().front(), symbol).getResult();
   }
-  return materializeSymbolicExpr(builder, location, expression, resolved, builder.getIndexType());
+  FailureOr<Value> value = materializeSymbolicExpr(builder, location, expression, resolved, builder.getIndexType());
+  if (succeeded(value)) {
+    // 描述符的 stride / extent 语义上非负；打上声明供符号下降的减法门禁识别。
+    markNonNegative(value->getDefiningOp(), builder.getContext());
+  }
+  return value;
 }
 
 FailureOr<Value> materializeSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,

@@ -88,6 +88,15 @@ TilingParamOp getOrCreateTilingParam(OpBuilder &builder, Block &entry, StringRef
 // 本函数也就绕开了一次没有操作数的 `afir.symbolic_eval`。
 FailureOr<Value> materializeRuntimeSize(Block &entry, Location location, ExprAttr expression);
 
+// 与 `materializeRuntimeSize` 相同的物化，但不打 `afir.non_negative`：给结果符号未知的
+// 通用标量（IndexExpr 的模板配置值）用。尺寸/维语义请用 `materializeRuntimeSize`。
+FailureOr<Value> materializeRuntimeValue(Block &entry, Location location, ExprAttr expression);
+
+// 给物化产物打 `afir.non_negative`：调用方声明"这是尺寸/维"语义（非负），供符号下降的减法
+// 门禁识别。只对新建的 `afir.symbolic_eval` 生效——常量与已有 SSA 值不需要声明。
+// 三个尺寸物化点（bridge 动态维、descriptor extent/stride、memory-allocate 资源尺寸）共用。
+void markNonNegative(Operation *definition, MLIRContext *context);
+
 // 与 `materializeRuntimeSize` 一样把自由符号绑到入口块的 `afir.tiling_param`，但表达式
 // 在 `builder` 的当前插入点物化，不进尺寸序言。
 //

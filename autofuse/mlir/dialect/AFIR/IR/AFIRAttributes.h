@@ -50,6 +50,10 @@ inline constexpr llvm::StringLiteral kKernelArgAttrName = "afir.kernel_arg";
 //   afir.vectorized_axis                  -> 影子拷贝，直接删除，改读值自己的 TensorDescAttr
 inline constexpr llvm::StringLiteral kSchedAttrName = "afir.sched";
 inline constexpr llvm::StringLiteral kAxisBindingAttrName = "afir.axis_binding";
+// producer 声明的"该值语义上非负"（尺寸/步长/偏移），但不属于某根轴、因此没有
+// axis_binding。`lower-symbolic` 的门禁用它放行含减法的尺寸表达式（如 ATT 的
+// ceil 惯用法 `((a + b) - 1) / b`）。
+inline constexpr llvm::StringLiteral kNonNegativeAttrName = "afir.non_negative";
 // 函数上的轴绑定清单，记录循环生成承诺的 axis_binding，只增不减。
 // 属性不构成 SSA 使用；MemoryAllocate 的结束校验据此检查绑定值是否被重写删除。
 inline constexpr llvm::StringLiteral kAxisBindingsAttrName = "afir.axis_bindings";

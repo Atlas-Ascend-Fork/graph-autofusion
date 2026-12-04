@@ -289,6 +289,9 @@ FailureOr<Value> CanonicalFunctionMemoryAllocator::materializeExpression(afir::E
   }
   Value zero = resourceBuilder->create<arith::ConstantIndexOp>(loc, 0);
   createdOps.push_back(zero.getDefiningOp());
+  // 规范尺寸语义上为正（下面还插了 assert）：给定义 op 打非负声明，供符号下降的
+  // 减法门禁识别"这是尺寸而不是未知的减法"。
+  afir::markNonNegative(value->getDefiningOp(), resourceBuilder->getContext());
   Value positive = resourceBuilder->create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, *value, zero);
   createdOps.push_back(positive.getDefiningOp());
   OperationState assertState(loc, "cf.assert");
