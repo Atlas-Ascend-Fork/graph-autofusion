@@ -99,9 +99,55 @@ bool IsSkRedirectRequiredForDynamicTail(const af::AscGraph &graph, const af::Asc
          softmax_pattern::FindDirectPostSoftmaxPattern(graph, indirect_load, softmax_match);
 }
 
-// 统计 Norm 闭包内尾轴仍为完整 R 的中间张量，作为 fused SIMT 的附加 R 域因子。
-// Reduce 统计量尾轴折叠后自然排除，Store/Output 不重复计入基础输出双缓冲。
-int64_t CountRDomainChainTensors(const af::AscNodePtr &indirect_load, int64_t tail) {
+bool TryGetSimtRDomain(const af::AscNodePtr &indirect_load, SimtRDomain &r_domain) {
+  // outputs() 每次调用重建内部快照，先前返回的引用会悬垂——一次性拷贝所需数据。
+  const auto outputs = indirect_load->outputs();
+  if (outputs.empty() || outputs[0] == nullptr || outputs[0]->attr.repeats.empty()) {
+    return false;
+  }
+  const auto repeats = outputs[0]->attr.repeats;
+  r_domain.rank = repeats.size();
+  r_domain.dtype = outputs[0]->attr.dtype;
+  r_domain.axis = repeats.size() - 1UL;
+  r_domain.extent = repeats.back();
+  size_t first_reduce = 0UL;
+  size_t rank = 0UL;
+  if (!TryGetPostReduceFirstAxis(indirect_load, first_reduce, rank) || rank != repeats.size() ||
+      first_reduce + 1UL >= rank) {
+    return repeats.back().GetConstValue(r_domain.elements) && r_domain.elements > 0L;
+  }
+  r_domain.axis = first_reduce;
+  r_domain.extent = repeats[first_reduce];
+  r_domain.elements = 1L;
+  for (size_t dim = first_reduce; dim < rank; ++dim) {
+    int64_t size = 0L;
+    if (!repeats[dim].GetConstValue(size) || size <= 0L) {
+      return false;  // 归约平面含动态尺寸：保守不判
+    }
+    r_domain.elements *= size;
+  }
+  return true;
+}
+
+namespace {
+// 中间张量是否仍携带完整 R 域。尾轴口径（R 域首轴为 IL 输出末轴）保持历史的末轴比较，
+// 对扩维/降维的中间张量同样命中；中间轴归约要求张量与 IL 输出同秩、归约轴位置仍为完整
+// 尺寸——秩变化的中间张量下标失配，不计数（Norm 链白名单内仅 Broadcast 可能扩维，
+// 按首轴扩展时归约轴下标后移，保守不计）。
+bool CarriesRDomain(const std::vector<af::Expression> &node_repeats, const SimtRDomain &r_domain) {
+  if (r_domain.axis + 1UL == r_domain.rank) {
+    return !node_repeats.empty() &&
+           af::SymbolicUtils::StaticCheckEq(node_repeats.back(), r_domain.extent) == af::TriBool::kTrue;
+  }
+  return node_repeats.size() == r_domain.rank &&
+         af::SymbolicUtils::StaticCheckEq(node_repeats[r_domain.axis], r_domain.extent) == af::TriBool::kTrue;
+}
+}  // namespace
+
+// 统计 Norm 闭包内仍携带完整 R 域的中间张量，作为 fused SIMT 的附加 R 域因子：R 域
+// 首轴位置仍为完整尺寸（尾轴归约即尾轴满 R；中间轴归约即归约轴未折叠）。Reduce 统计量
+// 折叠后该轴尺寸为 1，自然排除；Store/Output 不重复计入基础输出双缓冲。
+int64_t CountRDomainChainTensors(const af::AscNodePtr &indirect_load, const SimtRDomain &r_domain) {
   int64_t count = 0;
   std::vector<af::AscNodePtr> pending;
   std::unordered_set<const af::AscNode *> visited;
@@ -115,9 +161,8 @@ int64_t CountRDomainChainTensors(const af::AscNodePtr &indirect_load, int64_t ta
     }
     if (!af::ops::IsOps<af::ascir_op::Store>(node) && !af::ops::IsOps<af::ascir_op::Output>(node)) {
       const auto node_outputs = node->outputs();
-      int64_t node_tail = 0;
-      if (!node_outputs.empty() && node_outputs[0] != nullptr && !node_outputs[0]->attr.repeats.empty() &&
-          node_outputs[0]->attr.repeats.back().GetConstValue(node_tail) && node_tail == tail) {
+      if (!node_outputs.empty() && node_outputs[0] != nullptr &&
+          CarriesRDomain(node_outputs[0]->attr.repeats, r_domain)) {
         ++count;
       }
     }
@@ -129,32 +174,28 @@ int64_t CountRDomainChainTensors(const af::AscNodePtr &indirect_load, int64_t ta
 }
 
 // [SK段SIMT化] SIMT 候选自身的 UB 可行性（硬下界）：输出 tile 双缓冲（2R）+
-// Reduce 输入完整 R 域（R）+ 预留（32KB），R=IL 输出尾轴尺寸×dtype；softmax
-// 形态（原始 Pattern 链；窗口不可行的 SK 候选不规范化，见 Generate）fused 还需
-// SoftmaxAR tmp 的 1 个 R 域（生产实测 [4,8,16000] fp32 需 288800 ≈ 4R+32K）。
-// 下界漏算该 tmp 会把 R 落在 3R+32K ≤ UB < 4R+32K 区间的 softmax 图误判为
-// SIMT 可行——重定向不触发而 SK 窗口又不可行，全候选被 UB 过滤。其余复合 Norm
-// 链按闭包内尾轴满 R 的中间张量数量扩展 R 域因子。SIMT 可行时 SK 候选无需重定向——
-// 重定向是为 SK 行窗口不可行且无其他活路时提供的分段替代；SIMT 可用的图（如
-// softmax 专用形态带 Scalar 标量链/多输入，R 可全载）走原 SIMT 内联路径，分段形态
-// 对其不支持（生产 9.28：SIMT 可行却重定向，边界化误伤标量输入链）。
+// Reduce 输入完整 R 域（R）+ 预留（32KB），R 域按 TryGetSimtRDomain 取尾轴或中间轴
+// 归约平面，字节数 = R 域元素数 × dtype；softmax 形态（原始 Pattern 链；窗口不可行的 SK
+// 候选不规范化，见 Generate）fused 还需 SoftmaxAR tmp 的 1 个 R 域（生产实测
+// [4,8,16000] fp32 需 288800 ≈ 4R+32K）。下界漏算该 tmp 会把 R 落在 3R+32K ≤ UB <
+// 4R+32K 区间的 softmax 图误判为 SIMT 可行——重定向不触发而 SK 窗口又不可行，全候选被
+// UB 过滤。其余复合 Norm 链按闭包内携带完整 R 域的中间张量数量扩展 R 域因子。尾轴
+// 口径对中间轴归约同样漏算：归约轴不在尾轴时真实需求是"归约轴 × 后缀"整平面（如
+// rand_fuzz_0136 [1,51,51,20] f32 尾轴 20 个元素按尾轴算 ≈33KB，实际 UB 过滤器给出
+// 1.1MB）。SIMT 可行时 SK 候选无需重定向——重定向是为 SK 行窗口不可行且无其他活路时
+// 提供的分段替代；SIMT 可用的图（如 softmax 专用形态带 Scalar 标量链/多输入，R 可
+// 全载）走原 SIMT 内联路径，分段形态对其不支持（生产 9.28：SIMT 可行却重定向，边界化
+// 误伤标量输入链）。
 bool IsSimtUbInfeasible(const af::AscGraph &graph, const af::AscNodePtr &indirect_load) {
   int64_t ub_size = 0;
   if (!TryGetIndirectLoadPlatformUbSize(ub_size)) {
     return false;
   }
-  // outputs() 每次调用重建内部快照，先前返回的引用会悬垂——一次性拷贝所需数据。
-  const auto outputs = indirect_load->outputs();
-  if (outputs.empty() || outputs[0] == nullptr || outputs[0]->attr.repeats.empty()) {
-    return false;
-  }
-  const auto output_repeats = outputs[0]->attr.repeats;
-  const auto output_dtype = outputs[0]->attr.dtype;
-  int64_t tail = 0;
-  if (!output_repeats.back().GetConstValue(tail) || tail <= 0) {
+  SimtRDomain r_domain;
+  if (!TryGetSimtRDomain(indirect_load, r_domain)) {
     return false;  // 动态 shape 保守不重定向
   }
-  const int64_t r_bytes = tail * static_cast<int64_t>(af::GetSizeByDataType(output_dtype));
+  const int64_t r_bytes = r_domain.elements * static_cast<int64_t>(af::GetSizeByDataType(r_domain.dtype));
   softmax_pattern::MatchResult softmax_match;
   int64_t r_domain_factor = kSimtRDomainUbFactor;
   if (softmax_pattern::FindDirectPostSoftmaxPattern(graph, indirect_load, softmax_match)) {
@@ -162,9 +203,9 @@ bool IsSimtUbInfeasible(const af::AscGraph &graph, const af::AscNodePtr &indirec
     // SoftmaxAR tmp 的 1 个 R 域。
     r_domain_factor += 1;
   } else {
-    // 复合 Norm 链：fused SIMT 把闭包内每个尾轴满 R 的中间张量各自物化为独立
+    // 复合 Norm 链：fused SIMT 把闭包内每个携带完整 R 域的中间张量各自物化为独立
     // UB buffer，逐个计入下界。
-    r_domain_factor += CountRDomainChainTensors(indirect_load, tail);
+    r_domain_factor += CountRDomainChainTensors(indirect_load, r_domain);
   }
   return r_domain_factor * r_bytes + kIndirectLoadUbReservedBytes > ub_size;
 }

@@ -86,7 +86,6 @@ using indirect_load_detail::SplitBoundaryFusionColumnTile;
 
 // —— S1 自 indirect_load_detail 引入 ——
 using indirect_load_detail::CollectGroupAccessStats;
-using indirect_load_detail::CountRDomainChainTensors;
 using indirect_load_detail::GenerateGroupScoreFunc;
 using indirect_load_detail::GenerateScoreFunc;
 using indirect_load_detail::GroupAccessStats;
@@ -185,6 +184,7 @@ using indirect_load_detail::GetFoldableLoadTransposeSource;
 using indirect_load_detail::GetIndirectLoadAxisIndex;
 using indirect_load_detail::GetLoadTransposeSource;
 using indirect_load_detail::HasControlEdge;
+using indirect_load_detail::HasNonTailPostReduceAxis;
 using indirect_load_detail::HasReduceBeforeGatherAxis;
 using indirect_load_detail::InputViewPlan;
 using indirect_load_detail::IsBroadcastNode;
@@ -281,7 +281,15 @@ bool TryRedirectSkCandidateToSimt(af::AscGraph &graph, const af::AscNodePtr &ind
   // tiling) so it can compete with the plain SK candidate instead of degrading to single-core SK
   // windows (measured 2113us vs no_af 34us, ratio 0.016 on the SliceEmbeddingReduce workload).
   const bool rbg_redirect = !suppress_sk_redirect && HasReduceBeforeGatherAxis(indirect_load);
-  if (!(window_redirect || dynamic_tail_redirect || rbg_redirect) || !IsNormRegionDag(indirect_load)) {
+  // [SK-segmented SIMT for boundary-plane UB infeasible] 归约轴位于非尾轴（中间轴归约）
+  // 且 fused SIMT 的"归约轴 × 后缀"平面超 UB 的形态：整图 SIMD/SIMT 候选必被
+  // StaticUbTemplateFilter 淘汰，SK 分区是唯一语义载体，按分段形态承接（IL 段 SIMT，
+  // Reduce 段独立调度）。index 收敛时窗口触发器不命中、归约轴在 gather 轴之后时 rbg
+  // 触发器不命中（rand_fuzz_0136 形态），此前无触发器可用而全候选被 UB 过滤。
+  const bool plane_redirect = !suppress_sk_redirect && HasNonTailPostReduceAxis(indirect_load) &&
+                              indirect_load_detail::IsSimtUbInfeasible(graph, indirect_load);
+  if (!(window_redirect || dynamic_tail_redirect || rbg_redirect || plane_redirect) ||
+      !IsNormRegionDag(indirect_load)) {
     return false;
   }
   // The UB fallback preference only applies to the legacy window/dynamic-tail triggers; the
@@ -291,8 +299,10 @@ bool TryRedirectSkCandidateToSimt(af::AscGraph &graph, const af::AscNodePtr &ind
       !dynamic_tail_redirect) {
     return false;
   }
-  GELOGI("[IndirectLoad] SK candidate redirects IL to SIMT (window exceeds UB or R-before-gather-axis), node[%s].",
-         indirect_load->GetNamePtr());
+  GELOGI(
+      "[IndirectLoad] SK candidate redirects IL to SIMT (window exceeds UB, R-before-gather-axis or boundary-plane "
+      "UB infeasible), node[%s].",
+      indirect_load->GetNamePtr());
   dynamic_tail_fired = dynamic_tail_redirect;
   // 先 Norm 边界化再 output 边界：闭包按 IL 下游数据流计算，output 边界插入后
   // IL 直接消费者变为边界 store，Norm 链被隔断在闭包之外（生产 9.28 复验：
@@ -303,6 +313,19 @@ bool TryRedirectSkCandidateToSimt(af::AscGraph &graph, const af::AscNodePtr &ind
                                                            /*skip_input_boundaries=*/true));
   GE_ASSERT_SUCCESS(ascir::SetSkSegmentedSimt(indirect_load, true));
   return true;
+}
+
+// [SK-segmented SIMT] SK 候选是否按分段形态加法注册（分段候选与普通 SK 各注册一个、打分
+// 竞争）：R-before-gather-axis 布局，或中间轴归约平面超 UB 的 boundary-plane 形态。后者
+// 不属窗口超限 / 动态尾轴这两个老触发器——老触发器由 SK 候选在 ApplyGraphPass 内就地
+// 重定向，流程维持不变。
+bool UsesSkSegmentedSimtForm(const af::AscGraph &graph, const af::AscNodePtr &indirect_load) {
+  if (HasReduceBeforeGatherAxis(indirect_load)) {
+    return true;
+  }
+  return HasNonTailPostReduceAxis(indirect_load) && indirect_load_detail::IsSimtUbInfeasible(graph, indirect_load) &&
+         !indirect_load_detail::IsSkWindowUbInfeasible(indirect_load) &&
+         !indirect_load_detail::IsSkRedirectRequiredForDynamicTail(graph, indirect_load);
 }
 
 // SIMT 候选的 normal-schedule 角色标注：豁免集即 lowering 侧
@@ -692,6 +715,120 @@ std::string FormatIndirectLoadInputViews(const ascir::HintGraph &graph) {
   }
   return views.str();
 }
+
+// [SK-segmented SIMT] 按分段形态加法注册：拷贝原图，以 SK 模板走 ApplyGraphPass（重定向把
+// IL 段切为 SIMT、Reduce 段经 output workspace 边界独立调度），注册为 SIMT 计分候选；普通
+// SK 候选由调用方另行注册（抑制重定向）作为打分回退，两者共用同一分区语义。保留原始
+// Softmax Pattern 链：分段 tiling 切 R 后规范化 SoftmaxAR 的全载形态无法静态验证（与窗口/
+// 动态尾轴重定向的 keep-pattern 守卫同一策略），此处不做规范化。
+af::Status RegisterSkSegmentedSimtCandidate(const af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                            const TemplateCase &template_case, std::vector<ascir::ImplGraph> &graphs,
+                                            std::vector<std::string> &score_functions) {
+  const std::string indirect_load_name = indirect_load->GetName();
+  ascir::ImplGraph segmented_graph(graph.GetName().c_str());
+  GE_ASSERT_TRUE(segmented_graph.CopyFrom(graph), "Failed to copy graph [%s] for segmented candidate.",
+                 graph.GetName().c_str());
+  const af::AscNodePtr segmented_il = segmented_graph.FindNode(indirect_load_name.c_str());
+  GE_ASSERT_NOTNULL(segmented_il, "Failed to find copied IndirectLoad node[%s] for segmented candidate.",
+                    indirect_load_name.c_str());
+  GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetImplementation(segmented_il, template_case.implementation));
+  bool segmented_legal = false;
+  GE_ASSERT_SUCCESS(ApplyGraphPass(segmented_graph, segmented_il, template_case.template_id, segmented_legal,
+                                   !graphs.empty(), nullptr, /*suppress_sk_redirect=*/false));
+  // [SK段SIMT化·注册守卫] ApplyGraphPass 在重定向未触发时（如 !IsNormRegionDag）
+  // 会静默回落 ApplySkGraphPass，副本实为普通 SK 图而 segmented_legal 仍为 true。
+  // 注册前必须确认重定向真实发生（模板已切为 SIMT 且带 SK 分段标记），否则该图
+  // 会以 SIMT 计分身份与下方普通 SK 候选重复注册，且其未规范化的 Softmax 副本
+  // 可能因平票按发射序胜出，绕过普通 SK 依赖的规范化产物。
+  const bool segmented_redirect_fired =
+      segmented_legal && ascir::GetTemplateIdOrDefault(*segmented_il) == ascir::TemplateId::kIndirectLoadSimt &&
+      ascir::IsSkSegmentedSimt(*segmented_il);
+  if (segmented_redirect_fired) {
+    ascgen_utils::indirect_load::IndirectLoadAccessInfo segmented_access_info;
+    GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::GetIndirectLoadAccessInfo(segmented_il, segmented_access_info));
+    graphs.emplace_back(std::move(segmented_graph));
+    score_functions.emplace_back(GenerateScoreFunc(
+        TemplateCase{ascir::TemplateId::kIndirectLoadSimt, ascgen_utils::indirect_load::Implementation::kDefault},
+        segmented_access_info, segmented_il, graphs.back(), /*simd_lowers_to_strided=*/false));
+    GELOGI(
+        "[IndirectLoad] Add SK-segmented SIMT schedule candidate for node[%s] (R-before-gather-axis or "
+        "boundary-plane UB infeasible).",
+        indirect_load->GetNamePtr());
+  } else if (segmented_legal) {
+    GELOGW(
+        "[IndirectLoad] SK->SIMT redirect did not fire for node[%s] (not a NormRegionDag?); skip the"
+        " segmented candidate, plain SK fallback remains.",
+        indirect_load->GetNamePtr());
+  } else {
+    GELOGW("[IndirectLoad] SK-segmented SIMT candidate rejected for node[%s]; plain SK fallback remains.",
+           indirect_load->GetNamePtr());
+  }
+  return af::SUCCESS;
+}
+
+// 候选图副本内直接后置 Softmax Pattern 的规范化策略（主图因 Reduce Generator 遇 IndirectLoad
+// 提前返回而不会执行 Softmax 替换，必须在副本内完成，使 CollectOutputBoundaries 看到的是
+// 专用 Softmax 节点而非 Max/Sum 双 Reduce；仅替换原始输入直接来自本 IndirectLoad 输出的
+// Pattern）。SK 候选保留原始 Pattern 的前提是"本候选确实会走重定向"：窗口不可行 / 动态
+// 尾轴的 SK 候选不规范化——规范化 Softmax 按整行一次归一化，被分段 tiling 切 R 且无跨 tile
+// 合并协议会产生精度错误，而原始链是 Norm Region DAG，可按 SK 分段形态正确归约（重定向见
+// ApplyGraphPass）；动态尾轴下 SoftmaxAR 全载形态对符号 R 不可静态验证，同理。分段形态已
+// 单独注册的普通 SK 候选固定抑制重定向（suppress_sk_redirect），按普通 SK 执行需要规范化
+// 产物（与动态尾轴回退分支的显式规范化同语义），不得沿用保留策略，否则 rbg ∩ 动态尾轴时
+// 该候选既不重定向也不规范化。SIMD/SIMT 候选不受影响，走 SoftmaxAR 内联路径。
+af::Status NormalizeCandidateDirectPostSoftmax(ascir::ImplGraph &candidate_graph,
+                                               const af::AscNodePtr &candidate_indirect_load,
+                                               ascir::TemplateId template_id, bool suppress_sk_redirect) {
+  const bool keep_softmax_pattern =
+      template_id == ascir::TemplateId::kIndirectLoadSK && !suppress_sk_redirect &&
+      (indirect_load_detail::IsSkWindowUbInfeasible(candidate_indirect_load) ||
+       indirect_load_detail::IsSkRedirectRequiredForDynamicTail(candidate_graph, candidate_indirect_load));
+  if (keep_softmax_pattern) {
+    return af::SUCCESS;
+  }
+  bool softmax_normalized = false;
+  GE_ASSERT_SUCCESS(
+      softmax_pattern::NormalizeDirectPostSoftmax(candidate_graph, candidate_indirect_load, softmax_normalized));
+  if (softmax_normalized) {
+    // 替换后候选图中节点名不变（Softmax 以原 TrueDiv 名+"_softmax"重建），
+    // 后续 ApplyGraphPass 按模板重新执行改写与校验。
+    GELOGI("[IndirectLoad] Candidate[%d] normalized direct post Softmax for node[%s].",
+           static_cast<int32_t>(template_id), candidate_indirect_load->GetNamePtr());
+  }
+  return af::SUCCESS;
+}
+
+// [动态重定向回退] 分段候选被布局/metadata 校验拒绝时，基于候选图重新生成常规 SK 全载候选：
+// 保持改动前的编译下限（小 R launch 期 tiling 可行，大 R 运行期行为与改动前一致），避免
+// 重定向使零候选升级为整图编译失败。回退图先规范化 softmax（重定向路径为保留原始 Pattern
+// 链跳过了规范化，常规 SK 依赖规范化产物）。回退可行时以回退图替换候选图并置 legal。
+af::Status RetryPlainSkAfterDynamicTailRejection(ascir::ImplGraph &candidate_graph,
+                                                 af::AscNodePtr &candidate_indirect_load, ascir::TemplateId template_id,
+                                                 bool has_live_candidate, bool &is_candidate_legal) {
+  GELOGW("[IndirectLoad] Dynamic-tail segmented candidate rejected for node[%s], retry plain SK candidate.",
+         candidate_indirect_load->GetNamePtr());
+  const std::string indirect_load_name = candidate_indirect_load->GetName();
+  ascir::ImplGraph fallback_graph(candidate_graph.GetName().c_str());
+  GE_ASSERT_TRUE(fallback_graph.CopyFrom(candidate_graph), "Failed to copy graph [%s] for SK fallback.",
+                 candidate_graph.GetName().c_str());
+  const af::AscNodePtr fallback_il = fallback_graph.FindNode(indirect_load_name.c_str());
+  GE_ASSERT_NOTNULL(fallback_il, "Failed to find copied IndirectLoad node[%s] in SK fallback graph.",
+                    indirect_load_name.c_str());
+  GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetImplementation(
+      fallback_il, ascgen_utils::indirect_load::Implementation::kDefault));
+  bool fallback_softmax_normalized = false;
+  GE_ASSERT_SUCCESS(
+      softmax_pattern::NormalizeDirectPostSoftmax(fallback_graph, fallback_il, fallback_softmax_normalized));
+  bool fallback_legal = false;
+  GE_ASSERT_SUCCESS(ApplyGraphPass(fallback_graph, fallback_il, template_id, fallback_legal, has_live_candidate,
+                                   nullptr, /*suppress_sk_redirect=*/true));
+  if (fallback_legal) {
+    candidate_graph = std::move(fallback_graph);
+    candidate_indirect_load = fallback_il;
+    is_candidate_legal = true;
+  }
+  return af::SUCCESS;
+}
 }  // namespace
 
 namespace {
@@ -780,50 +917,16 @@ Status IndirectLoadScheduleCaseGenerator::Generate(ascir::HintGraph &graph, std:
              static_cast<int32_t>(template_id), indirect_load->GetNamePtr());
       continue;
     }
-    // [SK-segmented SIMT for R-before-gather-axis] For these layouts the SK partition stays the
-    // semantic vehicle (the reduce is bridged through workspace segments), and the gather segment
-    // may execute with the SIMT template under its native tiling. Register the segmented variant
-    // first; the plain SK candidate below (registered with the redirect suppressed) remains as the
-    // scoring fallback. Both share the same partition semantics.
-    if (template_id == ascir::TemplateId::kIndirectLoadSK && HasReduceBeforeGatherAxis(indirect_load)) {
-      ascir::ImplGraph segmented_graph(graph.GetName().c_str());
-      GE_ASSERT_TRUE(segmented_graph.CopyFrom(graph), "Failed to copy graph [%s] for segmented candidate.",
-                     graph.GetName().c_str());
-      const af::AscNodePtr segmented_il = segmented_graph.FindNode(indirect_load_name.c_str());
-      GE_ASSERT_NOTNULL(segmented_il, "Failed to find copied IndirectLoad node[%s] for segmented candidate.",
-                        indirect_load_name.c_str());
-      GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetImplementation(segmented_il, template_case.implementation));
-      // Keep the original Softmax pattern for the redirected form: segmented tiling cuts R and a
-      // normalized SoftmaxAR full-load form cannot be statically verified (same policy as the
-      // window/dynamic-tail redirect keep-pattern guard), so no normalization is applied here.
-      bool segmented_legal = false;
-      GE_ASSERT_SUCCESS(ApplyGraphPass(segmented_graph, segmented_il, template_id, segmented_legal, !graphs.empty(),
-                                       nullptr, /*suppress_sk_redirect=*/false));
-      // [SK段SIMT化·注册守卫] ApplyGraphPass 在重定向未触发时（如 !IsNormRegionDag）
-      // 会静默回落 ApplySkGraphPass，副本实为普通 SK 图而 segmented_legal 仍为 true。
-      // 注册前必须确认重定向真实发生（模板已切为 SIMT 且带 SK 分段标记），否则该图
-      // 会以 SIMT 计分身份与下方普通 SK 候选重复注册，且其未规范化的 Softmax 副本
-      // 可能因平票按发射序胜出，绕过普通 SK 依赖的规范化产物。
-      const bool segmented_redirect_fired =
-          segmented_legal && ascir::GetTemplateIdOrDefault(*segmented_il) == ascir::TemplateId::kIndirectLoadSimt &&
-          ascir::IsSkSegmentedSimt(*segmented_il);
-      if (segmented_redirect_fired) {
-        ascgen_utils::indirect_load::IndirectLoadAccessInfo segmented_access_info;
-        GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::GetIndirectLoadAccessInfo(segmented_il, segmented_access_info));
-        graphs.emplace_back(std::move(segmented_graph));
-        score_functions.emplace_back(GenerateScoreFunc(
-            TemplateCase{ascir::TemplateId::kIndirectLoadSimt, ascgen_utils::indirect_load::Implementation::kDefault},
-            segmented_access_info, segmented_il, graphs.back(), /*simd_lowers_to_strided=*/false));
-        GELOGI("[IndirectLoad] Add SK-segmented SIMT schedule candidate for node[%s] (R-before-gather-axis).",
-               indirect_load->GetNamePtr());
-      } else if (segmented_legal) {
-        GELOGW(
-            "[IndirectLoad] SK->SIMT redirect did not fire for node[%s] (not a NormRegionDag?); skip the"
-            " segmented candidate, plain SK fallback remains.",
-            indirect_load->GetNamePtr());
-      } else {
-        GELOGW("[IndirectLoad] SK-segmented SIMT candidate rejected for node[%s]; plain SK fallback remains.",
-               indirect_load->GetNamePtr());
+    // [SK-segmented SIMT] R-before-gather-axis / boundary-plane UB infeasible 布局下 SK 分区是
+    // 语义载体（reduce 经 workspace 分段桥接），gather 段可用 SIMT 模板按其原生 tiling 执行。
+    // 先注册分段候选，下方普通 SK 候选（抑制重定向）作为打分回退，两者共用同一分区语义。
+    // 形态判定只在 SK 轮做，其结果同时决定普通 SK 候选是否抑制重定向。
+    bool sk_segmented_form = false;
+    if (template_id == ascir::TemplateId::kIndirectLoadSK) {
+      sk_segmented_form = UsesSkSegmentedSimtForm(graph, indirect_load);
+      if (sk_segmented_form) {
+        GE_ASSERT_SUCCESS(
+            RegisterSkSegmentedSimtCandidate(graph, indirect_load, template_case, graphs, score_functions));
       }
     }
     ascir::ImplGraph candidate_graph(graph.GetName().c_str());
@@ -833,70 +936,15 @@ Status IndirectLoadScheduleCaseGenerator::Generate(ascir::HintGraph &graph, std:
                       indirect_load_name.c_str());
     GE_ASSERT_SUCCESS(
         ascgen_utils::indirect_load::SetImplementation(candidate_indirect_load, template_case.implementation));
-    // 候选图副本内规范化直接后置稳定 Softmax Pattern：主图因 Reduce Generator
-    // 遇 IndirectLoad 提前返回而不会执行 Softmax 替换，必须在副本内完成，
-    // 使 CollectOutputBoundaries 看到的是专用 Softmax 节点而非 Max/Sum 双 Reduce。
-    // 仅替换原始输入直接来自本 IndirectLoad 输出的 Pattern；Pattern 未命中或
-    // 中间有 Elementwise 时保持原图形态，由通用复合区域路径处理。例外：SK 窗口
-    // 不可行的候选不做规范化，保留原始 Pattern 链——专用 Softmax 节点按整行一次
-    // 归一化，被分段 tiling 切 R 且无跨 tile 合并协议会产生精度错误，而原始链是
-    // Norm Region DAG，可按 SK 分段形态正确归约（重定向见 ApplyGraphPass）；窗口
-    // 可行时维持规范化，SIMD/SIMT 候选不受影响仍走 SoftmaxAR 内联路径。
-    bool softmax_normalized = false;
-    // [SK段SIMT化·动态shape] 动态尾轴的 SK 候选同样不规范化：规范化 Softmax 的
-    // SoftmaxAR 全载形态对符号 R 不可静态验证（真机大 R 下 tiling 必败），重定向后的
-    // 分段形态才能兜底；见 IsSkRedirectRequiredForDynamicTail。
-    // 保留 Pattern 的前提是"本候选确实会走重定向"：R>G 布局的普通 SK 候选固定抑制
-    // 重定向（段化候选已单独注册），按普通 SK 执行需要规范化产物（与动态尾轴回退
-    // 分支的显式规范化同语义），不得沿用保留策略，否则 rbg ∩ 动态尾轴时该候选既不
-    // 重定向也不规范化。
-    const bool suppress_sk_redirect_for_plain_candidate =
-        template_id == ascir::TemplateId::kIndirectLoadSK && HasReduceBeforeGatherAxis(indirect_load);
-    const bool keep_softmax_pattern_for_sk_redirect =
-        template_id == ascir::TemplateId::kIndirectLoadSK && !suppress_sk_redirect_for_plain_candidate &&
-        (indirect_load_detail::IsSkWindowUbInfeasible(candidate_indirect_load) ||
-         indirect_load_detail::IsSkRedirectRequiredForDynamicTail(candidate_graph, candidate_indirect_load));
-    if (!keep_softmax_pattern_for_sk_redirect) {
-      GE_ASSERT_SUCCESS(
-          softmax_pattern::NormalizeDirectPostSoftmax(candidate_graph, candidate_indirect_load, softmax_normalized));
-    }
-    if (softmax_normalized) {
-      // 替换后候选图中节点名不变（Softmax 以原 TrueDiv 名+"_softmax"重建），
-      // 后续 ApplyGraphPass 按模板重新执行改图与校验。
-      GELOGI("[IndirectLoad] Candidate[%d] normalized direct post Softmax for node[%s].",
-             static_cast<int32_t>(template_id), candidate_indirect_load->GetNamePtr());
-    }
+    GE_ASSERT_SUCCESS(
+        NormalizeCandidateDirectPostSoftmax(candidate_graph, candidate_indirect_load, template_id, sk_segmented_form));
     bool is_candidate_legal = false;
     bool sk_dynamic_redirect_rejected = false;
     GE_ASSERT_SUCCESS(ApplyGraphPass(candidate_graph, candidate_indirect_load, template_id, is_candidate_legal,
-                                     !graphs.empty(), &sk_dynamic_redirect_rejected,
-                                     suppress_sk_redirect_for_plain_candidate));
+                                     !graphs.empty(), &sk_dynamic_redirect_rejected, sk_segmented_form));
     if (!is_candidate_legal && sk_dynamic_redirect_rejected) {
-      // [动态重定向回退] 分段候选被布局/metadata 校验拒绝时，基于原图重新生成常规
-      // SK 全载候选：保持改动前的编译下限（小 R launch 期 tiling 可行，大 R 运行期
-      // 行为与改动前一致），避免重定向使零候选升级为整图编译失败。回退图先规范化
-      // softmax（重定向路径为保留原始 Pattern 链跳过了规范化，常规 SK 依赖规范化产物）。
-      GELOGW("[IndirectLoad] Dynamic-tail segmented candidate rejected for node[%s], retry plain SK candidate.",
-             candidate_indirect_load->GetNamePtr());
-      ascir::ImplGraph fallback_graph(candidate_graph.GetName().c_str());
-      GE_ASSERT_TRUE(fallback_graph.CopyFrom(candidate_graph), "Failed to copy graph [%s] for SK fallback.",
-                     candidate_graph.GetName().c_str());
-      const af::AscNodePtr fallback_il = fallback_graph.FindNode(indirect_load_name.c_str());
-      GE_ASSERT_NOTNULL(fallback_il, "Failed to find copied IndirectLoad node[%s] in SK fallback graph.",
-                        indirect_load_name.c_str());
-      GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetImplementation(
-          fallback_il, ascgen_utils::indirect_load::Implementation::kDefault));
-      bool fallback_softmax_normalized = false;
-      GE_ASSERT_SUCCESS(
-          softmax_pattern::NormalizeDirectPostSoftmax(fallback_graph, fallback_il, fallback_softmax_normalized));
-      bool fallback_legal = false;
-      GE_ASSERT_SUCCESS(ApplyGraphPass(fallback_graph, fallback_il, template_id, fallback_legal, !graphs.empty(),
-                                       nullptr, /*suppress_sk_redirect=*/true));
-      if (fallback_legal) {
-        candidate_graph = std::move(fallback_graph);
-        candidate_indirect_load = fallback_il;
-        is_candidate_legal = true;
-      }
+      GE_ASSERT_SUCCESS(RetryPlainSkAfterDynamicTailRejection(candidate_graph, candidate_indirect_load, template_id,
+                                                              !graphs.empty(), is_candidate_legal));
     }
     if (!is_candidate_legal) {
       GELOGW("[IndirectLoad] Skip illegal template candidate[%d] for node[%s].", static_cast<int32_t>(template_id),

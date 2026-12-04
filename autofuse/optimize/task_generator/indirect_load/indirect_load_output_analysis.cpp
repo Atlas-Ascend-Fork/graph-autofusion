@@ -223,6 +223,32 @@ bool HasReduceBeforeGatherAxis(const af::AscNodePtr &indirect_load) {
   return false;
 }
 
+// post Reduce 首个归约轴下标（layout 口径，与 IL 输出轴序对齐）及 rank。无 post Reduce、
+// 布局不可用或无归约轴时返回 false。
+bool TryGetPostReduceFirstAxis(const af::AscNodePtr &indirect_load, size_t &first_reduce, size_t &rank) {
+  const auto reduce = ascgen_utils::indirect_load::GetPostReduceConsumer(indirect_load);
+  if (reduce == nullptr) {
+    return false;
+  }
+  PostReduceLayout layout;
+  bool is_legal = false;
+  if (BuildPostReduceLayout(reduce, layout, is_legal) != af::SUCCESS || !is_legal ||
+      layout.first_reduce >= layout.kinds.size()) {
+    return false;
+  }
+  first_reduce = layout.first_reduce;
+  rank = layout.kinds.size();
+  return true;
+}
+
+// post Reduce 的首个归约轴是否位于非尾轴（中间轴归约）：fused SIMT 需"归约轴 × 后缀"
+// 整平面驻留 UB，尾轴 UB 下界口径（IsSimtUbInfeasible 原按尾轴计 R 域）覆盖不到。
+bool HasNonTailPostReduceAxis(const af::AscNodePtr &indirect_load) {
+  size_t first_reduce = 0UL;
+  size_t rank = 0UL;
+  return TryGetPostReduceFirstAxis(indirect_load, first_reduce, rank) && first_reduce + 1UL < rank;
+}
+
 // 归约轴推导：复用 Reduce 布局分析的真实 zero 转变规则，不能以任意
 // stride 差作为归约依据；保留轴在重排 View 下也可能改变 stride。
 std::vector<af::AxisId> CalcReduceAxesFromNode(const af::AscNodePtr &reduce) {
