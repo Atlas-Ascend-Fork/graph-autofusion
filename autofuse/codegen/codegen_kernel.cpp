@@ -5449,13 +5449,39 @@ CubeTilingOptions GetCubeTilingOptions(const ascir::ImplGraph &impl_graph) {
   }
   return options;
 }
+Status AppendCvUbTilingCaseCall(const Kernel &cube, Kernel &vector, const CubeTilingOptions &cube_options, bool non_db,
+                                bool is_inductor, bool launch_decouple, const std::string &callback, uint64_t &case_id,
+                                std::stringstream &calls) {
+  const bool ub_mode_runtime = is_inductor && launch_decouple;
+  if (is_inductor) {
+    calls << (ub_mode_runtime ? "if (t.cv_tiling_data.ub_mode == " : "if constexpr (UB_MODE == ") << (non_db ? 0 : 1)
+          << ") {\n";
+    calls << "#ifdef INDUCTOR_CONST_TILING_DATA\n";
+    calls << "if (kConstTilingData.tiling_data.tiling_key == " << case_id << ") {\n";
+    calls << "#else\nif (t.tiling_data.tiling_key == " << case_id << ") {\n#endif\n";
+  } else {
+    calls << "if (cv_tiling.tiling_data.tiling_key == " << case_id << ") {\n";
+  }
+  ++case_id;
+  GE_ASSERT_SUCCESS(vector.InitCVFusionAddr(calls, non_db, true, is_inductor, false, callback, launch_decouple));
+  auto options = cube_options;
+  options.is_dynamic = true;
+  options.is_cv_fuse = true;
+  options.is_db = !non_db;
+  options.launch_decouple = launch_decouple;
+  calls << cube.GenCubeTilingSingleFuncCall(options, callback);
+  calls << "}\n";
+  if (is_inductor) {
+    calls << "}\n";
+  }
+  return af::SUCCESS;
+}
 }  // namespace
 
 Status Kernel::GenGeDynamicCvUbFuncs(const ascir::FusedScheduledResult &fused_schedule_result, size_t graph_id,
                                      size_t result_id, const CodegenConfig &config, bool use_list_tensor,
                                      std::stringstream &ss, std::stringstream &calls,
                                      std::unordered_set<const std::string *> &kernel_file_ptr, bool launch_decouple) {
-  const bool ub_mode_runtime = config.is_inductor && launch_decouple;
   const auto &groups = fused_schedule_result.node_idx_to_scheduled_results[graph_id][result_id].schedule_groups;
   const ascir::ImplGraph *cube_graph = nullptr;
   for (const auto &group : groups) {
@@ -5473,8 +5499,7 @@ Status Kernel::GenGeDynamicCvUbFuncs(const ascir::FusedScheduledResult &fused_sc
   GE_ASSERT_SUCCESS(Kernel::ParseGraph(*cube_graph, fused_schedule_result, cube));
   GE_ASSERT_SUCCESS(cube.GenerateKernelByNode(*cube_graph, ss, kernel_file_ptr, true));
   const auto cube_options = GetCubeTilingOptions(*cube_graph);
-  const bool static_inductor_shape =
-      config.is_inductor && !cube_options.is_batch && IsFrontendStaticSchedResult(fused_schedule_result);
+  const bool static_inductor_shape = config.is_inductor && IsFrontendStaticSchedResult(fused_schedule_result);
   uint64_t case_id = 0U;
   for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
     const auto &graphs = groups[group_id].impl_graphs;
@@ -5497,28 +5522,8 @@ Status Kernel::GenGeDynamicCvUbFuncs(const ascir::FusedScheduledResult &fused_sc
       GE_ASSERT_SUCCESS(vector.GenerateKernelByNode(graph, ss, kernel_file_ptr, true));
       GE_ASSERT_SUCCESS(vector.GenerateVecFuncOfCVFusion(ss, non_db, false, true, config.is_inductor, callback,
                                                          static_inductor_shape));
-      if (config.is_inductor) {
-        calls << (ub_mode_runtime ? "if (t.cv_tiling_data.ub_mode == " : "if constexpr (UB_MODE == ")
-              << (non_db ? 0 : 1) << ") {\n";
-        calls << "#ifdef INDUCTOR_CONST_TILING_DATA\n";
-        calls << "if (kConstTilingData.tiling_data.tiling_key == " << case_id << ") {\n";
-        calls << "#else\nif (t.tiling_data.tiling_key == " << case_id << ") {\n#endif\n";
-      } else {
-        calls << "if (cv_tiling.tiling_data.tiling_key == " << case_id << ") {\n";
-      }
-      ++case_id;
-      GE_ASSERT_SUCCESS(
-          vector.InitCVFusionAddr(calls, non_db, true, config.is_inductor, false, callback, launch_decouple));
-      auto options = cube_options;
-      options.is_dynamic = true;
-      options.is_cv_fuse = true;
-      options.is_db = !non_db;
-      options.launch_decouple = launch_decouple;
-      calls << cube.GenCubeTilingSingleFuncCall(options, callback);
-      calls << "}\n";
-      if (config.is_inductor) {
-        calls << "}\n";
-      }
+      GE_ASSERT_SUCCESS(AppendCvUbTilingCaseCall(cube, vector, cube_options, non_db, config.is_inductor,
+                                                 launch_decouple, callback, case_id, calls));
     }
   }
   return af::SUCCESS;

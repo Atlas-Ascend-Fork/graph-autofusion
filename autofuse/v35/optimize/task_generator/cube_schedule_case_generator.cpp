@@ -1140,7 +1140,8 @@ Status CubeFusionCaseGenerator::GeneratorUbTask(const std::vector<::ascir::ImplG
   std::vector<af::AxisId> bmm_output_axes;
   for (const auto &grouped_graph : grouped_graphs) {
     for (const auto &node : grouped_graph.GetAllNodes()) {
-      if (af::ops::IsOps<af::ascir_op::BatchMatMul>(node) && node->outputs().size() == kMatMulOutputCount) {
+      if ((af::ops::IsOps<af::ascir_op::BatchMatMul>(node) || af::ops::IsOps<af::ascir_op::BatchMatMulBias>(node)) &&
+          node->outputs().size() == kMatMulOutputCount) {
         // Consumer padding must not create new native batch or matrix axes.
         bmm_output_axes = node->outputs[0].attr.axis;
       }
