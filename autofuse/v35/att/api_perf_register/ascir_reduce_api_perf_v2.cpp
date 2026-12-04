@@ -435,12 +435,10 @@ af::Status ArgReduceRowCost(const ascir_param::ArgReduceNodeParams &params, cons
   }
   // validLaneMask once per VF, then only a subsequent partial block needs UpdateMask.
   GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kUpdateMask, dtype, latency, cost, one + tail));
-  // laneIndex once per VF; AR gathers partial blocks, RA gathers every source block.
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kArange, index_dtype, latency, cost,
-                                                   one + (params.is_ar ? partial_loads : a * blocks)));
+  GE_ASSERT_SUCCESS(
+      VfPerfUtils::AddVfInstructPerf(kArange, index_dtype, latency, cost, one + (params.is_ar ? partial_loads : zero)));
   if (!params.is_ar) {
-    GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kMuls, index_dtype, latency, cost, a * blocks));
-    GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kAdds, index_dtype, latency, cost, a * blocks));
+    GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kMuls, index_dtype, latency, cost, one));
   }
   GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(is_min ? kLe : kGe, dtype, latency, cost, updates));
   // First-block/tail selects, update selects, and float finiteValue/rowMax selects.

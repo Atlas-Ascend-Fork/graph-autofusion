@@ -385,6 +385,83 @@ class TestAscir:
             ascir.utils.set_platform("2201", 1, 245760)
 
     @staticmethod
+    def test_argmin_value_only_rcommon_index_has_persistent_buffer():
+        import re
+
+        ascir.utils.set_platform("3510", 48, 245760)
+        try:
+            graph = ascir.HintGraph("argmin_value_only")
+            a = graph.create_axis("a", 16384)
+            r = graph.create_axis("r", 256)
+            graph.sched.axis = [a, r]
+
+            def layout(tensor, sizes, strides):
+                tensor.axis = [a, r]
+                tensor.size = sizes
+                tensor.strides = strides
+
+            data = ascir.ops.Data("data", graph)
+            data.attr.ir_attr.index = 0
+            data.y.dtype = ascir.dtypes.bf16
+            load = ascir.ops.Load("load", graph)
+            load.x = data.y
+            load.attr.ir_attr.offset = 0
+            layout(load.y, [16384, 256], [256, 1])
+            cast = ascir.ops.Cast("cast", graph)
+            cast.x = load.y
+            cast.y.dtype = ascir.dtypes.float32
+            layout(cast.y, [16384, 256], [256, 1])
+            reduce = ascir.ops.ArgminWithValue("reduce", graph)
+            reduce.x = cast.y
+            layout(reduce.value, [16384, 1], [1, 0])
+            layout(reduce.index, [16384, 1], [1, 0])
+            cast_out = ascir.ops.Cast("cast_out", graph)
+            cast_out.x = reduce.value
+            cast_out.y.dtype = ascir.dtypes.bf16
+            layout(cast_out.y, [16384, 1], [1, 0])
+            store = ascir.ops.Store("store", graph)
+            store.x = cast_out.y
+            store.attr.ir_attr.offset = 0
+            layout(store.y, [16384, 1], [1, 0])
+            output = ascir.ops.Output("output", graph)
+            output.attr.ir_attr.index = 0
+            output.x = store.y
+            output.y.dtype = ascir.dtypes.bf16
+            graph.infer_dtypes()
+            fused = ascir.FusedGraph("argmin_value_only_repro")
+            backend = ascir.ops.AscBackend("graph", graph, fused)
+            fused_input = ascir.ops.Data("input", fused)
+            fused_input.attr.ir_attr.index = 0
+            backend.x = [fused_input]
+            fused_output = ascir.ops.Output("output", fused)
+            fused_output.attr.ir_attr.index = 0
+            fused_output.x = [backend.y[0]]
+            fuser = Autofuser(AutofuserOptions(graph_type=1))
+            _, _, kernel = fuser.codegen(fuser.schedule(fused))
+            # Multi-round RCommon must remain covered even when runtime tiling
+            # happens to choose R=256 (one iteration of the generated R loop).
+            assert "tmp_arg_reduce_index_saved" in kernel
+            destinations = list(
+                re.finditer(
+                    r"CastExtend<int32_t, int64_t, 1>\((local_\d+)\[0\]", kernel
+                )
+            )
+            assert destinations
+            for match in destinations:
+                name = match.group(1)
+                start = kernel.rfind("inline __aicore__ void ", 0, match.start())
+                assert start >= 0
+                end = match.start()
+                prefix = kernel[start:end]
+                assert re.search(
+                    rf"LocalTensor<int64_t> {name} = b\d+\.Get<int64_t>\(\);", prefix
+                )
+                assert not re.search(rf"{name} = q\d+_buf\[", prefix)
+            assert "arg_reduce_cast_i" not in kernel
+        finally:
+            ascir.utils.set_platform("2201", 1, 245760)
+
+    @staticmethod
     def test_graph_create_node_with_prod_int8_api():
         ascir.utils.set_platform("3510", 1, 245760)
         try:

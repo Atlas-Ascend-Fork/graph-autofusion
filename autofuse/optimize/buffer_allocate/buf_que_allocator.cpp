@@ -815,18 +815,24 @@ Status BufQueAllocator::InitTensorInfo(af::AscGraph &graph, TensorInfoMap &tenso
     if (ScheduleUtils::IsReduce(node)) {
       is_reduce_after = true;
     }
+    // Codegen allocates and hoists outputs as a call, not independently. Sibling
+    // outputs (including unused outputs) must carry the same loop scope so they
+    // cannot reuse an inner-loop queue when the call's outputs are hoisted.
+    std::set<int64_t> output_loop_axes{node->attr.sched.loop_axis};
     for (const auto &output : node->outputs()) {
-      auto &tensor_info = tensor_attr_to_tensor_info[&output->attr];
-      tensor_info.output_tensor_attr = &output->attr;
-      tensor_info.loop_axes.emplace(node->attr.sched.loop_axis);
       for (auto &peer_in_anchor : output->anchor.GetPeerInDataAnchors()) {
         if (peer_in_anchor == nullptr) {
           continue;
         }
         auto out_asc_node = dynamic_cast<af::AscNode *>(peer_in_anchor->GetOwnerNodeBarePtr());
         GE_ASSERT_NOTNULL(out_asc_node);
-        tensor_info.loop_axes.emplace(out_asc_node->attr.sched.loop_axis);
+        output_loop_axes.emplace(out_asc_node->attr.sched.loop_axis);
       }
+    }
+    for (const auto &output : node->outputs()) {
+      auto &tensor_info = tensor_attr_to_tensor_info[&output->attr];
+      tensor_info.output_tensor_attr = &output->attr;
+      tensor_info.loop_axes = output_loop_axes;
       InitTensorReuseInfoAndLifeTime(node, output, tensor_info, !is_reduce_after || is_reduce_mem_reuse,
                                      is_cube_none_db);
       if (member_context.has_member) {
