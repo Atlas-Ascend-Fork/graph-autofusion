@@ -210,7 +210,8 @@ class SimtRuntimeSizeRegistry {
 Status GenerateSimtContextDefinition(const std::string &context_name,
                                      const std::vector<ascgen_utils::indirect_load::SimtGmTensorMetadata> &gm_tensors,
                                      bool has_output_inner_size, bool has_idx_table, const std::string &offset_type,
-                                     const std::vector<std::string> &runtime_size_exprs, std::stringstream &ss) {
+                                     const std::vector<std::string> &runtime_size_exprs, bool negative_index_support,
+                                     std::stringstream &ss) {
   ss << "struct " << context_name << " {" << std::endl;
   for (const auto &tensor : gm_tensors) {
     std::string dtype;
@@ -238,6 +239,12 @@ Status GenerateSimtContextDefinition(const std::string &context_name,
   // 段传入；字段序与 GenerateSimtContextInitializer 的初始化序一致。
   for (size_t i = 0UL; i < runtime_size_exprs.size(); ++i) {
     ss << "  uint64_t " << SimtRuntimeSizeRegistry::FieldName(i) << ";" << std::endl;
+  }
+  // [负索引支持] 回绕尺寸经 Context 传入：kernel 在索引乘 input_axis_stride 前转正。
+  // 字段置于 rt_size 区之后、magic/shift 之前——聚合初始化只覆盖到本字段为止，其后
+  // magic/shift/output_inner_div 保持尾部零值省略语义，初始化序与定义序一致。
+  if (negative_index_support) {
+    ss << "  uint64_t input_axis_size;" << std::endl;
   }
   // [SIMT 动态 shape 坐标分解加速] 与 rt_size_N 一一配对的除法 magic/shift（初
   // 始化一次，热循环 UintDiv 消费），类型随偏移宽度。
@@ -1885,11 +1892,11 @@ void EmitSimdParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &curren
                     const Tensor &output, const LogicalTensorInfo &input_info, const LogicalTensorInfo &index_info,
                     const ascgen_utils::indirect_load::LogicalTensorView &output_layout,
                     const ascgen_utils::indirect_load::SimdLoweringMetadata &metadata, size_t axis_pos,
-                    std::stringstream &ss) {
+                    bool negative_index_support, std::stringstream &ss) {
   const size_t rank = input_info.sizes.size();
   ss << "  using IndirectLoadSimdCase = AscendC::IndirectLoadSimdCaseTag<"
      << "static_cast<AscendC::IndirectLoadSimdFallback>(" << static_cast<int64_t>(metadata.fallback) << "), "
-     << (metadata.try_embedding ? "true" : "false") << ">;" << std::endl;
+     << (metadata.try_embedding ? "true" : "false") << (negative_index_support ? ", true" : "") << ">;" << std::endl;
   ss << "  AscendC::IndirectLoadSimdParams<IndirectLoadSimdCase, " << rank << "> indirect_load_simd_params{";
   const std::string output_offset = tpipe.tiler.Offset(current_axis, output.axis, output.axis_strides);
   if (metadata.try_embedding) {
@@ -1903,10 +1910,14 @@ void EmitSimdParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &curren
   } else if (metadata.fallback == ascgen_utils::indirect_load::SimdFallback::kStrided) {
     const std::string logical_output_size = GetSimdLogicalOutputSize(tpipe, output);
     const auto output_strides = GetSimdOutputStrides(tpipe, output, output_layout);
+    // [负索引支持] strided 布局无 input_axis 字段：开关开启时补发射回绕尺寸（Params 结构
+    // 尾部字段，聚合初始化省略时零值——关闭时保持现有文本，golden 不变）。回绕尺寸恒取
+    // 输入张量 gather 轴逻辑 size（不能取 max 或 stride）。
     ss << "static_cast<uint32_t>(" << logical_output_size << "), static_cast<uint32_t>(" << output.actual_size << "), "
        << output_offset << ", {" << JoinSizeExprs(index_info.sizes, tpipe) << "}, {"
        << JoinSizeExprs(input_info.strides, tpipe) << "}, {" << JoinSizeExprs(index_info.strides, tpipe) << "}, {"
-       << JoinSizeExprs(output_strides, tpipe) << "}";
+       << JoinSizeExprs(output_strides, tpipe) << "}"
+       << (negative_index_support ? ", " + tpipe.tiler.Size(input_info.sizes[axis_pos]) : "") << "";
   } else {
     ss << "static_cast<uint32_t>(" << output.actual_size << "), static_cast<uint32_t>(" << input.actual_size << "), "
        << output_offset << ", " << tpipe.tiler.Size(input_info.sizes[axis_pos]) << ", {"
@@ -1942,7 +1953,8 @@ af::Status GenerateSimtContextInitializer(
     const std::string &context_name, const std::vector<ascgen_utils::indirect_load::SimtGmTensorMetadata> &gm_tensors,
     const TPipe &tpipe, const std::string &output_inner_size_expr, const std::string &output_inner_dtype,
     const std::string &idx_table_expr, const std::string &idx_base_expr, const std::string &idx_row_stride_expr,
-    const std::vector<std::string> &runtime_size_exprs, const std::string &offset_type, std::stringstream &ss) {
+    const std::vector<std::string> &runtime_size_exprs, const std::string &input_axis_size_expr,
+    const std::string &offset_type, std::stringstream &ss) {
   ss << "  " << context_name << " context{";
   for (size_t i = 0UL; i < gm_tensors.size(); ++i) {
     const auto &gm_tensor = gm_tensors[i];
@@ -1971,6 +1983,13 @@ af::Status GenerateSimtContextInitializer(
   for (size_t i = 0UL; i < runtime_size_exprs.size(); ++i) {
     ss << (gm_tensors.empty() && output_inner_size_expr.empty() && idx_table_expr.empty() && i == 0UL ? "" : ", ")
        << "static_cast<uint64_t>(" << runtime_size_exprs[i] << ")";
+  }
+  // [负索引支持] 回绕尺寸（输入张量 gather 轴逻辑 size）：位于 rt_size 区之后、尾部零值
+  // magic/shift 之前，与 GenerateSimtContextDefinition 的字段序一致。
+  if (!input_axis_size_expr.empty()) {
+    const bool has_prior = !gm_tensors.empty() || !output_inner_size_expr.empty() || !idx_table_expr.empty() ||
+                           !runtime_size_exprs.empty();
+    ss << (has_prior ? ", " : "") << input_axis_size_expr;
   }
   ss << "};" << std::endl;
   // [SIMT 动态 shape 坐标分解加速] 聚合初始化（magic/shift 尾部零值初始化）后逐
@@ -2170,8 +2189,12 @@ Status IndirectLoadRegApiCall::ParseAttr(const ascir::NodeView &node) {
       GE_ASSERT_SUCCESS(ResolveSimtMetadata(node, metadata.simt, node_map));
     }
   }
-  GELOGI("[IndirectLoad] Parse codegen attrs for node[%s], axis[%ld], template_id[%d].", node->GetNamePtr(), axis_,
-         static_cast<int32_t>(template_id_));
+  // [负索引支持] SK 与 SIMT/SIMD 共用同一开关字段：属性缺失或读取失败按 false 处理
+  // （GetNegativeIndexSupport 内部兜底），不中断编译。
+  negative_index_support_ =
+      ascgen_utils::indirect_load::GetNegativeIndexSupport(std::dynamic_pointer_cast<af::AscNode>(node));
+  GELOGI("[IndirectLoad] Parse codegen attrs for node[%s], axis[%ld], template_id[%d], negative_index_support[%d].",
+         node->GetNamePtr(), axis_, static_cast<int32_t>(template_id_), negative_index_support_ ? 1 : 0);
   return af::SUCCESS;
 }
 
@@ -2381,9 +2404,9 @@ Status IndirectLoadRegApiCall::GenerateFuncDefinition(const TPipe &tpipe, const 
   const std::string context_guard = kSimtContextGuardPrefix + definition_name;
   ss << "#ifndef " << context_guard << std::endl;
   ss << "#define " << context_guard << std::endl;
-  GE_ASSERT_SUCCESS(GenerateSimtContextDefinition(context_name, simt_gm_tensors_,
-                                                  UseRuntimeOutputInnerSize(has_post_reduce_, logical_view_),
-                                                  use_prepass, offset_type, runtime_size_exprs, ss));
+  GE_ASSERT_SUCCESS(GenerateSimtContextDefinition(
+      context_name, simt_gm_tensors_, UseRuntimeOutputInnerSize(has_post_reduce_, logical_view_), use_prepass,
+      offset_type, runtime_size_exprs, negative_index_support_, ss));
   ss << "#endif" << std::endl;
   const size_t ub_output_count = static_cast<size_t>(std::count_if(
       output_chains_.begin(), output_chains_.end(), [](const SimtOutputChain &chain) { return chain.local_target; }));
@@ -2506,10 +2529,18 @@ Status IndirectLoadRegApiCall::GenerateSk(const TPipe &tpipe, const std::vector<
 
   std::stringstream ss;
   ss << "// IndirectLoad SK" << std::endl;
-  GE_ASSERT_SUCCESS(SetSemanticFeature(semantic::kSk));
+  // [负索引语义] 开启时 facade 追加 NegativeSupport 实参并发射回绕，语义名必须区分
+  // ON/OFF（ATT/TopN/cache/PGO 以名称为实现身份）；与 SIMD/SIMT 采集点及兜底路径的
+  // /NegIndex 分量一致。
+  std::string sk_feature = semantic::kSk;
+  if (negative_index_support_) {
+    sk_feature += "/";
+    sk_feature += semantic::kNegIndex;
+  }
+  GE_ASSERT_SUCCESS(SetSemanticFeature(sk_feature));
   ss << "{" << std::endl;
   ss << "  AscendC::IndirectLoadSk<" << x_dtype_name << ", " << index_dtype_name << ", " << x_info.sizes.size() << ", "
-     << axis_ << ">(" << std::endl;
+     << axis_ << (negative_index_support_ ? ", true" : "") << ">(" << std::endl;
   ss << "      " << x << ", " << index << ", " << y << ", " << tpipe.tmp_buf.name << "_" << tmp_iter->second << ", "
      << y.actual_size << ", " << tpipe.tiler.Offset(current_axis, y.axis, y.axis_strides) << ", "
      << tpipe.tiler.Size(x_info.sizes[axis_pos]) << ", " << JoinSizeExprs(index_info.sizes, tpipe) << ", "
@@ -2588,10 +2619,16 @@ Status IndirectLoadRegApiCall::GenerateSimd(const TPipe &tpipe, const std::vecto
       simd_feature += simd_metadata_.try_embedding ? semantic::kAdaptive : semantic::kRegisterGather;
       break;
   }
+  // [负索引语义] 开启时 CaseTag 追加 NegativeSupport 实参并发射回绕（strided 布局另补回绕
+  // 尺寸），语义名必须区分 ON/OFF（ATT/TopN/cache/PGO 以名称为实现身份）。
+  if (negative_index_support_) {
+    simd_feature += "/";
+    simd_feature += semantic::kNegIndex;
+  }
   GE_ASSERT_SUCCESS(SetSemanticFeature(simd_feature));
   ss << "{" << std::endl;
   EmitSimdParams(tpipe, current_axis, input, output, input_info, index_info, logical_view_.output, simd_metadata_,
-                 axis_pos, ss);
+                 axis_pos, negative_index_support_, ss);
   const std::string tmp_name = simd_metadata_.fallback == ascgen_utils::indirect_load::SimdFallback::kStrided
                                    ? tpipe.tmp_buf.name + "_" + std::to_string(tmp_iter->second)
                                    : "";
@@ -2759,7 +2796,8 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
   const auto emit_simt_call = [&](const std::string &body_ref, const std::string &case_ref,
                                   const std::string &params_ref, const std::string &offset_arg,
                                   const std::string &indent) {
-    ss << indent << "AscendC::IndirectLoadSimt<" << input_dtype << ", " << body_ref << ", " << case_ref << ">(\n";
+    ss << indent << "AscendC::IndirectLoadSimt<" << input_dtype << ", " << body_ref << ", " << case_ref
+       << (negative_index_support_ ? ", true" : "") << ">(\n";
     ss << indent << "    input_ptr, " << body_ref << "::OutputTargets{" << targets_fields << "}, context, "
        << "static_cast<uint32_t>(" << actual_size_expr << "), " << offset_arg << ", " << params_ref << ");"
        << std::endl;
@@ -2968,8 +3006,11 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
   const bool use_prepass = CanUseSimtIndexPrepass(tpipe, prepass_plan);
   const std::string offset_type = GetSimtOffsetType(simt_policy_);
   std::stringstream ss;
+  // [负索引语义] fused primary 单 evaluator 发射全组，任一成员开启即改变组级 API 集，按
+  // HasIndirectLoadNegativeSupport（本节点或任一成员）计入语义身份；成员开关独立。
   const std::string simt_feature = ascgen_utils::BuildSimtSemanticFeature(
-      simt_policy_.policy, offset_type == "uint32_t", ascgen_utils::indirect_load::IsSimtBoundaryFusion(node));
+      simt_policy_.policy, offset_type == "uint32_t", ascgen_utils::indirect_load::IsSimtBoundaryFusion(node),
+      ascgen_utils::indirect_load::HasIndirectLoadNegativeSupport(node));
   GE_ASSERT_SUCCESS(SetSemanticFeature(simt_feature));
   // [seq-V1] fused primary（六级降级阶梯 L2/L3，见设计文档）：单 evaluator 统一发射全组——
   // 一个 VF_CALL（IndirectLoadSimtFused）启动线程块，每线程逐路串行 index 链求值 →
@@ -3005,6 +3046,8 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       ascgen_utils::indirect_load::TemplateLogicalView logical_view;
       size_t rank;
       int64_t axis;
+      // [负索引支持] 成员间开关独立：每成员单独读取，FusedEval 内按成员转正。
+      bool negative_index_support;
     };
     std::vector<FusedMemberData> members;
     members.reserve(member_count);
@@ -3033,6 +3076,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       md.logical_view = meta.logical_view;
       md.rank = meta.logical_view.input.sizes.size();
       md.axis = meta.axis;
+      md.negative_index_support = ascgen_utils::indirect_load::GetNegativeIndexSupport(member_node);
       GE_ASSERT_SUCCESS(ResolveSimtNodes(meta.simt.index_node_names, node_map, md.index_nodes));
       members.emplace_back(std::move(md));
     }
@@ -3406,6 +3450,13 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         ss << "    AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k << ">::Policy policy"
            << k << ";\n";
       }
+      // [负索引支持] 每成员一份回绕尺寸：成员开关独立，仅开启的成员发射字段（尾部字段，
+      // 聚合初始化不覆盖，下方逐字段赋值，与 policy 同法）。
+      for (size_t k = 0UL; k < member_count; ++k) {
+        if (members[k].negative_index_support) {
+          ss << "    uint64_t input_axis_size" << k << ";\n";
+        }
+      }
       ss << "  };\n";
       ss << "  FusedCtx" << body_suffix << " fctx" << body_suffix << " = {\n";
       for (size_t k = 0UL; k < member_count; ++k) {
@@ -3466,6 +3517,17 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         ss << "  fctx" << body_suffix << ".policy" << k
            << " = AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k << ">::MakePolicy(fctx"
            << body_suffix << ".params" << k << ");\n";
+      }
+      // [负索引支持] 成员回绕尺寸：恒取该成员输入张量 gather 轴逻辑 size（不能取 max 或
+      // stride），动态 shape 下为运行期表达式；成员开关关闭时不发射（字段与赋值均无）。
+      for (size_t k = 0UL; k < member_count; ++k) {
+        if (members[k].negative_index_support) {
+          const size_t member_axis_pos = static_cast<size_t>(members[k].axis);
+          GE_ASSERT_TRUE(member_axis_pos < members[k].logical_view.input.sizes.size(),
+                         "IndirectLoad fused member[%zu] axis is out of range.", k);
+          ss << "  fctx" << body_suffix << ".input_axis_size" << k << " = static_cast<uint64_t>("
+             << tpipe.tiler.Size(members[k].logical_view.input.sizes[member_axis_pos]) << ");\n";
+        }
       }
       // Phase 3：FusedBody。线程档上限 = schedule 侧发射计划的单一真值源结果
       // （merge_info.max_thread_tier，模型与 demand 见 PlanSimtEmission）与 offset 位宽
@@ -3542,7 +3604,16 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         const auto index_result = index_values.find(members[k].index_result_tensor_id);
         GE_ASSERT_TRUE(index_result != index_values.end(), "Fused member[%zu] index result tensor has no scalar value.",
                        k);
-        ss << "        const OffsetType idx" << k << " = static_cast<OffsetType>(" << index_result->second << ");\n";
+        // [负索引支持] 成员开关独立：开启时先按有符号表达式回绕（idx < 0 ? idx + dim : idx），
+        // 再 static_cast<OffsetType>（OffsetType 无符号，先转换会使负值判断失效）；dim 取
+        // FusedCtx.input_axis_sizeK。关闭时与既有文本一致。
+        if (members[k].negative_index_support) {
+          ss << "        const auto raw_idx" << k << " = static_cast<int64_t>(" << index_result->second << ");\n";
+          ss << "        const OffsetType idx" << k << " = static_cast<OffsetType>(raw_idx" << k << " < 0 ? raw_idx"
+             << k << " + static_cast<int64_t>(context.input_axis_size" << k << ") : raw_idx" << k << ");\n";
+        } else {
+          ss << "        const OffsetType idx" << k << " = static_cast<OffsetType>(" << index_result->second << ");\n";
+        }
         ss << "        OffsetType input_offset" << k << " = static_cast<OffsetType>(addr" << k << ".input_base);\n";
         ss << "        if constexpr (uses_input_axis" << k << ") {\n";
         ss << "          input_offset" << k << " += idx" << k << " * static_cast<OffsetType>(context.policy" << k
@@ -3785,9 +3856,18 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     GE_ASSERT_TRUE(local_chain != output_chains_.end(), "IndirectLoad SIMT post Reduce local output is missing.");
     GE_ASSERT_SUCCESS(Tensor::DtypeName(local_chain->dtype, output_inner_dtype));
   }
-  GE_ASSERT_SUCCESS(GenerateSimtContextInitializer(context_name, simt_gm_tensors_, tpipe, output_inner_size_expr,
-                                                   output_inner_dtype, idx_table_expr, idx_base_expr,
-                                                   idx_row_stride_expr, runtime_size_exprs, offset_type, ss));
+  // [负索引支持] 回绕尺寸：输入张量在 gather 轴上的逻辑 size（不能取 max 或 stride），
+  // 动态 shape 下为运行期表达式；开关关闭时置空，Context 布局与初始化均保持现状。
+  std::string input_axis_size_expr;
+  if (negative_index_support_) {
+    const size_t axis_pos = static_cast<size_t>(axis_);
+    GE_ASSERT_TRUE(axis_pos < logical_view_.input.sizes.size(), "IndirectLoad SIMT axis is out of range, node[%s].",
+                   node_name.c_str());
+    input_axis_size_expr = "static_cast<uint64_t>(" + tpipe.tiler.Size(logical_view_.input.sizes[axis_pos]) + ")";
+  }
+  GE_ASSERT_SUCCESS(GenerateSimtContextInitializer(
+      context_name, simt_gm_tensors_, tpipe, output_inner_size_expr, output_inner_dtype, idx_table_expr, idx_base_expr,
+      idx_row_stride_expr, runtime_size_exprs, input_axis_size_expr, offset_type, ss));
   GE_ASSERT_SUCCESS(
       GenerateSimtInvocation(tpipe, input_dtype, outer_tb_var, use_prepass ? &prepass_plan : nullptr, ss));
   ss << "}" << std::endl;

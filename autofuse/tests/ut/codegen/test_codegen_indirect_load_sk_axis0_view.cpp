@@ -364,6 +364,8 @@ TEST(IndirectLoadCodegenSkAxis0ViewTest, NonContinuousOutputViewFallsBackToSynth
   ASSERT_NE(call_end, std::string::npos) << sk_kernel;
   // 逐元素形态的输出偏移为 `0 + (int64_t)a1 + 0`；合成单轴形态不含子轴变量。
   EXPECT_EQ(sk_kernel.substr(call_begin, call_end - call_begin).find("a1"), std::string::npos) << sk_kernel;
+  // [负索引支持] negative_index_support=true：SK facade 第 5 模板实参发射 true，回绕由模板内完成。
+  EXPECT_NE(sk_kernel.substr(call_begin, call_end - call_begin).find(", true>"), std::string::npos) << sk_kernel;
 }
 
 // 连续输出视图（全管线）：维持整输出 outer 形态，且无重复定义。

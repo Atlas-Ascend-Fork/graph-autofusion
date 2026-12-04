@@ -2181,6 +2181,7 @@ def IndirectLoad(
     sched_axis: List[ascir.Axis],
     size: Optional[List[ascir.SizeExpr]] = None,
     stride: Optional[List[ascir.SizeExpr]] = None,
+    negative_index_support: bool = False,
 ) -> ascir.OpsOperatorOutput:
     name = _generate_op_name(owner_graph, "indirectload")
     op = ascir.ops.IndirectLoad(name)
@@ -2188,6 +2189,7 @@ def IndirectLoad(
     meta.ops.append(op)
 
     op.attr.ir_attr.axis = axis
+    op.attr.ir_attr.negative_index_support = negative_index_support
     op.attr.sched.axis = sched_axis
     op.x1 = x1
     op.x2 = x2

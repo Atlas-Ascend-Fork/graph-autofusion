@@ -113,7 +113,7 @@ void SetPaddedVectorizedViews(const ILTestGraph &g) {
   idx_node->outputs[0].attr.vectorized_strides = {g.s3 * af::Symbol(2), af::Symbol(3)};
 }
 
-void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, bool padded_views = false) {
+void BuildSimdGraphInputs(ILTestGraph &g, af::DataType input_dtype, Load &x_load, Load &idx_load) {
   const af::Expression One = af::sym::kSymbolOne;
 
   Data x_data("x", g.graph);
@@ -132,7 +132,6 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   *idx_data.y.repeats = {g.s2, g.s3};
   *idx_data.y.strides = {g.s3, One};
 
-  Load x_load("x_load");
   g.graph.AddNode(x_load);
   x_load.x = x_data.y;
   x_load.y.dtype = input_dtype;
@@ -141,7 +140,6 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   *x_load.y.repeats = {g.s0, g.s1};
   *x_load.y.strides = {g.s1, One};
 
-  Load idx_load("idx_load");
   g.graph.AddNode(idx_load);
   idx_load.x = idx_data.y;
   idx_load.y.dtype = ge::DT_INT32;
@@ -149,12 +147,21 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   *idx_load.y.axis = {g.z2.id, g.z3.id};
   *idx_load.y.repeats = {g.s2, g.s3};
   *idx_load.y.strides = {g.s3, One};
+}
+
+void BuildSimdGraphOps(ILTestGraph &g, af::DataType input_dtype, bool negative_index_support, int64_t axis,
+                       const Load &x_load, const Load &idx_load) {
+  const af::Expression One = af::sym::kSymbolOne;
 
   IndirectLoad il("indirect_load");
   g.graph.AddNode(il);
   il.x1 = x_load.y;
   il.x2 = idx_load.y;
-  il.ir_attr.SetAxis(1);
+  il.ir_attr.SetAxis(axis);
+  if (negative_index_support) {
+    // [负索引支持] true 发射：CaseTag 尾参与 strided params 回绕尺寸；false/缺省保持现状。
+    il.ir_attr.SetNegative_index_support(true);
+  }
   il.attr.sched.axis = {g.z2.id, g.z3.id};
   *il.y.axis = {g.z2.id, g.z3.id};
   *il.y.repeats = {g.s2, g.s3};
@@ -174,7 +181,9 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   y_out.ir_attr.SetIndex(0);
   y_out.x = store.y;
   y_out.y.dtype = input_dtype;
+}
 
+void BuildSimdGraphApiAttrs(ILTestGraph &g) {
   // ----- API attrs -----
   for (const char *name : {"x", "idx"}) {
     auto n = g.graph.FindNode(name);
@@ -202,6 +211,10 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   y_node->attr.api.compute_type = af::ComputeType::kComputeInvalid;
   y_node->attr.api.type = af::ApiType::kAPITypeBuffer;
   y_node->attr.api.unit = af::ComputeUnit::kUnitNone;
+}
+
+void BuildSimdGraphAxisSplit(ILTestGraph &g, bool padded_views) {
+  const af::Expression One = af::sym::kSymbolOne;
 
   // ----- Axis splitting -----
   auto axes = g.graph.GetAllAxis();
@@ -222,6 +235,8 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
     g.graph.ApplyReorder(n, {z2z3TB->id, z2z3Tb->id, z2z3t->id});
   }
 
+  auto il_node = g.graph.FindNode("indirect_load");
+  auto store_node = g.graph.FindNode("store");
   il_node->attr.sched.loop_axis = z2z3Tb->id;
   store_node->attr.sched.loop_axis = z2z3Tb->id;
   if (padded_views) {
@@ -234,7 +249,9 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   store_node->outputs[0].attr.vectorized_strides = {One};
 
   il_node->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+}
 
+void BuildSimdGraphMemAlloc(ILTestGraph &g, af::DataType input_dtype) {
   // ----- Memory allocation -----
   auto x = g.graph.FindNode("x");
   x->outputs[0].attr.mem.tensor_id = 0;
@@ -270,6 +287,7 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   idx_load_node->outputs[0].attr.que.depth = 2;
   idx_load_node->outputs[0].attr.que.buf_num = 2;
 
+  auto il_node = g.graph.FindNode("indirect_load");
   il_node->outputs[0].attr.dtype = input_dtype;
   il_node->outputs[0].attr.mem.tensor_id = 1;
   il_node->outputs[0].attr.mem.reuse_id = 1;
@@ -280,6 +298,7 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   il_node->outputs[0].attr.que.depth = 2;
   il_node->outputs[0].attr.que.buf_num = 2;
 
+  auto store_node = g.graph.FindNode("store");
   store_node->outputs[0].attr.mem.tensor_id = 2;
   store_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeGlobal;
   store_node->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareGM;
@@ -287,10 +306,21 @@ void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, b
   store_node->outputs[0].attr.que.id = af::kIdNone;
 }
 
+void BuildSimdGraph(ILTestGraph &g, af::DataType input_dtype = ge::DT_FLOAT16, bool padded_views = false,
+                    bool negative_index_support = false, int64_t axis = 1) {
+  Load x_load("x_load");
+  Load idx_load("idx_load");
+  BuildSimdGraphInputs(g, input_dtype, x_load, idx_load);
+  BuildSimdGraphOps(g, input_dtype, negative_index_support, axis, x_load, idx_load);
+  BuildSimdGraphApiAttrs(g);
+  BuildSimdGraphAxisSplit(g, padded_views);
+  BuildSimdGraphMemAlloc(g, input_dtype);
+}
+
 // ======================== SIMT graph =================// Same output axes z2, z3 as SIMD but annotated as SIMT.
 // IndirectLoad output chain ends at Store (for FindSimtOutputStore).
 
-void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_index_store = false) {
+void BuildSimtGraphInputs(ILTestGraph &g, Load &x_load, Load &idx_load) {
   const af::Expression One = af::sym::kSymbolOne;
 
   Data x_data("x", g.graph);
@@ -309,7 +339,6 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
   *idx_data.y.repeats = {g.s2, g.s3};
   *idx_data.y.strides = {g.s3, One};
 
-  Load x_load("x_load");
   g.graph.AddNode(x_load);
   x_load.x = x_data.y;
   x_load.y.dtype = ge::DT_FLOAT16;
@@ -318,7 +347,6 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
   *x_load.y.repeats = {g.s0, g.s1};
   *x_load.y.strides = {g.s1, One};
 
-  Load idx_load("idx_load");
   g.graph.AddNode(idx_load);
   idx_load.x = idx_data.y;
   idx_load.y.dtype = ge::DT_INT32;
@@ -326,12 +354,20 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
   *idx_load.y.axis = {g.z2.id, g.z3.id};
   *idx_load.y.repeats = {g.s2, g.s3};
   *idx_load.y.strides = {g.s3, One};
+}
 
-  IndirectLoad il("indirect_load");
+void BuildSimtGraphMainChain(ILTestGraph &g, bool negative_index_support, const Load &x_load, const Load &idx_load,
+                             IndirectLoad &il) {
+  const af::Expression One = af::sym::kSymbolOne;
+
   g.graph.AddNode(il);
   il.x1 = x_load.y;
   il.x2 = idx_load.y;
   il.ir_attr.SetAxis(1);
+  if (negative_index_support) {
+    // [负索引支持] true 发射：facade 第 4 模板实参与 Context 回绕尺寸字段；false/缺省保持现状。
+    il.ir_attr.SetNegative_index_support(true);
+  }
   il.attr.sched.axis = {g.z2.id, g.z3.id};
   *il.y.axis = {g.z2.id, g.z3.id};
   *il.y.repeats = {g.s2, g.s3};
@@ -351,6 +387,11 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
   y_out.ir_attr.SetIndex(0);
   y_out.x = store.y;
   y_out.y.dtype = ge::DT_FLOAT16;
+}
+
+void BuildSimtGraphOptionalOutputs(ILTestGraph &g, bool add_second_output, bool add_index_store, const IndirectLoad &il,
+                                   const Load &idx_load) {
+  const af::Expression One = af::sym::kSymbolOne;
 
   Store second_store("second_store");
   Output second_y_out("second_y");
@@ -388,7 +429,9 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
     index_y_out.x = index_store.y;
     index_y_out.y.dtype = ge::DT_INT32;
   }
+}
 
+void BuildSimtGraphApiAttrs(ILTestGraph &g, bool add_second_output, bool add_index_store) {
   // ----- API attrs -----
   for (const char *name : {"x", "idx"}) {
     auto n = g.graph.FindNode(name);
@@ -430,6 +473,10 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
   y_node->attr.api.compute_type = af::ComputeType::kComputeInvalid;
   y_node->attr.api.type = af::ApiType::kAPITypeBuffer;
   y_node->attr.api.unit = af::ComputeUnit::kUnitNone;
+}
+
+void BuildSimtGraphAxisSplit(ILTestGraph &g, bool add_second_output, bool add_index_store) {
+  const af::Expression One = af::sym::kSymbolOne;
 
   // ----- Axis splitting: merge output axes → z2z3 -----
   auto axes = g.graph.GetAllAxis();
@@ -448,6 +495,8 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
     g.graph.ApplyReorder(n, {z2z3TB->id, z2z3Tb->id, z2z3t->id});
   }
 
+  auto il_node = g.graph.FindNode("indirect_load");
+  auto store_node = g.graph.FindNode("store");
   il_node->attr.sched.loop_axis = z2z3Tb->id;
   il_node->outputs[0].attr.vectorized_axis = {z2z3t->id};
   il_node->outputs[0].attr.vectorized_strides = {One};
@@ -469,7 +518,9 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
     index_store_node->outputs[0].attr.vectorized_axis = {z2z3t->id};
     index_store_node->outputs[0].attr.vectorized_strides = {One};
   }
+}
 
+void BuildSimtGraphMemAlloc(ILTestGraph &g) {
   // ----- Memory allocation -----
   auto x = g.graph.FindNode("x");
   x->outputs[0].attr.mem.tensor_id = 0;
@@ -505,6 +556,7 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
   idx_load_node->outputs[0].attr.que.depth = 2;
   idx_load_node->outputs[0].attr.que.buf_num = 2;
 
+  auto il_node = g.graph.FindNode("indirect_load");
   il_node->outputs[0].attr.dtype = ge::DT_FLOAT16;  // needed for SIMT dtype check vs Store
   il_node->outputs[0].attr.mem.tensor_id = 1;
   il_node->outputs[0].attr.mem.reuse_id = 1;
@@ -515,12 +567,15 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
   il_node->outputs[0].attr.que.depth = 2;
   il_node->outputs[0].attr.que.buf_num = 2;
 
+  auto store_node = g.graph.FindNode("store");
   store_node->outputs[0].attr.mem.tensor_id = 2;
   store_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeGlobal;
   store_node->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareGM;
   store_node->outputs[0].attr.mem.position = af::Position::kPositionGM;
   store_node->outputs[0].attr.que.id = af::kIdNone;
+}
 
+void BuildSimtGraphMemAllocOptional(ILTestGraph &g, bool add_second_output, bool add_index_store) {
   if (add_second_output) {
     auto second_store_node = g.graph.FindNode("second_store");
     second_store_node->outputs[0].attr.mem.tensor_id = 10;
@@ -538,6 +593,20 @@ void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_ind
     index_store_node->outputs[0].attr.mem.position = af::Position::kPositionGM;
     index_store_node->outputs[0].attr.que.id = af::kIdNone;
   }
+}
+
+void BuildSimtGraph(ILTestGraph &g, bool add_second_output = false, bool add_index_store = false,
+                    bool negative_index_support = false) {
+  Load x_load("x_load");
+  Load idx_load("idx_load");
+  IndirectLoad il("indirect_load");
+  BuildSimtGraphInputs(g, x_load, idx_load);
+  BuildSimtGraphMainChain(g, negative_index_support, x_load, idx_load, il);
+  BuildSimtGraphOptionalOutputs(g, add_second_output, add_index_store, il, idx_load);
+  BuildSimtGraphApiAttrs(g, add_second_output, add_index_store);
+  BuildSimtGraphAxisSplit(g, add_second_output, add_index_store);
+  BuildSimtGraphMemAlloc(g);
+  BuildSimtGraphMemAllocOptional(g, add_second_output, add_index_store);
 }
 
 // ======================== SIMT post-reduce graph =================// IndirectLoad + addend -> inline Add -> fake
@@ -1024,8 +1093,9 @@ TEST(IndirectLoadApiCallTest, FactoryCreatesIndirectLoadRegApiCall) {
 // ==================== SIMD Init + Generate =============
 void GenerateSimdCallFromGraph(ILTestGraph &g, af::DataType input_dtype, Implementation implementation,
                                std::string &result, ge::DataType output_dtype = ge::DT_UNDEFINED,
-                               bool expect_success = true, bool padded_views = false, bool delayed_padding = false) {
-  BuildSimdGraph(g, input_dtype, padded_views);
+                               bool expect_success = true, bool padded_views = false, bool delayed_padding = false,
+                               bool negative_index_support = false, int64_t axis = 1) {
+  BuildSimdGraph(g, input_dtype, padded_views, negative_index_support, axis);
   AnnotateSimdTemplate(g.graph, implementation);
   auto il_node = g.graph.FindNode("indirect_load");
   ASSERT_NE(il_node, nullptr);
@@ -1119,6 +1189,70 @@ TEST(IndirectLoadApiCallTest, GenerateSimdDenseSelectsDenseApi) {
   EXPECT_NE(result.find("IndirectLoadSimdFallback>(0), false>"), std::string::npos);
   EXPECT_NE(result.find("IndirectLoadSimdParams<IndirectLoadSimdCase, 2> indirect_load_simd_params"),
             std::string::npos);
+}
+
+// [负索引支持] dense 路径开关：NegativeSupport 经 CaseTag 第三模板实参传递，调用形态不变
+// （IndirectLoadSimd<half, int32_t, 2, 1> 保持四实参，与 false 共用同一调用点文本）。
+TEST(IndirectLoadApiCallTest, GenerateSimdNegativeIndexSupportDenseAppendsCaseTagFlag) {
+  ILTestGraph g("simd_negative_dense", 2, 8, 2, 8);
+  std::string result;
+  GenerateSimdCallFromGraph(g, ge::DT_FLOAT16, Implementation::kDefault, result, ge::DT_UNDEFINED, true, false, false,
+                            true);
+
+  EXPECT_NE(result.find("IndirectLoadSimdCaseTag<static_cast<AscendC::IndirectLoadSimdFallback>(0), false, true>"),
+            std::string::npos);
+  EXPECT_NE(result.find("IndirectLoadSimd<half, int32_t, 2, 1>"), std::string::npos);
+}
+
+// [负索引支持] strided 回退路径开关：params 聚合尾部追加 gather 轴逻辑 size（回绕尺寸），
+// 仅开关开启时发射；关闭时聚合尾部保持 `}`（既有文本不变）。
+TEST(IndirectLoadApiCallTest, GenerateSimdNegativeIndexSupportStridedEmitsAxisSize) {
+  ILTestGraph g("simd_negative_strided");
+  std::string result;
+  GenerateSimdCallFromGraph(g, ge::DT_FLOAT16, Implementation::kDefault, result, ge::DT_UNDEFINED, true, true, false,
+                            true);
+
+  EXPECT_NE(result.find("IndirectLoadSimdStrided"), std::string::npos);
+  EXPECT_NE(result.find("IndirectLoadSimdCaseTag<static_cast<AscendC::IndirectLoadSimdFallback>(2), false, true>"),
+            std::string::npos);
+  // 尾部回绕尺寸 = 输入张量 gather 轴逻辑 size（本图 axis=1，经 tiling 表成员发射 → t->s1）。
+  EXPECT_NE(result.find(", t->s1};"), std::string::npos) << result;
+}
+
+// [负索引支持] 显式 false 与属性缺失（建图不设置属性）同路径：GetNegativeIndexSupport
+// 兜底 false，CaseTag 不带第三实参、params 聚合不带尾元素，生成文本与基线一致。
+TEST(IndirectLoadApiCallTest, GenerateSimdNegativeIndexSupportDisabledKeepsLegacyText) {
+  ILTestGraph g("simd_negative_off", 2, 8, 2, 8);
+  std::string result;
+  GenerateSimdCallFromGraph(g, ge::DT_FLOAT16, Implementation::kDefault, result, ge::DT_UNDEFINED, true, false, false,
+                            false);
+
+  EXPECT_NE(result.find("IndirectLoadSimdFallback>(0), false>"), std::string::npos);
+  EXPECT_EQ(result.find("false, true>"), std::string::npos);
+  EXPECT_EQ(result.find(", true>("), std::string::npos);
+}
+
+// [负索引支持] axis=-1 归一化沿用现状（Init 侧 axis_ = axis<0 ? axis+rank : axis）：
+// 归一化后回绕尺寸取同一 gather 轴（本图 rank=2，-1 → 1 → t->s1），axis=-1 与
+// axis=1 的发射文本完全一致。
+TEST(IndirectLoadApiCallTest, GenerateSimdNegativeIndexSupportNormalizesNegativeAxis) {
+  std::string positive_axis;
+  {
+    ILTestGraph g("simd_negaxis", 2, 8, 2, 8);
+    GenerateSimdCallFromGraph(g, ge::DT_FLOAT16, Implementation::kDefault, positive_axis, ge::DT_UNDEFINED, true, false,
+                              false, true, 1);
+  }
+  std::string negative_axis;
+  {
+    ILTestGraph g("simd_negaxis", 2, 8, 2, 8);
+    GenerateSimdCallFromGraph(g, ge::DT_FLOAT16, Implementation::kDefault, negative_axis, ge::DT_UNDEFINED, true, false,
+                              false, true, -1);
+  }
+
+  EXPECT_NE(positive_axis.find("IndirectLoadSimdCaseTag<static_cast<AscendC::IndirectLoadSimdFallback>(0), false, "
+                               "true>"),
+            std::string::npos);
+  EXPECT_EQ(positive_axis, negative_axis) << "axis=-1 must normalize to the same gather axis as axis=1.";
 }
 
 TEST(IndirectLoadApiCallTest, GenerateSimdDenseGatherSelectsGatherApi) {
@@ -1382,9 +1516,9 @@ void GenerateSimtFuncDefinitionFromGraph(ILTestGraph &g, std::string &definition
 }
 
 void GenerateSimtFuncDefinition(ILTestGraph &g, std::string &definition, bool add_second_output = false,
-                                bool add_index_store = false) {
+                                bool add_index_store = false, bool negative_index_support = false) {
   SimtCodegenContext context;
-  BuildSimtGraph(g, add_second_output, add_index_store);
+  BuildSimtGraph(g, add_second_output, add_index_store, negative_index_support);
   AnnotateSimtTemplate(g.graph);
   GenerateSimtFuncDefinitionFromGraph(g, definition);
 }
@@ -1922,6 +2056,68 @@ TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionSimtProducesBodyStruct) {
   EXPECT_NE(def.find(" Index(uint64_t output_index, uint64_t index_offset, const Context &context)"),
             std::string::npos);
   EXPECT_NE(def.find(" Outputs("), std::string::npos);
+}
+
+// [负索引支持] SIMT 开关（Context 定义）：开启时 Context 新增回绕尺寸字段（uint64_t
+// input_axis_size，位于 rt_size 区之后），关闭时（显式 false 或属性缺失同路径）字段不发射。
+TEST(IndirectLoadApiCallTest, GenerateSimtNegativeIndexSupportEmitsContextField) {
+  ILTestGraph g("simt_negative_def");
+  std::string def;
+  GenerateSimtFuncDefinition(g, def, false, false, true);
+
+  EXPECT_NE(def.find("uint64_t input_axis_size;"), std::string::npos)
+      << "the wrap-around size must be carried by the SIMT Context struct.";
+}
+
+TEST(IndirectLoadApiCallTest, GenerateSimtNegativeIndexSupportDisabledOmitsContextField) {
+  ILTestGraph g("simt_negative_def_off");
+  std::string def;
+  GenerateSimtFuncDefinition(g, def, false, false, false);
+
+  EXPECT_EQ(def.find("uint64_t input_axis_size;"), std::string::npos);
+}
+
+// [负索引支持] SIMT 开关（调用发射）：facade 第 4 模板实参 true；回绕尺寸以
+// static_cast<uint64_t> 进 Context 初始化（gather 轴逻辑 size）。关闭时调用保持三实参。
+TEST(IndirectLoadApiCallTest, GenerateSimtNegativeIndexSupportEmitsFacadeFlag) {
+  SimtCodegenContext context;
+  ILTestGraph g("simt_negative_invoke");
+  BuildSimtGraph(g, false, false, true);
+  AnnotateSimtTemplate(g.graph);
+
+  Tiler tiler;
+  SetupTiler(g.graph, tiler);
+  TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(g.graph);
+  auto il_node = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il_node, nullptr);
+  IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
+  ASSERT_EQ(call.Init(il_node), af::SUCCESS);
+  ApiTensor x1, x2;
+  x1.id = il_node->inputs[0].attr.mem.tensor_id;
+  x2.id = il_node->inputs[1].attr.mem.tensor_id;
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  tpipe.AddTensor(il_node->inputs[0]);
+  tpipe.AddTensor(il_node->inputs[1]);
+
+  ascir::AxisId outer_tb = af::kIdNone;
+  for (const auto &axis : g.graph.GetAllAxis()) {
+    if (axis != nullptr && axis->name == "z2z3Tb") outer_tb = axis->id;
+  }
+  ASSERT_NE(outer_tb, af::kIdNone);
+  std::string result;
+  ASSERT_EQ(call.Generate(tpipe, {outer_tb}, result), af::SUCCESS);
+
+  const auto call_begin = result.find("AscendC::IndirectLoadSimt<");
+  ASSERT_NE(call_begin, std::string::npos) << result;
+  const auto call_end = result.find(">(", call_begin);
+  ASSERT_NE(call_end, std::string::npos) << result;
+  EXPECT_NE(result.substr(call_begin, call_end - call_begin).find(", true"), std::string::npos)
+      << "negative_index_support must reach the SIMT facade as the 4th template argument.";
+  // Context 初始化尾部携带回绕尺寸（输入 gather 轴逻辑 size，本图 axis=1 → t->s1）；
+  // 字段声明本体由 GenerateFuncDefinition 发射，专测见 EmitsContextField/OmitsContextField。
+  EXPECT_NE(result.find("GetPhyAddr(), static_cast<uint64_t>(t->s1)}"), std::string::npos) << result;
 }
 
 TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionGuardsContextAcrossVariants) {
