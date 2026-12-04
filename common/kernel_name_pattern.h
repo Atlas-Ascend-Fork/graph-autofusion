@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef GRAPH_AUTOFUSION_KERNEL_NAME_PATTERN_H
-#define GRAPH_AUTOFUSION_KERNEL_NAME_PATTERN_H
+#ifndef KERNEL_NAME_PATTERN_H
+#define KERNEL_NAME_PATTERN_H
 
 #include <string>
 
