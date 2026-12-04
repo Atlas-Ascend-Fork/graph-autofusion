@@ -1501,11 +1501,12 @@ inline Expr CalcWeightedTensorNormalCost(const Expr &double_cal_cnt, const Expr 
   return duplicate_cost + duplicate_cost2 + mul_cost + pairreducesum_cost;
 }
 
-inline af::Status CompareInt64GtGeLePerf(const std::string &mode, const Expr &repeat_times, const Expr &element_extent,
-                                         const Expr &one_rpt_size, const Expr &last_axis, PerfOutputInfo &perf) {
+inline af::Status CompareInt64OrderingPerf(const std::string &mode, const Expr &repeat_times,
+                                           const Expr &element_extent, const Expr &one_rpt_size, const Expr &last_axis,
+                                           PerfOutputInfo &perf) {
   (void)mode;
   Expr double_cal_cnt = kSymTwo * repeat_times * af::sym::Max(last_axis, one_rpt_size);
-  GELOGD("CompareInt64GtGeLe double_cal_cnt: [%s]", af::SymbolicUtils::ToString(double_cal_cnt).c_str());
+  GELOGD("CompareInt64Ordering double_cal_cnt: [%s]", af::SymbolicUtils::ToString(double_cal_cnt).c_str());
   Expr get_sign_bit_tensor_normal_cost = GetSignBitTensorNormalCost(double_cal_cnt, repeat_times) * kSymTwo;
   PerfOutputInfo sub_perf;
   ascendcperf::SubPerf(GenNodeDetail("float32", "float32", {repeat_times * kRptSizeFloat}), sub_perf);
@@ -1539,10 +1540,10 @@ inline af::Status CompareInt64GtGeLePerf(const std::string &mode, const Expr &re
   Expr one_rpt_cost = get_sign_bit_tensor_normal_cost + sub_cost + cast_tensor_to_half_normal_cost +
                       calc_weighted_tensor_normal_cost + duplicate_cost + and_cost + maxs_cost + mins_cost + add_cost +
                       maxs_cost2 + mins_cost2 + cast_cost;
-  GELOGD("CompareInt64GtGeLe one_rpt_cost: [%s], adjustment factor is [%lf]",
-         af::SymbolicUtils::ToString(one_rpt_cost).c_str(), kCompareInt64GtGeLeAdjustmentFactor);
+  GELOGD("CompareInt64Ordering one_rpt_cost: [%s], adjustment factor is [%lf]",
+         af::SymbolicUtils::ToString(one_rpt_cost).c_str(), kCompareInt64OrderingAdjustmentFactor);
   perf.pipe_res[PipeType::AIV_VEC] =
-      element_extent * one_rpt_cost * CreateExpr(kCompareInt64GtGeLeAdjustmentFactor);  // verify得到的修正系数
+      element_extent * one_rpt_cost * CreateExpr(kCompareInt64OrderingAdjustmentFactor);  // verify得到的修正系数
   return af::SUCCESS;
 }
 
@@ -1628,7 +1629,7 @@ af::Status CompareExtendPerf(const NodeDetail &node_info, const std::string &mod
     if (mode == kEq || mode == kNe) {
       return CompareInt64EqNePerf(mode, repeat_times, element_extent, one_rpt_size, last_axis, perf);
     } else {
-      return CompareInt64GtGeLePerf(mode, repeat_times, element_extent, one_rpt_size, last_axis, perf);
+      return CompareInt64OrderingPerf(mode, repeat_times, element_extent, one_rpt_size, last_axis, perf);
     }
   } else {
     return CompareNormalPerf(node_info, mode, repeat_times, element_extent, one_rpt_size, last_axis, perf);

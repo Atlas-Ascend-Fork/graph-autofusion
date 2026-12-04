@@ -24,6 +24,24 @@ Expression GetCompareNormalNoLoopTmpSize(const AscNode &node, const std::vector<
   return sym::Align(compare_out_size, 32) + select_out_size;  // 32字节对齐
 }
 
+// 单个向量化轴（无外层循环）时，设备端各类型实现所需的最小临时空间，单位字节。
+// 元素很少时按元素个数算出的 tmp 会低于它：int64 的 EQ/NE 减法方案会按 0 步长循环（设备侧死循环），
+// 通用类型路径的中间缓冲按固定大小规划，空间不足时会写到 tmp 之外。
+uint32_t GetCompareSingleAxisMinTmpBytes(ge::DataType dtype) {
+  constexpr uint32_t kRepeatBytes = 256U;       // ONE_REPEAT_BYTE_SIZE
+  constexpr uint32_t kMaxCompareBytes = 2048U;  // 通用比较路径一次最多处理的字节数
+  if (dtype == ge::DataType::DT_INT64) {
+    // ONE_BLK_SIZE + ONE_REPEAT_BYTE_SIZE + (sizeof(int32_t) + sizeof(float)) * ONE_REPEAT_BYTE_SIZE
+    return 32U + kRepeatBytes + 8U * kRepeatBytes;
+  }
+  if (dtype == ge::DataType::DT_FLOAT16) {
+    // ONE_BLK_SIZE + 一次最多处理的元素数 / 8 + 一次最多处理的元素数 * sizeof(half)
+    return 32U + kMaxCompareBytes / 2U / 8U + kMaxCompareBytes;
+  }
+  // ONE_BLK_SIZE + 一次最多处理的元素数 / 8 + 一次最多处理的元素数 * sizeof(half)
+  return 32U + kMaxCompareBytes / 4U / 8U + kMaxCompareBytes / 2U;
+}
+
 std::vector<std::unique_ptr<TmpBufDesc>> GetCompareNormalTmpSize(const AscNode &node, const std::string &mode) {
   auto node_inputs = node.inputs;
   std::vector<uint32_t> axis_ids = {UINT32_MAX, UINT32_MAX};
@@ -88,7 +106,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> GetCompareNormalTmpSize(const AscNode &
         // 找到last axis, 并32字节对齐
         Expression last_axis_size = sym::Align(node_inputs[0].attr.repeats[vec_last_axis_pos_in_axis], 32);
         GELOGD("[GetInputSize] last axis size is: %s", last_axis_size.Str().get());
-        // CompareExtendInt64GtGeLe: 40 * rows * Align(last_axis, 32)
+        // CompareExtendInt64Ordering: 40 * rows * Align(last_axis, 32)
         Expression total_size = vec_rows * last_axis_size * Symbol(8) * Symbol(5);
         GELOGD("[GetInputSize] int64 compare tmp size is: %s", total_size.Str().get());
         return GetTmpBuffer(total_size);
@@ -105,7 +123,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> GetCompareNormalTmpSize(const AscNode &
     if (node_inputs[0].attr.dtype == ge::DataType::DT_INT64) {
       total_size = total_size * Symbol(5);  // Five times the temp buf is required.
     }
-    return GetTmpBuffer(total_size);
+    return GetTmpBuffer(sym::Max(total_size, Symbol(GetCompareSingleAxisMinTmpBytes(node_inputs[0].attr.dtype))));
   }
 }
 

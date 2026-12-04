@@ -562,7 +562,7 @@ TEST_F(AscIrCodegenCalcTest, IsNodeValid_TrinaryOps) {
 // 回归用例：int64 Compare 的 tmp 需求必须按 repeats 换算“一次调用处理的行数”。
 // 现场问题：vectorized_axis 中把 degenerate 轴(repeat==1, 向量化 stride==0)放在索引 1 时，
 // 旧公式 repeats[axis_ids[0]] * vectorized_strides[1] 会把整项乘成 0，tiling 于是给该算子
-// 分配 0 字节 tmp；device 侧 CompareExtendInt64GtGeLe 按 repeat_times 切分 tmp 时越过 UB，
+// 分配 0 字节 tmp；device 侧 CompareExtendInt64Ordering 按 repeat_times 切分 tmp 时越过 UB，
 // 触发 aivec "VEC 指令读写 UB 越界"（tf_af_broadcast_support_int64_0002）。
 TEST_F(AscIrCodegenCalcTest, CalcTmpBufSize_Int64CompareWithDegenerateVectorizedAxis) {
   af::AscGraph graph("t_le_int64_degenerate");
@@ -642,6 +642,86 @@ TEST_F(AscIrCodegenCalcTest, CalcTmpBufSize_Int64CompareWithDegenerateVectorized
   // rows = repeats[z0] * repeats[z1] * repeats[z2] = 1 * 10 * 2 = 20；末轴 Align(23, 32) = 32
   // 需求 = 40 * rows * Align(last_axis, 32) = 40 * 20 * 32 = 25600，旧公式会得到 0
   EXPECT_EQ(size_bytes, 40 * 20 * 32);
+}
+
+// 构造单个向量化轴的比较图（n 个元素，Data -> Load -> Load -> Le -> Store -> Output）
+static void BuildSingleAxisCompareGraph(af::AscGraph &graph, af::DataType dtype, int64_t n) {
+  const auto z0 = graph.CreateAxis("z0", af::Symbol(n));
+  const std::vector<af::AxisId> axes{z0.id};
+  const std::vector<af::Expression> repeats{af::Symbol(n)};
+  const std::vector<af::Expression> strides{af::Symbol(1)};
+
+  af::ascir_op::Data x1("x1", graph);
+  af::ascir_op::Data x2("x2", graph);
+  af::ascir_op::Load load1("load1");
+  af::ascir_op::Load load2("load2");
+  af::ascir_op::Le le("le");
+  af::ascir_op::Store store("store");
+  af::ascir_op::Output y("y");
+
+  auto set_tensor = [&axes, &repeats, &strides](auto &t, af::DataType t_dtype, bool vectorized) {
+    t.attr.sched.axis = axes;
+    t.y.dtype = t_dtype;
+    *t.y.axis = axes;
+    *t.y.repeats = repeats;
+    *t.y.strides = strides;
+    if (vectorized) {
+      *t.y.vectorized_axis = axes;
+      *t.y.vectorized_strides = strides;
+    }
+  };
+  set_tensor(x1, dtype, false);
+  set_tensor(x2, dtype, false);
+  set_tensor(load1, dtype, true);
+  set_tensor(load2, dtype, true);
+  set_tensor(le, af::DT_UINT8, false);
+  set_tensor(store, af::DT_UINT8, false);
+  set_tensor(y, af::DT_UINT8, false);
+  load1.x = x1.y;
+  load2.x = x2.y;
+  le.x1 = load1.y;
+  le.x2 = load2.y;
+  store.x = le.y;
+  y.x = store.y;
+}
+
+// 返回单个向量化轴比较图中 Le 节点申请的 tmp 大小
+static int64_t CalcSingleAxisCompareTmpSize(af::DataType dtype, int64_t n) {
+  af::AscGraph graph("t_compare_single_axis");
+  BuildSingleAxisCompareGraph(graph, dtype, n);
+  auto node = graph.FindNode("le");
+  if (node == nullptr) {
+    ADD_FAILURE() << "node le not found";
+    return -1;
+  }
+  af::ascir::LeAscIrCodegenImpl impl;
+  const auto bufs = impl.CalcTmpBufSize(*node);
+  if (bufs.size() != 1U || bufs[0] == nullptr) {
+    ADD_FAILURE() << "unexpected tmp buffer count " << bufs.size();
+    return -1;
+  }
+  int64_t size_bytes = -1;
+  if (!bufs[0]->size.Simplify().GetConstValue(size_bytes)) {
+    ADD_FAILURE() << "tmp size is not a constant: " << bufs[0]->size.Str().get();
+    return -1;
+  }
+  return size_bytes;
+}
+
+// 单个向量化轴、元素很少时，比较算子的 tmp 不能低于设备端实现的最小需求：
+// int64 的 EQ/NE 减法方案需要 2336 字节（不足时按 0 步长循环），float16 通用路径需要 2208 字节，
+// int32/float 通用路径需要 1120 字节（不足时写到 tmp 之外）。元素较多时仍按每个元素的字节数计算。
+TEST_F(AscIrCodegenCalcTest, CalcTmpBufSize_CompareSingleAxisMinimum) {
+  // int64：32 个元素按每个元素 40 字节只有 1280，取下限 2336；100 个元素为 4000
+  EXPECT_EQ(CalcSingleAxisCompareTmpSize(af::DT_INT64, 32), 2336);
+  EXPECT_EQ(CalcSingleAxisCompareTmpSize(af::DT_INT64, 100), 5 * 8 * 100);
+  // float16：每个元素 2 字节，2000 个元素为 4000
+  EXPECT_EQ(CalcSingleAxisCompareTmpSize(af::DT_FLOAT16, 32), 2208);
+  EXPECT_EQ(CalcSingleAxisCompareTmpSize(af::DT_FLOAT16, 2000), 2 * 2000);
+  // int32 / float：每个元素 4 字节，1000 个元素为 4000
+  EXPECT_EQ(CalcSingleAxisCompareTmpSize(af::DT_INT32, 32), 1120);
+  EXPECT_EQ(CalcSingleAxisCompareTmpSize(af::DT_FLOAT, 32), 1120);
+  EXPECT_EQ(CalcSingleAxisCompareTmpSize(af::DT_INT32, 1000), 4000);
 }
 
 }  // namespace ascir

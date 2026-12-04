@@ -41,6 +41,156 @@ inline __aicore__ void TmpDupInt64(int64_t src, AscendC::LocalTensor<uint8_t> &t
   Transpose(init_buf, init_buf);
 }
 
+// int64 EQ/NE 减法方案的中间缓冲、指令参数与主循环每批的规模。
+// sub_res 存放按 int32 分段相减的差值，起始处复用为 CompareScalar 的位掩码（cmp_res）和 Select 的结果（sel_res）；
+// cast_res 存放差值转换成的 float；all_one 为 Select 在比较成立处填充的 1。
+struct Int64ScalarEqNeCtx {
+  LocalTensor<int32_t> sub_res;
+  LocalTensor<int64_t> sub_res_64;
+  LocalTensor<float> cast_res;
+  LocalTensor<uint8_t> cmp_res;
+  LocalTensor<half> sel_res;
+  LocalTensor<half> all_one;
+  BinaryRepeatParams sub_params;  // 单块数据源每个 repeat 都读首个 block
+  BinaryRepeatParams sel_params;  // 位掩码与全 1 张量每个 repeat 都读首个 block
+  uint32_t max_do_rpt_num;        // 主循环每批的 repeat 次数
+  uint32_t max_dst_rpt_num;       // 主循环每批 Select 的 repeat 次数
+  uint32_t max_dst_size;          // 主循环每批输出的元素个数
+};
+
+// 两块中间缓冲（int32 差值、float 差值）各自的大小；0 表示临时空间放不下减法方案的中间结果
+inline __aicore__ uint32_t GetInt64EqNeEachPartBytes(const uint32_t tmp_bytes) {
+  constexpr uint32_t PARTITION_NUMBER = sizeof(int32_t) + sizeof(float);
+  const uint32_t rest_buf_byte_size = tmp_bytes - ONE_BLK_SIZE - ONE_REPEAT_BYTE_SIZE;
+  return rest_buf_byte_size / PARTITION_NUMBER / ONE_REPEAT_BYTE_SIZE * ONE_REPEAT_BYTE_SIZE;
+}
+
+inline __aicore__ Int64ScalarEqNeCtx MakeInt64ScalarEqNeCtx(LocalTensor<uint8_t> &tmp_buf,
+                                                            const uint32_t each_part_buf_byte_size) {
+  constexpr uint32_t RATIO = sizeof(int64_t) / sizeof(int32_t);
+  constexpr uint32_t ONE_RPT_SIZE = KernelUtils::RptSize<int32_t>();
+  Int64ScalarEqNeCtx ctx;
+  ctx.all_one = KernelUtils::NewTensor<half>(tmp_buf, ONE_BLK_SIZE, KernelUtils::RptSize<half>());
+  Duplicate(ctx.all_one, (half)1.0f, KernelUtils::RptSize<half>());
+
+  //   1. sub_res：Sub 的结果，复用为 CompareScalar 与 Select 的结果
+  //   2. cast_res：Sub 的结果由 int64 转成 float
+  ctx.sub_res = KernelUtils::NewTensor<int32_t>(tmp_buf, ONE_BLK_SIZE + ONE_REPEAT_BYTE_SIZE, each_part_buf_byte_size);
+  ctx.sub_res_64 = ctx.sub_res.template ReinterpretCast<int64_t>();
+  const uint32_t offset = ONE_BLK_SIZE + ONE_REPEAT_BYTE_SIZE + each_part_buf_byte_size * sizeof(int32_t);
+  ctx.cast_res = KernelUtils::NewTensor<float>(tmp_buf, offset, each_part_buf_byte_size);
+
+  // reuse buf from sub_res for CompareScalar & Select
+  LocalTensor<uint8_t> sub_res_reuse_buf = ctx.sub_res.template ReinterpretCast<uint8_t>();
+  ctx.cmp_res = KernelUtils::NewTensor<uint8_t>(sub_res_reuse_buf, 0, each_part_buf_byte_size);
+  ctx.sel_res = KernelUtils::NewTensor<half>(sub_res_reuse_buf, each_part_buf_byte_size, each_part_buf_byte_size);
+
+  ctx.sub_params.src1BlkStride = 0;
+  ctx.sub_params.src1RepStride = 0;
+  ctx.sel_params.src0BlkStride = 0;
+  ctx.sel_params.src0RepStride = 0;
+  ctx.sel_params.src1BlkStride = 0;
+  ctx.sel_params.src1RepStride = 0;
+
+  const uint32_t max_buf_rpt_num = KernelUtils::RptNum<int32_t>(ctx.sub_res.GetSize());
+  ctx.max_do_rpt_num = KernelUtils::Min(MAX_REPEAT_TIME, max_buf_rpt_num);
+  const uint32_t max_do_size = ctx.max_do_rpt_num * ONE_RPT_SIZE;
+  ctx.sub_params.blockNumber = KernelUtils::BlkNum<int32_t>(max_do_size);  // real block number
+  ctx.max_dst_rpt_num = ctx.max_do_rpt_num / RATIO;
+  ctx.max_dst_size = max_do_size / RATIO;
+  ctx.sel_params.blockNumber = KernelUtils::BlkNum<half>(ctx.max_dst_size);  // real block number
+  return ctx;
+}
+
+// 减法方案的单批处理：src0 与单块数据源 src1（int32 视图）分段相减，差值转成 float 后与 0 比较，
+// Select 成 0/1 再写回 dst。sub_cnt / sub_rpt 为 Sub 的元素个数与 repeat 次数，cast_cnt / cmp_cnt 为
+// Cast 与 CompareScalar 的元素个数，sel_rpt 为 Select 的 repeat 次数。
+template <typename T>
+inline __aicore__ void CompareInt64EqNeBatch(Int64ScalarEqNeCtx &ctx, const LocalTensor<T> &dst,
+                                             const LocalTensor<int32_t> &src0, const LocalTensor<int32_t> &src1,
+                                             const uint32_t calc_size, const CMPMODE mode, const uint32_t sub_cnt,
+                                             const uint32_t sub_rpt, const uint32_t cast_cnt, const uint32_t cmp_cnt,
+                                             const uint32_t sel_rpt) {
+  constexpr uint32_t RATIO = sizeof(int64_t) / sizeof(int32_t);
+  AscendC::Sub(ctx.sub_res[0], src0[calc_size], src1[0], sub_cnt, sub_rpt, ctx.sub_params);
+  AscendC::Cast(ctx.cast_res[0], ctx.sub_res_64[0], AscendC::RoundMode::CAST_RINT, cast_cnt);
+  AscendC::CompareScalar(ctx.cmp_res[0], ctx.cast_res[0], 0.0f, mode, cmp_cnt);
+  AscendC::Select(ctx.sel_res[0],                             // output
+                  ctx.cmp_res[0],                             // condition
+                  ctx.all_one[0],                             // then
+                  (half)0,                                    // else
+                  AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,  // scalar mode
+                  KernelUtils::RptSize<half>(),               // mask
+                  sel_rpt,                                    // repeat times
+                  ctx.sel_params);
+  AscendC::Cast(dst[calc_size / RATIO], ctx.sel_res[0], AscendC::RoundMode::CAST_NONE, cast_cnt);
+}
+
+// 逐元素比较，用于临时空间放不下减法方案中间结果的场景
+template <typename T>
+inline __aicore__ void CompareInt64ScalarElementwise(const LocalTensor<T> &dst, const LocalTensor<int64_t> &src0,
+                                                     const int64_t src1, const CMPMODE mode, const uint32_t cal_cnt) {
+  for (uint32_t i = 0U; i < cal_cnt; ++i) {
+    const bool equal = src0.GetValue(i) == src1;
+    dst.SetValue(i, (mode == CMPMODE::NE) != equal ? static_cast<T>(1) : static_cast<T>(0));
+  }
+}
+
+// int64 标量与 tensor 的 EQ/NE：按减法方案分批比较；临时空间不足时退化为逐元素比较。
+// src1_buf 为已写入 src1 的单块缓冲，tmp_buf 的首块即 src1_buf。
+template <typename T>
+inline __aicore__ void CompareScalarExtendInt64EqNe(const LocalTensor<T> &dst, const LocalTensor<int64_t> &src0,
+                                                    const int64_t src1, const LocalTensor<int64_t> &src1_buf,
+                                                    const CMPMODE mode, const uint32_t cal_cnt,
+                                                    LocalTensor<uint8_t> &tmp_buf) {
+  constexpr uint32_t RATIO = sizeof(int64_t) / sizeof(int32_t);
+  constexpr uint32_t ONE_RPT_SIZE = KernelUtils::RptSize<int32_t>();
+  const uint32_t each_part_buf_byte_size = GetInt64EqNeEachPartBytes(tmp_buf.GetSize());
+  if (each_part_buf_byte_size == 0U) {
+    // 临时空间放不下减法方案的中间结果：退化为逐元素比较，避免下方按 0 步长循环
+    CompareInt64ScalarElementwise(dst, src0, src1, mode, cal_cnt);
+    return;
+  }
+
+  Int64ScalarEqNeCtx ctx = MakeInt64ScalarEqNeCtx(tmp_buf, each_part_buf_byte_size);
+  LocalTensor<int32_t> src0_new = src0.ReinterpretCast<int32_t>();
+  LocalTensor<int32_t> src1_new = src1_buf.ReinterpretCast<int32_t>();
+  const uint32_t size = cal_cnt * RATIO;
+  const uint32_t max_do_size = ctx.max_do_rpt_num * ONE_RPT_SIZE;
+
+  // ----- Step3.1: do compare: do max repeat once time -----
+  uint32_t calc_size = 0;
+  for (; calc_size + max_do_size <= size; calc_size += max_do_size) {
+    CompareInt64EqNeBatch<T>(ctx, dst, src0_new, src1_new, calc_size, mode, ONE_RPT_SIZE, ctx.max_do_rpt_num,
+                             ctx.max_dst_size, ctx.max_dst_size, ctx.max_dst_rpt_num);
+  }
+
+  // ----- Step3.2: do compare: do rest repeats -----
+  if (calc_size + ONE_RPT_SIZE <= size) {
+    const uint32_t left_rpt_num = KernelUtils::RptNum<int32_t>(size - calc_size);
+    const uint32_t do_size = left_rpt_num * ONE_RPT_SIZE;
+    CompareInt64EqNeBatch<T>(ctx, dst, src0_new, src1_new, calc_size, mode, ONE_RPT_SIZE, left_rpt_num, do_size / RATIO,
+                             do_size, left_rpt_num);
+    calc_size += do_size;
+  }
+
+  // ----- Step3.3: do compare: do rest blocks -----
+  if (calc_size < size) {
+    const uint32_t left_size = size - calc_size;
+    const uint32_t dst_size = left_size / RATIO;
+    const uint32_t mask = KernelUtils::SizeAlign(left_size, KernelUtils::BlkSize<int32_t>());
+    ctx.sub_params.blockNumber = KernelUtils::BlkNum<int32_t>(mask);
+    ctx.sel_params.blockNumber = KernelUtils::SizeAlign(dst_size, KernelUtils::BlkSize<half>());
+    CompareInt64EqNeBatch<T>(ctx, dst, src0_new, src1_new, calc_size, mode, mask, 1U, dst_size, ONE_RPT_SIZE, 1U);
+  }
+}
+
+// 定义在 compare_v2.h（依赖其中的 int64 Ordering 实现）：int64 数据与单块数据源的大小比较（LT/LE/GT/GE）
+inline __aicore__ void CompareScalarExtendInt64Ordering(const AscendC::LocalTensor<uint8_t> &dst,
+                                                        const AscendC::LocalTensor<int64_t> &src0,
+                                                        const AscendC::LocalTensor<int64_t> &src1, const CMPMODE mode,
+                                                        const uint32_t cal_cnt, AscendC::LocalTensor<uint8_t> &tmp_buf);
+
 template <typename T>
 inline __aicore__ void CompareScalarExtend(const AscendC::LocalTensor<T> &dst,         // output
                                            const AscendC::LocalTensor<int64_t> &src0,  // input 0 is a tensor
@@ -48,125 +198,19 @@ inline __aicore__ void CompareScalarExtend(const AscendC::LocalTensor<T> &dst,  
                                            CMPMODE mode,                               // compare mode
                                            const uint32_t cal_cnt,                     // total numbers
                                            AscendC::LocalTensor<uint8_t> &tmp_buf) {
-  if (mode != CMPMODE::EQ && mode != CMPMODE::NE) {
-    ASSERT(false && "CompareScalarExtend mode only supports EQ/NE when DataType is int64.");
-  }
-
   // ------ Step1: duplicate tensors -----
   TmpDupInt64(src1, tmp_buf);
   LocalTensor<int64_t> src1_buf = KernelUtils::NewTensor<int64_t>(tmp_buf, 0, KernelUtils::BlkSize<int64_t>());
   LocalTensor<uint8_t> rest_buf = tmp_buf[ONE_BLK_SIZE].template ReinterpretCast<uint8_t>();
 
-  LocalTensor<half> all_one_buf = KernelUtils::NewTensor<half>(tmp_buf, ONE_BLK_SIZE, KernelUtils::RptSize<half>());
-  Duplicate(all_one_buf, (half)1.0f, KernelUtils::RptSize<half>());
-
-  // ----- Step2: allocate buffer, split the rest tmp_buf to 2 parts -----
-  //   1. sub_res_buf: for Sub result and reuse for CompareScalar & SelectScalar result.
-  //   2. cast_res_buf: for Cast sub result from int64 -> float
-  constexpr uint32_t RATIO = sizeof(int64_t) / sizeof(int32_t);
-  constexpr uint32_t ONE_RPT_SIZE = KernelUtils::RptSize<int32_t>();
-  constexpr uint32_t PARTITION_NUMBER = sizeof(int32_t) + sizeof(float);
-  const uint32_t rest_buf_byte_size = tmp_buf.GetSize() - ONE_BLK_SIZE - ONE_REPEAT_BYTE_SIZE;
-  const uint32_t each_part_buf_byte_size =
-      rest_buf_byte_size / PARTITION_NUMBER / ONE_REPEAT_BYTE_SIZE * ONE_REPEAT_BYTE_SIZE;
-  const uint32_t size = cal_cnt * RATIO;
-
-  LocalTensor<int32_t> sub_res_buf =
-      KernelUtils::NewTensor<int32_t>(tmp_buf, ONE_BLK_SIZE + ONE_REPEAT_BYTE_SIZE, each_part_buf_byte_size);
-  LocalTensor<int64_t> sub_res_64_buf = sub_res_buf.template ReinterpretCast<int64_t>();
-
-  uint32_t offset = ONE_BLK_SIZE + ONE_REPEAT_BYTE_SIZE + each_part_buf_byte_size * sizeof(int32_t);
-  LocalTensor<float> cast_res_buf = KernelUtils::NewTensor<float>(tmp_buf, offset, each_part_buf_byte_size);
-
-  // reuse buf from sub_res_buf for CompareScalar & SelectScalar
-  LocalTensor<uint8_t> sub_res_reuse_buf = sub_res_buf.template ReinterpretCast<uint8_t>();
-  LocalTensor<uint8_t> cmp_res_buf = KernelUtils::NewTensor<uint8_t>(sub_res_reuse_buf, 0, each_part_buf_byte_size);
-  LocalTensor<half> sel_res_buf =
-      KernelUtils::NewTensor<half>(sub_res_reuse_buf, each_part_buf_byte_size, each_part_buf_byte_size);
-
-  LocalTensor<int32_t> src0_new = src0.ReinterpretCast<int32_t>();
-  LocalTensor<int32_t> src1_new = src1_buf.ReinterpretCast<int32_t>();
-
-  // ----- Step3: do compare -----
-  BinaryRepeatParams sub_params;
-  sub_params.src1BlkStride = 0;
-  sub_params.src1RepStride = 0;
-
-  BinaryRepeatParams sel_params;
-  sel_params.src0BlkStride = 0;
-  sel_params.src0RepStride = 0;
-  sel_params.src1BlkStride = 0;
-  sel_params.src1RepStride = 0;
-
-  uint32_t max_buf_size = sub_res_buf.GetSize();
-  uint32_t max_buf_rpt_num = KernelUtils::RptNum<int32_t>(max_buf_size);
-  uint32_t max_do_rpt_num = KernelUtils::Min(MAX_REPEAT_TIME, max_buf_rpt_num);
-  uint32_t max_do_size = max_do_rpt_num * ONE_RPT_SIZE;
-  sub_params.blockNumber = KernelUtils::BlkNum<int32_t>(max_do_size);  // real block number
-  uint32_t max_dst_rpt_num = max_do_rpt_num / RATIO;
-  uint32_t max_dst_size = max_do_size / RATIO;
-  sel_params.blockNumber = KernelUtils::BlkNum<half>(max_dst_size);  // real block number
-  uint32_t calc_size = 0;
-
-  // ----- Step3.1: do compare: do max repeat once time -----
-  for (; calc_size + max_do_size <= size; calc_size += max_do_size) {
-    AscendC::Sub(sub_res_buf[0], src0_new[calc_size], src1_new[0], ONE_RPT_SIZE, max_do_rpt_num, sub_params);
-    AscendC::Cast(cast_res_buf[0], sub_res_64_buf[0], AscendC::RoundMode::CAST_RINT, max_dst_size);
-    AscendC::CompareScalar(cmp_res_buf[0], cast_res_buf[0], 0.0f, mode, max_dst_size);
-    AscendC::Select(sel_res_buf[0],                             // output
-                    cmp_res_buf[0],                             // condition
-                    all_one_buf[0],                             // then
-                    (half)0,                                    // else
-                    AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,  // scalar mode
-                    KernelUtils::RptSize<half>(),               // mask
-                    max_dst_rpt_num,                            // repeat times
-                    sel_params);
-    AscendC::Cast(dst[calc_size / RATIO], sel_res_buf[0], AscendC::RoundMode::CAST_NONE, max_dst_size);
+  if (mode == CMPMODE::LT || mode == CMPMODE::LE || mode == CMPMODE::GT || mode == CMPMODE::GE) {
+    // 下面的减法方案分段相减不传递借位，差值的符号不可靠，只能判断是否为 0；大小比较改走 compare_v2.h 的实现
+    ASSERT(sizeof(T) == sizeof(uint8_t) &&
+           "CompareScalarExtend LT/LE/GT/GE only supports uint8_t output when DataType is int64.");
+    CompareScalarExtendInt64Ordering(dst.template ReinterpretCast<uint8_t>(), src0, src1_buf, mode, cal_cnt, rest_buf);
+    return;
   }
-
-  // ----- Step3.2: do compare: do rest repeats -----
-  if (calc_size + ONE_RPT_SIZE <= size) {
-    uint32_t left_rpt_num = KernelUtils::RptNum<int32_t>(size - calc_size);
-    uint32_t do_size = left_rpt_num * KernelUtils::RptSize<int32_t>();
-    uint32_t dst_size = do_size / RATIO;
-
-    AscendC::Sub(sub_res_buf[0], src0_new[calc_size], src1_new[0], ONE_RPT_SIZE, left_rpt_num, sub_params);
-    AscendC::Cast(cast_res_buf[0], sub_res_64_buf[0], AscendC::RoundMode::CAST_RINT, dst_size);
-    AscendC::CompareScalar(cmp_res_buf[0], cast_res_buf[0], 0.0f, mode, do_size);
-    AscendC::Select(sel_res_buf[0],                             // output
-                    cmp_res_buf[0],                             // condition
-                    all_one_buf[0],                             // then
-                    (half)0,                                    // else
-                    AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,  // scalar mode
-                    KernelUtils::RptSize<half>(),               // mask
-                    left_rpt_num,                               // repeat times
-                    sel_params);
-    AscendC::Cast(dst[calc_size / RATIO], sel_res_buf[0], AscendC::RoundMode::CAST_NONE, dst_size);
-
-    calc_size += do_size;
-  }
-
-  // ----- Step3.3: do compare: do rest blocks -----
-  if (calc_size < size) {
-    uint32_t left_size = size - calc_size;
-    uint32_t dst_size = left_size / RATIO;
-    uint32_t mask = KernelUtils::SizeAlign(left_size, KernelUtils::BlkSize<int32_t>());
-    sub_params.blockNumber = KernelUtils::BlkNum<int32_t>(mask);
-    sel_params.blockNumber = KernelUtils::SizeAlign(dst_size, KernelUtils::BlkSize<half>());
-
-    AscendC::Sub(sub_res_buf[0], src0_new[calc_size], src1_new[0], mask, 1, sub_params);
-    AscendC::Cast(cast_res_buf[0], sub_res_64_buf[0], AscendC::RoundMode::CAST_RINT, dst_size);
-    AscendC::CompareScalar(cmp_res_buf[0], cast_res_buf[0], 0.0f, mode, ONE_RPT_SIZE);
-    AscendC::Select(sel_res_buf[0],                             // output
-                    cmp_res_buf[0],                             // condition
-                    all_one_buf[0],                             // then
-                    (half)0,                                    // else
-                    AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,  // scalar mode
-                    KernelUtils::RptSize<half>(),               // mask
-                    1,                                          // repeat times
-                    sel_params);
-    AscendC::Cast(dst[calc_size / RATIO], sel_res_buf[0], AscendC::RoundMode::CAST_NONE, dst_size);
-  }
+  CompareScalarExtendInt64EqNe(dst, src0, src1, src1_buf, mode, cal_cnt, tmp_buf);
 }
 
 inline __aicore__ void ApplyCompareMode(LocalTensor<int32_t> &inter_buf, CMPMODE mode, uint32_t num_elements) {
@@ -558,6 +602,63 @@ inline __aicore__ void CompareExtendInt32(const LocalTensor<OutT> &dst, const Lo
   }
 }
 
+// 通用张量比较的中间缓冲、指令参数与主循环每批的规模。
+// compare_out 为 Compare 的位掩码；select_out 为 Select 得到的 0/1 结果；mask_true_vals 为整块重复的填充值，
+// 与 mask_false 分别填在比较成立和不成立的位置。
+struct TensorCompareCtx {
+  LocalTensor<uint8_t> compare_out;
+  LocalTensor<half> select_out;
+  LocalTensor<half> mask_true_vals;
+  BinaryRepeatParams compare_param;
+  BinaryRepeatParams select_param;
+  CMPMODE compare_mode;
+  half mask_false;
+  uint32_t max_block_cnt;  // 主循环每批的元素个数
+  int32_t loop_num;        // 主循环的批数
+};
+
+// 浮点 NE 不能直接取 Compare(NE) 的掩码：底层 NE 对 NaN 返回 0，而 IEEE 语义要求 NaN 与任何值 NE 为真。
+// 改用 EQ 掩码并反转 Select 的两个常量：EQ(NaN, y) 为 0，反转后 NE 为 1；不额外占用临时空间。
+template <typename InT>
+inline __aicore__ TensorCompareCtx MakeTensorCompareCtx(LocalTensor<uint8_t> &tmp_buf, const CMPMODE mode,
+                                                        const uint32_t cal_cnt) {
+  constexpr int32_t one_block_cnt = ONE_BLK_SIZE / sizeof(half);
+  constexpr bool is_float_input = AscendC::IsSameType<InT, float>::value || AscendC::IsSameType<InT, half>::value;
+  const bool invert_equal = is_float_input && mode == CMPMODE::NE;
+  const half mask_true = invert_equal ? (half)0.0 : (half)1.0;
+  TensorCompareCtx ctx;
+  ctx.compare_mode = invert_equal ? CMPMODE::EQ : mode;
+  ctx.mask_false = invert_equal ? (half)1.0 : (half)0.0;
+  ctx.max_block_cnt = (tmp_buf.GetSize() - ONE_BLK_SIZE) / 3;
+  ctx.max_block_cnt = ctx.max_block_cnt * sizeof(half) / ONE_REPEAT_BYTE_SIZE * ONE_REPEAT_BYTE_SIZE / sizeof(half);
+  ctx.loop_num = ctx.max_block_cnt == 0 ? 0 : cal_cnt / ctx.max_block_cnt;
+  ctx.mask_true_vals = tmp_buf.template ReinterpretCast<half>();
+  Duplicate(ctx.mask_true_vals, mask_true, one_block_cnt);
+  uint32_t tmp_offset = ONE_BLK_SIZE;
+  ctx.select_out = tmp_buf[tmp_offset].template ReinterpretCast<half>();
+  tmp_offset += ctx.max_block_cnt == 0 ? ONE_REPEAT_BYTE_SIZE : ctx.max_block_cnt * sizeof(half);
+  ctx.compare_out = tmp_buf[tmp_offset].template ReinterpretCast<uint8_t>();
+  ctx.select_param = {1, 0, 0, 8, 0, 0};
+  ctx.compare_param = {1, 1, 1, 8, 8, 8};
+  return ctx;
+}
+
+// 通用张量比较的单批处理：Compare 生成位掩码，Select 转成 0/1，Cast 写回 dst。
+// cmp_cnt / cmp_rpt 为 Compare 的元素个数与 repeat 次数，sel_cnt / sel_rpt 为 Select 的，out_cnt 为 Cast
+// 写回的元素个数。
+template <typename InT, typename OutT>
+inline __aicore__ void CompareSelectCastBatch(TensorCompareCtx &ctx, const LocalTensor<OutT> &dst,
+                                              const LocalTensor<InT> &src0, const LocalTensor<InT> &src1,
+                                              const int32_t offset, const int32_t cmp_cnt, const int32_t cmp_rpt,
+                                              const int32_t sel_cnt, const int32_t sel_rpt, const int32_t out_cnt) {
+  Compare(ctx.compare_out, src0[offset], src1[offset], ctx.compare_mode, cmp_cnt, cmp_rpt, ctx.compare_param);
+  AscendC::PipeBarrier<PIPE_V>();
+  Select(ctx.select_out, ctx.compare_out, ctx.mask_true_vals, ctx.mask_false, SELMODE::VSEL_TENSOR_SCALAR_MODE, sel_cnt,
+         sel_rpt, ctx.select_param);
+  AscendC::PipeBarrier<PIPE_V>();
+  Cast(dst[offset], ctx.select_out, RoundMode::CAST_NONE, out_cnt);
+}
+
 template <typename InT, typename OutT>
 inline __aicore__ void CompareExtend(const LocalTensor<OutT> &dst, const LocalTensor<InT> &src0,
                                      const LocalTensor<InT> &src1, CMPMODE mode, const uint32_t cal_cnt,
@@ -572,55 +673,30 @@ inline __aicore__ void CompareExtend(const LocalTensor<OutT> &dst, const LocalTe
       return CompareExtendInt32(dst, src0, src1, mode, cal_cnt, tmp_buf);
     }
   }
-  constexpr int32_t one_block_cnt = ONE_BLK_SIZE / sizeof(half);
   constexpr int32_t one_repeat_cnt_in = KernelUtils::RptSize<InT>();
-  uint32_t max_block_cnt = (tmp_buf.GetSize() - ONE_BLK_SIZE) / 3;
-  max_block_cnt = max_block_cnt * sizeof(half) / ONE_REPEAT_BYTE_SIZE * ONE_REPEAT_BYTE_SIZE / sizeof(half);
-  const int32_t loop_num = max_block_cnt == 0 ? 0 : cal_cnt / max_block_cnt;
-  uint32_t tmp_offset = 0;
-  LocalTensor<half> ones = tmp_buf.template ReinterpretCast<half>();
-  Duplicate(ones, (half)1.0, one_block_cnt);
-  tmp_offset += ONE_BLK_SIZE;
-  LocalTensor<half> select_out = tmp_buf[tmp_offset].template ReinterpretCast<half>();
-  tmp_offset += max_block_cnt == 0 ? ONE_REPEAT_BYTE_SIZE : max_block_cnt * sizeof(half);
-  LocalTensor<uint8_t> compare_out = tmp_buf[tmp_offset].template ReinterpretCast<uint8_t>();
-  int32_t cnt = 0;
-  int loop = 0;
-  BinaryRepeatParams select_param{1, 0, 0, 8, 0, 0};
-  BinaryRepeatParams compare_param{1, 1, 1, 8, 8, 8};
   constexpr uint16_t one_repeat_cnt_half = KernelUtils::RptSize<half>();
   constexpr int32_t one_repeat_cnt_out = KernelUtils::RptSize<OutT>();
-  const uint32_t compare_max_rpt_times = max_block_cnt / one_repeat_cnt_in;
-  const uint32_t select_max_rpt_times = max_block_cnt / one_repeat_cnt_half;
-  for (loop = 0; loop < loop_num; loop++) {
-    Compare(compare_out, src0[cnt], src1[cnt], mode, one_repeat_cnt_in, compare_max_rpt_times, compare_param);
-    AscendC::PipeBarrier<PIPE_V>();
-    Select(select_out, compare_out, ones, (half)0.0, SELMODE::VSEL_TENSOR_SCALAR_MODE, one_repeat_cnt_half,
-           select_max_rpt_times, select_param);
-    AscendC::PipeBarrier<PIPE_V>();
-    Cast(dst[cnt], select_out, RoundMode::CAST_NONE, max_block_cnt);
-    cnt += max_block_cnt;
+  TensorCompareCtx ctx = MakeTensorCompareCtx<InT>(tmp_buf, mode, cal_cnt);
+  const uint32_t compare_max_rpt_times = ctx.max_block_cnt / one_repeat_cnt_in;
+  const uint32_t select_max_rpt_times = ctx.max_block_cnt / one_repeat_cnt_half;
+  int32_t cnt = 0;
+  for (int32_t loop = 0; loop < ctx.loop_num; loop++) {
+    CompareSelectCastBatch<InT, OutT>(ctx, dst, src0, src1, cnt, one_repeat_cnt_in, compare_max_rpt_times,
+                                      one_repeat_cnt_half, select_max_rpt_times, ctx.max_block_cnt);
+    cnt += ctx.max_block_cnt;
   }
   // loop for repeat
   int32_t left_cnt_num = cal_cnt - cnt;
   if (left_cnt_num >= one_repeat_cnt_in) {
     const int32_t repeat_times = left_cnt_num / one_repeat_cnt_in;
     const int32_t do_block_cnt = repeat_times * one_repeat_cnt_in;
-    Compare(compare_out, src0[cnt], src1[cnt], mode, one_repeat_cnt_in, repeat_times, compare_param);
-    AscendC::PipeBarrier<PIPE_V>();
-    Select(select_out, compare_out, ones, (half)0.0, SELMODE::VSEL_TENSOR_SCALAR_MODE, one_repeat_cnt_half,
-           (do_block_cnt + one_repeat_cnt_half - 1) / one_repeat_cnt_half, select_param);
-    AscendC::PipeBarrier<PIPE_V>();
-    Cast(dst[cnt], select_out, RoundMode::CAST_NONE, do_block_cnt);
+    CompareSelectCastBatch<InT, OutT>(ctx, dst, src0, src1, cnt, one_repeat_cnt_in, repeat_times, one_repeat_cnt_half,
+                                      (do_block_cnt + one_repeat_cnt_half - 1) / one_repeat_cnt_half, do_block_cnt);
     cnt += do_block_cnt;
   }
-  const int32_t tail_cnt = cal_cnt - cnt;
+  int32_t tail_cnt = cal_cnt - cnt;
   if (tail_cnt > 0) {
-    Compare(compare_out, src0[cnt], src1[cnt], mode, tail_cnt, 1, compare_param);
-    AscendC::PipeBarrier<PIPE_V>();
-    Select(select_out, compare_out, ones, (half)0.0, SELMODE::VSEL_TENSOR_SCALAR_MODE, tail_cnt, 1, select_param);
-    AscendC::PipeBarrier<PIPE_V>();
-    Cast(dst[cnt], select_out, RoundMode::CAST_NONE, tail_cnt);
+    CompareSelectCastBatch<InT, OutT>(ctx, dst, src0, src1, cnt, tail_cnt, 1, tail_cnt, 1, tail_cnt);
   }
 }
 
@@ -903,14 +979,14 @@ inline __aicore__ void CompareExtend(const AscendC::LocalTensor<T> &dst,        
                                      CMPMODE mode,                               // compare mode
                                      const uint32_t cal_cnt,                     // total numbers
                                      AscendC::LocalTensor<uint8_t> &tmp_buf) {
-  if (mode != CMPMODE::EQ && mode != CMPMODE::NE && mode != CMPMODE::GT && mode != CMPMODE::GE && mode != CMPMODE::LE) {
-    ASSERT(false && "CompareExtend mode only supports EQ/NE/GT/GE/LE when DataType is int64.");
-  }
-
   if (mode == CMPMODE::EQ || mode == CMPMODE::NE) {
     CompareExtendEQ(dst, src0, src1, mode, cal_cnt, tmp_buf);
   } else if (mode == CMPMODE::LE) {
+    // a <= b 等价于 b >= a：交换操作数后按 GE 比较
     CompareExtendGT(dst, src1, src0, CMPMODE::GE, cal_cnt, tmp_buf);
+  } else if (mode == CMPMODE::LT) {
+    // a < b 等价于 b > a：交换操作数后按 GT 比较
+    CompareExtendGT(dst, src1, src0, CMPMODE::GT, cal_cnt, tmp_buf);
   } else {
     CompareExtendGT(dst, src0, src1, mode, cal_cnt, tmp_buf);
   }

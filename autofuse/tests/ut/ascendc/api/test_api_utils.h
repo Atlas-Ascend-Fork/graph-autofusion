@@ -92,6 +92,24 @@ constexpr inline double DefaultCompare(double a, double b) {
   return (a - b) < atol && (a - b) > (-atol);
 }
 
+// 按比较模式计算 int64 比较的期望结果
+inline bool Int64CompareExpect(CMPMODE mode, int64_t lhs, int64_t rhs) {
+  switch (mode) {
+    case CMPMODE::EQ:
+      return lhs == rhs;
+    case CMPMODE::NE:
+      return lhs != rhs;
+    case CMPMODE::GE:
+      return lhs >= rhs;
+    case CMPMODE::LE:
+      return lhs <= rhs;
+    case CMPMODE::LT:
+      return lhs < rhs;
+    default:
+      return lhs > rhs;
+  }
+}
+
 template <typename T>
 void UnaryTest(
     int size,

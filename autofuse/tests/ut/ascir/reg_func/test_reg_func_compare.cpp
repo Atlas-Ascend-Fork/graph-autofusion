@@ -100,7 +100,8 @@ TEST_F(CalcCompareTmpSizeTest, CalcGeOneAxisTmpSize_ShouldReturnCorrectSize_When
   node->inputs[0].attr.vectorized_strides = {Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcGeTmpSize(*node);
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(af::Symbol(4) * s1, MAX_TMP_BUFFER_SIZE));
+  // 单个向量化轴时不低于设备端 float32 实现的最小 tmp（1120 字节）
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(4) * s1, af::Symbol(1120)), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 /**
@@ -165,7 +166,8 @@ TEST_F(CalcCompareTmpSizeTest, CalcGtOneAxisInt64TmpSize_ShouldReturnCorrectSize
   node->inputs[0].attr.vectorized_strides = {Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcGeTmpSize(*node);
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(af::Symbol(40) * s1, MAX_TMP_BUFFER_SIZE));
+  // 单个向量化轴时不低于设备端 int64 实现的最小 tmp（2336 字节）
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(40) * s1, af::Symbol(2336)), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
