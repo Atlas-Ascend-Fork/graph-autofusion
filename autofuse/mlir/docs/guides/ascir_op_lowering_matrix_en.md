@@ -213,7 +213,7 @@ The `scalar` column: `no` means no scalar input, `2nd` means only the second inp
 | `Trunc` | other | **D3** | — | — | — | — | — | Trunc | — | CalcTruncTmpSizeV2 | no | f16/f32/bf16 | reg-based only |
 | `TruncDiv` | other | **D3** | — | — | — | — | — | TruncDivExtend | trunc_div_reg_base.h | — | no | f16/f32/bf16 | reg-based only |
 | `TruncToInt` | other | **D3** | — | — | — | — | — | TruncToInt | cast_reg_base.h | CalcVoidTmpSizeV2 | no | f16/f32/bf16 | reg-based only |
-| `Ub2ub` | layout | **D0** | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/i8/ui32/ui64 | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/i8/i64/ui32/ui64 | Identical on both sides and no extension header |
+| `Ub2ub` | layout | **D0** | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/bf16/i8/ui32/ui64 | DataCopy | — | — | no | f16/f32/i16/i32/ui8/ui16/bf16/i8/i64/ui32/ui64 | Identical on both sides and no extension header |
 | `Unsupported` | structural | **D0** | Unsupported | — | — | no | n/a | Unsupported | — | — | no | n/a | Identical on both sides and no extension header |
 | `VectorFunc` | structural | **D2** | — | — | — | no | all | — | utils_reg_base.h | — | no | all | Extension header - vs utils_reg_base.h |
 | `Where` | elementwise | **D2** | Where | duplicate.h/where.h | CalcWhereTmpSize | is_scalar_list[0] == false | f16/f32/i16/i32/i64 | WhereExtend | where_reg_base.h | — | !is_scalar_list[0] | f16/f32/i16/i32/ui8/ui16/bf16/i8/i64/ui32/ui64 | API name `Where` vs `WhereExtend`; extension header duplicate.h/where.h vs where_reg_base.h; tmp required vs not |

@@ -677,7 +677,7 @@ REG_ASC_IR(Ub2ub).Input("x", "T").Output("y", "T").Impl(
     v1_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::Ub2ubAscIrAttImpl>(),
                       af::ascir::AscIrImplCreator<af::ascir::Ub2ubAscIrCodegenImpl>(),
                       {{"T", TensorType{DT_INT8, DT_UINT8, DT_INT16, DT_UINT16, DT_INT32, DT_UINT32, DT_UINT64,
-                                        DT_FLOAT16, DT_FLOAT}}}});
+                                        DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
 REG_ASC_IR(LeakyRelu)
     .Input("x", "T")
