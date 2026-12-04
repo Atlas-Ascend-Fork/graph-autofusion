@@ -2775,6 +2775,54 @@ TEST_F(TestCodegenTiling, LargeTilingKeyShouldLogComponentKeysOnHost) {
   EXPECT_EQ(count_logs(small_source), 0U);
 }
 
+TEST_F(TestCodegenTiling, LargeTilingKeyDynamicShouldUseDefaultLaunchTilingKey) {
+  const auto count_logs = [](const std::string &source) {
+    const std::string marker = "AllKernel Lookup end: tilingKey=";
+    size_t count = 0U;
+    size_t pos = 0U;
+    while ((pos = source.find(marker, pos)) != std::string::npos) {
+      ++count;
+      pos += marker.size();
+    }
+    return count;
+  };
+
+  auto multi = GenTilingKeyCountResult({{10U, 10U, 10U, 10U}}, af::Symbol(1));
+  multi.origin_vars = {af::Symbol("dyn0")};
+  ASSERT_FALSE(ascgen_utils::IsTilingKeyCountWithinLimit(multi));
+  ASSERT_FALSE(ascgen_utils::IsFrontendStaticSchedResult(multi));
+
+  const auto files = this->Generate(multi, {}, "", "0");
+  const auto &source = files.at(codegen::kTilingDefAndConstIdentify);
+  // 动态超限时设备侧回落parse分发，二进制仅注册默认key 0，host不得下发真实key
+  EXPECT_EQ(source.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_NE(source.find("context->SetTilingKey(0U)"), std::string::npos);
+  EXPECT_EQ(count_logs(source), 1U);
+}
+
+TEST_F(TestCodegenTiling, WithinLimitDynamicShouldUseComputedLaunchTilingKey) {
+  auto small = GenTilingKeyCountResult({{3U}}, af::Symbol(1));
+  small.origin_vars = {af::Symbol("dyn0")};
+  ASSERT_TRUE(ascgen_utils::IsTilingKeyCountWithinLimit(small));
+  ASSERT_FALSE(ascgen_utils::IsFrontendStaticSchedResult(small));
+
+  const auto files = this->Generate(small, {}, "", "0");
+  const auto &source = files.at(codegen::kTilingDefAndConstIdentify);
+  EXPECT_NE(source.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_EQ(source.find("context->SetTilingKey(0U)"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, StaticOverLimitShouldUseComputedLaunchTilingKey) {
+  const auto multi = GenTilingKeyCountResult({{10U, 10U, 10U, 10U}}, af::Symbol(1));
+  ASSERT_FALSE(ascgen_utils::IsTilingKeyCountWithinLimit(multi));
+  ASSERT_TRUE(ascgen_utils::IsFrontendStaticSchedResult(multi));
+
+  const auto files = this->Generate(multi, {}, "", "0");
+  const auto &source = files.at(codegen::kTilingDefAndConstIdentify);
+  EXPECT_NE(source.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_EQ(source.find("context->SetTilingKey(0U)"), std::string::npos);
+}
+
 TEST_F(TestCodegenTiling, LargeTilingKeyComponentLogShouldSkipEmptyGroupResult) {
   const auto count_logs = [](const std::string &source) {
     const std::string marker = "AllKernel Lookup end: tilingKey=";

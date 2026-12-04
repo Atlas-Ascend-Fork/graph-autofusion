@@ -2437,8 +2437,15 @@ std::string TilingLib::GenNonCubeFusionTilingBody(const ascir::FusedScheduledRes
   if (tiling_key < 0) {
     return ge::GRAPH_FAILED;
   }
-  context->SetTilingKey(static_cast<uint64_t>(tiling_key));
 )";
+    // 静态场景kernel按编译期tiling_key定制编译；动态超限场景设备侧已回落parse-tiling-data分发，
+    // 二进制仅注册默认key 0，若仍下发真实key会因运行时查不到func handle失败(ret 107000)。
+    if (ascgen_utils::IsTilingKeyCountWithinLimit(fused_schedule_result) ||
+        IsFrontendStaticSchedResult(fused_schedule_result)) {
+      ss << "  context->SetTilingKey(static_cast<uint64_t>(tiling_key));" << std::endl;
+    } else {
+      ss << "  context->SetTilingKey(0U);" << std::endl;
+    }
     if (ShouldLogTilingKeyComponents(fused_schedule_result)) {
       ss << GenTilingKeyComponentLog(fused_schedule_result);
     }
