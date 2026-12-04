@@ -809,7 +809,8 @@ af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indi
     // post-Reduce 同构的 outer/inner 分离布局：boundary 覆写为 rank-1（outer=行、
     // inner=尾轴向量化段），tile 行数按 UB 容量求解（多行 tile）。否则 boundary 保持
     // 输出 rank 的整空间合并轴，codegen 会误入整核调用形态（loop_size/block_dim_offset）。
-    // 判定已限定 post_reduce==nullptr（post-Reduce 优先），boundary 此处必为输出 rank。
+    // boundary 覆写仅针对无 post-Reduce 的边界化；与 post-Reduce 并存时（归约前链含
+    // 不可发射算子、或归约尾链消费 IL value）不进本分支，boundary 由上面的归约布局给出。
     if (ascgen_utils::indirect_load::IsSimtBoundaryFusion(indirect_load) && analysis.post_reduce == nullptr) {
       const size_t output_rank = indirect_load->outputs()[0]->attr.axis.size();
       GE_ASSERT_TRUE(output_rank > 1UL, "IndirectLoad SIMT boundary fusion requires a separable row axis, node[%s].",

@@ -527,6 +527,8 @@ af::AscNodePtr GetPostReduceConsumer(const af::AscNodePtr &node);
 af::AscNodePtr GetPostReduceInputProducer(const af::AscNodePtr &node);
 // Returns the SIMT/normal materialization boundary, which may precede the Reduce input.
 af::AscNodePtr GetSimtPostReduceLocalProducer(const af::AscNodePtr &node);
+// Returns true when a node downstream of the post Reduce consumes the IndirectLoad value itself.
+bool IsSimtValueConsumedByPostReduceTail(const af::AscNodePtr &node);
 // Returns the terminal tensor ID of a chain whose API emission is skipped.
 ascir::TensorId FindSkippedChainResultTensor(const af::AscNodePtr &root);
 bool ShouldSkipTpipeTensorCollection(const af::AscNodePtr &node);

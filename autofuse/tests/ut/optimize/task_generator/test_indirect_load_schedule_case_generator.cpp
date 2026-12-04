@@ -452,6 +452,220 @@ af::AscGraph BuildSimtOutputChainChoiceGraph(bool unemittable) {
   return graph;
 }
 
+// [post-Reduce 尾链直接消费 IL value] T5 RMSNorm 片段复刻（fp32/int64，表
+// [32128,4096]、输出 [11,4096]、权重 [4096]）：IL → Store(输出0)；IL → Mul(IL,IL) →
+// Sum(尾轴) → /4096 → +eps → Rsqrt → Mul1(IL, rsqrt) → Mul2(权重广播) → Store1(输出1)。
+// tail_consumes_value=false 时 Mul1 左操作数改为 Add 输出（尾链自身值），IL value 不再
+// 被归约后消费——保持经典 post-Reduce 形态，作零回归对照。
+struct PostReduceNormTailViews {
+  std::vector<af::AxisId> table_axes;
+  std::vector<af::AxisId> out_axes;
+  std::vector<af::Expression> table_repeats;
+  std::vector<af::Expression> table_strides;
+  std::vector<af::Expression> out_repeats;
+  std::vector<af::Expression> out_strides;
+  std::vector<af::Expression> row_repeats;
+  std::vector<af::Expression> row_strides;
+  std::vector<af::Expression> weight_repeats;
+  std::vector<af::Expression> weight_strides;
+  af::Expression table_rows;
+};
+
+PostReduceNormTailViews CreatePostReduceNormTailViews(af::AscGraph &graph) {
+  PostReduceNormTailViews views;
+  views.table_rows = graph.CreateSizeVar(32128L);
+  const af::Expression table_width = graph.CreateSizeVar(4096L);
+  const af::Expression out_rows = graph.CreateSizeVar(11L);
+  const af::Expression out_width = graph.CreateSizeVar(4096L);
+  const af::Expression weight_width = graph.CreateSizeVar(4096L);
+  const auto t0 = graph.CreateAxis("t0", views.table_rows);
+  const auto t1 = graph.CreateAxis("t1", table_width);
+  const auto o0 = graph.CreateAxis("o0", out_rows);
+  const auto o1 = graph.CreateAxis("o1", out_width);
+  (void)graph.CreateAxis("w1", weight_width);
+  views.table_axes = {t0.id, t1.id};
+  views.out_axes = {o0.id, o1.id};
+  views.table_repeats = {views.table_rows, table_width};
+  views.table_strides = {table_width, af::ops::One};
+  views.out_repeats = {out_rows, out_width};
+  views.out_strides = {out_width, af::ops::One};
+  views.row_repeats = {out_rows, af::ops::One};
+  views.row_strides = {af::ops::One, af::ops::Zero};
+  views.weight_repeats = {af::ops::One, weight_width};
+  views.weight_strides = {af::ops::Zero, af::ops::One};
+  return views;
+}
+
+// 索引链与 gather 主体：表/索引 Load → Broadcast → IndirectLoad（axis=0）。
+// indirect_load 由调用方声明并保活（AscOpOutput 不可跨作用域返回）。
+void AddNormTailGather(af::AscGraph &graph, const PostReduceNormTailViews &views,
+                       af::ascir_op::IndirectLoad &indirect_load) {
+  af::ascir_op::Data x("x", graph);
+  x.ir_attr.SetIndex(0);
+  SetNodeView(x, af::DT_FLOAT, views.table_axes, views.table_repeats, views.table_strides);
+  af::ascir_op::Load input_load("input_load");
+  input_load.x = x.y;
+  SetNodeView(input_load, af::DT_FLOAT, views.table_axes, views.table_repeats, views.table_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT64, views.out_axes, views.row_repeats, views.row_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT64, views.out_axes, views.row_repeats, views.row_strides);
+  af::ascir_op::Broadcast index_brc("index_brc");
+  index_brc.x = index_load.y;
+  SetNodeView(index_brc, af::DT_INT64, views.out_axes, views.out_repeats, views.out_strides);
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_brc.y;
+  indirect_load.ir_attr.SetAxis(0L);
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(views.table_rows);
+  SetNodeView(indirect_load, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+}
+
+// IL value 的直接物化输出：Store(输出0)。
+void AddNormTailValueStore(af::AscGraph &graph, const PostReduceNormTailViews &views,
+                           af::ascir_op::IndirectLoad &indirect_load) {
+  af::ascir_op::Store il_store("il_store");
+  il_store.x = indirect_load.y;
+  SetNodeView(il_store, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Output output0("output0");
+  output0.x = il_store.y;
+  output0.ir_attr.SetIndex(0);
+  SetNodeView(output0, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+}
+
+// 常量标量沿行/满秩两级广播展开（复刻前端物化形态）。
+void AddNormTailScalarBroadcast(af::AscGraph &graph, const PostReduceNormTailViews &views, const char *name,
+                                const char *value, af::ascir_op::Broadcast &full) {
+  af::ascir_op::Scalar scalar(name, graph);
+  scalar.ir_attr.SetValue(value);
+  scalar.y.dtype = af::DT_FLOAT;
+  std::string row_name = std::string(name) + "_row";
+  af::ascir_op::Broadcast row(row_name.c_str());
+  row.x = scalar.y;
+  SetNodeView(row, af::DT_FLOAT, views.out_axes, views.row_repeats, views.row_strides);
+  SetVectorApi(row);
+  full.x = row.y;
+  SetNodeView(full, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(full);
+}
+
+// 归约统计与归一化 scale：Mul(IL,IL) → Sum(尾轴) → /4096 → +eps → Rsqrt。
+// reduce_input_is_value=true 时省去 square，Sum 直接消费 IL value。
+void AddNormTailReduceScale(af::AscGraph &graph, const PostReduceNormTailViews &views,
+                            af::ascir_op::IndirectLoad &indirect_load, af::ascir_op::Rsqrt &scale_rsqrt,
+                            af::ascir_op::Add &mean_add, bool reduce_input_is_value) {
+  af::ascir_op::Mul square("square");
+  af::ascir_op::Sum sum("sum");
+  if (reduce_input_is_value) {
+    sum.x = indirect_load.y;
+  } else {
+    square.x1 = indirect_load.y;
+    square.x2 = indirect_load.y;
+    SetNodeView(square, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+    SetVectorApi(square);
+    sum.x = square.y;
+  }
+  sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  SetNodeView(sum, af::DT_FLOAT, views.out_axes, views.row_repeats, views.row_strides);
+  af::ascir_op::Broadcast sum_brc("sum_brc");
+  sum_brc.x = sum.y;
+  SetNodeView(sum_brc, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(sum_brc);
+  af::ascir_op::Broadcast width_brc("width_brc");
+  AddNormTailScalarBroadcast(graph, views, "mean_width", "4096.0", width_brc);
+  af::ascir_op::TrueDiv mean_div("mean_div");
+  mean_div.x1 = sum_brc.y;
+  mean_div.x2 = width_brc.y;
+  SetNodeView(mean_div, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(mean_div);
+  af::ascir_op::Broadcast eps_brc("eps_brc");
+  AddNormTailScalarBroadcast(graph, views, "eps", "1e-06", eps_brc);
+  mean_add.x1 = mean_div.y;
+  mean_add.x2 = eps_brc.y;
+  SetNodeView(mean_add, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(mean_add);
+  scale_rsqrt.x = mean_add.y;
+  SetNodeView(scale_rsqrt, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(scale_rsqrt);
+}
+
+// 归一化尾链：Mul1(scale, IL value) → Mul2(权重广播) → Store(输出1)。
+void AddNormTailWeightedOutput(af::AscGraph &graph, const PostReduceNormTailViews &views,
+                               af::ascir_op::IndirectLoad &indirect_load, af::ascir_op::Rsqrt &scale_rsqrt,
+                               af::ascir_op::Add &mean_add, bool tail_consumes_value) {
+  af::ascir_op::Data weight("weight", graph);
+  weight.ir_attr.SetIndex(2);
+  SetNodeView(weight, af::DT_FLOAT, views.out_axes, views.weight_repeats, views.weight_strides);
+  af::ascir_op::Load weight_load("weight_load");
+  weight_load.x = weight.y;
+  SetNodeView(weight_load, af::DT_FLOAT, views.out_axes, views.weight_repeats, views.weight_strides);
+  af::ascir_op::Broadcast weight_brc("weight_brc");
+  weight_brc.x = weight_load.y;
+  SetNodeView(weight_brc, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(weight_brc);
+  af::ascir_op::Mul tail_mul("tail_mul");
+  tail_mul.x1 = tail_consumes_value ? indirect_load.y : mean_add.y;
+  tail_mul.x2 = scale_rsqrt.y;
+  SetNodeView(tail_mul, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(tail_mul);
+  af::ascir_op::Mul weighted("weighted");
+  weighted.x1 = weight_brc.y;
+  weighted.x2 = tail_mul.y;
+  SetNodeView(weighted, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  SetVectorApi(weighted);
+  af::ascir_op::Store store1("store1");
+  store1.x = weighted.y;
+  SetNodeView(store1, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+  af::ascir_op::Output output1("output1");
+  output1.x = store1.y;
+  output1.ir_attr.SetIndex(1);
+  SetNodeView(output1, af::DT_FLOAT, views.out_axes, views.out_repeats, views.out_strides);
+}
+
+void SetPostReduceNormTailApis(af::AscGraph &graph) {
+  const auto set_api = [&graph](const char *name, af::ComputeType compute_type, af::ApiType api_type,
+                                af::ComputeUnit unit) {
+    const auto node = graph.FindNode(name);
+    if (node == nullptr) {
+      ADD_FAILURE() << "node[" << name << "] is missing in the norm tail graph.";
+      return;
+    }
+    node->attr.api.compute_type = compute_type;
+    node->attr.api.type = api_type;
+    node->attr.api.unit = unit;
+  };
+  for (const char *name : {"x", "index", "weight", "output0", "output1"}) {
+    set_api(name, af::ComputeType::kComputeInvalid, af::ApiType::kAPITypeBuffer, af::ComputeUnit::kUnitNone);
+  }
+  for (const char *name : {"input_load", "index_load", "weight_load"}) {
+    set_api(name, af::ComputeType::kComputeLoad, af::ApiType::kAPITypeCompute, af::ComputeUnit::kUnitMTE2);
+  }
+  set_api("indirect_load", af::ComputeType::kComputeLoad, af::ApiType::kAPITypeCompute, af::ComputeUnit::kUnitVector);
+  // sum 的 compute_type（kComputeReduce）由建图处设置，此处只补齐类型与执行单元。
+  set_api("sum", af::ComputeType::kComputeReduce, af::ApiType::kAPITypeCompute, af::ComputeUnit::kUnitVector);
+  for (const char *name : {"il_store", "store1"}) {
+    set_api(name, af::ComputeType::kComputeStore, af::ApiType::kAPITypeCompute, af::ComputeUnit::kUnitMTE2);
+  }
+}
+
+af::AscGraph BuildPostReduceNormTailGraph(bool tail_consumes_value, bool reduce_input_is_value = false) {
+  af::AscGraph graph("indirect_load_post_reduce_value_tail_ut_graph");
+  const auto views = CreatePostReduceNormTailViews(graph);
+  // 跨链连接的算子由本函数声明并保活（AscOpOutput 不可跨作用域返回）。
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  af::ascir_op::Rsqrt scale_rsqrt("scale_rsqrt");
+  af::ascir_op::Add mean_add("mean_add");
+  AddNormTailGather(graph, views, indirect_load);
+  AddNormTailValueStore(graph, views, indirect_load);
+  AddNormTailReduceScale(graph, views, indirect_load, scale_rsqrt, mean_add, reduce_input_is_value);
+  AddNormTailWeightedOutput(graph, views, indirect_load, scale_rsqrt, mean_add, tail_consumes_value);
+  SetPostReduceNormTailApis(graph);
+  return graph;
+}
+
 // rank4/axis2 常量 shape 图（结构同 BuildIndirectLoadGraph）：input [1024,8,table_rows,16]、
 // index/output [outer0,outer1,16,16]，用于验证 SK 窗口语义仅在"全量驻留估算超出平台 UB"时记录。
 // 全量驻留估算 = outer0*outer1*16*table_rows*2（input 缓存） + 4*outer0*outer1*16*16（offsets）。
@@ -1609,6 +1823,117 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SimtKeepsEvaluatorFoldingWhenOutputC
   EXPECT_FALSE(metadata.simt.has_post_reduce);
   ASSERT_FALSE(metadata.simt.output_chains.empty());
   EXPECT_FALSE(metadata.simt.output_chains[0].local_target);
+}
+
+// [post-Reduce 尾链直接消费 IL value] 标量求值器只有一个 UB 目标且留给归约输入，
+// 归约后的普通向量代码读不到 IL value——此类图必须降级边界化：SIMT 只做 gather
+// （value 逐 tile 写 UB 局部目标），Reduce 之前的 producer 链（square）与归约后尾链
+// 均转普通调度。修复前该形态保持经典 post-Reduce：IL 输出 id 重定向到 square 输出
+// buffer，尾链读到的 value²（且被原地归约踩写），即 T5 RMSNorm 精度回归。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtBoundaryFusionDemotesPostReduceValueTail) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  auto graph = BuildPostReduceNormTailGraph(true);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt_iter, graphs.end());
+  auto &simt_graph = *simt_iter;
+  const auto indirect_load = simt_graph.FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  const auto square = simt_graph.FindNode("square");
+  ASSERT_NE(square, nullptr);
+  const auto tail_mul = simt_graph.FindNode("tail_mul");
+  ASSERT_NE(tail_mul, nullptr);
+
+  EXPECT_TRUE(ascgen_utils::indirect_load::IsSimtBoundaryFusion(indirect_load));
+  EXPECT_EQ(ascgen_utils::indirect_load::GetTemplateRole(indirect_load),
+            ascgen_utils::indirect_load::TemplateRole::kSimtOp);
+  // Reduce 之前的 producer 链与尾链全部退出求值器（角色清零，普通 VF 发射）。
+  EXPECT_EQ(ascgen_utils::indirect_load::GetTemplateRole(square), ascgen_utils::indirect_load::TemplateRole::kNone);
+  EXPECT_EQ(ascgen_utils::indirect_load::GetTemplateRole(tail_mul), ascgen_utils::indirect_load::TemplateRole::kNone);
+  // metadata：空链 local target（value 直写，result=target=value tensor），不再声称
+  // post-Reduce 合成链。
+  ascgen_utils::indirect_load::IndirectLoadLoweringMetadata metadata;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetLoweringMetadata(indirect_load, metadata), af::SUCCESS);
+  EXPECT_FALSE(metadata.simt.has_post_reduce);
+  ASSERT_EQ(metadata.simt.output_chains.size(), 1UL);
+  EXPECT_TRUE(metadata.simt.output_chains[0].local_target);
+  EXPECT_TRUE(metadata.simt.output_chains[0].node_names.empty());
+  EXPECT_EQ(metadata.simt.output_chains[0].result_tensor_id, metadata.simt.value_tensor_id);
+  EXPECT_EQ(metadata.simt.output_chains[0].target_tensor_id, metadata.simt.value_tensor_id);
+  EXPECT_EQ(metadata.simt.output_result_tensor_id, metadata.simt.value_tensor_id);
+}
+
+// [零回归对照] 尾链不消费 IL value（Mul1 左操作数为尾链自身值）时判定不触发：
+// 保持经典 post-Reduce（producer 链折叠进求值器、local target 为 square 输出）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtKeepsPostReduceFoldingWhenTailSkipsValue) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  auto graph = BuildPostReduceNormTailGraph(false);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt_iter, graphs.end());
+  auto &simt_graph = *simt_iter;
+  const auto indirect_load = simt_graph.FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  const auto square = simt_graph.FindNode("square");
+  ASSERT_NE(square, nullptr);
+
+  EXPECT_FALSE(ascgen_utils::indirect_load::IsSimtBoundaryFusion(indirect_load));
+  EXPECT_EQ(ascgen_utils::indirect_load::GetTemplateRole(square),
+            ascgen_utils::indirect_load::TemplateRole::kSimtInlineTransform);
+  ascgen_utils::indirect_load::IndirectLoadLoweringMetadata metadata;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetLoweringMetadata(indirect_load, metadata), af::SUCCESS);
+  EXPECT_TRUE(metadata.simt.has_post_reduce);
+  // 经典形态链集合 = IL value 的 GM 直写链（il_store→输出0）+ post-Reduce 合成局部链
+  // （square），与修复前 T5 kernel 的 kGmOutputCount=1/kUbOutputCount=1 同构。
+  ASSERT_EQ(metadata.simt.output_chains.size(), 2UL);
+  const auto local_chain = std::find_if(
+      metadata.simt.output_chains.begin(), metadata.simt.output_chains.end(),
+      [](const ascgen_utils::indirect_load::SimtOutputChainMetadata &chain) { return chain.local_target; });
+  ASSERT_NE(local_chain, metadata.simt.output_chains.end());
+  EXPECT_EQ(local_chain->result_tensor_id, square->outputs()[0]->attr.mem.tensor_id);
+  EXPECT_EQ(metadata.simt.output_result_tensor_id, square->outputs()[0]->attr.mem.tensor_id);
+}
+
+// [触发边界] 归约直接消费 IL value 且尾链也消费 IL value：经典 post-Reduce 的输出重定向
+// 为空操作（UB 局部目标就是 value tensor），且 value 另有读者、不会被归约原地复用，
+// 经典形态本身正确——不得降级，也不得被"无法供出 value"的拒绝误伤。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtKeepsPostReduceWhenReduceConsumesValueDirectly) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  auto graph = BuildPostReduceNormTailGraph(true, true);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt_iter, graphs.end());
+  auto &simt_graph = *simt_iter;
+  const auto indirect_load = simt_graph.FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  EXPECT_EQ(simt_graph.FindNode("square"), nullptr);
+
+  EXPECT_FALSE(ascgen_utils::indirect_load::IsSimtBoundaryFusion(indirect_load));
+  ascgen_utils::indirect_load::IndirectLoadLoweringMetadata metadata;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetLoweringMetadata(indirect_load, metadata), af::SUCCESS);
+  EXPECT_TRUE(metadata.simt.has_post_reduce);
+  // 合成局部链的 result/target 就是 IL value tensor（重定向为空操作）。
+  EXPECT_EQ(metadata.simt.output_result_tensor_id, indirect_load->outputs()[0]->attr.mem.tensor_id);
+  const auto local_chain = std::find_if(
+      metadata.simt.output_chains.begin(), metadata.simt.output_chains.end(),
+      [](const ascgen_utils::indirect_load::SimtOutputChainMetadata &chain) { return chain.local_target; });
+  ASSERT_NE(local_chain, metadata.simt.output_chains.end());
+  EXPECT_EQ(local_chain->result_tensor_id, indirect_load->outputs()[0]->attr.mem.tensor_id);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, SimtSetsDcacheAndUsesUnifiedVectorizedAxisWithoutReduce) {
