@@ -390,24 +390,29 @@ graphStatus FormatRefiner::ForwardInferProcess(std::deque<NodePtr> &nodes, const
 
 void FormatRefiner::RefreshOriginFormatOfAnchor(const std::vector<NodePtr> &anchor_points) {
   for (const auto &node : anchor_points) {
+    if ((node == nullptr) || (node->GetOpDesc() == nullptr)) {
+      continue;
+    }
     for (const auto &input_desc : node->GetOpDesc()->GetAllInputsDescPtr()) {
+      GE_IF_BOOL_EXEC(input_desc == nullptr, continue);
       // single op support private format set, its origin format should not be override
       const auto ori_format = input_desc->GetOriginFormat();
       const auto format = input_desc->GetFormat();
       if (TypeUtilsInner::IsInternalFormat(format)) {
         continue;
       }
-      if ((input_desc != nullptr) && ((ori_format == FORMAT_ND) || (ori_format == FORMAT_RESERVED))) {
+      if ((ori_format == FORMAT_ND) || (ori_format == FORMAT_RESERVED)) {
         input_desc->SetOriginFormat(input_desc->GetFormat());
       }
     }
     for (const auto &output_desc : node->GetOpDesc()->GetAllOutputsDescPtr()) {
+      GE_IF_BOOL_EXEC(output_desc == nullptr, continue);
       const auto ori_format = output_desc->GetOriginFormat();
       const auto format = output_desc->GetFormat();
       if (TypeUtilsInner::IsInternalFormat(format)) {
         continue;
       }
-      if ((output_desc != nullptr) && ((ori_format == FORMAT_ND) || (ori_format == FORMAT_RESERVED))) {
+      if ((ori_format == FORMAT_ND) || (ori_format == FORMAT_RESERVED)) {
         output_desc->SetOriginFormat(output_desc->GetFormat());
       }
     }

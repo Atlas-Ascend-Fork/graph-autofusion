@@ -95,7 +95,7 @@ inline __aicore__ void CompareScalarExtend(const AscendC::LocalTensor<T> &dst,  
   BinaryRepeatParams sel_params;
   sel_params.src0BlkStride = 0;
   sel_params.src0RepStride = 0;
-  sel_params.src1RepStride = 0;
+  sel_params.src1BlkStride = 0;
   sel_params.src1RepStride = 0;
 
   uint32_t max_buf_size = sub_res_buf.GetSize();
@@ -451,7 +451,7 @@ inline __aicore__ void CompareExtendEQ(const AscendC::LocalTensor<T> &dst,      
   BinaryRepeatParams sel_params;
   sel_params.src0BlkStride = 0;
   sel_params.src0RepStride = 0;
-  sel_params.src1RepStride = 0;
+  sel_params.src1BlkStride = 0;
   sel_params.src1RepStride = 0;
 
   uint32_t max_buf_size = sub_res_buf.GetSize();

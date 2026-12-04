@@ -48,7 +48,7 @@ bool IsSupportInplace(const af::AscNodePtr &node) {
   for (const auto &input_node : node->GetInDataNodes()) {
     if (input_node->GetOutDataNodesSize() > 1U) {
       GELOGD("Node %s[%s] has %u outputs, does not support inplace.", input_node->GetTypePtr(),
-             input_node->GetNamePtr());
+             input_node->GetNamePtr(), input_node->GetOutDataNodesSize());
       return false;
     }
   }
