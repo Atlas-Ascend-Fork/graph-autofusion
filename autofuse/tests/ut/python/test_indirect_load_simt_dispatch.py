@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Execute production dispatch control flow with launch/MTE observation stubs.
+"""Execute production dispatch control flow with launch/MTE/wide observation stubs.
 
 This host-only test checks thread selection, not SIMT execution or performance.
 """
@@ -47,7 +47,9 @@ def test_dispatch_thread_tiers_and_mte_priority(tmp_path):
 #define __gm__
 static uint32_t launched;
 static uint32_t mte_calls;
+static uint32_t wide_calls;
 static bool mte_handles;
+static bool wide_handles;
 struct Body { struct OutputTargets {}; };
 template <typename OffsetT, bool Embedding> struct Policy {
   using OffsetType = OffsetT;
@@ -68,6 +70,12 @@ bool TryIndirectLoadSimtEmbeddingMte(X *, typename FusedBody::OutputTargets, Con
   ++mte_calls;
   return mte_handles;
 }
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
+bool TryIndirectLoadSimtWide(X *, typename FusedBody::OutputTargets, Context, uint32_t,
+                             typename AddressPolicy::OffsetType, AddressPolicy) {
+  ++wide_calls;
+  return wide_handles;
+}
 """
         + _definition(source, "IndirectLoadUse2048Threads")
         + "\n"
@@ -79,19 +87,25 @@ template <typename OffsetT, bool Embedding> int Check() {
   for (auto n : sizes) {
     const uint32_t expected = n <= 32 ? 32 : n <= 128 ? 128 : n <= 256 ? 256 :
                               n <= 512 ? 512 : n <= 1024 || sizeof(OffsetT) == 8 ? 1024 : 2048;
-    launched = mte_calls = 0;
+    launched = mte_calls = wide_calls = 0;
     mte_handles = false;
+    wide_handles = false;
     DispatchIndirectLoadSimt<float, Body>(nullptr, {}, 0, n, OffsetT(17), Policy<OffsetT, Embedding>{});
-    if (launched != expected || mte_calls != uint32_t(Embedding)) {
-      printf("FAIL size=%u width=%zu embedding=%d launched=%u expected=%u\n",
-             n, sizeof(OffsetT), Embedding, launched, expected);
+    if (launched != expected || mte_calls != uint32_t(Embedding) || wide_calls != 1U) {
+      printf("FAIL size=%u width=%zu embedding=%d launched=%u expected=%u wide=%u\n",
+             n, sizeof(OffsetT), Embedding, launched, expected, wide_calls);
       return 1;
     }
     if constexpr (Embedding) {
-      launched = mte_calls = 0;
+      launched = mte_calls = wide_calls = 0;
       mte_handles = true;
       DispatchIndirectLoadSimt<float, Body>(nullptr, {}, 0, n, OffsetT(17), Policy<OffsetT, Embedding>{});
-      if (launched != 0 || mte_calls != 1) return 2;
+      if (launched != 0 || mte_calls != 1 || wide_calls != 0U) return 2;
+      launched = mte_calls = wide_calls = 0;
+      mte_handles = false;
+      wide_handles = true;
+      DispatchIndirectLoadSimt<float, Body>(nullptr, {}, 0, n, OffsetT(17), Policy<OffsetT, Embedding>{});
+      if (launched != 0 || mte_calls != 1 || wide_calls != 1U) return 3;
     }
   }
   return 0;
@@ -99,7 +113,7 @@ template <typename OffsetT, bool Embedding> int Check() {
 int main() {
   int result = Check<uint32_t, false>() | Check<uint64_t, false>() |
                Check<uint32_t, true>() | Check<uint64_t, true>();
-  if (!result) puts("PASS: 68 dispatch cases + 34 MTE priority cases");
+  if (!result) puts("PASS: 68 dispatch cases + 34 MTE priority cases + 34 wide priority cases");
   return result;
 }
 """
@@ -123,7 +137,10 @@ int main() {
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
     result = subprocess.run([str(binary)], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "PASS: 68 dispatch cases + 34 MTE priority cases" in result.stdout
+    assert (
+        "PASS: 68 dispatch cases + 34 MTE priority cases + 34 wide priority cases"
+        in result.stdout
+    )
 
 
 def test_embedding_rows_launch_guards(tmp_path):
@@ -367,5 +384,171 @@ int main() {
     )
     driver.write_text(driver_source)
     binary = tmp_path / "illegal"
+    subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_wide_launch_guards(tmp_path):
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("g++ is required")
+    source = HEADER.read_text()
+    driver = tmp_path / "wide.cpp"
+    driver.write_text(
+        r"""
+#include <cstdint>
+#include <type_traits>
+#include <initializer_list>
+#define __aicore__
+#define __gm__
+static int launches;
+namespace Simt {
+struct Dim3 { explicit Dim3(unsigned) {} };
+template <auto Fn, typename... Args> void VF_CALL(Args...) { ++launches; }
+}
+template <uint32_t, typename, typename, typename, typename>
+void IndirectLoadSimtWideKernel() {}
+template <bool Embedding> struct Policy {
+  using OffsetType = uint32_t;
+  static constexpr bool kEmbedding = Embedding;
+  uint32_t shape[6] = {64, 64, 64, 1, 1, 0};
+  uint32_t input_axis_stride = 64;
+};
+struct Body {
+  using PrimaryOutputType = float;
+  static constexpr unsigned kGmOutputCount = 1, kUbOutputCount = 0;
+  struct OutputTargets { float *output0; };
+};
+struct DualOutputBody {
+  using PrimaryOutputType = float;
+  static constexpr unsigned kGmOutputCount = 2, kUbOutputCount = 0;
+  struct OutputTargets { float *output0; };
+};
+"""
+        + _definition(source, "IndirectLoadUse2048Threads")
+        + "\n"
+        + _definition(source, "IndirectLoadSimtWideEligible")
+        + "\n"
+        + _definition(source, "IndirectLoadSimtWideAligned")
+        + "\n"
+        + _definition(source, "TryIndirectLoadSimtWide")
+        + r"""
+alignas(8) static char buffer[32];
+int main() {
+  Policy<true> p;
+  float *aligned = reinterpret_cast<float *>(buffer);
+  float *misaligned = reinterpret_cast<float *>(buffer + 4);
+  auto run = [&](uint32_t size, uint32_t offset) {
+    return TryIndirectLoadSimtWide<float, Body>(aligned, {aligned}, 0, size, offset, p);
+  };
+  if (!run(32768, 0) || launches != 1) return 1;
+  if (!run(65536, 64) || launches != 2) return 2;
+  if (run(32767, 0) || run(32768, 1)) return 3;
+  p.shape[3] = 2;
+  if (run(32768, 0)) return 4;
+  p.shape[3] = 1;
+  p.shape[1] = 63;
+  if (run(32768, 0)) return 5;
+  p.shape[1] = 64;
+  p.input_axis_stride = 63;
+  if (run(32768, 0)) return 6;
+  p.input_axis_stride = 64;
+  if (TryIndirectLoadSimtWide<double, Body>(reinterpret_cast<double *>(buffer), {aligned}, 0, 32768, 0, p))
+    return 7;
+  if (TryIndirectLoadSimtWide<float, Body>(aligned, {aligned}, 0, 32768, 0, Policy<false>{})) return 8;
+  if (TryIndirectLoadSimtWide<float, DualOutputBody>(aligned, {aligned}, 0, 32768, 0, p)) return 9;
+  if (TryIndirectLoadSimtWide<float, Body>(misaligned, {aligned}, 0, 32768, 0, p)) return 10;
+  if (TryIndirectLoadSimtWide<float, Body>(aligned, {misaligned}, 0, 32768, 0, p)) return 11;
+  for (uint32_t width : {16U, 64U, 128U}) {
+    p.shape[1] = width;
+    p.input_axis_stride = width;
+    if (!run(64 * width, width)) return 12;
+  }
+  // [负索引支持] NegativeSupport 开启时宽单元不参选（地址计算未覆盖索引回绕），回退泛型
+  // 逐元素路径；其余参选条件保持满足，验证 guard 单独生效。
+  p.shape[1] = 64;
+  p.input_axis_stride = 64;
+  if (TryIndirectLoadSimtWide<float, Body, int, Policy<true>, true>(aligned, {aligned}, 0, 32768, 0, p))
+    return 14;
+  return launches == 5 ? 0 : 13;
+}
+"""
+    )
+    binary = tmp_path / "wide"
+    subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_wide_kernel_coordinates(tmp_path):
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("g++ is required")
+    source = HEADER.read_text()
+    driver = tmp_path / "wide_coordinates.cpp"
+    driver.write_text(
+        r"""
+#include <cstdint>
+#include <vector>
+#include <cassert>
+#define __simt_vf__
+#define __aicore__
+#define __gm__
+#define LAUNCH_BOUND(x)
+struct { uint32_t x; } threadIdx, blockDim;
+struct Address {
+  uint32_t index_offset;
+  uint32_t input_base;
+  uint32_t coord_axis;
+  uint32_t axis_prefix;
+};
+struct Policy {
+  using OffsetType = uint32_t;
+  static constexpr bool kEmbedding = true;
+  static constexpr bool kUsesInputAxis = true;
+  uint32_t input_axis_stride = 16;
+  Address GetAddress(uint32_t output_index) const {
+    const uint32_t row = output_index / 16;
+    const uint32_t inner = output_index - row * 16;
+    return Address{row, inner, row, row};
+  }
+};
+struct Context { const uint32_t *indices; };
+struct Body {
+  struct OutputTargets { float *output0; };
+  using PrimaryOutputType = float;
+  static constexpr unsigned kGmOutputCount = 1, kUbOutputCount = 0;
+  static uint32_t Index(uint32_t oi, uint32_t row, Context c) {
+    assert(oi / 16 == row);
+    return c.indices[row];
+  }
+  struct OutputPack { float output0; };
+  static OutputPack Outputs(float v, uint32_t oi, uint32_t index, uint32_t axis, uint32_t prefix, Context) {
+    assert(index == axis && axis == prefix);
+    uint32_t col = oi - prefix * 16;
+    assert(col < 16);
+    return OutputPack{v + float(col)};
+  }
+};
+"""
+        + _definition(source, "IndirectLoadSimtWideKernel")
+        + r"""
+int main() {
+  std::vector<float> table(40 * 16), output(40 * 16, -1);
+  std::vector<uint32_t> indices(40);
+  for (unsigned r = 0; r < 40; ++r) indices[r] = 39 - r;
+  for (unsigned i = 0; i < table.size(); ++i) table[i] = float(i);
+  Policy p;
+  blockDim.x = 64;
+  for (threadIdx.x = 0; threadIdx.x < 64; ++threadIdx.x)
+    IndirectLoadSimtWideKernel<64, float, Body, Context, Policy>(
+        table.data(), {output.data()}, {indices.data()}, 32 * 16, 16, p);
+  for (unsigned r = 1; r < 33; ++r)
+    for (unsigned col = 0; col < 16; ++col)
+      assert(output[r * 16 + col] == table[indices[r] * 16 + col] + float(col));
+  assert(output[0] == -1 && output[33 * 16] == -1);
+}
+"""
+    )
+    binary = tmp_path / "wide_coordinates"
     subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
