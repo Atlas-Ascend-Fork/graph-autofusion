@@ -70,6 +70,9 @@ struct TemplateAxes {
   af::AxisId tile_inner_axis = af::kIdNone;
   std::vector<af::AxisId> vectorized_axes;
   bool synthetic_outer = false;
+  // Tile-outer units of a runtime-sized single-axis SIMT region count this many elements each
+  // (the tile inner stays one element). 0 when the tile axes count elements.
+  int64_t tile_group_elements = 0;
 };
 
 struct LogicalTensorView {
