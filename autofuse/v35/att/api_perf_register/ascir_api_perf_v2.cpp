@@ -21,6 +21,7 @@
 #include "api_perf_register/ascendc_api_perf.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "ascir_ops.h"
+#include "indirect_load_utils.h"
 namespace att {
 namespace {
 constexpr int32_t kMaxDmaLen = 4;
@@ -1428,6 +1429,42 @@ af::Status IsInfApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_s
   return af::SUCCESS;
 }
 
+namespace indirect_load_bag_calibration_v2 {
+// [embedding-bag 行搬运] 每次调用的固定开销与每个 4 字节元素的线性项。真机（Ascend 910D）
+// 微基准：行宽 128，每次调用 100 / 200 / 400 行耗时 5.7 / 7.1 / 12.2 us，即固定开销约
+// 4.3 us、每行约 14 ns；调用方已按每核串行轮数倍乘。
+constexpr double kCallCycles = 8600.0;
+constexpr double kCyclesPerElement = 0.22;
+}  // namespace indirect_load_bag_calibration_v2
+
+af::Status IndirectLoadApi(const std::vector<TensorShapeInfo> &input_shapes,
+                           const std::vector<TensorShapeInfo> &output_shapes, const NodeInfo &node,
+                           PerfOutputInfo &perf_res) {
+  // 行搬运实现的代价随每次调用搬运的行数增长，且每次调用有固定开销（SIMT 子 kernel 发起与
+  // 跨引擎同步）；单位代价会让求解器一味减少块数、增加每核串行轮数。
+  namespace indirect_load = ascgen_utils::indirect_load;
+  indirect_load::Implementation implementation = indirect_load::Implementation::kDefault;
+  indirect_load::TemplateLogicalView logical_view;
+  int64_t payload = 0L;
+  int64_t tail = 0L;
+  if (node.node_ptr == nullptr || indirect_load::GetImplementation(node.node_ptr, implementation) != af::SUCCESS ||
+      implementation != indirect_load::Implementation::kEmbeddingBagReduce ||
+      indirect_load::GetTemplateLogicalView(node.node_ptr, logical_view) != af::SUCCESS ||
+      !logical_view.output.sizes[1].GetConstValue(payload) || !logical_view.output.sizes[2].GetConstValue(tail) ||
+      output_shapes.size() != 1UL || output_shapes.front().dims.size() != 2UL) {
+    return GetPerfFunc(kUnitVector)(input_shapes, output_shapes, node, perf_res);
+  }
+  using namespace indirect_load_bag_calibration_v2;
+  // 每次调用驻留的行数：块内输出对数（输出首维）跨的 gather 轴组数 × 尾轴长度，
+  // 组数上界 = Floor((pairs - 1) / payload) + 2（首尾各可能是不完整组）。
+  const Expr &pairs = output_shapes.front().dims.front();
+  const Expr groups = af::sym::Floor(af::sym::Div(pairs - af::Symbol(1L), af::Symbol(payload))) + af::Symbol(2L);
+  perf_res.pipe_res[PipeType::AIV_VEC] =
+      CreateExpr(kCallCycles) +
+      groups * CreateExpr(static_cast<double>(tail) * static_cast<double>(payload) * kCyclesPerElement);
+  return af::SUCCESS;
+}
+
 af::Status SoftmaxApi(const std::vector<TensorShapeInfo> &input_shapes,
                       const std::vector<TensorShapeInfo> &output_shapes, [[maybe_unused]] const NodeInfo &node,
                       PerfOutputInfo &perf_res) {
@@ -1596,7 +1633,7 @@ ApiPerfRegister<ApiPerf> add_api_perf_v2(ApiPerfRegisterV2(kAdd, kAdd + "V2", nu
                                                            &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> gather_api_perf_v2(ApiPerfRegisterV2(kGather, kGather, nullptr, &perf_param_table_v2,
                                                               &tiling_schedule_config_table_v2));
-ApiPerfRegister<ApiPerf> indirect_load_api_perf_v2(ApiPerfRegisterV2(kIndirectLoad, kUnitVector, nullptr,
+ApiPerfRegister<ApiPerf> indirect_load_api_perf_v2(ApiPerfRegisterV2(kIndirectLoad, ascir_v2::IndirectLoadApi, nullptr,
                                                                      &perf_param_table_v2,
                                                                      &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> abs_api_perf_v2(ApiPerfRegisterV2(kAbs, kAbs + "V2", nullptr, &perf_param_table_v2,

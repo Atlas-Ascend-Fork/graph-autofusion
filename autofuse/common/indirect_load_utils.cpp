@@ -20,6 +20,7 @@
 #include "ascir_ops.h"
 #include "ascir_ops_utils.h"
 #include "ascendc_ir/ascendc_ir_core/ascendc_ir_def.h"
+#include "common/platform_context.h"
 #include "common_utils.h"
 #include "graph/symbolizer/symbolic_utils.h"
 #include "schedule_result.h"
@@ -36,7 +37,6 @@ constexpr char kTemplateTileInnerAxisAttr[] = "af.internal.indirect_load.tile_in
 constexpr char kTemplateVectorizedAxesAttr[] = "af.internal.indirect_load.vectorized_axes";
 constexpr char kTemplateSyntheticOuterAttr[] = "af.internal.indirect_load.synthetic_outer";
 constexpr char kTemplateTileGroupElementsAttr[] = "af.internal.indirect_load.tile_group_elements";
-constexpr char kImplementationAttr[] = "af.internal.indirect_load.implementation";
 constexpr char kSimdInputInnerAxisHintAttr[] = "af.internal.indirect_load.simd_input_inner_axis";
 constexpr char kSimtGroupMemberAttr[] = "af.internal.indirect_load.simt_group_member";
 constexpr char kSimtBoundaryFusionAttr[] = "af.internal.indirect_load.simt_boundary_fusion";
@@ -2293,9 +2293,211 @@ af::Status GetImplementation(const af::AscNodePtr &node, Implementation &impleme
   const auto op_desc = node->GetOpDesc();
   GE_ASSERT_NOTNULL(op_desc);
   implementation = static_cast<Implementation>(op_desc->TryGetExtAttr(kImplementationAttr, -1L));
-  GE_ASSERT_TRUE(implementation == Implementation::kDefault || implementation == Implementation::kGatherApi,
+  GE_ASSERT_TRUE(implementation == Implementation::kDefault || implementation == Implementation::kGatherApi ||
+                     implementation == Implementation::kEmbeddingBagReduce,
                  "IndirectLoad implementation is missing or invalid, node = %s", node->GetNamePtr());
   return af::SUCCESS;
+}
+
+// [embedding-bag 规约直出] 形态判定：Rank3 embedding-bag（gather axis=0、index 沿
+// payload 维广播、表行内列 dense、表行不随尾轴变化、输出稠密）+ 尾轴单 Sum 的直接
+// post-Reduce。该形态下 AR 布局（行=输出对、行内=尾轴）使 gather 的表行方向与规约
+// 行内方向正交，逐元素读散 + 行号重复解析；专用实现以 RA 布局（行=(gather 轴,尾轴)、
+// 行内=payload 列）整行搬运后分组规约。判据全部来自静态可证的布局特征，任一动态/
+// 不匹配即保持既有实现。判定拆分为消费者形态/布局/载荷/UB 可行四组子判据。
+
+namespace indirect_load_detail {
+// 消费者形态：Sum 是 IndirectLoad 的直接唯一 post-Reduce（FindPostReduceChain 为
+// 传递 BFS，可能返回非直接消费者，需显式校验生产者回链与 IL 单出边）。
+// 单出边判定内联实现（与 v35/ascir/reg_func/reduce_reuse_utils.h 的 HasSingleOutNode
+// 同语义），避免 common 层对 v35 头的跨层 include 依赖。
+bool IsBagReduceConsumerShape(const af::AscNodePtr &indirect_load, const af::AscNodePtr &reduce) {
+  if (reduce == nullptr || !af::ops::IsOps<af::ascir_op::Sum>(reduce) || reduce->inputs().size() != 1UL ||
+      reduce->outputs().size() != 1UL) {
+    return false;
+  }
+  return GetInputProducer(reduce, 0UL) == indirect_load && indirect_load->GetOutAllNodes().size() == 1UL;
+}
+
+// 布局判据（索引与输出）：索引物理视图 [gather 轴, payload, 尾轴] 的行距 = 尾轴长度、payload 维
+// 步长 = 0、尾轴步长 = 1——行搬运 kernel 以 (组号 * 尾轴长度 + lookup) 为索引逻辑序号；输出
+// 视图稠密 [payload * 尾轴长度, 尾轴长度, 1]——行首元素的输出逻辑序号为
+// 组号 * payload * 尾轴长度 + lookup。
+bool IsBagReduceIndexOutputLayout(const TemplateLogicalView &logical_view,
+                                  const std::vector<af::Expression> &index_strides) {
+  if (index_strides.size() != 3UL || logical_view.output.strides.size() != 3UL) {
+    return false;
+  }
+  const af::Expression tail_size = logical_view.output.sizes[2];
+  const af::Expression tail_stride = index_strides[2];
+  // 索引物理视图：行距 = 尾轴长度、payload 维 stride = 0、尾轴 stride = 1。
+  if (af::SymbolicUtils::StaticCheckEq(index_strides[0], tail_size) != af::TriBool::kTrue ||
+      af::SymbolicUtils::StaticCheckEq(index_strides[1], af::sym::kSymbolZero) != af::TriBool::kTrue ||
+      af::SymbolicUtils::StaticCheckEq(tail_stride, af::sym::kSymbolOne) != af::TriBool::kTrue) {
+    return false;
+  }
+  return af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[1], tail_size) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[2], af::sym::kSymbolOne) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(logical_view.output.strides[0], logical_view.output.sizes[1] * tail_size) ==
+             af::TriBool::kTrue;
+}
+
+// 布局判据：Rank3、归约轴 == value 尾轴（Reduce 输出尾轴 repeat=1 且 stride==0）、
+// 表行内列 dense（payload 维 input stride==1）、表行不随尾轴变化（尾轴维 stride==0）。
+bool IsBagReduceLogicalLayout(const TemplateLogicalView &logical_view, const af::AscTensorAttr &value_attr,
+                              const af::AscTensorAttr &reduce_out, const std::vector<af::Expression> &index_strides) {
+  if (logical_view.input.sizes.size() != 3UL || logical_view.input.strides.size() != 3UL ||
+      value_attr.axis.size() != 3UL || value_attr.repeats.size() != 3UL || value_attr.strides.size() != 3UL ||
+      reduce_out.repeats.size() != 3UL || reduce_out.strides.size() != 3UL) {
+    return false;
+  }
+  if (af::SymbolicUtils::StaticCheckEq(reduce_out.repeats[2], af::sym::kSymbolOne) != af::TriBool::kTrue ||
+      af::SymbolicUtils::StaticCheckEq(reduce_out.strides[2], af::sym::kSymbolZero) != af::TriBool::kTrue) {
+    return false;
+  }
+  int64_t payload_stride = 0L;
+  int64_t input_tail_stride = 0L;
+  if (!logical_view.input.strides[1].GetConstValue(payload_stride) || payload_stride != 1L) {
+    return false;
+  }
+  if (!logical_view.input.strides[2].GetConstValue(input_tail_stride) || input_tail_stride != 0L) {
+    return false;
+  }
+  // 表行距须等于 payload：行搬运 kernel 以行号 * payload 计算表行地址，表为带补齐或转置的
+  // 非紧凑视图时读到的会是错位数据。
+  int64_t input_row_stride = 0L;
+  if (!logical_view.input.strides[0].GetConstValue(input_row_stride) ||
+      af::SymbolicUtils::StaticCheckEq(logical_view.output.sizes[1], af::Symbol(input_row_stride)) !=
+          af::TriBool::kTrue) {
+    return false;
+  }
+  return indirect_load_detail::IsBagReduceIndexOutputLayout(logical_view, index_strides);
+}
+
+// 载荷判据：payload 静态、为 4 的倍数且不超过 128（行搬运 kernel 每个 lane 一次 16 字节读，
+// lanes_per_row = payload/4 需为 1~32 的整数）；尾轴静态（UB 可行性与行数上界依赖）；
+// value dtype 为 float（128 位读与 Reduce 搬运发射均按 4 字节元素展开）。
+bool IsBagReducePayloadCompat(const TemplateLogicalView &logical_view, const af::AscTensorAttr &value_attr) {
+  int64_t payload = 0L;
+  if (!logical_view.output.sizes[1].GetConstValue(payload) || payload < 4L || payload > 128L || payload % 4L != 0L) {
+    return false;
+  }
+  int64_t tail = 0L;
+  if (!logical_view.output.sizes[2].GetConstValue(tail) || tail <= 0L) {
+    return false;
+  }
+  return value_attr.dtype == af::DT_FLOAT;
+}
+
+// 行窗口的 UB 可行性：行窗口走节点 tmp 缓冲（尺寸随块内输出对数增长，进入 tiling 的 UB
+// 模型），最小占用为两组行（块边界最多跨两个不完整组）加一组规约落地。最小占用放不下
+// 时任何 tiling 都无解，必须在标记前排除。预算取平台 UB 的 3/4：扣除 SIMT 栈保留区与
+// 固定开销后，至少留 1/4 给局部目标缓冲与输出队列（块取最小时它们最小）。
+constexpr int64_t kBagReduceSimtReservedUbBytes = 40960L;
+constexpr int64_t kBagReduceFixedUbBytes = 41024L;
+// 平台 UB 尺寸未知时（如只设置了 SoC 版本的调度层单测环境）的保守评估值：取本形态面向的
+// 向量核 UB 下限 192KB。
+constexpr int64_t kBagReduceDefaultUbBytes = 196608L;
+
+bool IsBagReduceWindowFeasible(const int64_t payload, const int64_t tail) {
+  ge::PlatformInfo platform_info;
+  if (!ge::PlatformContext::GetInstance().TryGetInitializedPlatformInfo(platform_info) || platform_info.ub_size <= 0L) {
+    platform_info.ub_size = kBagReduceDefaultUbBytes;
+  }
+  const int64_t group_bytes = tail * payload * static_cast<int64_t>(sizeof(float));
+  const int64_t min_window_bytes = 2L * group_bytes + payload * static_cast<int64_t>(sizeof(float));
+  const int64_t budget = platform_info.ub_size - kBagReduceSimtReservedUbBytes - kBagReduceFixedUbBytes;
+  return min_window_bytes * 4L <= budget * 3L;
+}
+}  // namespace indirect_load_detail
+
+namespace {
+// [embedding-bag 规约直出] 取 SIMT kernel 实际寻址使用的索引步长（与策略参数的取值顺序一致）：
+// 优先取索引路径上第一个带零步长的视图（Broadcast 取其源视图，其余节点取输出视图）；路径上
+// 没有零步长视图时（广播只表达在逻辑视图里的构图），取逻辑视图的索引步长。IL 输入边与逻辑
+// 视图都可能已是稠密的展开视图，判定前须按此顺序还原。
+// 索引链只有装载、广播、逐元素掩码几层；回溯超过该层数仍未找到即视为构图异常，停止回溯。
+constexpr int32_t kBagIndexPathMaxHops = 32;
+
+std::vector<af::Expression> FindBagIndexStrides(const af::AscNodePtr &indirect_load,
+                                                const TemplateLogicalView &logical_view) {
+  af::AscNodePtr node = GetInputProducer(indirect_load, kIndexTensorIndex);
+  for (int32_t hops = 0; node != nullptr && hops < kBagIndexPathMaxHops; ++hops) {
+    const std::vector<af::Expression> *strides = nullptr;
+    if (af::ops::IsOps<af::ascir_op::Broadcast>(node) && !node->inputs().empty()) {
+      strides = &node->inputs()[0]->attr.strides;
+    } else if (!node->outputs().empty()) {
+      strides = &node->outputs()[0]->attr.strides;
+    }
+    bool has_zero_stride = false;
+    if (strides != nullptr && strides->size() == 3UL) {
+      for (const af::Expression &stride : *strides) {
+        has_zero_stride =
+            has_zero_stride || af::SymbolicUtils::StaticCheckEq(stride, af::sym::kSymbolZero) == af::TriBool::kTrue;
+      }
+      if (has_zero_stride) {
+        return *strides;
+      }
+    }
+    node = GetInputProducer(node, 0UL);
+  }
+  return logical_view.index.strides;
+}
+}  // namespace
+
+bool TryMarkEmbeddingBagReduce(const af::AscNodePtr &indirect_load) {
+  if (indirect_load == nullptr || !af::ops::IsOps<af::ascir_op::IndirectLoad>(indirect_load)) {
+    return false;
+  }
+  const af::AscNodePtr reduce = GetPostReduceConsumer(indirect_load);
+  if (!indirect_load_detail::IsBagReduceConsumerShape(indirect_load, reduce)) {
+    return false;
+  }
+  // gather 轴须为第 0 轴：行搬运 kernel 按输出第 0 轴的组号寻址，调度侧的分块对齐也作用于该轴。
+  // GetAttrValue 成功返回 0，不能以逻辑非判定失败。
+  int64_t gather_axis = -1L;
+  if (indirect_load->attr.ir_attr == nullptr || indirect_load->attr.ir_attr->GetAttrValue("axis", gather_axis) != 0 ||
+      gather_axis != 0L) {
+    return false;
+  }
+  TemplateLogicalView logical_view;
+  if (GetTemplateLogicalView(indirect_load, logical_view) != af::SUCCESS) {
+    return false;
+  }
+  // 索引步长须在逻辑视图取到之后还原（路径上无零步长视图时取逻辑视图）。
+  const std::vector<af::Expression> index_strides = FindBagIndexStrides(indirect_load, logical_view);
+  const auto &value_attr = indirect_load->outputs()[0]->attr;
+  if (!indirect_load_detail::IsBagReduceLogicalLayout(logical_view, value_attr, reduce->outputs()[0]->attr,
+                                                      index_strides)) {
+    return false;
+  }
+  if (!indirect_load_detail::IsBagReducePayloadCompat(logical_view, value_attr)) {
+    return false;
+  }
+  // 表、索引、输出的最大元素偏移须可静态证明落在 32 位域内：行搬运 kernel 以 uint32 寻址，
+  // 且本实现固定使用单套 body（不走按运行期偏移域选择宽度的双发 body）。
+  if (!CanUseUint32Offsets(logical_view.input, logical_view.index, logical_view.output)) {
+    return false;
+  }
+  int64_t bag_payload = 0L;
+  int64_t bag_tail = 0L;
+  if (!logical_view.output.sizes[1].GetConstValue(bag_payload) ||
+      !logical_view.output.sizes[2].GetConstValue(bag_tail) ||
+      !indirect_load_detail::IsBagReduceWindowFeasible(bag_payload, bag_tail)) {
+    return false;
+  }
+  // index 沿 payload 维值不变：物理视图在广播展开后是 dense 的，值级不变性由
+  // 访问分析（源头回溯/视图证据）给出，can_use_simt_structured 已含该条件。
+  IndirectLoadAccessInfo access_info;
+  if (GetIndirectLoadAccessInfo(indirect_load, access_info) != af::SUCCESS || !access_info.can_use_simt_structured) {
+    return false;
+  }
+  if (SetImplementation(indirect_load, Implementation::kEmbeddingBagReduce) != af::SUCCESS) {
+    return false;
+  }
+  GELOGI("[IndirectLoad] Mark node[%s] as embedding-bag reduce implementation (row copy + RA reduce).",
+         indirect_load->GetNamePtr());
+  return true;
 }
 
 bool ShouldApplyInputInnerVectorization(const af::AscNodePtr &node) {

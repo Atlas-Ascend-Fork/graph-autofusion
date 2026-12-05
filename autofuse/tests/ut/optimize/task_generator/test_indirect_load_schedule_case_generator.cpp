@@ -11,6 +11,7 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <functional>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -8444,4 +8445,167 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, KeepsAxisWhenMaxMatchesGatherDim) {
   const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
   ASSERT_NE(simt_iter, graphs.end());
   EXPECT_EQ(GetIndirectLoadAxisAttr(*simt_iter, "indirect_load"), 1);
+}
+
+// [embedding-bag 规约直出·调度层] Rank3 embedding-bag（表 [rows,128] f32、索引 [batch,tail]
+// i32、IL axis=0 输出 [batch,payload,tail]、尾轴 Sum 直出）：SIMT 默认候选须被
+// TryMarkEmbeddingBagReduce 标记为 kEmbeddingBagReduce（专用 RA 行主布局实现），
+// 且候选数/模板角色不受影响。
+struct EmbeddingBagAxes {
+  af::Expression s0;
+  af::Expression s1;
+  af::Expression s2;
+  af::Expression s3;
+  af::Axis x0;
+  af::Axis x1;
+  af::Axis y2;
+  af::Axis y1;
+  af::Axis y3;
+};
+
+// 数据与负载节点：表 [rows,payload] f32、索引 [batch,tail] i32 及两个 MTE2 load。
+EmbeddingBagAxes BuildEmbeddingBagDataNodes(af::AscGraph &graph, af::ascir_op::Load &input_load,
+                                            af::ascir_op::Load &index_load) {
+  EmbeddingBagAxes a;
+  a.s0 = graph.CreateSizeVar(11734);
+  a.s1 = af::Expression(af::Symbol(128));
+  a.s2 = graph.CreateSizeVar(128);
+  a.s3 = graph.CreateSizeVar(50);
+  a.x0 = graph.CreateAxis("x0", a.s0);
+  a.x1 = graph.CreateAxis("x1", a.s1);
+  a.y2 = graph.CreateAxis("y2", a.s2);
+  a.y1 = graph.CreateAxis("y1", a.s1);
+  a.y3 = graph.CreateAxis("y3", a.s3);
+  af::ascir_op::Data x("x", graph);
+  x.ir_attr.SetIndex(0);
+  SetNodeView(x, af::DT_FLOAT, {a.x0.id, a.x1.id}, {a.s0, a.s1}, {a.s1, af::sym::kSymbolOne});
+  x.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  x.attr.api.type = af::ApiType::kAPITypeBuffer;
+  input_load.x = x.y;
+  // 表视图按 IL 输出轴投影 [rows, payload, tail]：gather 轴 repeat 为表行数，行 stride=payload、
+  // payload stride=1、尾轴 stride=0（行主表 [rows,payload] 沿尾轴广播），分类为 kZeroStrideCompact。
+  // gather 轴 repeat 不得写成 1 且 payload stride 不得写成行 stride——{0,payload,0} 非单调带空洞，
+  // 严格分类为 kUnsupported，全部模板候选在 PreparePhysicalViews 即被淘汰。
+  SetNodeView(input_load, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s0, a.s1, a.s3},
+              {a.s1, af::sym::kSymbolOne, af::ops::Zero});
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, {a.y2.id, a.y3.id}, {a.s2, a.s3}, {a.s3, af::sym::kSymbolOne});
+  index.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  index.attr.api.type = af::ApiType::kAPITypeBuffer;
+  index_load.x = index.y;
+  // 索引视图广播到 IL 输出逻辑空间 [batch, payload(广播), tail]：ValidateIndirectLoadNode 要求
+  // index 各维 repeat 等于 IL 输出，payload 维以 stride=0 表达广播。
+  SetNodeView(index_load, af::DT_INT32, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, a.s3},
+              {a.s3, af::ops::Zero, af::sym::kSymbolOne});
+  return a;
+}
+
+// 计算与输出节点：IL（axis=0）、可选 Abs、尾轴 Sum、Store、Output。
+void BuildEmbeddingBagComputeNodes(af::AscGraph &graph, const EmbeddingBagAxes &a, af::ascir_op::Load &input_load,
+                                   af::ascir_op::Load &index_load, bool with_abs) {
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_load.y;
+  indirect_load.ir_attr.SetAxis(0);
+  SetNodeView(indirect_load, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, a.s3},
+              {a.s1 * a.s3, a.s3, af::sym::kSymbolOne});
+  af::ascir_op::Sum sum("sum");
+  if (with_abs) {
+    af::ascir_op::Abs abs_node("abs_node");
+    abs_node.x = indirect_load.y;
+    SetNodeView(abs_node, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, a.s3},
+                {a.s1 * a.s3, a.s3, af::sym::kSymbolOne});
+    SetVectorApi(abs_node);
+    sum.x = abs_node.y;
+  } else {
+    sum.x = indirect_load.y;
+  }
+  sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  SetNodeView(sum, af::DT_FLOAT, {a.y2.id, a.y1.id, a.y3.id}, {a.s2, a.s1, af::sym::kSymbolOne},
+              {a.s1, af::sym::kSymbolOne, af::ops::Zero});
+  af::ascir_op::Store store("store");
+  store.x = sum.y;
+  SetNodeView(store, af::DT_FLOAT, {a.y2.id, a.y1.id}, {a.s2, a.s1}, {a.s1, af::sym::kSymbolOne});
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+  af::ascir_op::Output y_out("y");
+  y_out.ir_attr.SetIndex(0);
+  y_out.x = store.y;
+  SetNodeView(y_out, af::DT_FLOAT, {a.y2.id, a.y1.id}, {a.s2, a.s1}, {a.s1, af::sym::kSymbolOne});
+  y_out.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  y_out.attr.api.type = af::ApiType::kAPITypeBuffer;
+}
+
+af::AscGraph BuildEmbeddingBagReduceGraph(bool with_abs = false) {
+  af::AscGraph graph("embedding_bag_reduce_ut_graph");
+  af::ascir_op::Load input_load("input_load");
+  af::ascir_op::Load index_load("index_load");
+  const auto axes = BuildEmbeddingBagDataNodes(graph, input_load, index_load);
+  BuildEmbeddingBagComputeNodes(graph, axes, input_load, index_load, with_abs);
+  return graph;
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, EmbeddingBagReduceMarksSimtCandidate) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  auto graph = BuildEmbeddingBagReduceGraph();
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto indirect_load = simt_iter->FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  // 形态判定命中：SIMT 默认候选标记专用实现（RA 行主布局）。
+  ascgen_utils::indirect_load::Implementation implementation = ascgen_utils::indirect_load::Implementation::kDefault;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetImplementation(indirect_load, implementation), af::SUCCESS);
+  EXPECT_EQ(implementation, ascgen_utils::indirect_load::Implementation::kEmbeddingBagReduce);
+  // 访问分析：embedding-bag 形态（can_use_simt_structured）。
+  ascgen_utils::indirect_load::IndirectLoadAccessInfo access_info;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetIndirectLoadAccessInfo(indirect_load, access_info), af::SUCCESS);
+  EXPECT_TRUE(access_info.can_use_simt_structured);
+  // 命中后 gather 轴分块出的 tile 内轴对齐到 payload（块边界只落在整组边界）。
+  const af::AxisId gather_axis_id = indirect_load->outputs()[0]->attr.axis[0];
+  const std::function<bool(int64_t)> descends_from_gather = [&](const int64_t axis_id) -> bool {
+    if (axis_id == static_cast<int64_t>(gather_axis_id)) {
+      return true;
+    }
+    const auto *axis = simt_iter->FindAxis(axis_id);
+    return axis != nullptr && std::any_of(axis->from.begin(), axis->from.end(), descends_from_gather);
+  };
+  // Generate 之后 gather 轴与 payload 轴已合并（Merged），每核分块/tile 轴在 tiling 阶段才由它
+  // 切分得到：对齐要求落在沿 gather 轴继承的合并轴上。
+  int64_t aligned_tile_axes = 0L;
+  for (const auto &axis : simt_iter->GetAllAxis()) {
+    if (axis == nullptr || axis->type != af::Axis::Type::kAxisTypeMerged || !descends_from_gather(axis->id)) {
+      continue;
+    }
+    int64_t align = 0L;
+    ASSERT_TRUE(axis->align.GetConstValue(align));
+    EXPECT_EQ(align, 128L);
+    ++aligned_tile_axes;
+  }
+  EXPECT_EQ(aligned_tile_axes, 1L);
+}
+
+// [embedding-bag 规约直出·调度层·负例] 索引与 Sum 间插入非直接消费者（Abs）时，SIMT 候选
+// 保持默认实现（TryMarkEmbeddingBagReduce 拒绝非直接 post-Reduce）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, EmbeddingBagReduceRejectsNonDirectConsumer) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  auto graph = BuildEmbeddingBagReduceGraph(/*with_abs=*/true);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto simt_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt);
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto simt_il = simt_iter->FindNode("indirect_load");
+  ASSERT_NE(simt_il, nullptr);
+  ascgen_utils::indirect_load::Implementation implementation = ascgen_utils::indirect_load::Implementation::kDefault;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetImplementation(simt_il, implementation), af::SUCCESS);
+  EXPECT_EQ(implementation, ascgen_utils::indirect_load::Implementation::kDefault);
 }

@@ -23,6 +23,15 @@ constexpr char kCompactPddingMode[] = "AscendC::PaddingMode::Compact";
 }  // namespace
 
 namespace codegen {
+
+af::Status CalcVectorizedElementCount(const Tensor &tensor, af::Expression &element_count) {
+  element_count = af::ops::One;
+  for (uint32_t axis_pos : tensor.vectorized_axis_pos) {
+    GE_ASSERT_TRUE(axis_pos < tensor.axis_size.size(), "Codegen vectorized axis position is invalid.");
+    element_count = af::sym::Mul(element_count, tensor.axis_size[axis_pos]);
+  }
+  return af::SUCCESS;
+}
 CvApi2DParams BuildCvApi2DParams(const TPipe &tpipe, const Tensor &input, const Tensor &output) {
   CvApi2DParams params;
   params.first_dim = tpipe.CvRows(output);

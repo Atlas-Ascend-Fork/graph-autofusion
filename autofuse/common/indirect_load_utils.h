@@ -49,6 +49,10 @@ enum class Implementation : int64_t {
   // The default SIMD implementation uses MicroAPI.
   kDefault,
   kGatherApi,
+  // [embedding-bag 规约直出] Rank3 embedding-bag（gather axis=0、index 沿 payload 维
+  // 广播、表行内列 dense）+ 尾轴单 Sum 的 post-Reduce 专用实现：IL 行槽制写 RA 布局
+  // UB（每槽一行、行内 32 lane 并行读表，coalesced），reduce 段按 RA 分组规约。
+  kEmbeddingBagReduce,
 };
 
 struct TemplateBehavior {
@@ -567,6 +571,12 @@ af::Status AnalyzeIndirectLoadAccess(const af::AscNodePtr &node, const TemplateL
                                      IndirectLoadAccessInfo &info);
 af::Status SetImplementation(const af::AscNodePtr &node, Implementation implementation);
 af::Status GetImplementation(const af::AscNodePtr &node, Implementation &implementation);
+// 实现标记在节点 OpDesc 上的扩展属性 key。实现声明方（IndirectLoadAscIrCodegenImplV2 属于
+// 内置算子库，不链接定义 GetImplementation 的库）按 key 直接读属性，避免跨库符号依赖。
+inline constexpr char kImplementationAttr[] = "af.internal.indirect_load.implementation";
+// [embedding-bag 规约直出] 判定 IL(+其 post Reduce) 是否 embedding-bag 形态并标记
+// kEmbeddingBagReduce 实现（幂等）。判定要素全部来自静态可证的布局特征。
+bool TryMarkEmbeddingBagReduce(const af::AscNodePtr &indirect_load);
 // allow_non_overlapping_permuted：行主序单调与转置稠密（倍数链）证明均失败后，是否再按
 // stride 升序逐维跨度检查证明非重叠（转置 + 切片间隙复合视图，如 gather 轴位于逻辑 dim0
 // 且其余轴为非稠密切片）。该布局仅 SIMT 直读 GM 逐元素按 strides 寻址可安全消费，SIMD 的
