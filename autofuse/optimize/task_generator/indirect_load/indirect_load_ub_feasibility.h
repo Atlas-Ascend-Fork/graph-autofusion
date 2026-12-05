@@ -39,8 +39,28 @@ bool IsSkWindowUbInfeasible(const af::AscNodePtr &indirect_load);
 // 此限。
 bool IsSkRedirectRequiredForDynamicTail(const af::AscGraph &graph, const af::AscNodePtr &indirect_load);
 
-int64_t CountRDomainChainTensors(const af::AscNodePtr &indirect_load, int64_t tail);
+// [SK段SIMT化·R 域] fused SIMT 必须整段驻留 UB 的 R 域：尾轴归约时为尾轴（每个外层
+// 坐标下一行 R）；归约轴不在尾轴（中间轴归约，边界化形态）时，每个外层坐标下
+// "归约轴 × 后缀"整平面进 UB 才能完成归约，R 域为该平面。rank/dtype 为 IL 输出秩与
+// dtype（dtype 按值持有，attr.dtype 是持有 tensor_desc 指针的代理类，不可直接存）；
+// axis/extent 为 R 域首轴及其尺寸，供链上张量计数判断是否仍携带完整 R 域。
+struct SimtRDomain {
+  size_t rank = 0UL;
+  size_t axis = 0UL;
+  int64_t elements = 0L;
+  af::DataType dtype = af::DT_UNDEFINED;
+  af::Expression extent;
+};
 
+// 取 fused SIMT 的 R 域。IL 输出尾轴或归约平面含非静态尺寸时返回 false（动态 shape
+// 保守不判）；无 post Reduce 或尾轴归约时 R 域退回尾轴。
+bool TryGetSimtRDomain(const af::AscNodePtr &indirect_load, SimtRDomain &r_domain);
+
+// 统计 Norm 闭包内仍携带完整 R 域的中间张量，作为 fused SIMT 的附加 R 域因子。
+int64_t CountRDomainChainTensors(const af::AscNodePtr &indirect_load, const SimtRDomain &r_domain);
+
+// SIMT 候选 UB 可行性硬下界：R 域（尾轴或中间轴归约平面，见 TryGetSimtRDomain）×
+// (kSimtRDomainUbFactor + 闭包内 R 域中间张量数) + 预留，超平台 UB 即不可行。
 bool IsSimtUbInfeasible(const af::AscGraph &graph, const af::AscNodePtr &indirect_load);
 
 bool IsGroupSimdUbDoomed(const std::vector<af::AscNodePtr> &members);

@@ -54,6 +54,13 @@ af::Status ValidateSimdPostReduceLayout(const af::AscNodePtr &indirect_load, con
 // R-before-gather：Reduce 轴先于 IL gather 轴（非 SK 候选跳过依据）。
 bool HasReduceBeforeGatherAxis(const af::AscNodePtr &indirect_load);
 
+// post Reduce 首个归约轴下标（与 IL 输出轴序对齐）及 rank；无 post Reduce、布局不可用或
+// 无归约轴时返回 false。
+bool TryGetPostReduceFirstAxis(const af::AscNodePtr &indirect_load, size_t &first_reduce, size_t &rank);
+
+// post Reduce 的首个归约轴是否位于非尾轴（中间轴归约，fused SIMT 需整平面驻留 UB）。
+bool HasNonTailPostReduceAxis(const af::AscNodePtr &indirect_load);
+
 // Gather 后置 Norm 区域识别与 NormInfo 保存（Softmax/单 Reduce/复合区域）。
 af::Status CollectGatherNormInfo(const af::AscNodePtr &indirect_load, const RewrittenGraphAnalysis &analysis,
                                  bool &is_candidate_legal, ascir::TemplateId template_id);
