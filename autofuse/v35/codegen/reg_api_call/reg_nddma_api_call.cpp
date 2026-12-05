@@ -67,40 +67,16 @@ Status GenerateCvUbFuseNddma(const std::string &api_name, const Tensor &gm, cons
   return af::SUCCESS;
 }
 
-// BroadcastExtend keeps interior tiled dimensions at their scheduled width. When
-// the trailing singleton is expanded, that interior width is the NDDMA row pitch.
-bool BroadcastReadsFullRows(const af::AscNodePtr &node, const TPipe &tpipe, const Tensor &ub,
-                            const DataCopyParams &param) {
-  if (node == nullptr || node->GetOutDataNodesSize() != 1U || param.repeats.size() != 2U ||
-      ub.vectorized_axis.size() < 3U) {
-    return false;
-  }
-  const auto consumer = std::dynamic_pointer_cast<af::AscNode>(*node->GetOutDataNodes().begin());
-  if (consumer == nullptr || consumer->GetType() != "Broadcast") {
-    return false;
-  }
-  const auto *dst = tpipe.GetTensor(consumer->outputs[0].attr.mem.tensor_id);
-  if (dst == nullptr || dst->vectorized_axis != ub.vectorized_axis) {
-    return false;
-  }
-  const auto row_axis = ub.vectorized_axis.size() - 2U;
-  const auto &row_width = ub.axis_size[ub.vectorized_axis_pos[row_axis]];
-  return ub.axis_size[ub.vectorized_axis_pos.back()] == One && dst->axis_size[dst->vectorized_axis_pos.back()] != One &&
-         tpipe.tiler.GetAxis(ub.vectorized_axis[row_axis]).type == ascir::Axis::Type::kAxisTypeTileInner &&
-         param.ub_strides.front() == row_width && param.repeats.back() == row_width;
-}
-
-Status GenerateDefaultNddma(const af::AscNodePtr &node, const TPipe &tpipe,
-                            const std::vector<ascir::AxisId> &current_axis, const std::string &api_name,
-                            const Tensor &gm, const Tensor &ub, const af::Expression &offset, std::stringstream &ss) {
+Status GenerateDefaultNddma(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                            const std::string &api_name, const Tensor &gm, const Tensor &ub,
+                            const af::Expression &offset, std::stringstream &ss) {
   DataCopyParams param;
   GE_ASSERT_TRUE(CalculateDmaParams(tpipe, ub, ub, param, true), "CalculateDmaParams failed");
   const std::string gm_offset =
       ub.is_ub_scalar ? "0" : tpipe.tiler.Offset(current_axis, ub.axis, ub.axis_strides);  // 每次从gm搬到ub的偏移量
   if (param.repeats.size() <= kNddmaMaxLen) {
     NddmaParams nddma_param;
-    const auto padding_mode = BroadcastReadsFullRows(node, tpipe, ub, param) ? "AscendC::PaddingMode::Normal"
-                                                                             : GetPaddingMode(ub, param, false);
+    std::string padding_mode = GetPaddingMode(ub, param, false);
     SetNddmaParams(tpipe, param, nddma_param, ub.id, padding_mode, ss);
     ss << api_name << "(" << ub << ", " << gm << "[" << gm_offset << " + " << tpipe.tiler.Size(offset) << "], "
        << "output_dims_" << ub.id << ", " << "output_stride_" << ub.id << ", " << "input_stride_" << ub.id << ");"
@@ -128,7 +104,7 @@ Status NddmaApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisI
   if (tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse) {
     GE_ASSERT_SUCCESS(GenerateCvUbFuseNddma(api_name_, gm, ub, ss));
   } else {
-    GE_ASSERT_SUCCESS(GenerateDefaultNddma(node, tpipe, current_axis, api_name_, gm, ub, offset_, ss));
+    GE_ASSERT_SUCCESS(GenerateDefaultNddma(tpipe, current_axis, api_name_, gm, ub, offset_, ss));
   }
   result = ss.str();
   return af::SUCCESS;
