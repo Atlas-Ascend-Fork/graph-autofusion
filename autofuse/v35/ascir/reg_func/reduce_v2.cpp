@@ -68,6 +68,10 @@ static void AppendNonAccumulationLoopBuffers(const AscNode &node, ge::DataType d
       ascgen_utils::IsArgReduceFrontend(node.GetType()) || ascgen_utils::IsArgReducePhase1(node.GetType());
   Expression ub_size = GetByteSize(a_in_ub_exp, is_arg_reduce && dtype == ge::DT_INT64 ? ge::DT_INT64 : ge::DT_FLOAT);
   Expression index_ub_size = GetByteSize(a_in_ub_exp, ge::DT_INT32);
+  if (is_arg_reduce && dtype == ge::DT_INT64) {
+    // int64-value 的精确快路径在归约内部用 int64 索引，出口 Cast 回 int32：index tmp 需容纳 int32 输出 + int64 暂存。
+    index_ub_size = sym::Add(index_ub_size, GetByteSize(a_in_ub_exp, ge::DT_INT64));
+  }
   if (ascgen_utils::IsArgReduceIndexFrontend(node.GetType())) {
     // ArgReduce multi_reduce（R 轴分块累加）需要 4 个 loop 级 tmp（index 统一 int32）：
     //   life_time=0: 当前 tile 的 index

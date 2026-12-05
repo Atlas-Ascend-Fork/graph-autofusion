@@ -250,6 +250,11 @@ TEST(TestApiArgmin, WithValueInt64HandlesMinimumWithoutNegation) {
   RunMinSingleSuite<int64_t, true, true>();
 }
 
+// int64 index-only RA：A < 32 时走 ArgReduceRaNarrowI64 精确快路径，索引仍以 int32 输出。
+TEST(TestApiArgmin, IndexInt64RaNarrowAndBoundaries) {
+  RunMinSingleSuite<int64_t, true, false>();
+}
+
 TEST(TestApiArgmin, NarrowRaLongReductionReusesGatherOffsetsAcrossColumnsAndBlocks) {
   for (const uint32_t columns : {7U, 8U, 9U}) {
     for (const uint32_t rows : {1024U, 1025U}) {

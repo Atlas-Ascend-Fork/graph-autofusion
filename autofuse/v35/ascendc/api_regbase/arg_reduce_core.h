@@ -314,6 +314,48 @@ __simd_vf__ inline void ArgReduceRaFullImpl(__ubuf__ int32_t *indexDst, __ubuf__
   }
 }
 
+template <bool withValue, bool isMax>
+__simd_vf__ inline void ArgReduceRaNarrowI64(__ubuf__ int32_t *indexDst, __ubuf__ int64_t *src, uint32_t dimA,
+                                             uint32_t dimR, uint32_t indexBase, uint32_t validR,
+                                             __ubuf__ int64_t *valueDst = nullptr, uint32_t validA = 0U) {
+  if (validR == 0U) {
+    return;
+  }
+  using Reg64 = Reg::RegTensor<int64_t, Reg::RegTraitNumTwo>;
+  const uint32_t actualA = (validA == 0U || validA > dimA) ? dimA : validA;
+  const uint32_t rowStride = dimA;
+  uint32_t maskCount = actualA;
+  Reg::MaskReg mask = Reg::UpdateMask<uint32_t>(maskCount);
+  Reg::MaskReg fullMask = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+  Reg64 bestV, curV, bestI, curI;
+  Reg::Duplicate(bestI, static_cast<int64_t>(indexBase), fullMask);
+  Reg::Duplicate(curI, static_cast<int64_t>(indexBase), fullMask);
+  Reg::UnalignRegForLoad uSrc;
+  Reg::LoadUnAlignPre(uSrc, src);
+  Reg::LoadUnAlign(bestV, uSrc, src);
+  for (uint32_t r = 1U; r < validR; ++r) {
+    Reg::UnalignRegForLoad tSrc;
+    __ubuf__ int64_t *rowPtr = src + r * rowStride;
+    Reg::LoadUnAlignPre(tSrc, rowPtr);
+    Reg::LoadUnAlign(curV, tSrc, rowPtr);
+    Reg::Duplicate(curI, static_cast<int64_t>(r + indexBase), fullMask);
+    Reg::MaskReg cmpMask;
+    if constexpr (isMax) {
+      Reg::Compare<int64_t, CMPMODE::GE>(cmpMask, bestV, curV, mask);
+    } else {
+      Reg::Compare<int64_t, CMPMODE::LE>(cmpMask, bestV, curV, mask);
+    }
+    Reg::Select(bestV, bestV, curV, cmpMask);
+    Reg::Select(bestI, bestI, curI, cmpMask);
+  }
+
+  if constexpr (withValue) {
+    Reg::Store(valueDst, bestV, actualA);
+  }
+  // 索引取 SoA 低 32 位（索引 <= R <= 65536，fit int32），直接存 int32。
+  Reg::Store(indexDst, (Reg::RegTensor<int32_t> &)(bestI.reg[0]), actualA);
+}
+
 }  // namespace AscendC
 
 #endif  // __ASCENDC_API_REGBASE_ARG_REDUCE_CORE_H__
