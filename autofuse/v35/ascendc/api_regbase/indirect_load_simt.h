@@ -550,6 +550,364 @@ struct IndirectLoadSimtStridedPolicy {
 };
 
 namespace Internal {
+// ===== [seq-V2] Policy UB 中转配套（多 gather 水平融合的 SIMT 栈预算治理）=====
+// 背景：按值 FusedCtx 传入 VF 后逐线程物化 + 工作集降级会击穿每线程 SIMT 通用栈
+// （默认 1152B；8 路动态 kStrided 实测帧 1304B，硬件 errcode 354 "VEC SIMT stack
+// overflows"）。codegen 对超预算融合组改发射「policy 落 UB、ctx 携带 __ubuf__ 指针
+// 字段」形态：VF 线程经共享地址按需裸读字段，帧不再驻留按值物化。编译器对 __ubuf__
+// 指针仅放行裸字段读写（成员调用与跨地址空间指针转换均被禁止），故地址分解以自由
+// 函数 + 显式 self 指针提供，逻辑与各 case 成员版逐行对齐——六个 case 全覆盖：
+// kStaticPowerOfTwo（GetAddress 纯 constexpr，不读 self）/ kStaticInner / kStructuredMagic
+// （自包含镜像）/ kEmbedding（R2/A0 特化 + 通用递归）/ kRecursive（纯通用递归）/
+// kStrided（R3/A1、R2/A0 特化 + 通用递归）。
+
+// [UB] 坐标贡献——kStrided：与 IndirectLoadSimtStridedPolicy::AddCoordinate 逐行对齐
+// （掩码取模板实参），字段经 __ubuf__ self 指针裸读。
+template <int32_t Dim, typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, uint64_t IndexStrideMask>
+__simt_callee__ __aicore__ inline void IndirectLoadSimtAddCoordinateUb(
+    __ubuf__ const IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask> *policy,
+    OffsetT coordinate, IndirectLoadSimtAddress<OffsetT> &address) {
+  using ShapeLayout = IndirectLoadSimtShapeLayout<Rank>;
+  if constexpr ((IndexStrideMask & (1ULL << Dim)) != 0U) {
+    address.index_offset += coordinate * policy->shape[ShapeLayout::kIndexStrideBase + Dim];
+  }
+  if constexpr (Dim != Axis && (InputStrideMask & (1ULL << Dim)) != 0U) {
+    address.input_base += coordinate * policy->shape[ShapeLayout::kInputStrideBase + Dim];
+  }
+}
+
+// [UB] 坐标贡献——kEmbedding：与 IndirectLoadSimtEmbeddingPolicy::AddCoordinate 逐行对齐
+// （掩码语义与 kStrided 同型，shape 布局同为 kStridedShapeSize）。
+template <int32_t Dim, typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, uint64_t IndexStrideMask>
+__simt_callee__ __aicore__ inline void IndirectLoadSimtAddCoordinateUb(
+    __ubuf__ const IndirectLoadSimtEmbeddingPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask> *policy,
+    OffsetT coordinate, IndirectLoadSimtAddress<OffsetT> &address) {
+  using ShapeLayout = IndirectLoadSimtShapeLayout<Rank>;
+  if constexpr ((IndexStrideMask & (1ULL << Dim)) != 0U) {
+    address.index_offset += coordinate * policy->shape[ShapeLayout::kIndexStrideBase + Dim];
+  }
+  if constexpr (Dim != Axis && (InputStrideMask & (1ULL << Dim)) != 0U) {
+    address.input_base += coordinate * policy->shape[ShapeLayout::kInputStrideBase + Dim];
+  }
+}
+
+// [UB] 坐标贡献——kRecursive：与 IndirectLoadSimtRecursivePolicy::AddCoordinate 逐行对齐
+// （无掩码：仅 input_base 贡献，Dim != Axis 恒判；shape 布局为 kRecursiveShapeSize，无
+// index stride 区）。
+template <int32_t Dim, typename OffsetT, int32_t Rank, int32_t Axis>
+__simt_callee__ __aicore__ inline void IndirectLoadSimtAddCoordinateUb(
+    __ubuf__ const IndirectLoadSimtRecursivePolicy<OffsetT, Rank, Axis> *policy, OffsetT coordinate,
+    IndirectLoadSimtAddress<OffsetT> &address) {
+  using ShapeLayout = IndirectLoadSimtShapeLayout<Rank>;
+  if constexpr (Dim != Axis) {
+    address.input_base += coordinate * policy->shape[ShapeLayout::kInputStrideBase + Dim];
+  }
+}
+
+// [UB] 递归坐标分解：与 IndirectLoadSimtAddressDecoder 逐行对齐，按 Policy 类型泛化
+// （kStrided/kEmbedding/kRecursive 共用同一递归骨架；AddCoordinateUb 按指针类型重载
+// 分派，magic/shift/shape[Dim] 索引三 case 一致）。
+template <int32_t Dim, typename OffsetT, typename Policy>
+struct IndirectLoadSimtAddressDecoderUb {
+  __simt_callee__ __aicore__ inline static void Call(OffsetT linear_index, __ubuf__ const Policy *policy,
+                                                     IndirectLoadSimtAddress<OffsetT> &address) {
+    const OffsetT quotient = Simt::UintDiv(linear_index, policy->magic[Dim], policy->shift[Dim]);
+    const OffsetT coordinate = linear_index - quotient * policy->shape[Dim];
+    IndirectLoadSimtAddCoordinateUb<Dim>(policy, coordinate, address);
+    if constexpr (Dim == Policy::kAxis) {
+      // [SIMT 分解共享] Axis 层：linear_index 即轴前压平商（i / inner_size），
+      // coordinate 即 gather 轴坐标。
+      address.coord_axis = coordinate;
+      address.axis_prefix = linear_index;
+    }
+    if constexpr (Dim > 0) {
+      IndirectLoadSimtAddressDecoderUb<Dim - 1, OffsetT, Policy>::Call(quotient, policy, address);
+    }
+  }
+};
+
+// [kStrided UB] 地址分解入口：与 IndirectLoadSimtStridedPolicy::GetAddress 逐行对齐
+// （Rank3/Axis1、Rank2/Axis0 特化 + 通用递归路径），字段经 __ubuf__ self 指针裸读。
+template <typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, uint64_t IndexStrideMask>
+__simt_callee__ __aicore__ inline IndirectLoadSimtAddress<OffsetT> IndirectLoadSimtGetAddressUb(
+    __ubuf__ const IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask> *self,
+    OffsetT output_index) {
+  using Policy = IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask>;
+  using ShapeLayout = IndirectLoadSimtShapeLayout<Rank>;
+  IndirectLoadSimtAddress<OffsetT> address{0U, 0U, 0U, 0U};
+  // [SIMT 分解共享] Rank3/Axis1 特化放宽 IndexStrideMask 限制：dim0 位的
+  // index stride 贡献按位补全，分解结构不变；填充共享坐标（gather 轴坐标与
+  // 轴前压平商）供 fused consumer 免除逐元素除法。
+  if constexpr (Rank == 3 && Axis == 1) {
+    const OffsetT axis_and_inner =
+        IndirectLoadSimtFastDiv(output_index, self->magic32[2], self->shift32[2], self->magic[2], self->shift[2]);
+    const OffsetT inner = output_index - axis_and_inner * self->shape[2];
+    const OffsetT outer =
+        IndirectLoadSimtFastDiv(axis_and_inner, self->magic32[1], self->shift32[1], self->magic[1], self->shift[1]);
+    const OffsetT axis = axis_and_inner - outer * self->shape[1];
+    if constexpr ((InputStrideMask & 1U) != 0U) {
+      address.input_base += outer * self->shape[ShapeLayout::kInputStrideBase];
+    }
+    if constexpr ((InputStrideMask & 4U) != 0U) {
+      address.input_base += inner * self->shape[ShapeLayout::kInputStrideBase + 2];
+    }
+    if constexpr ((IndexStrideMask & 1U) != 0U) {
+      address.index_offset += outer * self->shape[ShapeLayout::kIndexStrideBase];
+    }
+    if constexpr ((IndexStrideMask & 2U) != 0U) {
+      address.index_offset += axis * self->shape[ShapeLayout::kIndexStrideBase + 1];
+    }
+    if constexpr ((IndexStrideMask & 4U) != 0U) {
+      address.index_offset += inner * self->shape[ShapeLayout::kIndexStrideBase + 2];
+    }
+    address.coord_axis = axis;
+    address.axis_prefix = axis_and_inner;
+    return address;
+  }
+  if constexpr (Rank == 2 && Axis == 0) {
+    const OffsetT row =
+        IndirectLoadSimtFastDiv(output_index, self->magic32[1], self->shift32[1], self->magic[1], self->shift[1]);
+    const OffsetT column = output_index - row * self->shape[1];
+    if constexpr ((IndexStrideMask & 1U) != 0U) {
+      address.index_offset += row * self->shape[ShapeLayout::kIndexStrideBase];
+    }
+    if constexpr ((IndexStrideMask & 2U) != 0U) {
+      address.index_offset += column * self->shape[ShapeLayout::kIndexStrideBase + 1];
+    }
+    if constexpr ((InputStrideMask & 2U) != 0U) {
+      address.input_base += column * self->shape[ShapeLayout::kInputStrideBase + 1];
+    }
+    address.coord_axis = row;
+    address.axis_prefix = row;
+    return address;
+  }
+  IndirectLoadSimtAddressDecoderUb<Rank - 1, OffsetT, Policy>::Call(output_index, self, address);
+  return address;
+}
+
+// [kStaticPowerOfTwo UB] 地址分解：与成员版逐行对齐——GetAddress 纯 constexpr
+// （不读任何对象字段），self 仅为形态统一保留、不解引。
+template <typename OffsetT, uint64_t InnerSpan, uint64_t OutputAxisSpan, uint64_t InputAxisStride,
+          uint64_t InputAxisSpan>
+__simt_callee__ __aicore__ inline IndirectLoadSimtAddress<OffsetT> IndirectLoadSimtGetAddressUb(
+    __ubuf__ const
+        IndirectLoadSimtStaticPowerOfTwoPolicy<OffsetT, InnerSpan, OutputAxisSpan, InputAxisStride, InputAxisSpan> *,
+    OffsetT output_index) {
+  constexpr uint32_t output_axis_shift = IndirectLoadLog2<OutputAxisSpan>();
+  const OffsetT outer = output_index >> output_axis_shift;
+  return BuildInnerPowerOfTwoAddress<OffsetT, InnerSpan, InputAxisSpan>(output_index, outer);
+}
+
+// [kStaticInner UB] 地址分解：与成员版逐行对齐（仅读 output_axis_magic/shift 两字段）。
+template <typename OffsetT, uint64_t InnerSpan, uint64_t InputAxisStride, uint64_t InputAxisSpan>
+__simt_callee__ __aicore__ inline IndirectLoadSimtAddress<OffsetT> IndirectLoadSimtGetAddressUb(
+    __ubuf__ const IndirectLoadSimtStaticInnerPolicy<OffsetT, InnerSpan, InputAxisStride, InputAxisSpan> *self,
+    OffsetT output_index) {
+  const OffsetT outer = Simt::UintDiv(output_index, self->output_axis_magic, self->output_axis_shift);
+  return BuildInnerPowerOfTwoAddress<OffsetT, InnerSpan, InputAxisSpan>(output_index, outer);
+}
+
+// [kStructuredMagic UB] 地址分解：与成员版逐行对齐（自包含双 FastDiv）。
+template <typename OffsetT>
+__simt_callee__ __aicore__ inline IndirectLoadSimtAddress<OffsetT> IndirectLoadSimtGetAddressUb(
+    __ubuf__ const IndirectLoadSimtStructuredMagicPolicy<OffsetT> *self, OffsetT output_index) {
+  const OffsetT outer = Simt::UintDiv(output_index, self->output_axis_magic, self->output_axis_shift);
+  const OffsetT inner_quotient = Simt::UintDiv(output_index, self->inner_magic, self->inner_shift);
+  const OffsetT inner = output_index - inner_quotient * self->inner_span;
+  return IndirectLoadSimtAddress<OffsetT>{output_index, outer * self->input_axis_span + inner};
+}
+
+// [kEmbedding UB] 地址分解：与成员版逐行对齐（R2/A0 纯 embedding 特化 + 通用递归）。
+template <typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, uint64_t IndexStrideMask>
+__simt_callee__ __aicore__ inline IndirectLoadSimtAddress<OffsetT> IndirectLoadSimtGetAddressUb(
+    __ubuf__ const IndirectLoadSimtEmbeddingPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask> *self,
+    OffsetT output_index) {
+  using ShapeLayout = IndirectLoadSimtShapeLayout<Rank>;
+  if constexpr (Rank == 2 && Axis == 0 && InputStrideMask == 0U && IndexStrideMask == 0U) {
+    const OffsetT row = Simt::UintDiv(output_index, self->magic[1], self->shift[1]);
+    const OffsetT inner = output_index - row * self->shape[1];
+    const IndirectLoadSimtAddress<OffsetT> address{row * self->shape[ShapeLayout::kIndexStrideBase],
+                                                   inner * self->shape[ShapeLayout::kInputStrideBase + 1], row, row};
+    return address;
+  }
+  IndirectLoadSimtAddress<OffsetT> address{0U, 0U, 0U, 0U};
+  IndirectLoadSimtAddressDecoderUb<
+      Rank - 1, OffsetT,
+      IndirectLoadSimtEmbeddingPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask>>::Call(output_index, self,
+                                                                                                    address);
+  return address;
+}
+
+// [kRecursive UB] 地址分解：与成员版逐行对齐（index_offset 初值取 output_index，纯
+// 通用递归路径）。
+template <typename OffsetT, int32_t Rank, int32_t Axis>
+__simt_callee__ __aicore__ inline IndirectLoadSimtAddress<OffsetT> IndirectLoadSimtGetAddressUb(
+    __ubuf__ const IndirectLoadSimtRecursivePolicy<OffsetT, Rank, Axis> *self, OffsetT output_index) {
+  IndirectLoadSimtAddress<OffsetT> address{output_index, 0U};
+  IndirectLoadSimtAddressDecoderUb<Rank - 1, OffsetT, IndirectLoadSimtRecursivePolicy<OffsetT, Rank, Axis>>::Call(
+      output_index, self, address);
+  return address;
+}
+
+// [SIMT 分层共享]（kStrided）三级地址分解：把 GetAddressUb 的整链拆成按视图依赖
+// 分层的三个自由函数，供 fused 发射按层去重——
+//   层1 DecomposeCoordsUb：output_index -> Rank 个坐标（只依赖 output 视图：dims +
+//       magic/shift——最贵的 FastDiv 链；融合组内输出视图按构造对齐，恒可跨成员共享）
+//   层2 IndexOffsetFromCoordsUb：坐标 x index strides -> index_offset（只依赖 index
+//       视图；层键相同的成员共享一份字段与一次累加）
+//   层3 InputBaseFromCoordsUb：坐标 x input strides -> input_base（只依赖 input
+//       视图；轴坐标不贡献——由 idx x input_axis_stride 在成员侧补）
+// 与 GetAddressUb 同源（FastDiv 链与坐标贡献逐行对齐：R3/A1、R2/A0 特化复刻其
+// magic32 快路径，通用递归复刻 AddressDecoderUb 骨架；累加掩码语义与 AddCoordinateUb
+// 一致）。GetAddressUb 自身不动——单路/按值/非 kStrided 中转路径字节不变。
+template <int32_t Rank, typename OffsetT>
+struct IndirectLoadSimtCoords {
+  OffsetT c[Rank];
+  OffsetT coord_axis;
+  OffsetT axis_prefix;
+};
+
+// [分层共享·层1] 通用递归坐标分解（与 AddressDecoderUb 同骨架，只产出坐标不累加）。
+template <int32_t Dim, typename OffsetT, int32_t Rank, int32_t Axis, typename Policy>
+struct IndirectLoadSimtCoordsDecoderUb {
+  __simt_callee__ __aicore__ inline static void Call(OffsetT linear_index, __ubuf__ const Policy *policy,
+                                                     IndirectLoadSimtCoords<Rank, OffsetT> &coords) {
+    const OffsetT quotient = Simt::UintDiv(linear_index, policy->magic[Dim], policy->shift[Dim]);
+    coords.c[Dim] = linear_index - quotient * policy->shape[Dim];
+    if constexpr (Dim == Axis) {
+      coords.coord_axis = coords.c[Dim];
+      coords.axis_prefix = linear_index;
+    }
+    if constexpr (Dim > 0) {
+      IndirectLoadSimtCoordsDecoderUb<Dim - 1, OffsetT, Rank, Axis, Policy>::Call(quotient, policy, coords);
+    }
+  }
+};
+
+// [分层共享·层2] 坐标 -> index_offset 累加（掩码语义与 AddCoordinateUb(kStrided) 一致：
+// 仅 IndexStrideMask 位判定，轴坐标参与与否由掩码决定）。
+template <int32_t Dim, typename OffsetT, int32_t Rank, uint64_t IndexStrideMask, typename Policy>
+struct IndirectLoadSimtIndexOffsetAccUb {
+  __simt_callee__ __aicore__ inline static void Call(const IndirectLoadSimtCoords<Rank, OffsetT> &coords,
+                                                     __ubuf__ const Policy *policy, OffsetT &index_offset) {
+    using ShapeLayout = IndirectLoadSimtShapeLayout<Rank>;
+    if constexpr ((IndexStrideMask & (1ULL << Dim)) != 0U) {
+      index_offset += coords.c[Dim] * policy->shape[ShapeLayout::kIndexStrideBase + Dim];
+    }
+    if constexpr (Dim > 0) {
+      IndirectLoadSimtIndexOffsetAccUb<Dim - 1, OffsetT, Rank, IndexStrideMask, Policy>::Call(coords, policy,
+                                                                                              index_offset);
+    }
+  }
+};
+
+// [分层共享·层3] 坐标 -> input_base 累加（Dim != Axis 且 InputStrideMask 位——与
+// AddCoordinateUb(kStrided) 一致；轴坐标由成员侧 idx x input_axis_stride 补）。
+template <int32_t Dim, typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, typename Policy>
+struct IndirectLoadSimtInputBaseAccUb {
+  __simt_callee__ __aicore__ inline static void Call(const IndirectLoadSimtCoords<Rank, OffsetT> &coords,
+                                                     __ubuf__ const Policy *policy, OffsetT &input_base) {
+    using ShapeLayout = IndirectLoadSimtShapeLayout<Rank>;
+    if constexpr (Dim != Axis && (InputStrideMask & (1ULL << Dim)) != 0U) {
+      input_base += coords.c[Dim] * policy->shape[ShapeLayout::kInputStrideBase + Dim];
+    }
+    if constexpr (Dim > 0) {
+      IndirectLoadSimtInputBaseAccUb<Dim - 1, OffsetT, Rank, Axis, InputStrideMask, Policy>::Call(coords, policy,
+                                                                                                  input_base);
+    }
+  }
+};
+
+// [分层共享·层1 入口] kStrided 坐标分解：R3/A1、R2/A0 特化复刻 GetAddressUb 的
+// magic32 快路径（坐标值与通用递归数学等价）。
+template <typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, uint64_t IndexStrideMask>
+__simt_callee__ __aicore__ inline IndirectLoadSimtCoords<Rank, OffsetT> IndirectLoadSimtDecomposeCoordsUb(
+    __ubuf__ const IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask> *self,
+    OffsetT output_index) {
+  using Policy = IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask>;
+  IndirectLoadSimtCoords<Rank, OffsetT> coords{};
+  if constexpr (Rank == 3 && Axis == 1) {
+    const OffsetT axis_and_inner =
+        IndirectLoadSimtFastDiv(output_index, self->magic32[2], self->shift32[2], self->magic[2], self->shift[2]);
+    const OffsetT inner = output_index - axis_and_inner * self->shape[2];
+    const OffsetT outer =
+        IndirectLoadSimtFastDiv(axis_and_inner, self->magic32[1], self->shift32[1], self->magic[1], self->shift[1]);
+    const OffsetT axis = axis_and_inner - outer * self->shape[1];
+    coords.c[0] = outer;
+    coords.c[1] = axis;
+    coords.c[2] = inner;
+    coords.coord_axis = axis;
+    coords.axis_prefix = axis_and_inner;
+    return coords;
+  }
+  if constexpr (Rank == 2 && Axis == 0) {
+    const OffsetT row =
+        IndirectLoadSimtFastDiv(output_index, self->magic32[1], self->shift32[1], self->magic[1], self->shift[1]);
+    const OffsetT column = output_index - row * self->shape[1];
+    coords.c[0] = row;
+    coords.c[1] = column;
+    coords.coord_axis = row;
+    coords.axis_prefix = row;
+    return coords;
+  }
+  IndirectLoadSimtCoordsDecoderUb<Rank - 1, OffsetT, Rank, Axis, Policy>::Call(output_index, self, coords);
+  return coords;
+}
+
+// [分层共享·层2 入口] kStrided index_offset。
+template <typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, uint64_t IndexStrideMask>
+__simt_callee__ __aicore__ inline OffsetT IndirectLoadSimtIndexOffsetFromCoordsUb(
+    __ubuf__ const IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask> *self,
+    const IndirectLoadSimtCoords<Rank, OffsetT> &coords) {
+  using Policy = IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask>;
+  OffsetT index_offset = 0U;
+  IndirectLoadSimtIndexOffsetAccUb<Rank - 1, OffsetT, Rank, IndexStrideMask, Policy>::Call(coords, self, index_offset);
+  return index_offset;
+}
+
+// [分层共享·层3 入口] kStrided input_base。
+template <typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InputStrideMask, uint64_t IndexStrideMask>
+__simt_callee__ __aicore__ inline OffsetT IndirectLoadSimtInputBaseFromCoordsUb(
+    __ubuf__ const IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask> *self,
+    const IndirectLoadSimtCoords<Rank, OffsetT> &coords) {
+  using Policy = IndirectLoadSimtStridedPolicy<OffsetT, Rank, Axis, InputStrideMask, IndexStrideMask>;
+  OffsetT input_base = 0U;
+  IndirectLoadSimtInputBaseAccUb<Rank - 1, OffsetT, Rank, Axis, InputStrideMask, Policy>::Call(coords, self,
+                                                                                               input_base);
+  return input_base;
+}
+
+// [UB 中转] Policy 整体落 UB：u32 粒度裸写 + 尾字节补齐（结构体整体赋值与成员调用在
+// __ubuf__ 指针上均被编译器禁止）。src 为向量侧局部对象（通用空间），每 tile 一次；dst
+// 为 codegen 发射的函数内 __ubuf__ 静态数组（u64 定容、8B 对齐），全 block 共享地址、
+// VF 侧只读。u32 而非 u64 粒度：src 局部对象仅保证自然对齐（u32 变体 OffsetT=uint32_t
+// 时结构体对齐为 4），u64 视图读存在错位访问风险；u32 粒度在两种位宽下均天然对齐。
+// 尾字节路径仅空结构体类 policy（kStaticPowerOfTwo sizeof=1，无字段可存，读写各 1 字节
+// 形式化经过）；四个 OffsetT 字段族 case 的 sizeof 均为 4 的倍数，尾循环编译期裁剪。
+// [S→V 可见性契约] 写（本函数，向量侧标量通路）与读（VF 线程，GetAddressUb/裸字段）
+// 跨 S/V 通路，未加显式 SetFlag/WaitFlag<HardEvent::S_V>：SASS 实测 async_invoke 降级
+// 对每次 VF 发射固定伴随 DSB（发射前置序列 DSB→地址计算→VF_SIMT，3/3 发射点命中），
+// 按值路径的传参中转区（scalar 写 UB→VF 线程读）同机制生产验证；本函数的写与传参写
+// 同处发射调用前的程序序位置，同被 DSB 覆盖。若未来出现「进入 UB 中转的融合组静默
+// 精度错值」优先复查此处（半落盘 policy → magic/shift 与 shape 失配 → 坐标分解错值）。
+template <typename PolicyT>
+__aicore__ inline void IndirectLoadSimtStorePolicyUb(__ubuf__ PolicyT *dst, const PolicyT &src) {
+  __ubuf__ uint32_t *dst_words = (__ubuf__ uint32_t *)dst;
+  const uint32_t *src_words = (const uint32_t *)&src;
+  constexpr uint32_t kWordCount = sizeof(PolicyT) / sizeof(uint32_t);
+  constexpr uint32_t kTailBytes = sizeof(PolicyT) % sizeof(uint32_t);
+  for (uint32_t i = 0U; i < kWordCount; ++i) {
+    dst_words[i] = src_words[i];
+  }
+  if constexpr (kTailBytes != 0U) {
+    __ubuf__ uint8_t *dst_bytes = (__ubuf__ uint8_t *)(dst_words + kWordCount);
+    const uint8_t *src_bytes = (const uint8_t *)(src_words + kWordCount);
+    for (uint32_t i = 0U; i < kTailBytes; ++i) {
+      dst_bytes[i] = src_bytes[i];
+    }
+  }
+}
+
 template <typename...>
 using IndirectLoadVoidT = void;
 
@@ -1230,15 +1588,29 @@ __aicore__ inline void IndirectLoadSimtMulti(
 // [seq-V1] 多 gather 水平融合 fused kernel：单 evaluator、逐路 load + 寄存器归并。
 // FusedBody 由 codegen 生成：Context 含 N 路 input 指针 / index 链 GM 张量 / 策略参数 /
 // 完整 Policy 对象（向量侧每 tile 构造一次，VF 侧只读）。
+// [seq-V2 LICM] UB 中转时手动提升热字段到元素循环外——__ubuf__ 指针与 Store 目标
+// 同址空间，编译器别名校验保守可能不敢跨 Store 提升 → 留在循环内反复 UB 读。
+// codegen 在 FusedBody 生成 kHasHoistedPolicy / HoistedPolicy / HoistPolicyFields /
+// FusedEval(hoisted) 重载；按值路径 kHasHoistedPolicy=false，走原有 FusedEval 签名。
 template <uint32_t ThreadNum, typename FusedBody, typename Context>
 __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtFusedKernel(
     typename FusedBody::OutputTargets targets, Context context, uint32_t actual_size,
     typename FusedBody::OffsetType output_offset) {
   using OffsetT = typename FusedBody::OffsetType;
-  for (uint32_t i = threadIdx.x; i < actual_size; i += blockDim.x) {
-    const OffsetT output_index = output_offset + static_cast<OffsetT>(i);
-    const typename FusedBody::OutputPack outputs = FusedBody::FusedEval(output_index, context);
-    FusedBody::Store(targets, output_index, static_cast<OffsetT>(i), context, outputs);
+  if constexpr (FusedBody::kHasHoistedPolicy) {
+    // [LICM] 一次性读热字段进寄存器，消循环内 UB 重读
+    const typename FusedBody::HoistedPolicy hoisted = FusedBody::HoistPolicyFields(context);
+    for (uint32_t i = threadIdx.x; i < actual_size; i += blockDim.x) {
+      const OffsetT output_index = output_offset + static_cast<OffsetT>(i);
+      const typename FusedBody::OutputPack outputs = FusedBody::FusedEval(output_index, context, hoisted);
+      FusedBody::Store(targets, output_index, static_cast<OffsetT>(i), context, outputs);
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < actual_size; i += blockDim.x) {
+      const OffsetT output_index = output_offset + static_cast<OffsetT>(i);
+      const typename FusedBody::OutputPack outputs = FusedBody::FusedEval(output_index, context);
+      FusedBody::Store(targets, output_index, static_cast<OffsetT>(i), context, outputs);
+    }
   }
 }
 
