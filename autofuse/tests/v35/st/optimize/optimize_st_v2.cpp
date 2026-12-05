@@ -1492,6 +1492,157 @@ TEST_F(OptimizerStV2, HighRankArangePaddedStoreAlignsUbLayout) {
   }
 }
 
+namespace {
+af::AscGraph BuildStSplitAlignmentBarrierGraph() {
+  af::AscGraph graph("split_compact_alignment_barrier_st");
+  const Expression rows = af::Symbol(8);
+  const Expression split_outer = af::Symbol(64);
+  const Expression split_piece = af::Symbol(32);
+  const Expression tail = af::Symbol(19);
+  auto z0 = graph.CreateAxis("z0", rows);
+  auto z1 = graph.CreateAxis("z1", split_outer);
+  auto z2 = graph.CreateAxis("z2", tail);
+  const std::vector<af::AxisId> axes = {z0.id, z1.id, z2.id};
+
+  Data data("data", graph);
+  data.y.dtype = af::DT_FLOAT;
+  data.attr.api.type = af::ApiType::kAPITypeBuffer;
+
+  Load load("load");
+  load.x = data.y;
+  load.attr.sched.axis = axes;
+  load.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load.y.dtype = af::DT_FLOAT;
+  *load.y.axis = axes;
+  *load.y.repeats = {rows, split_outer, tail};
+  *load.y.strides = {split_outer * tail, tail, One};
+  *load.y.vectorized_axis = axes;
+
+  Split split("split");
+  split.InstanceOutputy(2U);
+  split.x = load.y;
+  split.attr.sched.axis = axes;
+  split.attr.api.compute_type = af::ComputeType::kComputeSplit;
+  for (uint32_t i = 0U; i < 2U; ++i) {
+    split.y[i].dtype = af::DT_FLOAT;
+    *split.y[i].axis = axes;
+    *split.y[i].repeats = {rows, split_piece, tail};
+    *split.y[i].strides = {split_piece * tail, tail, One};
+    *split.y[i].vectorized_axis = axes;
+  }
+
+  Store store("store");
+  store.x = split.y[0];
+  store.attr.sched.axis = axes;
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+  store.y.dtype = af::DT_FLOAT;
+  *store.y.axis = axes;
+  *store.y.repeats = {rows, split_piece, tail};
+  *store.y.strides = {split_piece * tail, tail, af::Symbol(2)};
+  *store.y.vectorized_axis = axes;
+  return graph;
+}
+
+void BuildStNddmaSplitBranch(af::AscGraph &graph, const std::vector<af::AxisId> &axes) {
+  Data split_data("split_data", graph);
+  split_data.y.dtype = af::DT_FLOAT;
+  split_data.ir_attr.SetIndex(0);
+  Load split_input("split_input");
+  split_input.x = split_data.y;
+  split_input.y.dtype = af::DT_FLOAT;
+  split_input.attr.sched.axis = axes;
+  *split_input.y.axis = axes;
+  *split_input.y.repeats = {af::Symbol(52), af::Symbol(89)};
+  *split_input.y.strides = {af::Symbol(89), One};
+  *split_input.y.vectorized_axis = axes;
+  *split_input.y.vectorized_strides = {af::Symbol(89), One};
+
+  Split split("split");
+  split.InstanceOutputy(2U);
+  split.x = split_input.y;
+  split.attr.sched.axis = axes;
+  for (uint32_t i = 0U; i < 2U; ++i) {
+    split.y[i].dtype = af::DT_FLOAT;
+    *split.y[i].axis = axes;
+    *split.y[i].repeats = {af::Symbol(52), af::Symbol(45)};
+    *split.y[i].strides = {af::Symbol(45), One};
+    *split.y[i].vectorized_axis = axes;
+    *split.y[i].vectorized_strides = {af::Symbol(45), One};
+  }
+
+  Abs abs("abs");
+  abs.x = split.y[0];
+  abs.y.dtype = af::DT_FLOAT;
+  abs.attr.sched.axis = axes;
+  *abs.y.axis = axes;
+  *abs.y.repeats = {af::Symbol(52), af::Symbol(45)};
+  *abs.y.strides = {af::Symbol(45), One};
+  *abs.y.vectorized_axis = axes;
+  *abs.y.vectorized_strides = {af::Symbol(45), One};
+}
+
+void AddStNddmaOtherLoad(af::AscGraph &graph, const std::vector<af::AxisId> &axes) {
+  Data other_data("other_data", graph);
+  other_data.y.dtype = af::DT_FLOAT;
+  other_data.ir_attr.SetIndex(1);
+  Load other_load("other_load");
+  other_load.x = other_data.y;
+  other_load.y.dtype = af::DT_FLOAT;
+  other_load.attr.sched.axis = axes;
+  *other_load.y.axis = axes;
+  *other_load.y.repeats = {af::Symbol(52), af::Symbol(89)};
+  *other_load.y.strides = {af::Symbol(89), One};
+  *other_load.y.vectorized_axis = axes;
+  *other_load.y.vectorized_strides = {af::Symbol(89), One};
+}
+}  // namespace
+
+TEST_F(OptimizerStV2, SplitAlignmentBarrierKeepsCompactAndPadsConsumer) {
+  af::AscGraph graph = BuildStSplitAlignmentBarrierGraph();
+  ::optimize::UnAlignmentStrategy strategy;
+  ASSERT_EQ(strategy.AlignVectorizedStrides(graph), af::SUCCESS);
+
+  const std::vector<Expression> compact_input = {af::Symbol(64) * af::Symbol(19), af::Symbol(19), One};
+  EXPECT_EQ(graph.FindNode("load")->outputs[0].attr.vectorized_strides, compact_input);
+  const std::vector<Expression> compact_output = {af::Symbol(32) * af::Symbol(19), af::Symbol(19), One};
+  for (uint32_t i = 0U; i < 2U; ++i) {
+    EXPECT_EQ(graph.FindNode("split")->outputs[i].attr.vectorized_strides, compact_output);
+  }
+  auto store_node = graph.FindNode("store");
+  ASSERT_NE(store_node, nullptr);
+  auto pad_node = store_node->inputs[0].anchor.GetOwnerNode();
+  ASSERT_NE(pad_node, nullptr);
+  EXPECT_EQ(pad_node->GetType(), Pad::Type);
+}
+
+TEST_F(OptimizerStV2, NddmaPaddingInsertsPadAtSplitBoundary) {
+  af::AscGraph graph("pad_nddma_output_split_boundary_st");
+  auto z0 = graph.CreateAxis("z0", af::Symbol(52));
+  auto z1 = graph.CreateAxis("z1", af::Symbol(89));
+  const std::vector<af::AxisId> axes = {z0.id, z1.id};
+  BuildStNddmaSplitBranch(graph, axes);
+  AddStNddmaOtherLoad(graph, axes);
+
+  ASSERT_EQ(::optimize::PadNddmaOutputVectorizedStrides(graph), af::SUCCESS);
+
+  EXPECT_EQ(graph.FindNode("split_input")->outputs[0].attr.vectorized_strides,
+            (std::vector<Expression>{af::Symbol(89), One}));
+  EXPECT_EQ(graph.FindNode("split")->outputs[0].attr.vectorized_strides,
+            (std::vector<Expression>{af::Symbol(45), One}));
+  EXPECT_EQ(graph.FindNode("split")->outputs[1].attr.vectorized_strides,
+            (std::vector<Expression>{af::Symbol(45), One}));
+  auto abs_node = graph.FindNode("abs");
+  ASSERT_NE(abs_node, nullptr);
+  auto pad_node = std::dynamic_pointer_cast<af::AscNode>(abs_node->inputs[0].anchor.GetOwnerNode());
+  ASSERT_NE(pad_node, nullptr);
+  EXPECT_EQ(pad_node->GetType(), Pad::Type);
+  const std::vector<Expression> padded = {af::Symbol(48), One};
+  EXPECT_EQ(pad_node->outputs[0].attr.vectorized_strides, padded);
+  EXPECT_EQ(abs_node->outputs[0].attr.vectorized_strides, padded);
+  EXPECT_EQ(graph.FindNode("other_load")->outputs[0].attr.vectorized_strides,
+            (std::vector<Expression>{af::Symbol(96), One}));
+}
+
 TEST_F(OptimizerStV2, NoNeedAlign_AABToARA) {
   const Expression s0 = af::Symbol(3);
 
