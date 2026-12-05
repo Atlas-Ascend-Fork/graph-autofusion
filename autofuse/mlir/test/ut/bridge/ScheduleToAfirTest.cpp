@@ -12,6 +12,9 @@
 #include "test/Support/ReduceGraphBuilder.h"
 #include "dialect/AFIR/Transforms/AFIRPasses.h"
 #include <algorithm>
+#include <memory>
+#include <tuple>
+#include <utility>
 
 #include "bridge/ScheduleToAfir/ScheduleToAfir.h"
 
@@ -27,10 +30,12 @@
 #include "conversion/AFIRToAscendC/AFIRToAscendCPasses.h"
 #include "artifact/KernelSource/GenAggregateKernelEntry.h"
 #include "artifact/KernelSource/GenAggregateTilingData.h"
+#include "artifact/KernelSource/Emit/TilingDataHeaderEmitter.h"
 #include "artifact/TilingSource/TilingProgramSpec.h"
 #include "artifact/TilingSource/TilingFuncEmitter.h"
 #include "dialect/AFIR/IR/AFIR.h"
 #include "dialect/AFIR/Support/SymbolicExpression.h"
+#include "dialect/AFIR/Transforms/VerifyKernelComplete.h"
 #include "support/CapabilityShortfall.h"
 #include "common/tiling_schema/schedule_group_names.h"
 #include "dialect/AFPlan/IR/AFPlan.h"
@@ -270,9 +275,9 @@ void VerifyAggregateEntry(llvm::ArrayRef<mlir::ModuleOp> modules, mlir::ModuleOp
   ASSERT_TRUE(schemaAttr);
   auto schema = mlir::dyn_cast<mlir::emitasc::PyStructType>(schemaAttr.getValue());
   ASSERT_TRUE(schema);
-  for (llvm::StringRef field : {"block_dim", "corenum", "ub_size", "hbm_size", "graph0_tiling_key", "graph1_tiling_key",
-                                "graph0_result0_g0_tiling_data", "graph0_result1_g0_tiling_data",
-                                "graph1_result0_g0_tiling_data", "graph1_result1_g0_tiling_data"}) {
+  for (llvm::StringRef field :
+       {"block_dim", "ub_size", "graph0_tiling_key", "graph1_tiling_key", "graph0_result0_g0_tiling_data",
+        "graph0_result1_g0_tiling_data", "graph1_result0_g0_tiling_data", "graph1_result1_g0_tiling_data"}) {
     EXPECT_TRUE(HasStructField(schema, field));
   }
   ASSERT_TRUE(succeeded(mlir::ascend::kernel::runGenAggregateKernelEntry(modules, entryModule)));
@@ -316,7 +321,11 @@ mlir::OwningOpRef<mlir::ModuleOp> MakeTilingContractModule(mlir::MLIRContext &co
     llvm::SmallVector<mlir::Attribute> fieldTypes;
     llvm::SmallVector<mlir::Attribute> fieldNames;
     for (llvm::StringRef field : fields) {
-      fieldTypes.push_back(mlir::TypeAttr::get(mlir::IntegerType::get(&context, 32, mlir::IntegerType::Unsigned)));
+      const bool isShape = llvm::is_contained(shapeVars, field);
+      const bool isCompact = field == "block_dim" || field == "tiling_key";
+      fieldTypes.push_back(mlir::TypeAttr::get(
+          mlir::IntegerType::get(&context, isShape ? 64 : (isCompact ? 16 : 32),
+                                 isShape ? mlir::IntegerType::Signed : mlir::IntegerType::Unsigned)));
       fieldNames.push_back(builder.getStringAttr(field));
     }
     auto stageType =
@@ -508,6 +517,53 @@ TEST(ScheduleToAfirTest, KeepsBufferFormAllowlistExplicit) {
   // 「多输出」这根轴。
   EXPECT_FALSE(mlir::afir::bridge::isAFIRBufferFormOperationSupported("Frexp"));
   EXPECT_FALSE(mlir::afir::bridge::isAFIRBufferFormOperationSupported("NoSuchScheduleNode"));
+}
+
+TEST(ScheduleToAfirTest, RejectsVectorFuncWithoutOutputs) {
+  mlir::MLIRContext context;
+  mlir::afir::bridge::PlanInfo plan;
+  plan.name = "empty_vector_func";
+  mlir::afir::bridge::TemplateInfo tmpl;
+  tmpl.name = "kernel";
+  tmpl.buffer_form = true;
+  mlir::afir::bridge::NodeInfo node;
+  node.name = "vf";
+  node.type = "VectorFunc";
+  node.vector_func_body = std::make_shared<mlir::afir::bridge::VectorFuncBodyDTO>();
+  tmpl.nodes.push_back(node);
+  plan.templates.push_back(tmpl);
+  std::string message;
+  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
+    llvm::raw_string_ostream os(message);
+    diagnostic.print(os);
+    return mlir::success();
+  });
+  EXPECT_FALSE(mlir::afir::bridge::BuildAfirModule(context, plan));
+  EXPECT_NE(message.find("VectorFunc node 'vf' must have at least one output"), std::string::npos) << message;
+}
+
+TEST(ScheduleToAfirTest, DumpModuleKeepsNamesWithinDumpDirectory) {
+  mlir::MLIRContext context;
+  for (const std::string &name : {"normal_graph", "x/../../outside", "x\\..\\..\\outside"}) {
+    llvm::SmallString<128> directory;
+    ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("afir-dump", directory));
+    auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
+    const std::string prefix = directory.str().str() + "/";
+    mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(mlir::UnknownLoc::get(&context), name);
+    mlir::afir::bridge::MaybeDumpAfirModule("RunMlirCodegen", *module, prefix);
+    std::error_code error;
+    llvm::sys::fs::directory_iterator entry(directory, error), end;
+    ASSERT_FALSE(error);
+    ASSERT_NE(entry, end);
+    const std::string filename = entry->path().substr(prefix.size());
+    EXPECT_TRUE(llvm::StringRef(filename).starts_with("afir_"));
+    EXPECT_TRUE(llvm::StringRef(filename).ends_with(name == "normal_graph" ? "_RunMlirCodegen_normal_graph.mlir"
+                                                                           : "_RunMlirCodegen_x_.._.._outside.mlir"));
+    EXPECT_EQ(module->getSymName().value(), name);
+    entry.increment(error);
+    EXPECT_FALSE(error);
+    EXPECT_EQ(entry, end);
+  }
 }
 
 TEST(ScheduleToAfirTest, CanonicalizesGeneratedBufferSizeExpression) {
@@ -721,6 +777,119 @@ TEST(ScheduleToAfirTest, TilingSpecEmitsWorkspaceFromTypedExpressionTree) {
             std::string::npos);
 }
 
+constexpr llvm::StringLiteral kWorkspaceUint64Harness = R"cpp(
+  int main() {
+    AutofuseTilingData data{};
+    uint64_t size = UINT64_MAX;
+    uint32_t blocks = 0;
+    if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != 0) return 1;
+    if (AutofuseTilingV2({}, &data, &size, &blocks, nullptr) != 0 || size != 0) return 16;
+    if (AutofuseTilingV2({1}, &data, &size, &blocks, nullptr) != -1) return 17;
+    if (blocks != g_no_limit_res.aiv_num || data.ub_size != g_no_limit_res.ub_size - 256U) return 6;
+    std::vector<AutofuseTilingData> solutions;
+    std::vector<int64_t> workspaces, block_dims;
+    auto limit = g_no_limit_res;
+    limit.aiv_num = 2;
+    if (GenerateTopnSolutions({}, 10, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
+        workspaces.size() != 1 || block_dims.size() != 1 || workspaces[0] != 0 || block_dims[0] != 2 ||
+        solutions[0].get_block_dim() != 2)
+      return 10;
+    if (GenerateTopnSolutions({}, 0, solutions, workspaces, block_dims) == 0 || !solutions.empty() ||
+        !workspaces.empty() || !block_dims.empty())
+      return 11;
+    if (GenerateTopnSolutions({{{"unsupported", "1"}}}, 1, solutions, workspaces, block_dims) == 0) return 12;
+    limit.ub_size = 0;
+    // ResLimit 非零字段覆盖默认值后,ub_size=0 归一化为 g_no_limit_res 默认值,
+    // 与仅填 aiv_num=2 的上一用例等价,应正常产出唯一解而非被拒为空。
+    if (GenerateTopnSolutions({}, 1, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
+        workspaces.size() != 1 || block_dims.size() != 1 || block_dims[0] != 2)
+      return 13;
+    limit = g_no_limit_res;
+    limit.aiv_num = 1;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != 1 ||
+        data.ub_size != g_no_limit_res.ub_size - 256U)
+      return 7;
+    limit.aiv_num = 0;
+    limit.ub_size = 4096;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != g_no_limit_res.aiv_num ||
+        data.ub_size != 4096U - 256U)
+      return 8;
+    limit.ub_size = 256;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 9;
+    limit.ub_size = g_no_limit_res.ub_size + 1;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 14;
+    limit.ub_size = 0;
+    limit.aiv_num = g_no_limit_res.aiv_num + 1;
+    if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 15;
+    auto &a = data.graph0_result0_g0_tiling_data;
+    auto &b = data.graph0_result0_g1_tiling_data;
+    a.s0 = 65536;
+    a.t = 65537;
+    if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != UINT64_C(4295032832)) return 2;
+    a.s0 = UINT32_MAX;
+    a.t = UINT32_MAX;
+    if (!GetWorkspaceSize(data, size) || size != UINT64_C(0xfffffffe00000200)) return 3;
+    b.s0 = 2;
+    b.t = UINT32_MAX;
+    if (GetWorkspaceSize(data, size)) return 4;  // total == UINT64_MAX: alignment overflow
+    b.s0 = 3;
+    if (GetWorkspaceSize(data, size)) return 5;  // total exceeds UINT64_MAX
+    return 0;
+  }
+)cpp";
+
+constexpr llvm::StringLiteral kTilingV2Int64Harness = R"cpp(
+  int main() {
+    AutofuseTilingData data{};
+    uint64_t workspace = UINT64_MAX;
+    uint32_t blocks = 0;
+    using Entry = int64_t (*)(const std::vector<int64_t> &, void *, uint64_t *, uint32_t *, ResLimit *);
+    Entry entry = &AutofuseTilingV2;
+    static_assert(offsetof(Stage0, block_dim) == 0);
+    static_assert(offsetof(Stage0, tiling_key) == 2);
+    static_assert(offsetof(Stage0, ub_size) == 4);
+    static_assert(offsetof(Stage0, rows) == 8);
+    const std::vector<int64_t> symbols = {INT64_C(4294967296), UINT32_MAX, INT64_MAX};
+    if (entry(symbols, &data, &workspace, &blocks, nullptr) != 0 || workspace != 0) return 1;
+    auto copy = data;
+    if (copy.get_rows() != symbols[0] || *copy.get_addr_s0() != symbols[2]) return 11;
+    const auto &stage = data.graph0_result0_g0_tiling_data;
+    if (stage.rows != symbols[0] || stage.ks0 != symbols[1] || stage.s0 != symbols[2]) return 2;
+    if (entry({}, &data, &workspace, &blocks, nullptr) != -1) return 3;
+    if (entry({1, 2, 3, 4}, &data, &workspace, &blocks, nullptr) != -1) return 4;
+    if (entry(symbols, nullptr, &workspace, &blocks, nullptr) != -1) return 5;
+    if (entry(symbols, &data, nullptr, &blocks, nullptr) != -1) return 6;
+    if (entry(symbols, &data, &workspace, nullptr, nullptr) != -1) return 7;
+    auto limit = g_no_limit_res;
+    limit.aiv_num = 1;
+    if (entry(symbols, &data, &workspace, &blocks, &limit) != 0 || blocks != 1) return 8;
+    if (AutofuseTiling(symbols[2], symbols[0], symbols[1], &data, &workspace, &blocks) != 0) return 9;
+    if (stage.rows != symbols[2] || stage.ks0 != symbols[0] || stage.s0 != symbols[1]) return 10;
+    return 0;
+  }
+)cpp";
+
+void CompileAndRunTilingHarness(llvm::StringRef source) {
+  constexpr unsigned kProcessTimeoutSeconds = 30;
+  constexpr unsigned kPathInlineCapacity = 128;
+  auto compiler = llvm::sys::findProgramByName("c++");
+  ASSERT_TRUE(static_cast<bool>(compiler));
+  llvm::SmallString<kPathInlineCapacity> directory;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("tiling-harness", directory));
+  auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
+  const std::string input = directory.str().str() + "/test.cpp";
+  const std::string executable = directory.str().str() + "/test";
+  std::error_code error;
+  llvm::raw_fd_ostream file(input, error);
+  ASSERT_FALSE(error);
+  file << source;
+  file.close();
+  ASSERT_EQ(llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {},
+                                      kProcessTimeoutSeconds),
+            0);
+  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, kProcessTimeoutSeconds), 0);
+}
+
 // Compile and execute the emitted helper: text checks cannot detect truncation,
 // stale upper output bits, or overflow at the uint64_t alignment boundary.
 TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelper) {
@@ -742,86 +911,42 @@ TEST(ScheduleToAfirTest, WorkspaceUint64CapacityAndOverflowExecuteGeneratedHelpe
   EXPECT_NE(source->find("uint64_t *workspaceSize"), std::string::npos);
   const auto begin = source->find("bool CalculateWorkspaceSize(");
   ASSERT_NE(begin, std::string::npos);
-  auto compiler = llvm::sys::findProgramByName("c++");
-  ASSERT_TRUE(static_cast<bool>(compiler));
-  llvm::SmallString<128> directory;
-  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("workspace-uint64", directory));
-  auto cleanup = llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(directory); });
-  const std::string input = directory.str().str() + "/test.cpp";
-  const std::string executable = directory.str().str() + "/test";
-  std::error_code error;
-  llvm::raw_fd_ostream file(input, error);
-  ASSERT_FALSE(error);
-  file << "#include <cstdint>\n#include <limits>\n"
+  std::string harness;
+  llvm::raw_string_ostream file(harness);
+  file << "#include <cstdint>\n#include <limits>\n#include <vector>\n"
           "struct Stage { uint32_t tiling_key = 0, s0 = 0, t = 0; };\n"
           "struct AutofuseTilingData { Stage graph0_result0_g0_tiling_data, graph0_result0_g1_tiling_data;\n"
           " uint32_t block_dim = 0, ub_size = 0; void set_block_dim(uint32_t x) { block_dim = x; }\n"
           " uint32_t get_block_dim() const { return block_dim; } void set_ub_size(uint32_t x) { ub_size = x; } };\n"
           "namespace optiling { bool GetTiling(AutofuseTilingData &, int, void *) { return true; } }\n";
   file << source->substr(begin);
-  file << R"cpp(
-    int main() {
-      AutofuseTilingData data{};
-      uint64_t size = UINT64_MAX;
-      uint32_t blocks = 0;
-      if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != 0) return 1;
-      if (blocks != g_no_limit_res.aiv_num || data.ub_size != g_no_limit_res.ub_size - 256U) return 6;
-      std::vector<AutofuseTilingData> solutions;
-      std::vector<int64_t> workspaces, block_dims;
-      auto limit = g_no_limit_res;
-      limit.aiv_num = 2;
-      if (GenerateTopnSolutions({}, 10, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
-          workspaces.size() != 1 || block_dims.size() != 1 || workspaces[0] != 0 || block_dims[0] != 2 ||
-          solutions[0].get_block_dim() != 2)
-        return 10;
-      if (GenerateTopnSolutions({}, 0, solutions, workspaces, block_dims) == 0 || !solutions.empty() ||
-          !workspaces.empty() || !block_dims.empty())
-        return 11;
-      if (GenerateTopnSolutions({{{"unsupported", "1"}}}, 1, solutions, workspaces, block_dims) == 0) return 12;
-      limit.ub_size = 0;
-      // ResLimit 非零字段覆盖默认值后,ub_size=0 归一化为 g_no_limit_res 默认值,
-      // 与仅填 aiv_num=2 的上一用例等价,应正常产出唯一解而非被拒为空。
-      if (GenerateTopnSolutions({}, 1, solutions, workspaces, block_dims, &limit) != 0 || solutions.size() != 1 ||
-          workspaces.size() != 1 || block_dims.size() != 1 || block_dims[0] != 2)
-        return 13;
-      limit = g_no_limit_res;
-      limit.aiv_num = 1;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != 1 ||
-          data.ub_size != g_no_limit_res.ub_size - 256U)
-        return 7;
-      limit.aiv_num = 0;
-      limit.ub_size = 4096;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != 0 || blocks != g_no_limit_res.aiv_num ||
-          data.ub_size != 4096U - 256U)
-        return 8;
-      limit.ub_size = 256;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 9;
-      limit.ub_size = g_no_limit_res.ub_size + 1;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 14;
-      limit.ub_size = 0;
-      limit.aiv_num = g_no_limit_res.aiv_num + 1;
-      if (AutofuseTiling(&data, &size, &blocks, &limit) != -1) return 15;
-      auto &a = data.graph0_result0_g0_tiling_data;
-      auto &b = data.graph0_result0_g1_tiling_data;
-      a.s0 = 65536;
-      a.t = 65537;
-      if (AutofuseTiling(&data, &size, &blocks, nullptr) != 0 || size != UINT64_C(4295032832)) return 2;
-      a.s0 = UINT32_MAX;
-      a.t = UINT32_MAX;
-      if (!GetWorkspaceSize(data, size) || size != UINT64_C(0xfffffffe00000200)) return 3;
-      b.s0 = 2;
-      b.t = UINT32_MAX;
-      if (GetWorkspaceSize(data, size)) return 4;  // total == UINT64_MAX: alignment overflow
-      b.s0 = 3;
-      if (GetWorkspaceSize(data, size)) return 5;  // total exceeds UINT64_MAX
-      return 0;
-    }
-  )cpp";
-  file.close();
-  ASSERT_EQ(
-      llvm::sys::ExecuteAndWait(*compiler, {*compiler, "-std=c++17", input, "-o", executable}, std::nullopt, {}, 30),
-      0);
-  EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, {executable}, std::nullopt, {}, 30), 0);
+  file << kWorkspaceUint64Harness;
+  CompileAndRunTilingHarness(harness);
+}
+
+TEST(ScheduleToAfirTest, TilingV2PreservesInt64SymbolsAndOrder) {
+  mlir::MLIRContext context;
+  llvm::SmallVector<llvm::StringRef> fields = {"block_dim", "tiling_key", "ub_size", "rows", "ks0", "s0"};
+  auto module = MakeTilingContractModule(context, 0, 0, {fields}, {"rows", "ks0", "s0"});
+  llvm::SmallVector<mlir::ModuleOp> modules = {*module};
+  auto spec = mlir::bridge::buildAggregateTilingProgramSpec(modules);
+  ASSERT_TRUE(succeeded(spec));
+  mlir::bridge::TilingCodeBundle bundle;
+  bundle.tiling_functions["TilingHead"] = "// supplied by harness\n";
+  auto source = mlir::bridge::emitInductorTilingFunc(*spec, bundle);
+  ASSERT_TRUE(succeeded(source));
+  auto begin = source->find("bool CalculateWorkspaceSize(");
+  ASSERT_NE(begin, std::string::npos);
+  std::string harness;
+  llvm::raw_string_ostream file(harness);
+  auto schema = mlir::ascend::kernel::getTilingSchema(
+      module->getOperation()->getAttrOfType<mlir::TypeAttr>("ascendc.tiling_schema").getValue());
+  ASSERT_TRUE(succeeded(mlir::ascend::kernel::emitTilingDataHeader({schema}, file)));
+  file << "#include <limits>\n#include <cstddef>\nusing AutofuseTilingData = PlanTilingData;\n"
+          "namespace optiling { bool GetTiling(AutofuseTilingData &, int, void *) { return true; } }\n";
+  file << source->substr(begin);
+  file << kTilingV2Int64Harness;
+  CompileAndRunTilingHarness(harness);
 }
 
 TEST(ScheduleToAfirTest, TilingSpecEmitsNestedWorkspaceExpression) {
@@ -1321,6 +1446,220 @@ TEST(ScheduleToAfirTest, MaterializesASymbolicIndexExprInTheSizePrologue) {
   });
 }
 
+// 无符号整数类型的符号 IndexExpr 不能直接构造 arith.index_cast（仅接受 signless 整数），
+// bridge 用 builtin.unrealized_conversion_cast 承接 index -> ui8 并在下降阶段转 emitc.cast。
+TEST(ScheduleToAfirTest, MaterializesUnsignedSymbolicIndexExprWithUnrealizedCast) {
+  constexpr int64_t kInnerExtent = 8;
+  constexpr unsigned kUint8BitWidth = 8U;
+  af::testing::AscGraphBuilder builder("elewise_unsigned_index_expr");
+  const auto extent = builder.SizeVar("s0");
+  auto graph = builder.Loops({extent, af::testing::Sym(kInnerExtent)})
+                   .IndexExpr("k", af::Expression::Parse("s0 + 2"), af::DT_UINT8)
+                   .BroadcastFromScalar("brc", "k")
+                   .Store("store_y", "brc")
+                   .Output("y", "store_y", 0, af::DT_UINT8)
+                   .Build();
+  AssignTensorIds(graph);
+  graph.SetTilingKey(0);
+
+  mlir::MLIRContext context;
+  ascir::FusedScheduledResult fusedResult;
+  fusedResult.fused_graph_name = "elewise_unsigned_index_expr";
+  ascir::ScheduleGroup group;
+  group.impl_graphs.push_back(std::move(graph));
+  ascir::ScheduledResult scheduled;
+  scheduled.schedule_groups.push_back(std::move(group));
+  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
+
+  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0);
+  ASSERT_TRUE(module);
+
+  unsigned castCount = 0;
+  module->walk([&](mlir::UnrealizedConversionCastOp castOp) {
+    if (!llvm::hasSingleElement(castOp.getInputs()) || !llvm::hasSingleElement(castOp.getOutputs())) {
+      return;
+    }
+    mlir::Value input = castOp.getInputs().front();
+    mlir::Value output = castOp.getOutputs().front();
+    auto outType = mlir::dyn_cast<mlir::IntegerType>(output.getType());
+    if (input.getType().isIndex() && outType && outType.isUnsignedInteger(kUint8BitWidth)) {
+      EXPECT_TRUE(mlir::isa_and_nonnull<mlir::afir::SymbolicEvalOp>(input.getDefiningOp()));
+      EXPECT_TRUE(llvm::hasSingleElement(output.getUsers()));
+      EXPECT_TRUE(mlir::isa<mlir::afir::BroadcastOp>(*output.getUsers().begin()));
+      ++castCount;
+    }
+  });
+  EXPECT_EQ(castCount, 1U);
+}
+
+constexpr int64_t kAllScalarTileExtent = 128;
+constexpr int64_t kAllScalarUbQueueDepth = 2;
+constexpr int64_t kAllScalarGmOutBufferId = 2;
+constexpr int64_t kAllScalarTmpBufferId = 3;
+constexpr int64_t kInt32MaxWrappedDiff = 2147483647;
+
+mlir::afir::bridge::TensorValueDTO MakeAllScalarTestTensor(mlir::afir::Space space, int64_t bufferId,
+                                                           llvm::StringRef dtype) {
+  mlir::afir::bridge::TensorValueDTO tensor;
+  tensor.tensor.shape = {kAllScalarTileExtent};
+  tensor.tensor.shape_exprs = {"128"};
+  tensor.tensor.dtype = dtype.str();
+  tensor.tensor.axis = {0};
+  tensor.tensor.repeats = {"128"};
+  tensor.tensor.strides = {"1"};
+  tensor.buffer.space = space;
+  tensor.buffer.bufferId = bufferId;
+  tensor.buffer.slotCount = space == mlir::afir::Space::UB ? kAllScalarUbQueueDepth : -1;
+  tensor.buffer.queueDepth = space == mlir::afir::Space::UB ? kAllScalarUbQueueDepth : -1;
+  tensor.buffer.sizeBytesExpr = "512";
+  tensor.buffer.lifeTimeAxisId = -1;
+  return tensor;
+}
+
+mlir::afir::bridge::NodeInfo MakeScalarInputNode(llvm::StringRef name, const mlir::afir::bridge::TensorValueDTO &desc,
+                                                 llvm::StringRef value, bool dynamicIndexExpr) {
+  mlir::afir::bridge::NodeInfo node;
+  node.name = name.str();
+  node.type = dynamicIndexExpr ? "IndexExpr" : "Scalar";
+  node.output = desc;
+  if (dynamicIndexExpr) {
+    node.index_expr = value.str();
+  } else {
+    node.scalar_value = value.str();
+  }
+  return node;
+}
+
+mlir::OwningOpRef<mlir::ModuleOp> BuildAllScalarBinaryModule(mlir::MLIRContext &context, llvm::StringRef opType,
+                                                             llvm::StringRef inDtype, llvm::StringRef outDtype,
+                                                             llvm::StringRef lhsLit, llvm::StringRef rhsLit,
+                                                             bool withTmpBuffer = false, bool dynamicRhs = false) {
+  mlir::afir::bridge::TemplateInfo tmpl;
+  tmpl.name = "all_scalar_binary";
+  tmpl.original_name = tmpl.name;
+  tmpl.buffer_form = true;
+  tmpl.axes.push_back({0, "z", "original", "128"});
+
+  auto scalarDesc = MakeAllScalarTestTensor(mlir::afir::Space::GM, 0, inDtype);
+  auto localOut = MakeAllScalarTestTensor(mlir::afir::Space::UB, 1, outDtype);
+  auto gmOut = MakeAllScalarTestTensor(mlir::afir::Space::GM, kAllScalarGmOutBufferId, outDtype);
+  tmpl.outputs = {{"output", gmOut, 0}};
+
+  auto s0 = MakeScalarInputNode("s0", scalarDesc, lhsLit, /*dynamicIndexExpr=*/false);
+  auto s1 = MakeScalarInputNode("s1", scalarDesc, rhsLit, dynamicRhs);
+  mlir::afir::bridge::NodeInfo bin;
+  bin.name = "bin";
+  bin.type = opType.str();
+  bin.input_names = {"s0", "s1"};
+  bin.inputs = {scalarDesc, scalarDesc};
+  bin.output = localOut;
+  bin.sched_axis = {0};
+  bin.loop_axis = 0;
+  if (withTmpBuffer) {
+    bin.tmp_buffers.push_back({kAllScalarTmpBufferId, -1});
+  }
+  mlir::afir::bridge::NodeInfo store;
+  store.name = "output";
+  store.type = "Store";
+  store.input_names = {"bin"};
+  store.inputs = {localOut};
+  store.output = gmOut;
+  store.sched_axis = {0};
+  store.loop_axis = 0;
+
+  tmpl.nodes = {s0, s1, bin, store};
+  mlir::afir::bridge::PlanInfo plan;
+  plan.name = tmpl.name;
+  plan.templates.push_back(std::move(tmpl));
+  return mlir::afir::bridge::BuildAfirModule(context, plan);
+}
+
+// 两个输入均为标量时，buffer 形态 TrueDiv/Div/Sub 在 bridge 侧转为标量求值 + afir.broadcast，
+// 保留 tmp_buffer 并将 operand_descs 裁剪为单元素，避免触发 all-scalar verifier 拒绝（MF2906）。
+TEST(ScheduleToAfirTest, RewritesSupportedAllScalarBinaryOpsAsBroadcast) {
+  struct Case {
+    llvm::StringLiteral opType;
+    llvm::StringLiteral inDtype;
+    llvm::StringLiteral outDtype;
+    llvm::StringLiteral lhs;
+    llvm::StringLiteral rhs;
+    bool withTmp;
+    bool expectNaN;
+  };
+  constexpr Case kCases[] = {
+      {"TrueDiv", "float32", "float32", "3.0", "2.0", true, false},
+      {"TrueDiv", "int32", "float32", "0", "0", true, true},
+      {"Div", "float16", "float16", "1.0", "2.0", true, false},
+      {"Sub", "int32", "int32", "-2147483648", "1", false, false},
+  };
+  for (const Case &tc : kCases) {
+    mlir::MLIRContext context;
+    auto module = BuildAllScalarBinaryModule(context, tc.opType, tc.inDtype, tc.outDtype, tc.lhs, tc.rhs, tc.withTmp);
+    ASSERT_TRUE(module) << tc.opType.str() << " " << tc.inDtype.str();
+    unsigned broadcastCount = 0;
+    module->walk([&](mlir::afir::BroadcastOp brc) {
+      ++broadcastCount;
+      auto descs = brc->getAttrOfType<mlir::ArrayAttr>(mlir::afir::kOperandDescsAttrName);
+      ASSERT_TRUE(descs);
+      EXPECT_EQ(descs.size(), 1U);
+      EXPECT_EQ(static_cast<bool>(brc.getTmpBuffer()), tc.withTmp);
+      auto cst = brc.getInput().getDefiningOp<mlir::arith::ConstantOp>();
+      ASSERT_TRUE(cst);
+      if (tc.expectNaN) {
+        EXPECT_TRUE(mlir::cast<mlir::FloatAttr>(cst.getValue()).getValue().isNaN());
+      }
+      if (tc.opType == "Sub") {
+        EXPECT_EQ(mlir::cast<mlir::IntegerAttr>(cst.getValue()).getInt(), kInt32MaxWrappedDiff);
+      }
+    });
+    EXPECT_EQ(broadcastCount, 1U);
+  }
+}
+
+TEST(ScheduleToAfirTest, RewritesDynamicAllScalarBinaryOpsWithoutFolding) {
+  mlir::MLIRContext context;
+  auto divMod = BuildAllScalarBinaryModule(context, "TrueDiv", "int32", "float32", "1", "(1 + s0)",
+                                           /*withTmpBuffer=*/true, /*dynamicRhs=*/true);
+  ASSERT_TRUE(divMod);
+  unsigned divBroadcasts = 0;
+  divMod->walk([&](mlir::afir::BroadcastOp brc) {
+    ++divBroadcasts;
+    auto divOp = brc.getInput().getDefiningOp<mlir::arith::DivFOp>();
+    ASSERT_TRUE(divOp);
+    EXPECT_TRUE(mlir::isa_and_nonnull<mlir::arith::SIToFPOp>(divOp.getRhs().getDefiningOp()));
+  });
+  EXPECT_EQ(divBroadcasts, 1U);
+
+  auto subMod = BuildAllScalarBinaryModule(context, "Sub", "int32", "int32", "0", "(1 + s0)",
+                                           /*withTmpBuffer=*/false, /*dynamicRhs=*/true);
+  ASSERT_TRUE(subMod);
+  unsigned subBroadcasts = 0;
+  subMod->walk([&](mlir::afir::BroadcastOp brc) {
+    ++subBroadcasts;
+    auto truncOp = brc.getInput().getDefiningOp<mlir::arith::TruncIOp>();
+    ASSERT_TRUE(truncOp);
+    auto subOp = truncOp.getIn().getDefiningOp<mlir::arith::SubIOp>();
+    ASSERT_TRUE(subOp);
+    EXPECT_TRUE(mlir::isa_and_nonnull<mlir::arith::ExtSIOp>(subOp.getRhs().getDefiningOp()));
+  });
+  EXPECT_EQ(subBroadcasts, 1U);
+}
+
+TEST(ScheduleToAfirTest, RejectsUnsupportedAllScalarBinaryDtypes) {
+  constexpr std::tuple<const char *, const char *, const char *> kRejected[] = {
+      {"Div", "int32", "int32"},
+      {"TrueDiv", "bfloat16", "bfloat16"},
+      {"Sub", "int64", "int64"},
+  };
+  for (const auto &[opType, inDtype, outDtype] : kRejected) {
+    mlir::MLIRContext context;
+    context.getDiagEngine().registerHandler([](mlir::Diagnostic &) { return mlir::success(); });
+    mlir::afir::CapabilityShortfallObserver observer(context);
+    EXPECT_FALSE(BuildAllScalarBinaryModule(context, opType, inDtype, outDtype, "4", "2")) << opType << " " << inDtype;
+    EXPECT_TRUE(observer.sawShortfall()) << opType << " " << inDtype;
+  }
+}
+
 // 字面量解析。这一类的失败方式全是静默给出另一个值，所以每一条都得单独钉。
 //
 // 反面教材是 `StringRef::getAsInteger(unsigned, APInt&)`：无符号重载 + 「按字符串估出
@@ -1413,7 +1752,106 @@ std::optional<double> ScalarConstantValue(mlir::ModuleOp module) {
   });
   return found;
 }
+
+// 模块里那个 kernel 体要满足完备性判据 C3：函数体里只出现 AFIR 与它复用的标准方言。
+void ExpectKernelBodyExpressibleInAfir(mlir::ModuleOp module) {
+  mlir::afir::ImplementationQuery noImplementations{"Ascend", {}};
+  unsigned kernels = 0;
+  module->walk([&](mlir::func::FuncOp function) {
+    if (!mlir::afir::hasFunctionRole(function, mlir::afir::FunctionRole::KernelBody)) {
+      return;
+    }
+    ++kernels;
+    EXPECT_TRUE(succeeded(mlir::afir::verifyCompletenessCriterion(
+        function, mlir::afir::CompletenessCriterion::AfirOnlyRepresentation, noImplementations)));
+  });
+  EXPECT_EQ(kernels, 1U);
+}
 }  // namespace
+
+TEST(ScheduleToAfirTest, PreservesUnsignedScalarConstants) {
+  for (const auto &[literal, dtype, width, expected] :
+       {std::tuple{"255", "uint8", 8U, uint64_t{255}}, std::tuple{"65535", "uint16", 16U, uint64_t{65535}},
+        std::tuple{"4294967295", "uint32", 32U, uint64_t{4294967295}}}) {
+    mlir::MLIRContext context;
+    auto module = BuildScalarPlan(context, literal, dtype);
+    ASSERT_TRUE(module);
+    ASSERT_TRUE(succeeded(mlir::verify(*module)));
+    unsigned constants = 0;
+    module->walk([&](mlir::afir::ScalarOp constant) {
+      ++constants;
+      const auto value = mlir::cast<mlir::IntegerAttr>(constant.getValue());
+      // buffer 形态的结果是单个值而不是 tensor<1xT>，字面量与它同类型。
+      EXPECT_EQ(constant.getResult().getType(), value.getType());
+      EXPECT_TRUE(value.getType().isUnsignedInteger(width));
+      EXPECT_EQ(value.getValue().getZExtValue(), expected);
+      EXPECT_TRUE(constant->hasTrait<mlir::OpTrait::ConstantLike>());
+    });
+    EXPECT_EQ(constants, 1U);
+    ExpectKernelBodyExpressibleInAfir(*module);
+  }
+  for (const auto &[literal, dtype] :
+       {std::pair{"-1", "uint32"}, std::pair{"65536", "uint16"}, std::pair{"4294967296", "uint32"},
+        std::pair{"256", "uint8"}, std::pair{"1", "uint64"}}) {
+    mlir::MLIRContext context;
+    context.getDiagEngine().registerHandler([](mlir::Diagnostic &) { return mlir::success(); });
+    EXPECT_FALSE(BuildScalarPlan(context, literal, dtype));
+  }
+}
+
+// legacy 的 `ScalarValuePreProcess` 支持 inf / +inf / -inf / nan（nan / NaN / NAN 三种写法），且只在
+// float / half 上生成常量。这三种特殊值的位型按目标浮点格式给出，所以还要核对常量的类型。
+TEST(ScheduleToAfirTest, AcceptsSpecialFloatScalars) {
+  struct Accepted {
+    llvm::StringLiteral literal;
+    llvm::StringLiteral dtype;
+    bool negative;
+    bool nan;
+  };
+  constexpr Accepted kAccepted[] = {
+      {"inf", "float32", false, false}, {"-inf", "float32", true, false},  {"inf", "float16", false, false},
+      {"-inf", "float16", true, false}, {"nan", "float32", false, true},   {"NaN", "float32", false, true},
+      {"NAN", "float16", false, true},  {"+inf", "float16", false, false}, {"+inf", "float32", false, false},
+  };
+  for (const Accepted &accepted : kAccepted) {
+    mlir::MLIRContext context;
+    auto module = BuildScalarPlan(context, accepted.literal, accepted.dtype);
+    ASSERT_TRUE(module) << accepted.literal.str() << " " << accepted.dtype.str();
+    ASSERT_TRUE(succeeded(mlir::verify(*module)));
+    bool found = false;
+    module->walk([&](mlir::arith::ConstantOp constant) {
+      auto attr = mlir::dyn_cast<mlir::FloatAttr>(constant.getValue());
+      if (!attr) {
+        return;
+      }
+      EXPECT_EQ(attr.getType().isF32(), accepted.dtype == "float32");
+      const llvm::APFloat &value = attr.getValue();
+      if (accepted.nan) {
+        EXPECT_TRUE(value.isNaN());
+      } else {
+        EXPECT_TRUE(value.isInfinity());
+        EXPECT_EQ(value.isNegative(), accepted.negative);
+      }
+      found = true;
+    });
+    EXPECT_TRUE(found) << accepted.literal.str();
+    ExpectKernelBodyExpressibleInAfir(*module);
+  }
+}
+
+// legacy 拼进 C++ 后编不过的写法不能被 bridge 收下：bfloat16 没有 AfInfinity/NumericLimits
+// 实现，`-nan`、`infinity` 也不在 `ScalarValuePreProcess` 的白名单里。
+TEST(ScheduleToAfirTest, RejectsSpecialFloatScalarsOutsideLegacySupport) {
+  constexpr std::pair<const char *, const char *> kRejected[] = {
+      {"inf", "bfloat16"},  {"-inf", "bfloat16"}, {"nan", "bfloat16"},     {"-nan", "float32"},
+      {"+inf", "bfloat16"}, {"+nan", "float32"},  {"infinity", "float32"},
+  };
+  for (const auto &[literal, dtype] : kRejected) {
+    mlir::MLIRContext context;
+    context.getDiagEngine().registerHandler([](mlir::Diagnostic &) { return mlir::success(); });
+    EXPECT_FALSE(BuildScalarPlan(context, literal, dtype)) << literal << " " << dtype;
+  }
+}
 
 TEST(ScheduleToAfirTest, ParsesScalarLiteralsAtTheirDeclaredType) {
   struct Accepted {
@@ -1455,15 +1893,16 @@ TEST(ScheduleToAfirTest, RejectsScalarLiteralsItCannotRepresent) {
     llvm::StringLiteral value;
     llvm::StringLiteral dtype;
   };
+  // `inf` / `nan` 与 uint8 由 `AcceptsSpecialFloatScalars` / `PreservesUnsignedScalarConstants`
+  // 覆盖，这里只留仍然表达不了的写法。
   constexpr Rejected kRejected[] = {
-      {"", "float32"},                                                // 空
-      {"  ", "float32"},                                              // 只有空白
-      {"inf", "float32"},                                             // legacy 拼进 C++ 也编不过
-      {"nan", "float32"},   {"MY_MACRO", "float32"},                  // 宏名：legacy 能拼，这里不认
-      {"1e39", "float32"},                                            // 溢出，不能悄悄变成 +Inf
-      {"70000", "float16"}, {"2.5", "int32"},                         // 整数类型收不下小数
-      {"32768", "int16"},                                             // 越界，不能截断
-      {"-32769", "int16"},  {"100000", "int16"},     {"2", "uint8"},  // arith.constant 只收 signless
+      {"", "float32"},                               // 空
+      {"  ", "float32"},                             // 只有空白
+      {"MY_MACRO", "float32"},                       // 宏名：legacy 能拼，这里不认
+      {"1e39", "float32"},                           // 溢出，不能悄悄变成 +Inf
+      {"70000", "float16"},    {"2.5", "int32"},     // 整数类型收不下小数
+      {"32768", "int16"},                            // 越界，不能截断
+      {"-32769", "int16"},     {"100000", "int16"},  // 越界
   };
   for (const Rejected &rejected : kRejected) {
     SCOPED_TRACE((rejected.value + ":" + rejected.dtype).str());
@@ -1903,6 +2342,76 @@ TEST(ScheduleToAfirTest, BridgesEveryGraphOutputAndOrdersAbiByIoIndex) {
   EXPECT_EQ(permutation[3], 2U);
 }
 
+// Partitioned Loads may retain separate Data nodes for the same external input.
+TEST(ScheduleToAfirTest, SharedExternalInputPreservesIndependentLoads) {
+  auto graph = af::testing::AscGraphBuilder("shared_external_input")
+                   .Loops({af::testing::Sym(8), af::testing::Sym(8)})
+                   .Data("x", 0, af::DT_FLOAT16)
+                   .Data("copy_x", 0, af::DT_FLOAT16)
+                   .Load("load_x", "x")
+                   .Load("load_copy", "copy_x")
+                   .Add("add", "load_x", "load_copy")
+                   .Store("store", "add")
+                   .Output("out", "store", 0, af::DT_FLOAT16)
+                   .Build();
+  AssignTensorIds(graph);
+  graph.FindNode("load_x")->outputs()[0]->attr.vectorized_axis = {0, 1};
+  graph.FindNode("load_copy")->outputs()[0]->attr.vectorized_axis = {0, 1};
+  graph.FindNode("load_x")->outputs()[0]->attr.vectorized_strides = {af::Symbol(8), af::Symbol(1)};
+  graph.FindNode("load_copy")->outputs()[0]->attr.vectorized_strides = {af::Symbol(16), af::Symbol(1)};
+  ascir::ScheduleGroup group;
+  group.impl_graphs.push_back(std::move(graph));
+  ascir::ScheduledResult scheduled;
+  scheduled.schedule_groups.push_back(std::move(group));
+  ascir::FusedScheduledResult fused;
+  fused.fused_graph_name = "shared_external_input";
+  fused.node_idx_to_scheduled_results = {{scheduled}};
+  mlir::MLIRContext context;
+  auto module = mlir::afir::bridge::PlanToAfir(context, fused, scheduled, 0, 0);
+  ASSERT_TRUE(module);
+  auto function = *module->getOps<mlir::func::FuncOp>().begin();
+  ASSERT_EQ(function.getNumArguments(), 2U);  // One external input and one output.
+  llvm::SmallVector<mlir::afir::LoadOp> loads;
+  module->walk([&](mlir::afir::LoadOp load) { loads.push_back(load); });
+  ASSERT_EQ(loads.size(), 2U);
+  EXPECT_EQ(loads[0]->getOperand(0), function.getArgument(0));
+  EXPECT_EQ(loads[1]->getOperand(0), function.getArgument(0));
+  EXPECT_NE(loads[0]->getResult(0), loads[1]->getResult(0));
+  EXPECT_NE(loads[0]->getAttr("afir.result_descs"), loads[1]->getAttr("afir.result_descs"));
+  module->walk([&](mlir::afir::AddOp add) { EXPECT_NE(add.getLhs(), add.getRhs()); });
+  EXPECT_TRUE(succeeded(mlir::verify(*module)));
+}
+
+TEST(ScheduleToAfirTest, RejectsSharedExternalInputWithIncompatibleDtype) {
+  auto graph = af::testing::AscGraphBuilder("conflicting_external_input")
+                   .Loops({af::testing::Sym(8), af::testing::Sym(8)})
+                   .Data("x", 0, af::DT_FLOAT16)
+                   .Data("copy_x", 0, af::DT_FLOAT)
+                   .Load("load_x", "x")
+                   .Load("load_copy", "copy_x")
+                   .Store("store_x", "load_x")
+                   .Output("out_x", "store_x", 0, af::DT_FLOAT16)
+                   .Store("store_copy", "load_copy")
+                   .Output("out_copy", "store_copy", 1, af::DT_FLOAT)
+                   .Build();
+  AssignTensorIds(graph);
+  ascir::ScheduleGroup group;
+  group.impl_graphs.push_back(std::move(graph));
+  ascir::ScheduledResult scheduled;
+  scheduled.schedule_groups.push_back(std::move(group));
+  ascir::FusedScheduledResult fused;
+  fused.fused_graph_name = "conflicting_external_input";
+  fused.node_idx_to_scheduled_results = {{scheduled}};
+  mlir::MLIRContext context;
+  std::string message;
+  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
+    llvm::raw_string_ostream output(message);
+    diagnostic.print(output);
+  });
+  EXPECT_FALSE(mlir::afir::bridge::PlanToAfir(context, fused, scheduled, 0, 0));
+  EXPECT_NE(message.find("incompatible external input index 0"), std::string::npos) << message;
+}
+
 // 两个 Output 节点共用同一个 io index 必须被拦下，否则 ABI 排序的键不唯一，
 // 两个输出会按发现顺序静默决定先后。
 TEST(ScheduleToAfirTest, RejectsDuplicateOutputIoIndex) {
@@ -2284,8 +2793,7 @@ InnerBroadcastPlanOutcome RunSharedBufferInnerBroadcastPlan(const std::string &n
 
 // 内层广播会让小 tile 的外层行距也变成 1，而 full-shape tile 的外层行距是 128。
 // 这不是资源冲突：非队列 buffer 上的两个成员先后复用同一块存储，各自按自己的视图
-// 读写。该用例钉住 `DifferenceIsExplainedByBroadcast` 对“非广播外轴 stride 差异 +
-// 后续内层广播轴”的识别，避免 Form-B diamond 被误报 BindingConflict。
+// 读写。该用例覆盖内层广播引起的外层行距差异，避免合法时间复用被误报 BindingConflict。
 TEST(ScheduleToAfirTest, InnerBroadcastTileSharingNonQueueBufferIsSupported) {
   const auto outcome = RunSharedBufferInnerBroadcastPlan("shared_buffer_inner_broadcast_tile", 128);
   ASSERT_TRUE(outcome.succeeded) << outcome.message;
@@ -2293,17 +2801,15 @@ TEST(ScheduleToAfirTest, InnerBroadcastTileSharingNonQueueBufferIsSupported) {
   EXPECT_EQ(outcome.message.find("broadcast tile and a full-shape tile"), std::string::npos) << outcome.message;
 }
 
-// 内层确实有广播轴，但 full-shape 一侧的外层行距不等于小 tile 行距乘广播 extent：
-// 999 不是 1 × 128。这里必须报 BindingConflict，不能因为“后面有广播轴”任意放行。
-TEST(ScheduleToAfirTest, InnerBroadcastWithWrongOuterPitchIsConflict) {
+// Independent buffer tensors may use different valid pitches, unrelated to broadcasting.
+TEST(ScheduleToAfirTest, IndependentBufferMembersWithDifferentOuterPitchAreSupported) {
   const auto outcome = RunSharedBufferInnerBroadcastPlan("shared_buffer_inner_broadcast_bad_pitch", 999);
-  EXPECT_FALSE(outcome.succeeded);
-  EXPECT_NE(outcome.message.find("BindingConflict"), std::string::npos) << outcome.message;
+  EXPECT_TRUE(outcome.succeeded) << outcome.message;
+  EXPECT_EQ(outcome.message.find("BindingConflict"), std::string::npos) << outcome.message;
 }
 
-// 非广播外轴的 stride 差异不能只靠“后面曾经有广播”解释；这里没有任何广播轴，
-// 因此两张视图是真冲突，必须保持 BindingConflict。
-TEST(ScheduleToAfirTest, OuterStrideDifferenceWithoutInnerBroadcastIsConflict) {
+// Temporal buffer reuse does not require the two tensors to have broadcast-related layouts.
+TEST(ScheduleToAfirTest, IndependentBufferMembersWithoutBroadcastMayHaveDifferentStrides) {
   auto graph = af::testing::AscGraphBuilder("shared_buffer_outer_stride_mismatch")
                    .Loops({af::testing::Sym(8), af::testing::Sym(8)})
                    .Data("x", 0, af::DT_FLOAT16)
@@ -2341,7 +2847,7 @@ TEST(ScheduleToAfirTest, OuterStrideDifferenceWithoutInnerBroadcastIsConflict) {
       attr.buf.id = 0;
       attr.axis = {0, 1};
       attr.repeats = {af::Symbol(8), af::Symbol(8)};
-      attr.strides = {af::Symbol(node->GetName() == "load_x" ? 1 : 2), af::Symbol(1)};
+      attr.strides = {af::Symbol(node->GetName() == "load_x" ? 8 : 16), af::Symbol(1)};
     }
   }
 
@@ -2362,23 +2868,29 @@ TEST(ScheduleToAfirTest, OuterStrideDifferenceWithoutInnerBroadcastIsConflict) {
   });
   auto module =
       mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
-  EXPECT_FALSE(module);
-  EXPECT_NE(message.find("BindingConflict"), std::string::npos) << message;
+  EXPECT_TRUE(module) << message;
+  EXPECT_EQ(message.find("BindingConflict"), std::string::npos) << message;
 }
 
-InnerBroadcastPlanOutcome RunSharedBufferVectorizedPitchPlan(const std::string &name,
-                                                             int64_t secondLogicalOuterStride) {
-  auto graph = af::testing::AscGraphBuilder(name)
-                   .Loops({af::testing::Sym(8), af::testing::Sym(8)})
-                   .Data("x", 0, af::DT_FLOAT16)
-                   .Data("b", 1, af::DT_FLOAT16)
-                   .Load("load_x", "x")
-                   .Load("load_b", "b")
-                   .Store("store_x", "load_x")
-                   .Output("y0", "store_x", 0, af::DT_FLOAT16)
-                   .Store("store_b", "load_b")
-                   .Output("y1", "store_b", 1, af::DT_FLOAT16)
-                   .Build();
+InnerBroadcastPlanOutcome RunSharedBufferVectorizedPitchPlan(const std::string &name, int64_t secondLogicalOuterStride,
+                                                             bool sameTensor = false, bool repeatSecondMember = false) {
+  af::testing::AscGraphBuilder builder(name);
+  builder.Loops({af::testing::Sym(8), af::testing::Sym(8)})
+      .Data("x", 0, af::DT_FLOAT16)
+      .Data("b", 1, af::DT_FLOAT16)
+      .Load("load_x", "x")
+      .Load("load_b", "b")
+      .Store("store_x", "load_x")
+      .Output("y0", "store_x", 0, af::DT_FLOAT16)
+      .Store("store_b", "load_b")
+      .Output("y1", "store_b", 1, af::DT_FLOAT16);
+  if (repeatSecondMember) {
+    builder.Data("c", 2, af::DT_FLOAT16)
+        .Load("load_c", "c")
+        .Store("store_c", "load_c")
+        .Output("y2", "store_c", 2, af::DT_FLOAT16);
+  }
+  auto graph = builder.Build();
   AssignTensorIds(graph);
   graph.SetTilingKey(0);
   for (const auto &node : graph.GetAllNodes()) {
@@ -2392,7 +2904,7 @@ InnerBroadcastPlanOutcome RunSharedBufferVectorizedPitchPlan(const std::string &
       tensor.strides = {af::Symbol(8), af::Symbol(1)};
       continue;
     }
-    if (node->GetName() != "load_x" && node->GetName() != "load_b") {
+    if (node->GetName() != "load_x" && node->GetName() != "load_b" && node->GetName() != "load_c") {
       continue;
     }
     node->attr.sched.axis = {0, 1};
@@ -2403,9 +2915,18 @@ InnerBroadcastPlanOutcome RunSharedBufferVectorizedPitchPlan(const std::string &
       attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
       attr.mem.reuse_id = -1;
       attr.buf.id = 0;
+      if (node->GetName() == "load_b" && sameTensor) {
+        attr.mem.tensor_id = graph.FindNode("load_x")->outputs()[0]->attr.mem.tensor_id;
+      }
+      if (node->GetName() == "load_c") {
+        attr.mem.tensor_id = graph.FindNode("load_b")->outputs()[0]->attr.mem.tensor_id;
+      }
       attr.axis = {0, 1};
       attr.repeats = {af::Symbol(8), af::Symbol(8)};
-      attr.strides = {af::Symbol(node->GetName() == "load_x" ? 8 : secondLogicalOuterStride), af::Symbol(1)};
+      attr.strides = {af::Symbol(node->GetName() == "load_x"   ? 8
+                                 : node->GetName() == "load_c" ? secondLogicalOuterStride + 1
+                                                               : secondLogicalOuterStride),
+                      af::Symbol(1)};
       attr.vectorized_axis = {1};
       attr.vectorized_strides = {af::Symbol(node->GetName() == "load_x" ? 1 : 8)};
     }
@@ -2439,10 +2960,23 @@ TEST(ScheduleToAfirTest, SameLogicalTileWithDifferentVectorizedPitchIsSupported)
   EXPECT_EQ(outcome.message.find("BindingConflict"), std::string::npos) << outcome.message;
 }
 
-// vectorized pitch 不同本身不足以放行：logical stride 也不同时，这是两张不同的逻辑 tile，
-// 不能按“padded / unpadded 视图”复用同一块非队列 buffer。
-TEST(ScheduleToAfirTest, DifferentLogicalTileWithDifferentVectorizedPitchIsConflict) {
+// Logical and vectorized strides remain properties of each independent tensor.
+TEST(ScheduleToAfirTest, IndependentBufferMembersMayHaveDifferentLogicalAndVectorizedPitches) {
   const auto outcome = RunSharedBufferVectorizedPitchPlan("shared_buffer_different_logical_tile", 9);
+  EXPECT_TRUE(outcome.succeeded) << outcome.message;
+  EXPECT_EQ(outcome.message.find("BindingConflict"), std::string::npos) << outcome.message;
+}
+
+// A repeated identity is not an independent allocation member.
+TEST(ScheduleToAfirTest, RepeatedBufferTensorRejectsConflictingLogicalView) {
+  const auto outcome = RunSharedBufferVectorizedPitchPlan("shared_buffer_repeated_tensor", 9, true);
+  EXPECT_FALSE(outcome.succeeded);
+  EXPECT_NE(outcome.message.find("BindingConflict"), std::string::npos) << outcome.message;
+}
+
+// Compare repeated members with their own first view, not only the resource's first tensor.
+TEST(ScheduleToAfirTest, RepeatedSecondBufferMemberRejectsConflictingView) {
+  const auto outcome = RunSharedBufferVectorizedPitchPlan("shared_buffer_second_member_conflict", 9, false, true);
   EXPECT_FALSE(outcome.succeeded);
   EXPECT_NE(outcome.message.find("BindingConflict"), std::string::npos) << outcome.message;
 }
@@ -3819,4 +4353,290 @@ TEST(ScheduleToAfirTest, RejectsReduceScratchDtoWithoutNormalizedRole) {
   });
   EXPECT_FALSE(bridge::BuildAfirModule(context, plan));
   EXPECT_NE(message.find("InvalidBinding: reduce scratch 4 has no normalized role"), std::string::npos) << message;
+}
+
+//===----------------------------------------------------------------------===//
+// 比较结果的 bool 存储
+//===----------------------------------------------------------------------===//
+//
+// 真实前端给的比较结果可以是 `DT_BOOL`。而仓库里的图一律手写成 `DT_UINT8`：图构造器的
+// `CompareOp` 把输出写死，E2E 用例与 legacy 的 `ShareGraph` 也都如此。于是
+// `AppendNodeOutputs` 里那条「比较输出是 bool 就按 ui8 建」的归一化，在本组之前没有任何
+// 用例走到——它要是没生效，受影响的图不会算错，而是整张静默回落 legacy。
+//
+// 这一组只有 UT 能钉：lit 从「IR 里类型已经写好」开始，走不到 bridge；E2E 的生成器不接
+// 回落，归一化没做时只看得到「生成失败」，看不到是哪一位 dtype 被拒。
+namespace {
+
+// 带显式输出 dtype 的二元比较。`CompareOp` 那个通道把输出写死成 `DT_UINT8`，说不出
+// 「比较结果是 bool」，所以借 `OpWithDtype` 在建节点之前改掉它。
+using CompareWithDtype = af::testing::AscGraphBuilder &(
+    af::testing::AscGraphBuilder::*)(const std::string &, const std::vector<std::string> &, size_t, af::DataType);
+
+// 比较族六个节点类型。归一化判的是节点类型名，所以六个都要走到：漏掉任何一个，那一种
+// 比较的图仍然整张回落。
+const std::pair<const char *, CompareWithDtype> kComparisonFamily[] = {
+    {"Eq", &af::testing::AscGraphBuilder::OpWithDtype<af::ascir_op::Eq>},
+    {"Ne", &af::testing::AscGraphBuilder::OpWithDtype<af::ascir_op::Ne>},
+    {"Lt", &af::testing::AscGraphBuilder::OpWithDtype<af::ascir_op::Lt>},
+    {"Le", &af::testing::AscGraphBuilder::OpWithDtype<af::ascir_op::Le>},
+    {"Gt", &af::testing::AscGraphBuilder::OpWithDtype<af::ascir_op::Gt>},
+    {"Ge", &af::testing::AscGraphBuilder::OpWithDtype<af::ascir_op::Ge>},
+};
+
+// `x -> load ┐`
+// `y -> load ┴ cmp -> store -> z`。比较结果、Store 的输出与图输出三处同取 `resultDtype`，
+// 与真实前端给的图同形：一条 bool 张量从比较一路流到 kernel 输出。
+af::AscGraph MakeCompareGraph(const CompareWithDtype compare, af::DataType resultDtype) {
+  af::testing::AscGraphBuilder builder("bool_compare");
+  builder.Loops({af::testing::Sym(8), af::testing::Sym(8)})
+      .Data("x", 0, af::DT_FLOAT)
+      .Data("y", 1, af::DT_FLOAT)
+      .Load("load_x", "x")
+      .Load("load_y", "y");
+  (builder.*compare)("cmp", {"load_x", "load_y"}, 0U, resultDtype);
+  auto graph = builder.Store("store_z", "cmp").Output("z", "store_z", 0, resultDtype).Build();
+  AssignTensorIds(graph);
+  graph.SetTilingKey(0);
+  return graph;
+}
+
+// 走一遍 bridge，把「建没建出来、是不是能力不足、诊断说了什么」一起带回来。context 由
+// 调用方持有：模块不能比它的 context 活得久。
+struct BridgeOutcome {
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+  std::string message;
+  bool shortfall = false;
+};
+
+BridgeOutcome BridgeSingleGraph(mlir::MLIRContext &context, af::AscGraph graph) {
+  ascir::ScheduleGroup group;
+  group.impl_graphs.push_back(std::move(graph));
+  ascir::ScheduledResult scheduled;
+  scheduled.schedule_groups.push_back(std::move(group));
+  ascir::FusedScheduledResult fusedResult;
+  fusedResult.fused_graph_name = "bool_compare";
+  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduled)}};
+
+  BridgeOutcome outcome;
+  mlir::afir::CapabilityShortfallObserver observer(context);
+  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
+    llvm::raw_string_ostream output(outcome.message);
+    diagnostic.print(output);
+    return mlir::failure();
+  });
+  outcome.module =
+      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
+  outcome.shortfall = observer.sawShortfall();
+  return outcome;
+}
+
+mlir::func::FuncOp FindKernelBody(mlir::ModuleOp module) {
+  mlir::func::FuncOp kernel;
+  for (mlir::func::FuncOp function : module.getOps<mlir::func::FuncOp>()) {
+    if (mlir::afir::hasFunctionRole(function, mlir::afir::FunctionRole::KernelBody)) {
+      kernel = function;
+    }
+  }
+  return kernel;
+}
+
+mlir::Type ElementOf(mlir::Value value) {
+  return mlir::getElementTypeOrSelf(value.getType());
+}
+
+// 模块印成文本，用来比「两张图落到 AFIR 上是不是同一张」。
+std::string ModuleText(mlir::ModuleOp module) {
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  module.print(stream);
+  return text;
+}
+
+// kernel 形参的序号：比较的两路在前，`select` 的两路候选在后。
+constexpr int64_t kCompareLhsArg = 0;
+constexpr int64_t kCompareRhsArg = 1;
+constexpr int64_t kSelectThenArg = 2;
+constexpr int64_t kSelectElseArg = 3;
+
+// `x -> load ┐`
+// `y -> load ┴ eq(bool) ┐`
+// `a -> load ──┐        ├ select -> store -> z`。比较结果不落 GM，直接当 `select` 的条件。
+// `b -> load ──┴────────┘`
+af::AscGraph MakeBoolComparisonSelectGraph() {
+  af::testing::AscGraphBuilder builder("bool_compare_select");
+  builder.Loops({af::testing::Sym(8), af::testing::Sym(8)})
+      .Data("x", kCompareLhsArg, af::DT_FLOAT)
+      .Data("y", kCompareRhsArg, af::DT_FLOAT)
+      .Data("a", kSelectThenArg, af::DT_FLOAT)
+      .Data("b", kSelectElseArg, af::DT_FLOAT)
+      .Load("load_x", "x")
+      .Load("load_y", "y")
+      .Load("load_a", "a")
+      .Load("load_b", "b");
+  builder.OpWithDtype<af::ascir_op::Eq>("cmp", {"load_x", "load_y"}, 0U, af::DT_BOOL);
+  auto graph = builder.Select("select", "cmp", "load_a", "load_b")
+                   .Store("store_z", "select")
+                   .Output("z", "store_z", 0, af::DT_FLOAT)
+                   .Build();
+  AssignTensorIds(graph);
+  graph.SetTilingKey(0);
+  return graph;
+}
+
+// `x -> load ──┐`
+// `y -> load ──┴ eq(bool) -> logical_not(bool) -> store -> z`
+af::AscGraph MakeBoolComparisonConsumerGraph() {
+  af::testing::AscGraphBuilder builder("bool_compare_consumer");
+  builder.Loops({af::testing::Sym(8), af::testing::Sym(8)})
+      .Data("x", 0, af::DT_FLOAT)
+      .Data("y", 1, af::DT_FLOAT)
+      .Load("load_x", "x")
+      .Load("load_y", "y");
+  builder.OpWithDtype<af::ascir_op::Eq>("cmp", {"load_x", "load_y"}, 0U, af::DT_BOOL);
+  builder.OpWithDtype<af::ascir_op::LogicalNot>("not", {"cmp"}, 0U, af::DT_BOOL);
+  auto graph = builder.Store("store_z", "not").Output("z", "store_z", 0, af::DT_BOOL).Build();
+  AssignTensorIds(graph);
+  graph.SetTilingKey(0);
+  return graph;
+}
+
+// `x(bool) -> load -> store -> z`
+af::AscGraph MakeBoolInputGraph() {
+  auto graph = af::testing::AscGraphBuilder("bool_input")
+                   .Loops({af::testing::Sym(8), af::testing::Sym(8)})
+                   .Data("x", 0, af::DT_BOOL)
+                   .Load("load_x", "x")
+                   .Store("store_z", "load_x")
+                   .Output("z", "store_z", 0, af::DT_BOOL)
+                   .Build();
+  AssignTensorIds(graph);
+  graph.SetTilingKey(0);
+  return graph;
+}
+}  // namespace
+
+// 六个比较节点各走一遍：bool 的比较结果与顺着它流到 kernel 输出的那条张量，都按 ui8 建。
+TEST(ScheduleToAfirTest, NormalizesBoolComparisonOutputsToUint8Bytes) {
+  for (const auto &[nodeType, compare] : kComparisonFamily) {
+    SCOPED_TRACE(nodeType);
+    mlir::MLIRContext context;
+    const auto outcome = BridgeSingleGraph(context, MakeCompareGraph(compare, af::DT_BOOL));
+    // 建得出来还不够，得是「没回落」：回落时 `PlanToAfir` 返回空，而下面每一条断言在空
+    // 模块上都不会跑。
+    ASSERT_TRUE(outcome.module) << outcome.message;
+    EXPECT_FALSE(outcome.shortfall) << outcome.message;
+    ASSERT_TRUE(succeeded(mlir::verify(*outcome.module)));
+
+    // `FuncOp` 的访问器与 `walk` 不是 const 成员，所以这里不能声明成 const。
+    mlir::func::FuncOp kernel = FindKernelBody(*outcome.module);
+    ASSERT_TRUE(kernel);
+    // buffer 形态下参数是 [输入…, 输出…]：x、y、z。两个输入不动，输出按一个字节的 ui8 建。
+    ASSERT_EQ(kernel.getNumArguments(), 3U);
+    EXPECT_TRUE(ElementOf(kernel.getArgument(0)).isF32());
+    EXPECT_TRUE(ElementOf(kernel.getArgument(1)).isF32());
+    EXPECT_TRUE(ElementOf(kernel.getArgument(2)).isUnsignedInteger(8));
+
+    // GM 侧的字节数跟着存储 dtype 走：64 个元素每个 1 字节，与 bool 同宽，分配不变。
+    const auto descriptor =
+        mlir::cast<mlir::afir::BufferDescAttr>(kernel.getArgAttr(2, mlir::afir::kBufferDescAttrName));
+    ASSERT_TRUE(descriptor);
+    const auto expectedBytes = mlir::afir::bridge::detail::MakeSizeBytesExpr({"8", "8"}, 1);
+    ASSERT_TRUE(expectedBytes);
+    EXPECT_EQ(descriptor.getSizeBytesExpr().getValue().getValue().str(), *expectedBytes);
+
+    // 比较本身、以及把结果搬回 GM 的那一步，两端都是 ui8；整条 kernel 体里不出现 1 位的类型。
+    const std::string compareOp = "afir." + llvm::StringRef(nodeType).lower();
+    unsigned comparisons = 0;
+    unsigned stores = 0;
+    kernel.walk([&](mlir::Operation *op) {
+      for (mlir::Value value : op->getResults()) {
+        EXPECT_FALSE(ElementOf(value).isInteger(1)) << op->getName().getStringRef().str();
+      }
+      for (mlir::Value value : op->getOperands()) {
+        EXPECT_FALSE(ElementOf(value).isInteger(1)) << op->getName().getStringRef().str();
+      }
+      if (op->getName().getStringRef() == compareOp) {
+        ++comparisons;
+        EXPECT_TRUE(ElementOf(op->getResult(0)).isUnsignedInteger(8));
+      }
+      if (mlir::isa<mlir::afir::StoreOp>(op)) {
+        ++stores;
+        for (mlir::Value value : op->getOperands()) {
+          EXPECT_TRUE(ElementOf(value).isUnsignedInteger(8));
+        }
+        for (mlir::Value value : op->getResults()) {
+          EXPECT_TRUE(ElementOf(value).isUnsignedInteger(8));
+        }
+      }
+    });
+    EXPECT_EQ(comparisons, 1U);
+    EXPECT_EQ(stores, 1U);
+  }
+}
+
+// bool 与 ui8 两种写法落到 AFIR 上必须是同一张图。上一条只钉了 bool 那一侧「是 ui8」；
+// 这一条把两侧整个模块逐字比——归一化要是在别处留了痕（比如多插一个 cast、少带一个
+// 描述子），单看 bool 那一侧的几条断言看不出来。
+TEST(ScheduleToAfirTest, BoolAndUint8ComparisonGraphsProduceTheSameAfir) {
+  for (const auto &[nodeType, compare] : kComparisonFamily) {
+    SCOPED_TRACE(nodeType);
+    mlir::MLIRContext boolContext;
+    mlir::MLIRContext uint8Context;
+    const auto asBool = BridgeSingleGraph(boolContext, MakeCompareGraph(compare, af::DT_BOOL));
+    const auto asUint8 = BridgeSingleGraph(uint8Context, MakeCompareGraph(compare, af::DT_UINT8));
+    ASSERT_TRUE(asBool.module) << asBool.message;
+    ASSERT_TRUE(asUint8.module) << asUint8.message;
+    EXPECT_EQ(ModuleText(*asBool.module), ModuleText(*asUint8.module));
+  }
+}
+
+// 比较结果不落 GM、直接当 `select` 的条件。归一化出来的 ui8 正是条件位收得了的那个类型
+// （`Condition.td` 里是 `[UI8]`），所以这条链整张建得出来，输出仍是 f32。
+TEST(ScheduleToAfirTest, NormalizesBoolComparisonFeedingASelect) {
+  mlir::MLIRContext context;
+  const auto outcome = BridgeSingleGraph(context, MakeBoolComparisonSelectGraph());
+  ASSERT_TRUE(outcome.module) << outcome.message;
+  EXPECT_FALSE(outcome.shortfall) << outcome.message;
+  ASSERT_TRUE(succeeded(mlir::verify(*outcome.module)));
+
+  mlir::func::FuncOp kernel = FindKernelBody(*outcome.module);
+  ASSERT_TRUE(kernel);
+  // x、y、a、b、z；图输出跟着两个分支走，仍是 f32。
+  ASSERT_EQ(kernel.getNumArguments(), 5U);
+  EXPECT_TRUE(ElementOf(kernel.getArgument(4)).isF32());
+
+  // 条件位是 ui8，其余操作数与结果都是 f32。
+  unsigned selects = 0;
+  kernel.walk([&](mlir::afir::SelectOp select) {
+    ++selects;
+    unsigned conditions = 0;
+    for (mlir::Value value : select->getOperands()) {
+      EXPECT_FALSE(ElementOf(value).isInteger(1));
+      conditions += ElementOf(value).isUnsignedInteger(8) ? 1U : 0U;
+    }
+    EXPECT_EQ(conditions, 1U);
+    EXPECT_TRUE(ElementOf(select->getResult(0)).isF32());
+  });
+  EXPECT_EQ(selects, 1U);
+}
+
+// 归一化是按节点类型放行的，不是「见 bool 就改 ui8」。放行范围之外的 bool 张量必须还是
+// 能力不足——干净回落，而不是被改成 ui8 之后在某条 verifier 上变成硬失败。
+TEST(ScheduleToAfirTest, BoolOutsideTheComparisonFamilyStillFallsBack) {
+  const auto expectFallback = [](const BridgeOutcome &outcome) {
+    EXPECT_FALSE(static_cast<bool>(outcome.module)) << outcome.message;
+    EXPECT_TRUE(outcome.shortfall) << outcome.message;
+    EXPECT_NE(outcome.message.find("element type 'bool' is not in the AFIR supply table"), std::string::npos)
+        << outcome.message;
+  };
+
+  // 一、bool 的图输入：没有比较节点可归。
+  mlir::MLIRContext inputContext;
+  expectFallback(BridgeSingleGraph(inputContext, MakeBoolInputGraph()));
+
+  // 二、比较结果再过一个输出也是 bool 的节点：归一化只顺着 Store / Output 往下传，
+  //    到 `LogicalNot` 这一步就停了。
+  mlir::MLIRContext consumerContext;
+  expectFallback(BridgeSingleGraph(consumerContext, MakeBoolComparisonConsumerGraph()));
 }

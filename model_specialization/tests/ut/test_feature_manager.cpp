@@ -9,8 +9,11 @@
  */
 #include "feature_manager.h"
 
+#include <algorithm>
 #include <future>
 #include <limits>
+#include <thread>
+#include <utility>
 #include <vector>
 #include "gtest/gtest.h"
 
@@ -22,6 +25,7 @@ class FeatureManagerTest : public testing::Test {
  protected:
   FeatureManager manager;
   aclmdlRISpecOptions options{};
+  const uint64_t defaultJobs = std::max<uint64_t>(1, std::thread::hardware_concurrency() * 7ULL / 10);
 };
 
 TEST_F(FeatureManagerTest, DefaultsAndInvalidQueries) {
@@ -31,7 +35,7 @@ TEST_F(FeatureManagerTest, DefaultsAndInvalidQueries) {
   EXPECT_TRUE(manager.Get<Feature::SK_COMPILE_OPTIONS>("add").empty());
 
   ASSERT_TRUE(manager.Init(nullptr));
-  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), 1U);
+  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), defaultJobs);
   EXPECT_FALSE(manager.Get<Feature::ENABLE_SK>());
   EXPECT_TRUE(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("add").empty());
   EXPECT_TRUE(manager.Get<Feature::SK_COMPILE_OPTIONS>("add").empty());
@@ -43,7 +47,7 @@ TEST_F(FeatureManagerTest, JobsAndEnableSkAreModelLevelOptions) {
   options.jobs = 0;
   options.enableSK = false;
   ASSERT_TRUE(manager.Init(&options));
-  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), 1U);
+  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), defaultJobs);
   EXPECT_FALSE(manager.Get<Feature::ENABLE_SK>());
 
   options.jobs = 8;
@@ -52,6 +56,22 @@ TEST_F(FeatureManagerTest, JobsAndEnableSkAreModelLevelOptions) {
   EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), 8U);
   EXPECT_TRUE(manager.Get<Feature::ENABLE_SK>());
   EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add"), (Arguments{"--enable-super-kernel"}));
+}
+
+TEST_F(FeatureManagerTest, NegativeJobsUseAutomaticCpuCount) {
+  for (int64_t jobs : {int64_t{-1}, int64_t{-2}, std::numeric_limits<int64_t>::min()}) {
+    options.jobs = static_cast<uint64_t>(jobs);
+    ASSERT_TRUE(manager.Init(&options));
+    EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), defaultJobs) << jobs;
+  }
+}
+
+TEST_F(FeatureManagerTest, PositiveJobsArePreserved) {
+  for (uint64_t jobs : {uint64_t{1}, uint64_t{8}, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())}) {
+    options.jobs = jobs;
+    ASSERT_TRUE(manager.Init(&options));
+    EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), jobs);
+  }
 }
 
 TEST_F(FeatureManagerTest, ScopeModeIsLocalAndChangesOnlyAfterSuccessfulInitialization) {
@@ -163,8 +183,7 @@ TEST_F(FeatureManagerTest, SkFeaturesGenerateKernelSpecificOptions) {
 
   EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("addcustom"),
             (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_DEBUG__",
-                       "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__",
-                       "-D__ASCENDC_SUPER_KERNEL_DISABLE_DCCI__"}));
+                       "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
   EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("matmul_123"),
             (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_DEBUG__",
                        "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
@@ -172,13 +191,114 @@ TEST_F(FeatureManagerTest, SkFeaturesGenerateKernelSpecificOptions) {
             (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
 }
 
-TEST_F(FeatureManagerTest, EmptySkFeatureKernelListGeneratesNoFeatureRules) {
-  aclmdlRISpecSKFeature debugFeature{"DEBUG_PER_OP_MAX_CORE_NUM", 0, nullptr};
+TEST_F(FeatureManagerTest, DcciUndefinesFollowGlobalDefineRegardlessOfFeatureOrder) {
+  aclmdlRISpecOptions config{};
+  const char *disable[] = {"add.*"};
+  const char *before[] = {"add.*", "before.*"};
+  const char *after[] = {"add.*", "after.*"};
+  aclmdlRISpecSKFeature features[] = {
+      {"DCCI_DISABLE_ON_KERNEL", 1, disable}, {"DCCI_BEFORE_KERNEL_START", 2, before},
+      {"DCCI_DISABLE_ON_KERNEL", 1, disable}, {"DCCI_AFTER_KERNEL_END", 2, after},
+      {"DCCI_DISABLE_ON_KERNEL", 1, disable},
+  };
+  config.enableSK = true;
+  config.specSKFeatureCount = 5;
+  config.specSKFeatures = features;
+  for (size_t i = 0; i < 5; ++i) {
+    ASSERT_TRUE(manager.Init(&config));
+    for (const char *name : {"addcustom", "before_kernel", "after_kernel"}) {
+      EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>(name),
+                (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__",
+                           "-U__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
+    }
+    EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"),
+              (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
+    std::swap(features[0], features[i]);
+  }
+}
+
+TEST_F(FeatureManagerTest, EverySkFeatureRequiresNonemptyKernelList) {
+  aclmdlRISpecSKFeature feature{};
   options.enableSK = true;
   options.specSKFeatureCount = 1;
-  options.specSKFeatures = &debugFeature;
-  ASSERT_TRUE(manager.Init(&options));
-  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add"), (Arguments{"--enable-super-kernel"}));
+  options.specSKFeatures = &feature;
+  const char *names[] = {".*"};
+  feature.kernelNames = names;
+  for (const char *name :
+       {"PRELOAD_CODE", "SPLIT_MODE", "STREAM_FUSION", "DCCI_DISABLE_ON_KERNEL", "DEBUG_SYNC_ALL", "KERNEL_MAP",
+        "AUTO_OP_PARALLEL", "DCCI_BEFORE_KERNEL_START", "DEBUG_OP_EXEC_TRACE", "DEBUG_CROSS_CORE_SYNC_CHECK",
+        "OPT_EXTEND_OPTION", "DEBUG_EXTEND_OPTION", "DCCI_AFTER_KERNEL_END", "AGGRESSIVE_OPT_STRATEGIES",
+        "UBUF_LOCK_IGNORE_KERNEL", "EARLY_START", "DEBUG_PER_OP_MAX_CORE_NUM", "unknown-feature"}) {
+    SCOPED_TRACE(name);
+    feature.feature = name;
+    feature.kernelNameCount = 0;
+    EXPECT_FALSE(manager.Init(&options));
+    feature.kernelNameCount = 1;
+    EXPECT_TRUE(manager.Init(&options));
+  }
+}
+
+TEST_F(FeatureManagerTest, DcciDisableUsesOnlyCount) {
+  aclmdlRISpecOptions config{};
+  aclmdlRISpecSKFeature feature{"DCCI_DISABLE_ON_KERNEL", 1, nullptr};
+  config.enableSK = true;
+  config.specSKFeatureCount = 1;
+  config.specSKFeatures = &feature;
+  ASSERT_TRUE(manager.Init(&config));
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"),
+            (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
+  const char *names[] = {nullptr};
+  feature.kernelNames = names;
+  for (const char *name : {"", "[a-z]", "*add"}) {
+    names[0] = name;
+    ASSERT_TRUE(manager.Init(&config));
+    EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"),
+              (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
+  }
+}
+
+TEST_F(FeatureManagerTest, DcciRulesValidateAndOwnBoundaryNames) {
+  aclmdlRISpecOptions config{};
+  const char *disable[] = {"add.*"};
+  std::string pattern = "before.*";
+  const char *boundary[] = {pattern.c_str()};
+  aclmdlRISpecSKFeature features[] = {
+      {"DCCI_DISABLE_ON_KERNEL", 1, disable},
+      {"DCCI_BEFORE_KERNEL_START", 1, boundary},
+  };
+  config.enableSK = true;
+  config.specSKFeatureCount = 2;
+  config.specSKFeatures = features;
+  ASSERT_TRUE(manager.Init(&config));
+  pattern = ".*";
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("before_kernel"),
+            (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__",
+                       "-U__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"),
+            (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}));
+  for (const char *name : {"DCCI_BEFORE_KERNEL_START", "DCCI_AFTER_KERNEL_END"}) {
+    features[1] = {name, 1, nullptr};
+    EXPECT_FALSE(manager.Init(&config));
+    features[1].kernelNames = boundary;
+    for (const char *bad : {"", "[a-z]", "*add"}) {
+      boundary[0] = bad;
+      EXPECT_FALSE(manager.Init(&config));
+    }
+  }
+}
+
+TEST_F(FeatureManagerTest, EmptyRepeatedDcciListIsRejectedBeforeConversion) {
+  const char *names[] = {".*"};
+  aclmdlRISpecSKFeature features[] = {
+      {"DCCI_DISABLE_ON_KERNEL", 1, names},
+      {"DCCI_DISABLE_ON_KERNEL", 0, nullptr},
+  };
+  options.enableSK = true;
+  options.specSKFeatureCount = 2;
+  options.specSKFeatures = features;
+  EXPECT_FALSE(manager.Init(&options));
+  std::swap(features[0], features[1]);
+  EXPECT_FALSE(manager.Init(&options));
 }
 
 TEST_F(FeatureManagerTest, IgnoredKnownSkFeaturesDoNotReadKernelNames) {
@@ -218,6 +338,7 @@ TEST_F(FeatureManagerTest, InvalidSkFeatureInputsFail) {
   feature.feature = "";
   EXPECT_FALSE(manager.Init(&options));
   feature.feature = "unknown-feature";
+  feature.kernelNameCount = 1;
   EXPECT_TRUE(manager.Init(&options));
   EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add"), (Arguments{"--enable-super-kernel"}));
 
@@ -292,7 +413,7 @@ TEST_F(FeatureManagerTest, FailedReinitializationPreservesPreviousConfiguration)
             (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_DEBUG__"}));
 
   ASSERT_TRUE(manager.Init(nullptr));
-  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), 1U);
+  EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), defaultJobs);
   EXPECT_FALSE(manager.Get<Feature::ENABLE_SK>());
   EXPECT_TRUE(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("add").empty());
   EXPECT_TRUE(manager.Get<Feature::SK_COMPILE_OPTIONS>("add").empty());

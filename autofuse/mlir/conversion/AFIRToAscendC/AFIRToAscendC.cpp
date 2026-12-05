@@ -31,6 +31,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/STLExtras.h"
 
 using namespace mlir::afir;
 
@@ -75,6 +76,51 @@ LogicalResult verifyCanonicalLoweringInput(Operation *root) {
   });
   return result;
 }
+
+bool isIndexToUnsignedIntegerCast(UnrealizedConversionCastOp op) {
+  if (!llvm::hasSingleElement(op.getInputs()) || !llvm::hasSingleElement(op.getOutputs())) {
+    return false;
+  }
+  auto resultInt = dyn_cast<IntegerType>(op.getOutputs().front().getType());
+  return op.getInputs().front().getType().isIndex() && resultInt && resultInt.isUnsigned();
+}
+
+struct LowerUnsignedIndexCastPattern final : public OpConversionPattern<UnrealizedConversionCastOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (!isIndexToUnsignedIntegerCast(op)) {
+      return rewriter.notifyMatchFailure(op, "not an index to unsigned integer cast");
+    }
+    Type resultType = getTypeConverter()->convertType(op.getOutputs().front().getType());
+    if (!resultType) {
+      return rewriter.notifyMatchFailure(op, "failed to convert unsigned integer result type");
+    }
+    rewriter.replaceOpWithNewOp<emitc::CastOp>(op, resultType, adaptor.getInputs().front());
+    return success();
+  }
+};
+
+// `api/ascendc` 的 `printConstantOp` 对 32 位浮点常量发射 `constexpr` 并把 NaN 打成
+// `(0.f / 0.f)`，触发 C++ 常量表达式编译错误；16 位浮点不发射 `constexpr` 无需改写。
+bool isNaNFloatConstant(arith::ConstantOp op) {
+  auto floatAttr = dyn_cast<FloatAttr>(op.getValue());
+  return floatAttr && floatAttr.getType().isF32() && floatAttr.getValue().isNaN();
+}
+
+struct LowerNaNFloatConstantPattern final : public OpConversionPattern<arith::ConstantOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(arith::ConstantOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
+    if (!isNaNFloatConstant(op)) {
+      return rewriter.notifyMatchFailure(op, "not a supported f32 NaN constant");
+    }
+    rewriter.replaceOpWithNewOp<emitc::ConstantOp>(
+        op, op.getType(), emitc::OpaqueAttr::get(rewriter.getContext(), "__builtin_nanf(\"\")"));
+    return success();
+  }
+};
 
 struct ConvertAFIRToAscendCPass : public PassWrapper<ConvertAFIRToAscendCPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertAFIRToAscendCPass)
@@ -135,6 +181,7 @@ struct ConvertAFIRToAscendCPass : public PassWrapper<ConvertAFIRToAscendCPass, O
     // 等根算子上报告 legalize 失败，掩盖实际缺失的符号算子处理。
     afir::detail::populateSymbolicLoweringPatterns(patterns);
     populateReducePaddingPatterns(patterns);
+    patterns.add<LowerUnsignedIndexCastPattern, LowerNaNFloatConstantPattern>(typeConverter, context);
 
     ConversionTarget conversionTarget(*context);
     conversionTarget.markUnknownOpDynamicallyLegal([](Operation *operation) {
@@ -147,6 +194,10 @@ struct ConvertAFIRToAscendCPass : public PassWrapper<ConvertAFIRToAscendCPass, O
     conversionTarget.addIllegalDialect<afir::AFIRDialect>();
     conversionTarget.addLegalDialect<ascendc::AscendCDialect>();
     conversionTarget.addIllegalOp<ascendc::ReduceInitOp>();
+    conversionTarget.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
+        [](UnrealizedConversionCastOp op) { return !isIndexToUnsignedIntegerCast(op); });
+    conversionTarget.addDynamicallyLegalOp<arith::ConstantOp>(
+        [](arith::ConstantOp op) { return !isNaNFloatConstant(op); });
     if (failed(applyFullConversion(getOperation(), conversionTarget, std::move(patterns)))) {
       signalPassFailure();
     }

@@ -117,10 +117,21 @@ LogicalResult mlir::ascendc::printOperation(CodeEmitter& emitter, ascendc::Broad
     return success();
 }
 
-LogicalResult mlir::ascendc::printOperation(CodeEmitter& emitter, ascendc::DuplicateU8Op op)
+template <typename DuplicateOp>
+static LogicalResult printWrappedDuplicate(CodeEmitter& emitter, DuplicateOp op)
 {
     emitter.ostream() << op.getAPIName() << "(" << emitter.getOrCreateName(op.getDst()) << ", "
                       << emitter.getOrCreateName(op.getScalar()) << ", static_cast<uint32_t>("
                       << emitter.getOrCreateName(op.getCount()) << "))";
     return success();
+}
+
+LogicalResult mlir::ascendc::printOperation(CodeEmitter& emitter, ascendc::DuplicateU8Op op)
+{
+    return printWrappedDuplicate(emitter, op);
+}
+
+LogicalResult mlir::ascendc::printOperation(CodeEmitter& emitter, ascendc::DuplicateI8Op op)
+{
+    return printWrappedDuplicate(emitter, op);
 }

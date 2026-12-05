@@ -212,7 +212,7 @@ uint32_t EventOnlyStreamRemovePass::ProcessScope(SuperKernelScopeInfo &scope) {
           node->SetIsFusible(false);
           node->SetFusionFailReason(FusionFailReason::ISOLATED_EVENT);
           scopeMarkedCount++;
-          SK_LOGI("[EventOnlyStreamRemove] Marked event node %lu in stream %u as non-fusible", node->GetNodeId(),
+          SK_LOGD("[EventOnlyStreamRemove] Marked event node %lu in stream %u as non-fusible", node->GetNodeId(),
                   streamIdx);
         }
       }
@@ -421,11 +421,13 @@ bool PerOpMaxCoreSplitPass::Run(std::vector<SuperKernelScopeInfo> &scopes) {
   SK_LOGI("[PerOpMaxCore] %s pass starting", GetName().c_str());
   scopes.clear();
 
-  int64_t maxDeviceCubeNum = 0;
-  int64_t maxDeviceVectorNum = 0;
-  if (GetDeviceCoreNums(maxDeviceCubeNum, maxDeviceVectorNum) != ACL_SUCCESS) {
+  const auto ret = LockDetector::GetDeviceCores();
+  if (ret != ACL_SUCCESS) {
+    SK_LOGE("[PerOpMaxCore] Failed to get device core counts, ret=%d", ret);
     return false;
   }
+  const int64_t maxDeviceCubeNum = LockDetector::GetDeviceCubeNum();
+  const int64_t maxDeviceVectorNum = LockDetector::GetDeviceVecNum();
 
   const auto &headNodes = graph_.GetHeadNodes();
   for (uint64_t headNodeId : headNodes) {
@@ -443,7 +445,7 @@ bool PerOpMaxCoreSplitPass::Run(std::vector<SuperKernelScopeInfo> &scopes) {
         RebuildStreamInfos(scope);
         scope.SetScopeCoreInfo(BuildDebugPerOpScopeCoreInfo(*node, maxDeviceCubeNum, maxDeviceVectorNum));
         scopes.push_back(std::move(scope));
-        SK_LOGI("[PerOpMaxCore] Created scope for kernel %lu (scopeIdx=%zu)", node->GetNodeId(), scopes.size() - 1);
+        SK_LOGD("[PerOpMaxCore] Created scope for kernel %lu (scopeIdx=%zu)", node->GetNodeId(), scopes.size() - 1);
       }
       nodeId = node->GetNextNodeId();
     }
@@ -497,7 +499,7 @@ void ScopeSplitPass::PrintScopeNodes(size_t scopeIdx, const SuperKernelScopeInfo
   const auto &nodes = scope.GetNodes();
   SK_LOGI("  Scope %zu nodes: %zu", scopeIdx, nodes.size());
   for (size_t i = 0; i < nodes.size(); ++i) {
-    SK_LOGI("    [%zu] %s", i, nodes[i]->Format().c_str());
+    SK_LOGD("    [%zu] %s", i, nodes[i]->Format().c_str());
   }
 }
 
@@ -553,8 +555,14 @@ std::vector<uint64_t> ScopeSplitPass::GetKernelNodeIds(const SuperKernelScopeInf
 
 // ============ InitialScopeSplitPass Implementation ============
 
-InitialScopeSplitPass::InitialScopeSplitPass(SuperKernelGraph &inputGraph, SkHeapType heapType)
-    : ScopeSplitPass(inputGraph), nodeHeap_(inputGraph, heapType) {}
+InitialScopeSplitPass::InitialScopeSplitPass(SuperKernelGraph &inputGraph, SkHeapType heapType,
+                                             const ScopeRecommendation *recommendation)
+    : ScopeSplitPass(inputGraph), nodeHeap_(inputGraph, heapType), recommendation_(recommendation) {}
+
+bool InitialScopeSplitPass::IsRecommendedNode(const SuperKernelBaseNode &node) const {
+  return recommendation_ == nullptr ||
+         recommendation_->GetCandidateId(node.GetNodeId()) != ScopeRecommendation::INVALID_CANDIDATE_ID;
+}
 
 void InitialScopeSplitPass::InitStreamStates() {
   SK_LOGI("[SplitScope] initializing stream states for %s", GetName().c_str());
@@ -651,7 +659,7 @@ bool InitialScopeSplitPass::SkipUnfusibleNodesForStream(uint32_t streamIdx) {
       SK_LOGE("Stream %u: node %lu not found (graph integrity error)", streamIdx, state.currentNodeId);
       return false;
     }
-    if (node->IsFusible()) {
+    if (node->IsFusible() && IsRecommendedNode(*node)) {
       SK_LOGI("Stream %u: Found fusible node %s, stop skipping", streamIdx, node->Format().c_str());
       break;
     }
@@ -701,7 +709,7 @@ bool InitialScopeSplitPass::ProcessUnfusibleNodeForSkip(uint32_t streamIdx, Supe
     }
   } else {
     processedNodes_.insert(node->GetNodeId());
-    SK_LOGI("Stream %u: Skipping unfusible node %s (type=%d), added to processedNodes", streamIdx,
+    SK_LOGD("Stream %u: Skipping unfusible node %s (type=%d), added to processedNodes", streamIdx,
             node->Format().c_str(), static_cast<int>(nodeType));
   }
   return true;
@@ -779,9 +787,12 @@ bool InitialScopeSplitPass::DetermineCurrentScopeBitFlags() {
 
   if (minNode != nullptr) {
     currentScopeBitFlags_ = minNode->GetScopeBitFlags();
+    currentCandidateId_ = recommendation_ == nullptr ? ScopeRecommendation::INVALID_CANDIDATE_ID
+                                                     : recommendation_->GetCandidateId(minNode->GetNodeId());
     std::string scopeNames = ScopeSplitPass::GetScopeNamesFromBitFlags(currentScopeBitFlags_, graph_);
-    SK_LOGI("Found min node %s, scopeBitFlags=%s, scopeNames=[%s], active streams=%u", minNode->Format().c_str(),
-            graph_.BitsetToString(currentScopeBitFlags_).c_str(), scopeNames.c_str(), activeStreams);
+    SK_LOGI("Found min node %s, scopeBitFlags=%s, scopeNames=[%s], candidate=%lu, active streams=%u",
+            minNode->Format().c_str(), graph_.BitsetToString(currentScopeBitFlags_).c_str(), scopeNames.c_str(),
+            currentCandidateId_, activeStreams);
     return true;
   }
 
@@ -819,9 +830,16 @@ void InitialScopeSplitPass::TryAddNodeToHeap(uint32_t streamIdx) {
   }
 
   if (processedNodes_.find(state.currentNodeId) != processedNodes_.end()) {
-    SK_LOGI("Stream %u: node %lu already processed, advancing", streamIdx, state.currentNodeId);
+    SK_LOGD("Stream %u: node %lu already processed, advancing", streamIdx, state.currentNodeId);
     state.currentNodeId = node->GetNextNodeId();
     TryAddNodeToHeap(streamIdx);
+    return;
+  }
+
+  if (recommendation_ != nullptr && recommendation_->GetCandidateId(node->GetNodeId()) != currentCandidateId_) {
+    SK_LOGI("Stream %u: node %s belongs to a different recommended range, terminating current scope", streamIdx,
+            node->Format().c_str());
+    state.isTerminated = true;
     return;
   }
 
@@ -862,7 +880,7 @@ void InitialScopeSplitPass::TryAddNodeToHeap(uint32_t streamIdx) {
 
   // Add to heap (no deadlock check in this pass)
   nodeHeap_.push(state.currentNodeId);
-  SK_LOGI("Stream %u: added node %s to heap, heap size=%zu", streamIdx, node->Format().c_str(), nodeHeap_.size());
+  SK_LOGD("Stream %u: added node %s to heap, heap size=%zu", streamIdx, node->Format().c_str(), nodeHeap_.size());
 }
 
 void InitialScopeSplitPass::HandleWaitNode(SuperKernelBaseNode *waitNode, uint32_t streamIdx) {
@@ -926,7 +944,7 @@ void InitialScopeSplitPass::ProcessNotifyNode(SuperKernelBaseNode *notifyNode) {
       state.waitingForNotify = INVALID_TASK_ID;
       TryAddNodeToHeap(streamIdx);
       resumedCount++;
-      SK_LOGI("Resumed stream %u for wait node %s", streamIdx, waitNode->Format().c_str());
+      SK_LOGD("Resumed stream %u for wait node %s", streamIdx, waitNode->Format().c_str());
     }
   }
   SK_LOGI("Resumed %u suspended streams", resumedCount);
@@ -959,10 +977,10 @@ void InitialScopeSplitPass::ProcessResetNode(SuperKernelBaseNode *resetNode) {
       streamStates_[streamIdx].waitingForNotify = INVALID_TASK_ID;
       streamStates_[streamIdx].isSuspended = true;
       suspendedCount++;
-      SK_LOGE("Suspended stream %u for wait node %s (eventId=0x%lx)", streamIdx, waitNode->Format().c_str(), eventId);
+      SK_LOGI("Suspended stream %u for wait node %s (eventId=0x%lx)", streamIdx, waitNode->Format().c_str(), eventId);
     }
   }
-  SK_LOGE("Suspended %u streams due to reset", suspendedCount);
+  SK_LOGI("Suspended %u streams due to reset", suspendedCount);
 }
 
 bool InitialScopeSplitPass::HandleUnfusibleNotifyNode(SuperKernelBaseNode *notifyNode, uint32_t streamIdx) {
@@ -1100,7 +1118,7 @@ bool InitialScopeSplitPass::BuildCurrentScope(SuperKernelScopeInfo &scopeInfo) {
 
     // Add to scope
     scopeInfo.AddNode(node);
-    SK_LOGI("Added node %s to scope (count=%zu)", node->Format().c_str(), scopeInfo.GetNodes().size());
+    SK_LOGD("Added node %s to scope (count=%zu)", node->Format().c_str(), scopeInfo.GetNodes().size());
     AddStreamInfoToScope(scopeInfo, node);
     processedNodes_.insert(nodeId);
 
@@ -1229,7 +1247,7 @@ bool SingleScopeDeadlockRefinePass::FindDeadlockInScope(const SuperKernelScopeIn
     if (node->GetNodeType() == SkNodeType::NODE_WAIT) {
       lastWaitNode = const_cast<SuperKernelBaseNode *>(node);
       coreInfoBeforeLastWait = candidateCoreInfo;
-      SK_LOGI("Found Wait node %s at position %zu", node->Format().c_str(), i);
+      SK_LOGD("Found Wait node %s at position %zu", node->Format().c_str(), i);
     }
 
     // Check for deadlock
@@ -1243,7 +1261,7 @@ bool SingleScopeDeadlockRefinePass::FindDeadlockInScope(const SuperKernelScopeIn
       }
       return true;
     }
-    SK_LOGI("Node %s passed deadlock check", node->Format().c_str());
+    SK_LOGD("Node %s passed deadlock check", node->Format().c_str());
   }
 
   *checkedScopeCoreInfo = candidateCoreInfo;
@@ -1447,15 +1465,21 @@ bool SingleScopeDeadlockRefinePass::Run(std::vector<SuperKernelScopeInfo> &scope
   std::vector<SuperKernelScopeInfo> refinedScopes;
   size_t splitCount = 0;
 
-  if (!scopes.empty() && GetDeviceCoreNums(maxCubeNum_, maxVectorNum_) != ACL_SUCCESS) {
-    scopes.clear();
-    return false;
+  if (!scopes.empty()) {
+    const auto ret = LockDetector::GetDeviceCores();
+    if (ret != ACL_SUCCESS) {
+      SK_LOGE("[SingleScopeDeadlockRefine] Failed to get device core counts, ret=%d", ret);
+      scopes.clear();
+      return false;
+    }
+    maxCubeNum_ = LockDetector::GetDeviceCubeNum();
+    maxVectorNum_ = LockDetector::GetDeviceVecNum();
   }
 
   lockDetector_.SetScopeInfos(scopes);
 
   for (size_t i = 0; i < scopes.size(); ++i) {
-    SK_LOGI("[SingleScopeDeadlockRefine] Processing scope index %zu with %zu nodes", i, scopes[i].GetNodes().size());
+    SK_LOGD("[SingleScopeDeadlockRefine] Processing scope index %zu with %zu nodes", i, scopes[i].GetNodes().size());
 
     SuperKernelScopeInfo currentScope = std::move(scopes[i]);
     std::optional<SuperKernelScopeInfo> pendingScope;
@@ -1566,13 +1590,13 @@ bool ParallelScopeDeadlockRefinePass::Run(std::vector<SuperKernelScopeInfo> &sco
     PrintScopeResults(scopes, graph_, GetName().c_str());
     return true;
   }
-  int64_t maxCubeNum = 0;
-  int64_t maxVectorNum = 0;
-  const auto ret = GetDeviceCoreNums(maxCubeNum, maxVectorNum);
+  const auto ret = LockDetector::GetDeviceCores();
   if (ret != ACL_SUCCESS) {
     SK_LOGE("[ParallelResource] Failed to get device core counts, ret=%d", ret);
     return false;
   }
+  const int64_t maxCubeNum = LockDetector::GetDeviceCubeNum();
+  const int64_t maxVectorNum = LockDetector::GetDeviceVecNum();
   ScopeCoreInfoCalculator calculator(maxCubeNum, maxVectorNum);
   while (scopes.size() >= 2) {
     for (auto &scope : scopes) {
@@ -1816,13 +1840,17 @@ bool ScheModeKernelSplitPass::Run(std::vector<SuperKernelScopeInfo> &scopes) {
   if (scopes.empty()) {
     return true;
   }
-  if (GetDeviceCoreNums(maxCubeNum_, maxVectorNum_) != ACL_SUCCESS) {
+  const auto ret = LockDetector::GetDeviceCores();
+  if (ret != ACL_SUCCESS) {
+    SK_LOGE("[ScheModeSplit] Failed to get device core counts, ret=%d", ret);
     scopes.clear();
     return false;
   }
+  maxCubeNum_ = LockDetector::GetDeviceCubeNum();
+  maxVectorNum_ = LockDetector::GetDeviceVecNum();
 
   for (size_t i = 0; i < scopes.size(); ++i) {
-    SK_LOGI("[ScheModeSplit] Processing scope index %zu with %zu nodes", i, scopes[i].GetNodes().size());
+    SK_LOGD("[ScheModeSplit] Processing scope index %zu with %zu nodes", i, scopes[i].GetNodes().size());
     SuperKernelScopeInfo currentScope = std::move(scopes[i]);
     std::optional<SuperKernelScopeInfo> pendingScope;
 
@@ -1869,10 +1897,25 @@ SuperKernelScopeSplitter::SuperKernelScopeSplitter(SuperKernelGraph &inputGraph,
     SK_LOGI("[ScopeSplitter] DEBUG_PER_OP_MAX_CORE_NUM enabled");
     passes_.push_back(std::make_unique<PerOpMaxCoreSplitPass>(inputGraph));
   } else {
+    bool enableRecommendedScopes = false;
+    const auto *extended = opts.GetOption(aclskOptionType::OPT_EXTEND_OPTION);
+    if (extended != nullptr) {
+      const auto values = extended->GetMapValue();
+      const auto recommendationOption = values.find("recommended_fusion_scopes");
+      enableRecommendedScopes =
+          recommendationOption != values.end() && !recommendationOption->second.empty() &&
+          (recommendationOption->second.front() == "1" || recommendationOption->second.front() == "true");
+    }
+    if (enableRecommendedScopes) {
+      SK_LOGI("[ScopeSplitter] recommended_fusion_scopes enabled");
+      recommendationReady_ = recommendation_.Analyze(graph_);
+    }
+
     if (enableTaskBreakerBypass_) {
       SK_LOGI("[ScopeSplitter] taskBreakerBypass enabled");
     }
-    passes_.push_back(std::make_unique<InitialScopeSplitPass>(inputGraph, heapType));
+    passes_.push_back(std::make_unique<InitialScopeSplitPass>(inputGraph, heapType,
+                                                              enableRecommendedScopes ? &recommendation_ : nullptr));
     passes_.push_back(std::make_unique<ScheModeKernelSplitPass>(inputGraph));
     passes_.push_back(std::make_unique<SingleScopeDeadlockRefinePass>(inputGraph, *opts_));
     if (enableTaskBreakerBypass_) {
@@ -1908,7 +1951,7 @@ void SuperKernelScopeSplitter::InitDefaultNodeFusibility() {
       if (node->GetNodeType() == SkNodeType::NODE_DEFAULT) {
         node->SetIsFusible(true);
         count++;
-        SK_LOGI("[ScopeSplitter] Default node %s set isFusible=true", node->Format().c_str());
+        SK_LOGD("[ScopeSplitter] Default node %s set isFusible=true", node->Format().c_str());
       }
       nodeId = node->GetNextNodeId();
     }
@@ -1921,11 +1964,13 @@ bool SuperKernelScopeSplitter::FinalizeScopeCoreInfo() {
     return true;
   }
 
-  int64_t maxDeviceCubeNum = 0;
-  int64_t maxDeviceVectorNum = 0;
-  if (GetDeviceCoreNums(maxDeviceCubeNum, maxDeviceVectorNum) != ACL_SUCCESS) {
+  const auto ret = LockDetector::GetDeviceCores();
+  if (ret != ACL_SUCCESS) {
+    SK_LOGE("[ScopeCoreFinalize] Failed to get device core counts, ret=%d", ret);
     return false;
   }
+  const int64_t maxDeviceCubeNum = LockDetector::GetDeviceCubeNum();
+  const int64_t maxDeviceVectorNum = LockDetector::GetDeviceVecNum();
 
   ScopeCoreInfoCalculator coreInfoCalculator(maxDeviceCubeNum, maxDeviceVectorNum);
   for (auto &scope : scopeInfos_) {
@@ -1949,6 +1994,10 @@ bool SuperKernelScopeSplitter::FinalizeScopeCoreInfo() {
 
 bool SuperKernelScopeSplitter::SplitGraph() {
   SK_LOGI("[ScopeSplitPipeline] starting scope splitting pipeline");
+  if (!recommendationReady_) {
+    SK_LOGE("[ScopeSplitPipeline] recommended scope analysis failed");
+    return false;
+  }
   InitDefaultNodeFusibility();
   splitResultReporter_.Reset();
   scopeInfos_.clear();
@@ -2028,7 +2077,7 @@ void DefaultNodeProcessPass::MarkDefaultsUnfusible(const std::vector<SuperKernel
   for (auto *node : defaultNodes) {
     node->SetIsFusible(false);
     node->SetFusionFailReason(FusionFailReason::DEFAULT_NODE);
-    SK_LOGI("[DefaultNodeProcess] Default %s marked unfusible (stream has kernel)", node->Format().c_str());
+    SK_LOGD("[DefaultNodeProcess] Default %s marked unfusible (stream has kernel)", node->Format().c_str());
   }
 }
 
@@ -2039,7 +2088,7 @@ void DefaultNodeProcessPass::RemoveDefaultsAndStreams(SuperKernelScopeInfo &scop
   std::vector<SuperKernelBaseNode *> remaining;
   for (auto *node : nodes) {
     if (node->GetNodeType() == SkNodeType::NODE_DEFAULT) {
-      SK_LOGI("[DefaultNodeProcess] Removing default: %s", node->Format().c_str());
+      SK_LOGD("[DefaultNodeProcess] Removing default: %s", node->Format().c_str());
       continue;
     }
     remaining.push_back(node);
@@ -2059,7 +2108,7 @@ void DefaultNodeProcessPass::RemoveStreamFromScope(SuperKernelScopeInfo &scope, 
     if (node->GetStreamIdxInGraph() != streamIdx) {
       remaining.push_back(node);
     } else {
-      SK_LOGI("[DefaultNodeProcess] Removing event node: %s (stream %u)", node->Format().c_str(), streamIdx);
+      SK_LOGD("[DefaultNodeProcess] Removing event node: %s (stream %u)", node->Format().c_str(), streamIdx);
     }
   }
   scope.SetNodes(std::move(remaining));

@@ -30,6 +30,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "conversion/AFIRToAscendC/Implementations/UnaryElementwise.h"
+#include "conversion/AFIRToAscendC/Implementations/CastConversion.h"
 #include "conversion/AFIRToAscendC/VectorizedLoops.h"
 #include "target/Ascend/AscendTargetProfile.h"
 #include "dialect/AFIR/Analysis/VectorSegmentation.h"
@@ -74,7 +75,11 @@ using elementwise::kF16;
 using elementwise::kF32;
 using elementwise::kI16;
 using elementwise::kI32;
+using elementwise::kI64;
+using elementwise::kI8;
 using elementwise::kUI16;
+using elementwise::kUI32;
+using elementwise::kUI64;
 using elementwise::kUI8;
 
 // 这条路本来只有一个全局判据，收 {f16, f32, i32}。改成每个 implementation 各说各的之后，
@@ -89,10 +94,16 @@ using elementwise::kUI8;
 // 这 16 处照了出来。缺省实参因此去掉：集合是每个 op 自己的事实，不该有缺省。
 constexpr uint32_t kFloatAndI32ElementTypes = kF16 | kF32 | kI32;
 constexpr uint32_t kFloatElementTypes = kF16 | kF32;
-// `abs` 的 reg 侧：legacy 比 mem 侧多收 i16 / ui8。
-constexpr uint32_t kAbsRegElementTypes = kF16 | kF32 | kI16 | kI32 | kUI8 | kBF16;
+// `abs` 的 reg 侧：legacy 比 mem 侧多收 i16 / ui8 / i64 / i8（第二波扩表接入）。
+constexpr uint32_t kAbsRegElementTypes = kF16 | kF32 | kI16 | kI32 | kUI8 | kBF16 | kI64 | kI8;
+// `bitwise_not` 只有 reg 侧一行注册,集合具名以便注册行不超宽(kI8/ui32/ui64 为第二波扩表接入)。
+constexpr uint32_t kBitwiseNotRegElementTypes = kUI8 | kI16 | kUI16 | kI32 | kI64 | kI8 | kUI32 | kUI64;
 // `neg`：legacy 两侧都收 i16，原先注册处漏了。
 constexpr uint32_t kNegElementTypes = kF16 | kF32 | kI16 | kI32;
+// `ub2ub`：legacy 两侧共九种（reg 侧多一个 i64），这里是其中 AFIR 的 `ElementTypes`
+// 有位的那六种。`i8` / `ui32` / `ui64` / `i64` 没有位（`elementTypeBit` 答 0），够不着
+// 也就谈不上收；两侧都没有 bf16，所以这里也不能有。
+constexpr uint32_t kUb2ubElementTypes = kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kI8 | kUI32 | kUI64;
 
 // 结果元素类型与输入的关系。绝大多数是 `Same`；`Uint8Predicate` 是输入浮点、结果一个
 // 字节真值的那一类（isnan / isfinite / isinf）；`CastPair` 只有 `afir.cast`——它的输入
@@ -182,8 +193,8 @@ class UnaryElementwiseCapabilityProvider final : public ascend::instruction::Cap
       return CapabilitySupport::unsupported(CapabilityReason::MissingInformation);
     }
     bool wholeTensor = true;
-    const elementwise::LocalViewCompatibility compatibility =
-        elementwise::checkElementwiseLocalViews(operation, &wholeTensor);
+    const elementwise::LocalViewCompatibility compatibility = elementwise::checkElementwiseLocalViews(
+        operation, &wholeTensor, mapping_->resultElementType == ResultElementRule::CastPair);
     if (compatibility == elementwise::LocalViewCompatibility::UnsupportedShape) {
       return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
     }
@@ -294,8 +305,8 @@ FailureOr<UnaryOperandTiles> materializeOperandTiles(SourceOp op, OpAdaptor adap
   if (failed(ordered)) {
     return failure();
   }
-  FailureOr<VectorizedWindow> window =
-      materializeVectorizedSegments(op, rewriter, *segments, view.extentSource, *ordered, /*apiWindowSize=*/1);
+  FailureOr<VectorizedWindow> window = materializeVectorizedSegments(op, rewriter, *segments, view.extentSource,
+                                                                     *ordered, view.apiWindowSize, view.physicalSpan);
   if (failed(window) || window->tiles.size() != segments->tensors.size() || window->extents.size() != 1) {
     return failure();
   }
@@ -616,6 +627,23 @@ LogicalResult registerUnary(ImplementationRegistry &registry, llvm::StringRef id
       createPatternRegistration<SourceOp, TargetOp, TakesTmpBuffer, MaterializesReuseSource, ConstBlock>());
 }
 
+template <typename TargetOp, bool TakesTmpBuffer>
+LogicalResult registerCast(ImplementationRegistry &registry, llvm::StringRef id, ApiFamily family) {
+  if (failed(elementwise::checkFamilyMatchesHeader<TargetOp>(family))) {
+    return failure();
+  }
+  elementwise::recordRegisteredFamily(afir::CastOp::getOperationName(), id, family, 0U);
+  return registry.registerImplementation<afir::CastOp, UnaryElementwiseMapping, UnaryElementwiseCapabilityProvider>(
+      ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()},
+      UnaryElementwiseMapping{family, ResultElementRule::CastPair, castSupplyOf(family), 0U, TakesTmpBuffer},
+      [](RewritePatternSet &patterns, const PatternBuildContext &context, const ImplementationKey &key,
+         std::shared_ptr<const UnaryElementwiseMapping> mapping) {
+        populateCastConversionPattern(patterns, context.typeConverter, key, mapping->family, mapping->executionSpec,
+                                      context.target.getFeatureState(ascend::TargetFeature::RegBasedApiFamily) ==
+                                          ascend::FeatureState::Available);
+      });
+}
+
 // `afir.leaky_relu`：两张支持表上是同一个 `AscendC::LeakyRelu`、都不要 tmp buffer,
 // 所以家族恒为 `Any`，只有一个 implementation。
 template <typename SourceOp, typename TargetOp>
@@ -700,17 +728,34 @@ LogicalResult registerPredicate(ImplementationRegistry &registry, llvm::StringRe
 
 }  // namespace
 
-LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &registry,
-                                                      ascend::instruction::SelectionPolicyRegistry *) {
-  // 两张支持表给的是同一个 `AscendC::` 调用，都不要 tmp buffer：一个 id，不问 feature。
+// exp / ln / relu / sqrt 四件:两张支持表同调用、无 tmp,家族 Any(relu 另有 A5 的 i64 拆行)。
+// 抽成 helper 给主函数的 nbnc 棘轮留额度,注册顺序不变。
+LogicalResult registerExpLnReluSqrtBatch(ImplementationRegistry &registry) {
+  // 共用标准调用无需 tmp buffer。A5 的连续 Relu 另外接受 i64。
   if (failed(registerUnary<ExpOp, ascendc::ExpL2Op>(registry, "exp.tensor", ApiFamily::Any, ResultElementRule::Same,
                                                     kFloatElementTypes)) ||
       failed(registerUnary<LnOp, ascendc::LnL2Op>(registry, "ln.tensor", ApiFamily::Any, ResultElementRule::Same,
                                                   kFloatElementTypes)) ||
       failed(registerUnary<ReluOp, ascendc::ReluL2Op>(registry, "relu.tensor", ApiFamily::Any, ResultElementRule::Same,
                                                       kFloatAndI32ElementTypes)) ||
+      failed(registerUnary<ReluOp, ascendc::ReluL2Op>(registry, "relu.tensor.reg_base", ApiFamily::RegBased,
+                                                      ResultElementRule::Same, kI64)) ||
       failed(registerUnary<SqrtOp, ascendc::SqrtL2Op>(registry, "sqrt.tensor", ApiFamily::Any, ResultElementRule::Same,
                                                       kFloatElementTypes))) {
+    return failure();
+  }
+  return success();
+}
+
+// 一元基础件：`ub2ub`（DataCopy）、`abs` / `reciprocal` / `neg` / `sigmoid`。
+LogicalResult registerUb2ubAndSimpleMathBatch(ImplementationRegistry &registry) {
+  // `afir.ub2ub`：两侧供给表给的是同一个 `AscendC::DataCopy`，count 经
+  // `KernelUtils::BlkAlign<T>` 抬到 32B 对齐（矩阵 tier D0，`Ub2ubApiCall`）。目标 op 与
+  // `afir.pad` 没补位那一支共用——那条退化形态发的就是同一句调用，形参表逐字相同，所以
+  // 这里不另造一份 implementation，走一元 elementwise 那条三实参的路。
+  // `BlkAlign` 出自 autofuse 自己的 `utils.h`，所以家族是 `Shared` 而不是 `Any`。
+  if (failed(registerUnary<Ub2ubOp, ascendc::DataCopyBlkAlignedOp>(registry, "ub2ub.tensor", ApiFamily::Shared,
+                                                                   ResultElementRule::Same, kUb2ubElementTypes))) {
     return failure();
   }
 
@@ -727,12 +772,12 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
   }
 
   // 两侧都只有包装，签名也一样，只有扩展头不同——id 用 `extend` / `extend_reg_base`
-  // 区分，说的是支持表，不是芯片。
+  // 区分，说的是支持表，不是芯片。reg 侧多收 bf16 / i64。
   if (failed(registerUnary<NegOp, ascendc::NegExtendOp>(registry, "neg.tensor.extend", ApiFamily::MemBased,
                                                         ResultElementRule::Same, kNegElementTypes)) ||
       failed(registerUnary<NegOp, ascendc::NegExtendRegBaseOp>(registry, "neg.tensor.extend_reg_base",
                                                                ApiFamily::RegBased, ResultElementRule::Same,
-                                                               kNegElementTypes | kBF16))) {
+                                                               kNegElementTypes | kBF16 | kI64 | kI8))) {
     return failure();
   }
 
@@ -743,7 +788,11 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
           registry, "sigmoid.tensor.extend", ApiFamily::MemBased, ResultElementRule::Same, kFloatElementTypes))) {
     return failure();
   }
+  return success();
+}
 
+// 浮点谓词族与 `MathLibraryOp` 标准调用族（`gelu` / `sign` / `tanh` / `erf`）。
+LogicalResult registerPredicateAndMathLibraryBatch(ImplementationRegistry &registry) {
   // 浮点谓词族：结果 dtype 与输入不同（ui8）。标准调用在 reg-base 一侧且不要 tmp buffer。
   if (failed(registerPredicate<IsnanOp, ascendc::IsNanL2Op, ascendc::IsnanExtendOp>(registry, "isnan")) ||
       failed(registerPredicate<IsFiniteOp, ascendc::IsFiniteL2Op, ascendc::IsFiniteExtendOp>(registry, "isfinite")) ||
@@ -768,12 +817,12 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
   // 这是第一个声明两个业务头的 op：包装按 dtype 分流，f16 / f32 直接转发
   // `AscendC::Sign`，其余先 `Cast`，所以 `cast.h` 与 `sign*.h` 两个都要。
   //
-  // reg 侧多收 ui8；i64 / bf16 它也收，但 AFIR 建模不出来。
+  // reg 侧多收 ui8 / bf16 / i64。
   if (failed(registerUnary<afir::SignOp, ascendc::SignExtendOp, /*TakesTmpBuffer=*/true>(
           registry, "sign.tensor.extend", ApiFamily::MemBased, ResultElementRule::Same, kF16 | kF32 | kI32)) ||
       failed(registerUnary<afir::SignOp, ascendc::SignExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
           registry, "sign.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same,
-          kF16 | kF32 | kI32 | kUI8 | kBF16))) {
+          kF16 | kF32 | kI32 | kUI8 | kBF16 | kI64))) {
     return failure();
   }
 
@@ -805,7 +854,11 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
           registry, "erf.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same, kF16 | kF32 | kBF16))) {
     return failure();
   }
+  return success();
+}
 
+// 第 6 批前半：特殊函数一元族的包装件（`ndtr` 起步到 Bessel K1）。
+LogicalResult registerSpecialFunctionBatch(ImplementationRegistry &registry) {
   // `ndtr`：特殊函数一元族的第一个，形状与上面 `erf` 的 reg 那一半逐项相同——
   // `NdtrExtend(dst, src, tmp, count)`、tmp 尺寸 0 但形参在、不物化 `isReuseSource`。
   //
@@ -850,12 +903,19 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
                                                     ApiFamily::RegBased, ResultElementRule::Same, kF32)) ||
       failed(registerUnary<afir::ModifiedBesselK1Op, ascendc::ModifiedBesselK1ExtendRegBaseOp,
                            /*TakesTmpBuffer=*/true>(registry, "modified_bessel_k1.tensor.extend_reg_base",
-                                                    ApiFamily::RegBased, ResultElementRule::Same, kF32)) ||
-      // 第 6 批（一元六个里的六个；`log10` 不在这一批——它是 `MathLibraryOp` 却不要 tmp，
-      // 正是 `UnaryElementwiseConversionPattern` 的 `static_assert` 挡住的那个空组合）。
-      //
-      // `erfinv` 的包装有 3 参和 4 参两个重载，legacy 生成的是 3 参那个，所以不带 tmp。
-      failed(registerUnary<afir::ErfinvOp, ascendc::ErfinvExtendRegBaseOp>(
+                                                    ApiFamily::RegBased, ResultElementRule::Same, kF32))) {
+    return failure();
+  }
+  return success();
+}
+
+// 第 6 批的后半：不要 tmp 的 erfinv / exp2 与标准调用件（log2 / floor / lgamma）。
+LogicalResult registerSpecialFunctionTailBatch(ImplementationRegistry &registry) {
+  // 第 6 批（一元六个里的六个；`log10` 不在这一批——它是 `MathLibraryOp` 却不要 tmp，
+  // 正是 `UnaryElementwiseConversionPattern` 的 `static_assert` 挡住的那个空组合）。
+  //
+  // `erfinv` 的包装有 3 参和 4 参两个重载，legacy 生成的是 3 参那个，所以不带 tmp。
+  if (failed(registerUnary<afir::ErfinvOp, ascendc::ErfinvExtendRegBaseOp>(
           registry, "erfinv.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same, kF32)) ||
       failed(registerUnary<afir::Exp2Op, ascendc::Exp2ExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
           registry, "exp2.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same,
@@ -874,7 +934,11 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
                                                              ResultElementRule::Same, kFloatElementTypes | kBF16))) {
     return failure();
   }
+  return success();
+}
 
+// 第 7 批前半：fork 的包装、要 tmp 的三角 / 双曲 / 取整（acos..cosh）。
+LogicalResult registerTrigHyperbolicRoundBatch(ImplementationRegistry &registry) {
   // 第 7 批（一元 24 个），全部 reg-only。三段：
   //
   //   1. 19 个走 fork 的包装、要 tmp。**它们在 `Adv/Math.td` 多半有同名的 `UnaryMathOp`，
@@ -913,8 +977,15 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
           kFloatElementTypes | kBF16)) ||
       failed(registerUnary<afir::CoshOp, ascendc::CoshExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
           registry, "cosh.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same,
-          kFloatElementTypes | kBF16)) ||
-      failed(registerUnary<afir::ErfcxOp, ascendc::ErfcxExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
+          kFloatElementTypes | kBF16))) {
+    return failure();
+  }
+  return success();
+}
+
+// 第 7 批前半的其余件：erfcx / round / sin / sinh / tan。
+LogicalResult registerRoundAndTrigTailBatch(ImplementationRegistry &registry) {
+  if (failed(registerUnary<afir::ErfcxOp, ascendc::ErfcxExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
           registry, "erfcx.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same,
           kFloatElementTypes | kBF16)) ||
       failed(registerUnary<afir::RoundOp, ascendc::RoundExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
@@ -928,8 +999,15 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
           kFloatElementTypes | kBF16)) ||
       failed(registerUnary<afir::TanOp, ascendc::TanExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
           registry, "tan.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same,
-          kFloatElementTypes | kBF16)) ||
-      failed(registerUnary<afir::BesselY0Op, ascendc::BesselY0ExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
+          kFloatElementTypes | kBF16))) {
+    return failure();
+  }
+  return success();
+}
+
+// 第 7 批后半：Bessel 五件（legacy 域只有 f32）、标准调用三件与不要 tmp 的 expm1 / log1p。
+LogicalResult registerBesselAndStockMathBatch(ImplementationRegistry &registry) {
+  if (failed(registerUnary<afir::BesselY0Op, ascendc::BesselY0ExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
           registry, "bessel_y0.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same, kF32)) ||
       failed(registerUnary<afir::BesselY1Op, ascendc::BesselY1ExtendRegBaseOp, /*TakesTmpBuffer=*/true>(
           registry, "bessel_y1.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Same, kF32)) ||
@@ -960,7 +1038,11 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
                                                                          kFloatElementTypes | kBF16))) {
     return failure();
   }
+  return success();
+}
 
+// 第 8 批（`log10`）、第 9 批（多项式族）与 step 2a（取整到 i32）。
+LogicalResult registerPolyAndIntRoundingBatch(ImplementationRegistry &registry) {
   // 第 8 批（一元 1 个）。`log10` 是第 6 批那段注释点名留下的那个空组合：标准调用、
   // 不要 tmp。那一轮以为它只能是 `MathLibraryOp`，于是撞上
   // `UnaryElementwiseConversionPattern` 的 `static_assert`；这里换的是**可用实现**而不是
@@ -1013,7 +1095,11 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
           registry, "floor_to_int.tensor", ResultElementRule::Int32, kFloatElementTypes | kBF16))) {
     return failure();
   }
+  return success();
+}
 
+// `cast`、要预填常量 block 的 `rsqrt` / `logical_not`、`leaky_relu` 与 `bitwise_not`。
+LogicalResult registerCastConstBlockBatch(ImplementationRegistry &registry) {
   // `cast`：**这条路上第一个输入与结果必须不同 dtype 的 op**，也是第一个合法组合是一张
   // 逐行对表而不是一个集合的 op（`ResultElementRule::CastPair`，表在 `Ops/Cast.cpp`）。
   //
@@ -1022,7 +1108,10 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
   //   - mem 侧 `CastExtend(dst, src, tmp, size)`（`cast.h`），要一块 tmp buffer
   //     （`CalcCastTmpSize`；中间要转两道的那些 dtype 对拿它装中间结果）；
   //   - reg 侧 `CastExtend(dst, src, {dims}, {out_stride}, {in_stride})`
-  //     （`cast_reg_base.h`），不要 tmp，三个数组实参由 emitter 按连续形态打字面量。
+  //     （`cast_reg_base.h`），不要 tmp，三个数组实参由 emitter 按连续或二维行步长形态输出。
+  //
+  // 非连续最内轴可按 [rows, 1] 下降；mem 侧仅使用无需额外 scratch 的安全 mask 路径。
+  // API 名称仍为 CastExtend，沿用上述 implementation 身份和 execution spec。
   //
   // 上面那三个 `ascendc.cast_l*` 不是这里的可用实现：它们生成的是标准的 `AscendC::Cast`、
   // 要一个 `RoundMode` 实参，而两份包装都是自己按 (输入, 输出) 推 `RoundMode` 的。
@@ -1030,10 +1119,10 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
   // 集合传 0：`CastPair` 那一档根本不读它（见 `areElementTypesSupported`），给一个真集合
   // 只会让人以为它参与判据。0 同时是 `ElementTypeMatrixTest` 认的「这一档不按集合判」的
   // 标记，那条断言据此跳过这两个 id，并用一条反向断言盯住跳过的名单不会悄悄变长。
-  if (failed(registerUnary<afir::CastOp, ascendc::CastExtendContiguousOp, /*TakesTmpBuffer=*/true>(
-          registry, "cast.tensor.extend", ApiFamily::MemBased, ResultElementRule::CastPair, 0U)) ||
-      failed(registerUnary<afir::CastOp, ascendc::CastExtendContiguousRegBaseOp>(
-          registry, "cast.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::CastPair, 0U))) {
+  if (failed(registerCast<ascendc::CastExtendContiguousOp, /*TakesTmpBuffer=*/true>(registry, "cast.tensor.extend",
+                                                                                    ApiFamily::MemBased)) ||
+      failed(registerCast<ascendc::CastExtendContiguousRegBaseOp, /*TakesTmpBuffer=*/false>(
+          registry, "cast.tensor.extend_reg_base", ApiFamily::RegBased))) {
     return failure();
   }
 
@@ -1059,15 +1148,15 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
   //
   // 两侧的名字也不是同一个：mem 侧是裸名 `LogicalNot`（不带 `Extend` 后缀，也不是
   // `AscendC::LogicalNot`——包装是全局函数），reg 侧才叫 `LogicalNotExtend`。
-  // 收的元素类型 mem 侧 {f16, f32, ui8, i16, i32}，reg 侧多一个 ui16（它还收 i8 / i64 /
-  // ui32 / ui64 / bf16 / bool，AFIR 建模不出来）。那块常量是 `half`。
+  // 收的元素类型 mem 侧 {f16, f32, ui8, i16, i32}，reg 侧多 ui16 / bf16 / i64，以及第二波
+  // 扩表接入的 i8 / ui32 / ui64（只剩 bool 仍建模不出来）。那块常量是 `half`。
   if (failed(registerUnary<afir::LogicalNotOp, ascendc::LogicalNotExtendOp, /*TakesTmpBuffer=*/true,
                            /*MaterializesReuseSource=*/false, ConstBlockOnes::F16>(
           registry, "logical_not.tensor.extend", ApiFamily::MemBased, ResultElementRule::Same,
           kF16 | kF32 | kUI8 | kI16 | kI32)) ||
       failed(registerUnary<afir::LogicalNotOp, ascendc::LogicalNotExtendRegBaseOp>(
           registry, "logical_not.tensor.extend_reg_base", ApiFamily::RegBased, ResultElementRule::Uint8,
-          kF16 | kF32 | kUI8 | kUI16 | kI16 | kI32 | kBF16))) {
+          kF16 | kF32 | kUI8 | kUI16 | kI16 | kI32 | kBF16 | kI64 | kI8 | kUI32 | kUI64))) {
     return failure();
   }
 
@@ -1081,7 +1170,24 @@ LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &re
   // `BitwiseNotExtend(dst, src, count)`（`api_regbase/bitwise_not.h`），不带 tmp。
   // legacy 另有一条走 `MicroAPI::Not` 的 VF 融合路，本 Op 不建模那一条。
   return registerUnary<afir::BitwiseNotOp, ascendc::BitwiseNotExtendRegBaseOp>(
-      registry, "bitwise_not.tensor", ApiFamily::RegBased, ResultElementRule::Same, kUI8 | kI16 | kUI16 | kI32);
+      registry, "bitwise_not.tensor", ApiFamily::RegBased, ResultElementRule::Same, kBitwiseNotRegElementTypes);
+}
+
+LogicalResult registerUnaryElementwiseImplementations(ImplementationRegistry &registry,
+                                                      ascend::instruction::SelectionPolicyRegistry *) {
+  if (failed(registerExpLnReluSqrtBatch(registry))) {
+    return failure();
+  }
+
+  // 主体按主题拆成下面的注册函数：这里只做编排，各块的依据与坑都写在各自函数里。
+  if (failed(registerUb2ubAndSimpleMathBatch(registry)) || failed(registerPredicateAndMathLibraryBatch(registry)) ||
+      failed(registerSpecialFunctionBatch(registry)) || failed(registerSpecialFunctionTailBatch(registry)) ||
+      failed(registerTrigHyperbolicRoundBatch(registry)) || failed(registerRoundAndTrigTailBatch(registry)) ||
+      failed(registerBesselAndStockMathBatch(registry)) || failed(registerPolyAndIntRoundingBatch(registry)) ||
+      failed(registerCastConstBlockBatch(registry))) {
+    return failure();
+  }
+  return success();
 }
 
 }  // namespace mlir::ascend::kernel

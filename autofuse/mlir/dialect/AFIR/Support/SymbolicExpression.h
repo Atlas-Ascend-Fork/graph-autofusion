@@ -70,6 +70,7 @@ class Expression {
   static Result<Expression> ParseRelaxed(std::string_view text);
 
   Result<Expression> Simplify() const;
+  /// Throws std::runtime_error if serialization is unsupported or exceeds the size limit.
   std::string Serialize() const;
 
  private:

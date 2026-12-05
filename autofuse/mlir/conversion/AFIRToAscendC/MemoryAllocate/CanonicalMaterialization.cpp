@@ -232,7 +232,11 @@ FailureOr<Value> CanonicalFunctionMemoryAllocator::createLocalRaw(OpBuilder &bui
   }
   // 队列组按程序序复用：上一组为纯计算成员时，继续使用同一 slot。
   QueueEpoch &epoch = queueEpochs[key.resource];
-  if (!epoch.raw || epoch.transferred) {
+  // A slot allocated in one loop is unavailable in a sibling loop, even
+  // when both groups refer to the same queue resource.
+  Operation *slot = epoch.raw ? epoch.raw.getDefiningOp() : nullptr;
+  Operation *useInSlotBlock = slot ? slot->getBlock()->findAncestorOpInBlock(*anchor) : nullptr;
+  if (!useInSlotBlock || !slot->isBeforeInBlock(useInSlotBlock) || epoch.transferred) {
     if (epoch.raw && failed(closeQueueEpoch(key.resource, epoch))) {
       return failure();
     }

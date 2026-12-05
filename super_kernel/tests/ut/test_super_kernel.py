@@ -161,6 +161,52 @@ class TestSuperKernel:
                 mock_raise.assert_called()
 
     @staticmethod
+    def test_compile_rewrites_shorter_generated_source(tmp_dir):
+        kernel_name = "test_rewrite_source"
+        one_op = {"op_list": [{"bin_path": "", "json_path": "", "kernel_name": "add"}]}
+        two_ops = {
+            "op_list": [
+                {"bin_path": "", "json_path": "", "kernel_name": "add"},
+                {"bin_path": "", "json_path": "", "kernel_name": "add"},
+            ]
+        }
+        reused_dir = os.path.join(tmp_dir, "reused_output")
+        clean_dir = os.path.join(tmp_dir, "clean_output")
+        os.makedirs(reused_dir, exist_ok=True)
+        os.makedirs(clean_dir, exist_ok=True)
+
+        def compile_source(kernel_meta_dir, kernel_info):
+            with mock.patch.object(
+                CommonUtility, "get_kernel_meta_dir", return_value=kernel_meta_dir
+            ):
+                sk_compile(kernel_info, kernel_name)
+            generated = [
+                name
+                for name in os.listdir(kernel_meta_dir)
+                if name.startswith(kernel_name) and name.endswith("_kernel.cpp")
+            ]
+            assert len(generated) == 1
+            fd = os.open(os.path.join(kernel_meta_dir, generated[0]), os.O_RDONLY)
+            with os.fdopen(fd, "rb") as source:
+                return source.read()
+
+        with (
+            mock.patch("builtins.open", new_callable=mock.mock_open, read_data="{}"),
+            mock.patch("json.load", return_value=sub_op_add_json),
+            mock.patch("subprocess.run"),
+            mock.patch.object(
+                CommonUtility, "is_support_super_kernel", return_value=True
+            ),
+            mock.patch("superkernel.super_kernel.compile_super_kernel"),
+        ):
+            longer_source = compile_source(reused_dir, two_ops)
+            reused_source = compile_source(reused_dir, one_op)
+            clean_source = compile_source(clean_dir, one_op)
+
+        assert len(longer_source) > len(clean_source)
+        assert reused_source == clean_source
+
+    @staticmethod
     def test_gen_early_start_config_pre_op_is_aiv():
         with mock.patch("json.load", return_value=sub_op_add_json):
             pre_sub_operator = SubOperatorInfos(0, info_dict, 0, {})
@@ -1531,6 +1577,50 @@ if ASCEND_IS_AIC {
 }
 """
                 assert goden_code == code_gen
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "pre_kernel_type",
+        [
+            SuperKernelKernelType.KERNEL_TYPE_AIV_ONLY,
+            SuperKernelKernelType.KERNEL_TYPE_MIX_AIV_1_0,
+        ],
+    )
+    @pytest.mark.parametrize(
+        "kernel_type",
+        [
+            SuperKernelKernelType.KERNEL_TYPE_AIC_ONLY,
+            SuperKernelKernelType.KERNEL_TYPE_MIX_AIC_1_0,
+        ],
+    )
+    def test_gen_sync_and_event_code_aiv_to_aic_wait(pre_kernel_type, kernel_type):
+        with mock.patch("json.load", return_value=sub_op_add_json):
+            super_operator = SuperOperatorInfos(kernel_info, "test_aiv_to_aic_wait")
+            pre_sub_operator = SubOperatorInfos(0, info_dict, 0, {})
+            sub_operator = SubOperatorInfos(0, info_dict, 0, {})
+            super_operator.kernel_type = SuperKernelKernelType.KERNEL_TYPE_MIX_AIC_1_1
+            pre_sub_operator.kernel_type = pre_kernel_type
+            sub_operator.kernel_type = kernel_type
+            pre_sub_operator.send_event_list = []
+            sub_operator.recv_event_list = [100]
+            sub_operator.wait_block = "WaitFunc<true>(wait_addr);\n"
+
+            code_gen = gen_sync_and_event_code(
+                super_operator, pre_sub_operator, sub_operator
+            )
+
+            expected_sync = (
+                "    ffts_cross_core_sync(PIPE_FIX, "
+                "AscendC::GetffstMsg(0x0, AscendC::SYNC_AIC_FLAG));\n"
+                "    wait_flag_dev(AscendC::SYNC_AIC_FLAG);\n"
+            )
+            assert expected_sync in code_gen
+            assert code_gen.index(sub_operator.wait_block.strip()) < code_gen.index(
+                expected_sync
+            )
+            assert code_gen.index(expected_sync) < code_gen.index(
+                "// begin inter ops barrier"
+            )
 
     @staticmethod
     def test_gen_sync_and_event_code():

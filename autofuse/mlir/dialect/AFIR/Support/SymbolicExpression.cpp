@@ -15,6 +15,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <set>
@@ -445,6 +446,27 @@ class Parser {
   std::set<std::string> freeSymbols_;
 };
 
+// Check before allocating or appending, including punctuation and delimiters.
+size_t AddSerializedSize(size_t size, size_t extra) {
+  if (extra > kMaxSerializedBytes - size) {
+    throw ParseFailure(ErrorCode::ResourceExhausted, "expression exceeds maximum serialized size");
+  }
+  return size + extra;
+}
+
+std::string JoinSerialized(std::initializer_list<std::string_view> parts) {
+  size_t size = 0;
+  for (std::string_view part : parts) {
+    size = AddSerializedSize(size, part.size());
+  }
+  std::string result;
+  result.reserve(size);
+  for (std::string_view part : parts) {
+    result += part;
+  }
+  return result;
+}
+
 std::string Print(const BasicPtr &expression);
 
 detail::ExpressionNode MakeExpressionNode(const BasicPtr &expression);
@@ -452,12 +474,19 @@ detail::ExpressionNode MakeExpressionNode(const BasicPtr &expression);
 std::string PrintArguments(const std::vector<BasicPtr> &arguments, const std::string &delimiter) {
   std::vector<std::string> values;
   values.reserve(arguments.size());
+  size_t size = 0;
   for (const BasicPtr &argument : arguments) {
-    values.push_back(Print(argument));
+    std::string value = Print(argument);
+    if (!values.empty()) {
+      size = AddSerializedSize(size, delimiter.size());
+    }
+    size = AddSerializedSize(size, value.size());
+    values.push_back(std::move(value));
   }
   std::sort(values.begin(), values.end());
 
   std::string result;
+  result.reserve(size);
   for (const std::string &value : values) {
     if (!result.empty()) {
       result += delimiter;
@@ -485,12 +514,12 @@ std::string PrintAdd(const BasicPtr &expression) {
   }
   std::string result = "(";
   if (!positive.empty()) {
-    result += PrintArguments(positive, " + ");
+    result = JoinSerialized({result, PrintArguments(positive, " + ")});
   }
   if (!negative.empty()) {
-    result += " - " + PrintArguments(negative, " - ");
+    result = JoinSerialized({result, " - ", PrintArguments(negative, " - ")});
   }
-  return result + ")";
+  return JoinSerialized({result, ")"});
 }
 
 std::string PrintMul(const BasicPtr &expression) {
@@ -507,11 +536,11 @@ std::string PrintMul(const BasicPtr &expression) {
     }
     numerator.push_back(argument);
   }
-  std::string result = "(" + (numerator.empty() ? std::string("1") : PrintArguments(numerator, " * "));
+  std::string result = JoinSerialized({"(", numerator.empty() ? std::string("1") : PrintArguments(numerator, " * ")});
   if (!denominator.empty()) {
-    result += " / (" + PrintArguments(denominator, " * ") + ")";
+    result = JoinSerialized({result, " / (", PrintArguments(denominator, " * "), ")"});
   }
-  return result + ")";
+  return JoinSerialized({result, ")"});
 }
 
 std::string PrintBinary(const char *name, const BasicPtr &expression, bool sortArguments) {
@@ -520,9 +549,9 @@ std::string PrintBinary(const char *name, const BasicPtr &expression, bool sortA
     throw ParseFailure(ErrorCode::Unsupported, std::string(name) + " must contain two arguments");
   }
   if (sortArguments) {
-    return std::string(name) + "(" + PrintArguments(arguments, ", ") + ")";
+    return JoinSerialized({name, "(", PrintArguments(arguments, ", "), ")"});
   }
-  return std::string(name) + "(" + Print(arguments[0]) + ", " + Print(arguments[1]) + ")";
+  return JoinSerialized({name, "(", Print(arguments[0]), ", ", Print(arguments[1]), ")"});
 }
 
 std::string PrintPow(const BasicPtr &expression) {
@@ -536,7 +565,7 @@ std::string PrintPow(const BasicPtr &expression) {
     throw ParseFailure(ErrorCode::Unsupported, "Sqrt is not part of the canonical input grammar");
   }
   if (SymEngine::eq(*exponent, *SymEngine::one)) {
-    return "(" + Print(base) + ")";
+    return JoinSerialized({"(", Print(base), ")"});
   }
   if (SymEngine::is_a<SymEngine::Integer>(*exponent)) {
     const auto &integer = SymEngine::down_cast<const SymEngine::Integer &>(*exponent);
@@ -545,11 +574,28 @@ std::string PrintPow(const BasicPtr &expression) {
       if (count > kMaxExpandedPower) {
         throw ParseFailure(ErrorCode::ResourceExhausted, "positive power exceeds serialization limit");
       }
-      std::vector<BasicPtr> factors(count, base);
-      return "(" + PrintArguments(factors, " * ") + ")";
+      // Serialize the shared base once; reject the expanded size before copying it.
+      constexpr char kMultiplySeparator[] = " * ";
+      const std::string factor = Print(base);
+      size_t size = 2;
+      for (uint32_t index = 0; index < count; ++index) {
+        size = AddSerializedSize(size, index == 0 ? 0 : sizeof(kMultiplySeparator) - 1);
+        size = AddSerializedSize(size, factor.size());
+      }
+      std::string result;
+      result.reserve(size);
+      result += "(";
+      for (uint32_t index = 0; index < count; ++index) {
+        if (index != 0) {
+          result += kMultiplySeparator;
+        }
+        result += factor;
+      }
+      result += ")";
+      return result;
     }
   }
-  return "Pow(" + Print(base) + ", " + Print(exponent) + ")";
+  return JoinSerialized({"Pow(", Print(base), ", ", Print(exponent), ")"});
 }
 
 std::string PrintMinMax(const char *name, const BasicPtr &expression) {
@@ -557,9 +603,9 @@ std::string PrintMinMax(const char *name, const BasicPtr &expression) {
   if (arguments.size() < 2) {
     throw ParseFailure(ErrorCode::Unsupported, std::string(name) + " must contain at least two arguments");
   }
-  std::string result = std::string(name) + "(" + Print(arguments[0]) + ", " + Print(arguments[1]) + ")";
+  std::string result = JoinSerialized({name, "(", Print(arguments[0]), ", ", Print(arguments[1]), ")"});
   for (size_t index = 2; index < arguments.size(); ++index) {
-    result = std::string(name) + "(" + result + ", " + Print(arguments[index]) + ")";
+    result = JoinSerialized({name, "(", result, ", ", Print(arguments[index]), ")"});
   }
   return result;
 }
@@ -567,11 +613,11 @@ std::string PrintMinMax(const char *name, const BasicPtr &expression) {
 std::string Print(const BasicPtr &expression) {
   if (SymEngine::is_a<SymEngine::Rational>(*expression)) {
     const auto &value = SymEngine::down_cast<const SymEngine::Rational &>(*expression);
-    return "Rational(" + value.get_num()->__str__() + " , " + value.get_den()->__str__() + ")";
+    return JoinSerialized({"Rational(", value.get_num()->__str__(), " , ", value.get_den()->__str__(), ")"});
   }
   if (SymEngine::is_a_Number(*expression) || SymEngine::is_a<SymEngine::BooleanAtom>(*expression) ||
       SymEngine::is_a<SymEngine::Symbol>(*expression)) {
-    return expression->__str__();
+    return JoinSerialized({expression->__str__()});
   }
   if (SymEngine::is_a<SymEngine::Add>(*expression)) return PrintAdd(expression);
   if (SymEngine::is_a<SymEngine::Mul>(*expression)) return PrintMul(expression);
@@ -580,26 +626,26 @@ std::string Print(const BasicPtr &expression) {
   if (SymEngine::is_a<SymEngine::Min>(*expression)) return PrintMinMax("Min", expression);
   if (SymEngine::is_a<SymEngine::Mod>(*expression)) return PrintBinary("Mod", expression, false);
   if (SymEngine::is_a<SymEngine::Log>(*expression)) {
-    return "Log(" + PrintArguments(GetArguments(expression), ", ") + ")";
+    return JoinSerialized({"Log(", PrintArguments(GetArguments(expression), ", "), ")"});
   }
   if (SymEngine::is_a<SymEngine::Ceiling>(*expression)) {
-    return "Ceiling(" + PrintArguments(GetArguments(expression), ", ") + ")";
+    return JoinSerialized({"Ceiling(", PrintArguments(GetArguments(expression), ", "), ")"});
   }
   if (SymEngine::is_a<SymEngine::Floor>(*expression)) {
-    return "Floor(" + PrintArguments(GetArguments(expression), ", ") + ")";
+    return JoinSerialized({"Floor(", PrintArguments(GetArguments(expression), ", "), ")"});
   }
   if (SymEngine::is_a<SymEngine::Abs>(*expression)) {
-    return "Abs(" + PrintArguments(GetArguments(expression), ", ") + ")";
+    return JoinSerialized({"Abs(", PrintArguments(GetArguments(expression), ", "), ")"});
   }
   if (SymEngine::is_a<SymEngine::Equality>(*expression)) return PrintBinary("ExpectEq", expression, true);
   if (SymEngine::is_a<SymEngine::Unequality>(*expression)) return PrintBinary("ExpectNe", expression, true);
   if (SymEngine::is_a<SymEngine::LessThan>(*expression)) return PrintBinary("ExpectLe", expression, false);
   if (SymEngine::is_a<SymEngine::StrictLessThan>(*expression)) return PrintBinary("ExpectLt", expression, false);
   if (SymEngine::is_a<SymEngine::And>(*expression)) {
-    return "LogicAnd(" + PrintArguments(GetArguments(expression), ", ") + ")";
+    return JoinSerialized({"LogicAnd(", PrintArguments(GetArguments(expression), ", "), ")"});
   }
   if (SymEngine::is_a<SymEngine::Or>(*expression)) {
-    return "LogicOr(" + PrintArguments(GetArguments(expression), ", ") + ")";
+    return JoinSerialized({"LogicOr(", PrintArguments(GetArguments(expression), ", "), ")"});
   }
   throw ParseFailure(ErrorCode::Unsupported,
                      "unsupported SymEngine node '" + SymEngine::type_code_name(expression->get_type_code()) + "'");

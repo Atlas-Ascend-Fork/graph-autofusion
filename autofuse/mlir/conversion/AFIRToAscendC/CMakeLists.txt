@@ -30,6 +30,7 @@ add_mlir_library(AFIRToAscendC
   TilingSchema.cpp
   VectorizedLoops.cpp
   Implementations/BinaryElementwise.cpp
+  Implementations/CastConversion.cpp
   Implementations/Broadcast.cpp
   Implementations/ConstBlockTensor.cpp
   Implementations/ElementwiseApiFamily.cpp
@@ -42,6 +43,7 @@ add_mlir_library(AFIRToAscendC
   Implementations/Reduce.cpp
   Implementations/ReducePadding.cpp
   Implementations/ReduceGeometry.cpp
+  Implementations/ScalarLiteral.cpp
   Implementations/Synchronization.cpp
   Implementations/TernaryElementwise.cpp
   Implementations/TilingParam.cpp

@@ -46,8 +46,9 @@ using PrintableOpTypes = std::tuple<
     // Arithmetic ops
     arith::AddUIExtendedOp, arith::MulSIExtendedOp,
     // Index ops
-    index::AddOp, index::MulOp, index::MaxUOp, index::MinUOp, index::RemUOp, index::CeilDivUOp, index::DivUOp,
-    index::CmpOp,
+    index::ConstantOp,
+    index::AddOp, index::SubOp, index::MulOp, index::MaxUOp, index::MinUOp, index::RemUOp, index::CeilDivUOp,
+    index::DivUOp, index::CmpOp,
     // Activation operations
     ascendc::GeluOp, ascendc::SigmoidOp, ascendc::SigmoidExtendOp,
     // Data copy operations
@@ -102,19 +103,22 @@ using PrintableOpTypes = std::tuple<
     ascendc::RsqrtExtendOp, ascendc::LogicalNotExtendOp,
     ascendc::LogicalNotExtendRegBaseOp,
     ascendc::BitwiseNotExtendRegBaseOp,
+    ascendc::AddsExtendRegBaseOp, ascendc::MaxsExtendRegBaseOp, ascendc::MinsExtendRegBaseOp,
     ascendc::SubsOp, ascendc::DivsOp, ascendc::TrueDivExtendsOp, ascendc::DivExtendsRegBaseOp,
     ascendc::CompareExtendContiguousOp, ascendc::CompareExtendContiguousRegBaseOp,
     ascendc::CompareScalarExtendContiguousOp, ascendc::CompareScalarExtendContiguousRegBaseOp,
     // 内联广播（brc_inline，custom emitter -- see VecBinary.cpp）
     ascendc::BinaryBrcInlineOp,
     // Type conversion operations
-    ascendc::CastExtendContiguousOp, ascendc::CastExtendContiguousRegBaseOp, ascendc::CastRegOp,
+    ascendc::CastExtendContiguousOp, ascendc::CastExtendContiguousRegBaseOp,
+    ascendc::CastExtendStridedOp, ascendc::CastExtendStridedRegBaseOp, ascendc::CastRegOp,
     ascendc::Ceil2IntExtendRegBaseOp,
     // 谓词寄存器：VF 里的一条 `Reg::Compare` 与它写进去的那个 `MaskReg` 的声明
     // （`MaskRegOp` 是上游 Basic 的 op，上游的 printer 表里没有它，见 VecCmpsel.h）。
     ascendc::CompareRegOp, ascendc::MaskRegOp,
     // Vector broadcast operations (custom emitter -- see VecBroadcast.cpp)
-    ascendc::BroadcastL2Op, ascendc::DuplicateU8Op, ascendc::BroadcastDim3Op, ascendc::BroadcastExtendRegBaseOp,
+    ascendc::BroadcastL2Op, ascendc::DuplicateU8Op, ascendc::DuplicateI8Op, ascendc::BroadcastDim3Op,
+    ascendc::BroadcastExtendRegBaseOp,
     // Vector layout operations (custom emitters -- see VecRemovePad.cpp / Transpose.cpp / Pad.cpp)
     ascendc::RemovePadExtendOp, ascendc::TransposeExtendRegBaseOp, ascendc::ConfusionTransposeOp,
     ascendc::PadOp, ascendc::DataCopyBlkAlignedOp,

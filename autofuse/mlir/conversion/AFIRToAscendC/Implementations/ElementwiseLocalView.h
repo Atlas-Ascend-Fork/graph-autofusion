@@ -55,6 +55,10 @@ FailureOr<afir::TensorDescAttr> getDestinationDescriptor(Operation *op, unsigned
 struct ElementwiseLocalView {
   std::optional<afir::VectorPlan> vectorPlan;
   afir::ExtentSource extentSource = afir::ExtentSource::Nominal;
+  // Zero means loop over every segment and invoke the API on one element.
+  unsigned apiWindowSize = 1;
+  // Equal element types and local layouts may compute padding within one span.
+  bool physicalSpan = false;
 };
 // Interpret descriptors and construct the common loop plan, without imposing
 // continuous API lane, alignment, capacity or alias requirements.
@@ -62,14 +66,23 @@ LocalViewCompatibility analyzeElementwiseLocalView(Operation *op, ArrayRef<unsig
                                                    ElementwiseLocalView &view);
 // Continuous elementwise API contract: equal vector lane domains, independent
 // aligned addresses, known static bounds and conservative shared-storage checks.
+// broadcastInline instead requires an outer broadcast with zero source strides,
+// keeping the innermost axis equal; the vector plan loops over broadcast axes.
 // Dynamic storage sufficiency remains the allocation/caller contract.
 LocalViewCompatibility prepareElementwiseLocalView(Operation *op, ArrayRef<unsigned> scalarInputs, bool compactTail,
-                                                   ElementwiseLocalView &view);
+                                                   ElementwiseLocalView &view, bool allowStridedElements = false,
+                                                   bool broadcastInline = false);
 LocalViewCompatibility checkLocalViewCompatibility(Operation *op, ArrayRef<afir::TensorDescAttr> descriptors,
                                                    bool *wholeTensor = nullptr);
 bool isSingletonTensorInput(Operation *op, unsigned index);
 bool hasSameLocalLayout(Operation *op, unsigned inputIndex);
-LocalViewCompatibility checkElementwiseLocalViews(Operation *op, bool *wholeTensor = nullptr);
+LocalViewCompatibility checkElementwiseLocalViews(Operation *op, bool *wholeTensor = nullptr,
+                                                  bool allowStridedElements = false);
+
+// 广播源这个视图，在 op 所在的循环里是否每轮都被无条件重写。
+// 语义与边界见实现处注释：看 destination-style 写入者，要求写入的就是该视图、支配 op、
+// 所在区域包住 op，且同一轮 op 之后没有其他读者。
+bool isSourceViewRewrittenEachIteration(Operation *op, Value value);
 
 }  // namespace mlir::ascend::kernel::elementwise
 #endif

@@ -50,6 +50,10 @@ inline constexpr llvm::StringLiteral kKernelArgAttrName = "afir.kernel_arg";
 //   afir.vectorized_axis                  -> 影子拷贝，直接删除，改读值自己的 TensorDescAttr
 inline constexpr llvm::StringLiteral kSchedAttrName = "afir.sched";
 inline constexpr llvm::StringLiteral kAxisBindingAttrName = "afir.axis_binding";
+// producer 声明的"该值语义上非负"（尺寸/步长/偏移），但不属于某根轴、因此没有
+// axis_binding。`lower-symbolic` 的门禁用它放行含减法的尺寸表达式（如 ATT 的
+// ceil 惯用法 `((a + b) - 1) / b`）。
+inline constexpr llvm::StringLiteral kNonNegativeAttrName = "afir.non_negative";
 // 函数上的轴绑定清单，记录循环生成承诺的 axis_binding，只增不减。
 // 属性不构成 SSA 使用；MemoryAllocate 的结束校验据此检查绑定值是否被重写删除。
 inline constexpr llvm::StringLiteral kAxisBindingsAttrName = "afir.axis_bindings";
@@ -59,6 +63,7 @@ inline constexpr llvm::StringLiteral kReductionDomainAttrName = "afir.reduction_
 // afir-scalar-read-sync 在计算算子尚未下降时生成此属性，下降阶段直接读取。
 // 空项表示该输入不满足标注条件，或无法确定同步来源；需要标量读取的实现据此判为不支持。
 // 分析时序和标注范围见 conversion/AFIRToAscendC/AFIRScalarReadSync.cpp 的文件头。
+inline constexpr llvm::StringLiteral kCacheRefreshAxesAttrName = "afir.cache_refresh_axes";
 inline constexpr llvm::StringLiteral kScalarReadSyncAttrName = "afir.scalar_read_sync";
 inline constexpr llvm::StringLiteral kReduceScratchRolesAttr = "afir.scratch_roles";
 inline constexpr llvm::StringLiteral kReduceScratchScopeAttr = "afir.scratch_scope";

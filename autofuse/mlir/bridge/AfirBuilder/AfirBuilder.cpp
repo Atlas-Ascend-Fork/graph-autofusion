@@ -30,6 +30,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
@@ -784,6 +785,134 @@ LogicalResult attachBufferDestinationDescriptor(const NodeBuildContext &ctx, Val
   return success();
 }
 
+constexpr unsigned kInt16BitWidth = 16U;
+constexpr unsigned kInt32BitWidth = 32U;
+constexpr size_t kBinaryOperandCount = 2U;
+
+FailureOr<Value> buildAllScalarTrueDivValue(OpBuilder &builder, Location loc, Value lhs, Value rhs, Type resultElemTy) {
+  Type inputTy = lhs.getType();
+  Type computeTy = builder.getF32Type();
+  if (inputTy.isSignlessInteger(kInt32BitWidth) && resultElemTy.isF32()) {
+    lhs = builder.createOrFold<arith::SIToFPOp>(loc, computeTy, lhs);
+    rhs = builder.createOrFold<arith::SIToFPOp>(loc, computeTy, rhs);
+  } else if (inputTy.isF16() && resultElemTy.isF16()) {
+    lhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, lhs);
+    rhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, rhs);
+  } else if (!(inputTy.isF32() && resultElemTy.isF32())) {
+    return failure();
+  }
+  Value quotient = builder.createOrFold<arith::DivFOp>(loc, lhs, rhs);
+  if (resultElemTy != computeTy) {
+    quotient = builder.createOrFold<arith::TruncFOp>(loc, resultElemTy, quotient);
+  }
+  return quotient;
+}
+
+FailureOr<Value> buildAllScalarBinaryValue(OpBuilder &builder, Location loc, StringRef nodeType, Value lhs, Value rhs,
+                                           Type resultElemTy) {
+  Type inputTy = lhs.getType();
+  if (inputTy != rhs.getType()) {
+    return failure();
+  }
+  if (nodeType == "TrueDiv") {
+    return buildAllScalarTrueDivValue(builder, loc, lhs, rhs, resultElemTy);
+  }
+  if ((nodeType != "Div" && nodeType != "Sub") || inputTy != resultElemTy) {
+    return failure();
+  }
+  if (inputTy.isF16() || inputTy.isF32()) {
+    Type computeTy = builder.getF32Type();
+    if (inputTy != computeTy) {
+      lhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, lhs);
+      rhs = builder.createOrFold<arith::ExtFOp>(loc, computeTy, rhs);
+    }
+    Value res = (nodeType == "Div") ? builder.createOrFold<arith::DivFOp>(loc, lhs, rhs)
+                                    : builder.createOrFold<arith::SubFOp>(loc, lhs, rhs);
+    return resultElemTy != computeTy ? builder.createOrFold<arith::TruncFOp>(loc, resultElemTy, res) : res;
+  }
+  if (nodeType == "Sub" && (inputTy.isSignlessInteger(kInt16BitWidth) || inputTy.isSignlessInteger(kInt32BitWidth))) {
+    // 先扩位至 i64 相减再截断回原位宽，避免有符号整数减法溢出未定义行为。
+    Type wideTy = builder.getI64Type();
+    Value wideLhs = builder.createOrFold<arith::ExtSIOp>(loc, wideTy, lhs);
+    Value wideRhs = builder.createOrFold<arith::ExtSIOp>(loc, wideTy, rhs);
+    Value diff = builder.createOrFold<arith::SubIOp>(loc, wideLhs, wideRhs);
+    return builder.createOrFold<arith::TruncIOp>(loc, resultElemTy, diff);
+  }
+  return failure();
+}
+
+// AFIR buffer-form elementwise verifier 要求至少一个有形状的输入；当调度将二元算子的两个
+// 标量广播都内联为裸标量时，改为先用标量算术求值再以 afir.broadcast 写入目标 tile。
+// 注意：1) 透传原节点的 tmp_buffer 依赖 sub/div/truediv 与 broadcast.scalar.duplicate 在
+// mem（需要 tmp）/reg（无需 tmp）两侧的 tmp 极性一致；2) operand_descs 保留 descs[0] 时，
+// 按 Broadcast.cpp 约定标量源槽位不描述 tensor dtype，对 TrueDiv i32->f32 无害。
+LogicalResult rewriteAllScalarBinaryAsBroadcast(const NodeBuildContext &ctx, ShapedType resultTy,
+                                                StringRef &operationName, SmallVectorImpl<Value> &inputOperands,
+                                                SmallVectorImpl<NamedAttribute> &attrs) {
+  if (inputOperands.size() != kBinaryOperandCount || isa<ShapedType>(inputOperands[0].getType()) ||
+      isa<ShapedType>(inputOperands[1].getType())) {
+    return success();
+  }
+  FailureOr<Value> scalarVal = buildAllScalarBinaryValue(ctx.builder, ctx.loc, ctx.node.type, inputOperands[0],
+                                                         inputOperands[1], resultTy.getElementType());
+  if (failed(scalarVal)) {
+    emitCapabilityShortfall(ctx.loc) << "UnsupportedOperation: buffer-form bridge does not support all-scalar binary "
+                                        "node '"
+                                     << ctx.node.name << "' (" << ctx.node.type << ")";
+    return failure();
+  }
+  operationName = afir::BroadcastOp::getOperationName();
+  inputOperands.assign({*scalarVal});
+  for (NamedAttribute &attr : attrs) {
+    if (attr.getName() == afir::kOperandDescsAttrName) {
+      auto descs = cast<ArrayAttr>(attr.getValue());
+      if (!descs.empty()) {
+        attr.setValue(ArrayAttr::get(ctx.context(), {descs[0]}));
+      }
+      break;
+    }
+  }
+  return success();
+}
+
+LogicalResult appendBufferNodeStorageOperands(const NodeBuildContext &ctx, StringRef operationName, Value destination,
+                                              size_t inputCount, OperationState &state) {
+  const NodeInfo &node = ctx.node;
+  if (isReduceNodeType(node.type)) {
+    return appendReduceScratchOperands(ctx, destination, state);
+  }
+  state.addOperands(destination);
+  // At most one: an operation needing more than one tmp buffer region would need
+  // the tmp operand to become variadic, and none does today.
+  if (node.tmp_buffers.size() > 1) {
+    emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' has " << node.tmp_buffers.size()
+                       << " tmp buffers; buffer form supports at most one";
+    return failure();
+  }
+  bool hasTmpBuffer = false;
+  if (!node.tmp_buffers.empty()) {
+    // ODS base 同时决定 op 是否接受 tmp buffer，以及是否需要 operandSegmentSizes。
+    // 若调度分配了 tmp buffer 而 op 不接受，说明调度假设与 ODS 不一致，不能静默丢弃，
+    // 否则实际 API 可能越界写入。
+    if (!needsOperandSegmentSizes(state.name)) {
+      emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' was given a tmp buffer but '"
+                         << operationName << "' has no tmp buffer operand";
+      return failure();
+    }
+    FailureOr<Value> tmpBuffer = makeTmpBufferAllocation(ctx, node.tmp_buffers.front());
+    if (failed(tmpBuffer)) {
+      return failure();
+    }
+    state.addOperands(*tmpBuffer);
+    hasTmpBuffer = true;
+  }
+  if (needsOperandSegmentSizes(state.name)) {
+    state.addAttribute(OpTrait::AttrSizedOperandSegments<void>::getOperandSegmentSizeAttr(),
+                       makeOperandSegmentSizes(ctx.builder, inputCount, /*hasDestination=*/true, hasTmpBuffer));
+  }
+  return success();
+}
+
 Value buildBufferNodeOp(const NodeBuildContext &ctx, ShapedType resultTy) {
   const NodeInfo &node = ctx.node;
   auto destinationType = dyn_cast<MemRefType>(resultTy);
@@ -814,46 +943,17 @@ Value buildBufferNodeOp(const NodeBuildContext &ctx, ShapedType resultTy) {
                                      << "'";
     return {};
   }
-  OperationState state(ctx.loc, operationName);
-  state.addOperands(ctx.operands);
-  if (isReduceNodeType(node.type)) {
-    if (failed(appendReduceScratchOperands(ctx, *destination, state))) {
-      return {};
-    }
-  } else {
-    state.addOperands(*destination);
-  }
-  // At most one: an operation needing more than one tmp buffer region would need
-  // the tmp operand to become variadic, and none does today.
-  if (!isReduceNodeType(node.type) && node.tmp_buffers.size() > 1) {
-    emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' has " << node.tmp_buffers.size()
-                       << " tmp buffers; buffer form supports at most one";
+  SmallVector<Value> inputOperands(ctx.operands.begin(), ctx.operands.end());
+  if (failed(rewriteAllScalarBinaryAsBroadcast(ctx, resultTy, operationName, inputOperands, attrs))) {
     return {};
   }
-  bool hasTmpBuffer = false;
-  if (!isReduceNodeType(node.type) && !node.tmp_buffers.empty()) {
-    // ODS base 同时决定 op 是否接受 tmp buffer，以及是否需要 operandSegmentSizes。
-    // 若调度分配了 tmp buffer 而 op 不接受，说明调度假设与 ODS 不一致，不能静默丢弃，
-    // 否则实际 API 可能越界写入。
-    if (!needsOperandSegmentSizes(state.name)) {
-      emitError(ctx.loc) << "UnsupportedOperation: node '" << node.name << "' was given a tmp buffer but '"
-                         << operationName << "' has no tmp buffer operand";
-      return {};
-    }
-    FailureOr<Value> tmpBuffer = makeTmpBufferAllocation(ctx, node.tmp_buffers.front());
-    if (failed(tmpBuffer)) {
-      return {};
-    }
-    state.addOperands(*tmpBuffer);
-    hasTmpBuffer = true;
+  OperationState state(ctx.loc, operationName);
+  state.addOperands(inputOperands);
+  if (failed(appendBufferNodeStorageOperands(ctx, operationName, *destination, inputOperands.size(), state))) {
+    return {};
   }
   if (node.type != "Store") {
     state.addTypes(resultTy);
-  }
-  if (!isReduceNodeType(node.type) && needsOperandSegmentSizes(state.name)) {
-    state.addAttribute(
-        OpTrait::AttrSizedOperandSegments<void>::getOperandSegmentSizeAttr(),
-        makeOperandSegmentSizes(ctx.builder, ctx.operands.size(), /*hasDestination=*/true, hasTmpBuffer));
   }
   state.addAttributes(attrs);
   Operation *op = ctx.builder.create(state);
@@ -1078,11 +1178,108 @@ struct TemplateBuildState {
   llvm::StringMap<Value> &valueMap;
 };
 
+// 浮点字面量：按目标语义解析后建 `arith.constant`。
+Value buildFloatConstant(OpBuilder &builder, Location loc, const NodeInfo &node, StringRef what, StringRef text,
+                         FloatType floatType) {
+  // legacy 的字面量里带 `f` 后缀是常见写法（`998.998f`），它拼进 C++ 就是合法的。
+  llvm::StringRef digits = text;
+  if (digits.ends_with("f") || digits.ends_with("F")) {
+    digits = digits.drop_back();
+  }
+  // 直接按目标语义解析，不经过 double：先转 double 再转 f16 是两次舍入，边界值
+  // 与一次到位的结果不同。
+  llvm::APFloat value(floatType.getFloatSemantics());
+  llvm::Expected<llvm::APFloat::opStatus> status = value.convertFromString(digits, llvm::APFloat::rmNearestTiesToEven);
+  if (!status) {
+    llvm::consumeError(status.takeError());
+    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                   << "' is not a floating-point literal";
+    return {};
+  }
+  // 特殊值只走 `buildTypedConstant` 里的显式分支。这里还能解析出 inf/nan，说明写法是
+  // `-nan`、`infinity` 这类 legacy 拼进 C++ 也不认的文本，按非法字面量拒绝，
+  // 不能因为 APFloat 收得下就比 legacy 宽松。
+  if (value.isInfinity() || value.isNaN()) {
+    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                   << "' is not a finite literal; special values are written as inf, -inf or nan";
+    return {};
+  }
+  // 溢出要报，不能悄悄变成 ±Inf——那是把一个具体的值换成了另一个值。舍入（Inexact）
+  // 是正常的，浮点字面量本来就大多不能精确表示。
+  if ((*status & llvm::APFloat::opOverflow) != 0) {
+    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                   << "' does not fit in " << node.output.tensor.dtype;
+    return {};
+  }
+  return builder.create<arith::ConstantOp>(loc, floatType, builder.getFloatAttr(floatType, value));
+}
+
+constexpr unsigned kUint8Width = 8U;
+constexpr unsigned kUint16Width = 16U;
+constexpr unsigned kUint32Width = 32U;
+
+// bridge 建成 `afir.scalar` 的带符号性整数字面量放开 ui8 / ui16 / ui32：这三种宽度在 reg 侧
+// 都有消费它们的标量算术实现，也都接过用例。ui64 字面量在方言和下降那一侧同样表达得了，
+// 但还没有用例，继续挡在范围外——等有真实需求再放开。判据写在这里，下面的报错按它说。
+bool isBuiltUnsignedLiteralWidth(unsigned width) {
+  return width == kUint8Width || width == kUint16Width || width == kUint32Width;
+}
+
+// 调度器写下来的整数字面量是十进制。值先按 64 位无符号读进来，再按目标的位宽判装不装得下。
+constexpr unsigned kDecimalRadix = 10U;
+constexpr unsigned kParsedValueBits = 64U;
+
+// 整数字面量。带符号性的整数 `arith.constant` 建不出来（它只收 signless 整数），放开的那几种
+// 宽度建的是方言自己的 `afir.scalar`（结果为单个值）：AFIR 层只能出现 AFIR 与标准方言，后端
+// 常量留到下降那一步再选。
+Value buildIntegerConstant(OpBuilder &builder, Location loc, const NodeInfo &node, StringRef what, StringRef text,
+                           IntegerType integerType) {
+  if (integerType.isUnsigned() && isBuiltUnsignedLiteralWidth(integerType.getWidth())) {
+    uint64_t value = 0;
+    if (text.getAsInteger(kDecimalRadix, value) ||
+        !llvm::APInt(kParsedValueBits, value).isIntN(integerType.getWidth())) {
+      emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                     << "' does not fit in " << node.output.tensor.dtype;
+      return {};
+    }
+    // 与 `buildBufferNodeOp` 同一种建法：`commonArgs` 的四个可选属性排在生成的 build 重载的
+    // 字面量与结果类型之间，按名字给属性更直白。
+    OperationState state(loc, afir::ScalarOp::getOperationName());
+    state.addTypes(integerType);
+    state.addAttribute("value", builder.getIntegerAttr(integerType, value));
+    return builder.create(state)->getResult(0);
+  }
+  // `arith.constant` 只收无符号性中立（signless）的整数。`parseDtype` 对 `uintN` 给的是
+  // `ui8` 这类带符号性的类型，到 `arith.constant` 那里会以一句与 Scalar 无关的
+  // verifier 报错收场——在这里说清楚是哪个节点。走到这里的只有没放开的 ui64。
+  if (!integerType.isSignless()) {
+    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' dtype '"
+                   << node.output.tensor.dtype
+                   << "' unsigned scalar literal is not modeled by the bridge (only uint8, uint16 and uint32 are)";
+    return {};
+  }
+  int64_t value = 0;
+  if (text.getAsInteger(kDecimalRadix, value)) {
+    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                   << "' is not an integer literal";
+    return {};
+  }
+  const unsigned width = integerType.getWidth();
+  if (width < kParsedValueBits &&
+      !llvm::APInt(kParsedValueBits, static_cast<uint64_t>(value), /*isSigned=*/true).isSignedIntN(width)) {
+    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                   << "' does not fit in " << node.output.tensor.dtype;
+    return {};
+  }
+  return builder.create<arith::ConstantOp>(loc, integerType, builder.getIntegerAttr(integerType, value));
+}
+
 // 将 Scalar 或常量 IndexExpr 的十进制文本解析为指定 dtype 的 SSA 常量。
 // legacy 直接将文本拼入 C++，这里必须在构建 IR 时拒绝无效文本和目标类型无法表示的值，
 // 不能截断或溢出为 Inf。what 只用于区分诊断中的节点类型。
 // 不能直接依赖 getAsInteger(unsigned, APInt&) 的最小位宽：它将 "8" 解析为四位 0b1000，
 // 符号扩展到 i32 会成为 -8，并且不接受负号。解析须保留数值和符号，支持现有的 -1 写法。
+// 浮点和整数两条解析路径各在自己的 helper 里，这里只做入口检查和分派。
 Value buildTypedConstant(OpBuilder &builder, Location loc, const NodeInfo &node, StringRef what, StringRef valueText) {
   Type elementType = parseDtypeImpl(builder.getContext(), node.output.tensor.dtype);
   if (!elementType) {
@@ -1095,8 +1292,24 @@ Value buildTypedConstant(OpBuilder &builder, Location loc, const NodeInfo &node,
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' has an empty value";
     return {};
   }
-  // 字面量必须以数字、正负号或小数点开头。挡的是 `inf` / `nan` / 宏名这类
-  // `APFloat::convertFromString` 会收下、而 legacy 拼进 C++ 后编译不过的写法。
+  // AFIR 显式接受 `+inf`，与 `inf` 一样只为 float / half 生成常量。
+  // 其它特殊值沿用 legacy 的拼写和类型限制，剩余文本走下面的数字守卫和 `buildFloatConstant`。
+  const bool isSpecialFloatLiteral =
+      text == "inf" || text == "+inf" || text == "-inf" || text == "nan" || text == "NaN" || text == "NAN";
+  if (isSpecialFloatLiteral) {
+    auto floatType = dyn_cast<FloatType>(elementType);
+    if (!floatType || !(floatType.isF16() || floatType.isF32())) {
+      emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
+                     << "' is not supported for dtype '" << node.output.tensor.dtype << "'";
+      return {};
+    }
+    const bool negative = text.starts_with("-");
+    const llvm::APFloat value = text.contains("inf") ? llvm::APFloat::getInf(floatType.getFloatSemantics(), negative)
+                                                     : llvm::APFloat::getQNaN(floatType.getFloatSemantics());
+    return builder.create<arith::ConstantOp>(loc, floatType, builder.getFloatAttr(floatType, value));
+  }
+  // 字面量必须以数字、正负号或小数点开头。挡的是宏名和其它 `APFloat::convertFromString`
+  // 会收下、而 legacy 拼进 C++ 后编译不过的写法。
   if (!llvm::isDigit(text.front()) && text.front() != '-' && text.front() != '+' && text.front() != '.') {
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
                    << "' is not a numeric literal";
@@ -1105,59 +1318,15 @@ Value buildTypedConstant(OpBuilder &builder, Location loc, const NodeInfo &node,
   text.consume_front("+");
 
   if (auto floatType = dyn_cast<FloatType>(elementType)) {
-    // legacy 的字面量里带 `f` 后缀是常见写法（`998.998f`），它拼进 C++ 就是合法的。
-    llvm::StringRef digits = text;
-    if (digits.ends_with("f") || digits.ends_with("F")) {
-      digits = digits.drop_back();
-    }
-    // 直接按目标语义解析，不经过 double：先转 double 再转 f16 是两次舍入，边界值
-    // 与一次到位的结果不同。
-    llvm::APFloat value(floatType.getFloatSemantics());
-    llvm::Expected<llvm::APFloat::opStatus> status =
-        value.convertFromString(digits, llvm::APFloat::rmNearestTiesToEven);
-    if (!status) {
-      llvm::consumeError(status.takeError());
-      emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
-                     << "' is not a floating-point literal";
-      return {};
-    }
-    // 溢出要报，不能悄悄变成 ±Inf——那是把一个具体的值换成了另一个值。舍入（Inexact）
-    // 是正常的，浮点字面量本来就大多不能精确表示。
-    if ((*status & llvm::APFloat::opOverflow) != 0) {
-      emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
-                     << "' does not fit in " << node.output.tensor.dtype;
-      return {};
-    }
-    return builder.create<arith::ConstantOp>(loc, floatType, builder.getFloatAttr(floatType, value));
+    return buildFloatConstant(builder, loc, node, what, text, floatType);
   }
-
   auto integerType = dyn_cast<IntegerType>(elementType);
   if (!integerType) {
     emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' has non-numeric dtype '"
                    << node.output.tensor.dtype << "'";
     return {};
   }
-  // `arith.constant` 只收无符号性中立（signless）的整数。`parseDtype` 对 `uintN` 给的是
-  // `ui8` 这类带符号性的类型，到 `arith.constant` 那里会以一句与 Scalar 无关的
-  // verifier 报错收场——在这里说清楚是哪个节点。
-  if (!integerType.isSignless()) {
-    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' dtype '"
-                   << node.output.tensor.dtype << "' is not supported as a scalar operand";
-    return {};
-  }
-  int64_t value = 0;
-  if (text.getAsInteger(/*Radix=*/10, value)) {
-    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
-                   << "' is not an integer literal";
-    return {};
-  }
-  const unsigned width = integerType.getWidth();
-  if (width < 64U && !llvm::APInt(64, static_cast<uint64_t>(value), /*isSigned=*/true).isSignedIntN(width)) {
-    emitError(loc) << "UnsupportedOperation: " << what << " node '" << node.name << "' value '" << text
-                   << "' does not fit in " << node.output.tensor.dtype;
-    return {};
-  }
-  return builder.create<arith::ConstantOp>(loc, integerType, builder.getIntegerAttr(integerType, value));
+  return buildIntegerConstant(builder, loc, node, what, text, integerType);
 }
 
 // `IndexExpr` 的值。两条路，由表达式里有没有自由符号决定：
@@ -1192,11 +1361,25 @@ Value buildIndexExprValue(OpBuilder &builder, Location loc, const NodeInfo &node
   if (failed(expressionAttr)) {
     return {};
   }
-  FailureOr<Value> size = afir::materializeRuntimeSize(*entry, loc, *expressionAttr);
+  // IndexExpr 是模板配置算出的标量，符号语义未知：不打非负声明，含减法时由门禁给出诊断。
+  FailureOr<Value> size = afir::materializeRuntimeValue(*entry, loc, *expressionAttr);
   if (failed(size)) {
     return {};
   }
   if (auto integerType = dyn_cast<IntegerType>(elementType)) {
+    // `arith.index_cast` 只接受 signless 整数；对放开的无符号宽度（ui8 / ui16 / ui32），
+    // bridge 仅产出 `index -> uiN` 这一种形状的 `builtin.unrealized_conversion_cast`，
+    // 由 ConvertAFIRToAscendCPass 标为动态非法并下降为 `emitc.cast`。
+    // 运行期值超出目标无符号位宽时按 C 风格强转静默回绕，与 legacy `constexpr uintN_t k = <expr>;` 一致。
+    if (integerType.isUnsigned() && isBuiltUnsignedLiteralWidth(integerType.getWidth())) {
+      return builder.create<UnrealizedConversionCastOp>(loc, integerType, *size).getOutputs().front();
+    }
+    if (!integerType.isSignless()) {
+      emitError(loc) << "UnsupportedOperation: IndexExpr node '" << node.name << "' dtype '" << node.output.tensor.dtype
+                     << "' unsigned symbolic IndexExpr is not modeled by the bridge (only uint8, uint16 and uint32 "
+                        "are)";
+      return {};
+    }
     return builder.create<arith::IndexCastOp>(loc, integerType, *size).getResult();
   }
   auto floatType = dyn_cast<FloatType>(elementType);
@@ -1358,33 +1541,10 @@ LogicalResult buildVectorFuncRegion(OpBuilder &builder, Location loc, const Node
   return success();
 }
 
-LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeInfo &node, TemplateBuildState &state) {
+LogicalResult buildVectorFuncDestinations(OpBuilder &builder, Location loc, const NodeInfo &node, ArrayRef<Value> srcs,
+                                          SmallVectorImpl<Value> &dsts, SmallVectorImpl<Type> &resultTypes) {
   MLIRContext *ctx = builder.getContext();
-  if (!node.vector_func_body) {
-    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' carries no subgraph", failure();
-  }
-  const VectorFuncBodyDTO &bodyDto = *node.vector_func_body;
-
-  SmallVector<Value> srcs;
-  srcs.reserve(node.input_names.size());
-  for (const auto &inputName : node.input_names) {
-    auto input = state.valueMap.find(inputName);
-    if (input == state.valueMap.end()) {
-      return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' references undefined value '"
-                            << inputName << "'",
-             failure();
-    }
-    srcs.push_back(input->second);
-  }
-  if (srcs.size() != bodyDto.boundary_input_names.size()) {
-    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' has " << srcs.size()
-                          << " srcs but the subgraph names " << bodyDto.boundary_input_names.size() << " boundaries",
-           failure();
-  }
-
   // 每个输出一块 destination，与普通 buffer 形态节点同一条路（`memref.alloc` + buffer desc）。
-  SmallVector<Value> dsts;
-  SmallVector<Type> resultTypes;
   dsts.reserve(node.outputs.size());
   resultTypes.reserve(node.outputs.size());
   for (const TensorValueDTO &output : node.outputs) {
@@ -1410,10 +1570,68 @@ LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeIn
     dsts.push_back(*destination);
     resultTypes.push_back(destinationType);
   }
-  if (dsts.size() != bodyDto.boundary_output_names.size()) {
+  if (dsts.size() != node.vector_func_body->boundary_output_names.size()) {
     return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' has " << dsts.size()
-                          << " dsts but the subgraph names " << bodyDto.boundary_output_names.size() << " boundaries",
+                          << " dsts but the subgraph names " << node.vector_func_body->boundary_output_names.size()
+                          << " boundaries",
            failure();
+  }
+
+  return success();
+}
+
+LogicalResult setVectorFuncAttrs(OpBuilder &builder, Location loc, const NodeInfo &node, ArrayRef<Value> srcs,
+                                 afir::VectorFuncOp vectorFunc) {
+  // 使用点的 descriptor 与调度属性，与普通 buffer 形态节点走同一条路
+  // （`appendBufferNodeAttrs`）。这不是装饰：流水同步那一步按「有没有 destination
+  // descs」认一个算子是不是 buffer 形态的（`AFIRPipelineSync.cpp` 的
+  // `isBufferizedOperation`），认不出来就不会给这一段插 enque / deque——产物在 CPU
+  // 模拟器上照样算对，到真机上才是偶发错数据。
+  SmallVector<NamedAttribute> attrs;
+  // 调度属性那一份按第一个输出取（同一个 VF 的各输出共用一套调度），而 descriptor 要
+  // 逐输出各一份，所以 destination 列表显式传 `node.outputs`。
+  NodeBuildContext attrCtx{builder, loc, node, srcs, node.outputs.front(), Value()};
+  if (failed(appendBufferNodeAttrs(attrCtx, attrs, node.outputs))) {
+    return failure();
+  }
+  for (const NamedAttribute &attr : attrs) {
+    vectorFunc->setAttr(attr.getName(), attr.getValue());
+  }
+
+  return success();
+}
+
+LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeInfo &node, TemplateBuildState &state) {
+  if (!node.vector_func_body) {
+    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' carries no subgraph", failure();
+  }
+  if (node.outputs.empty()) {
+    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' must have at least one output",
+           failure();
+  }
+  const VectorFuncBodyDTO &bodyDto = *node.vector_func_body;
+
+  SmallVector<Value> srcs;
+  srcs.reserve(node.input_names.size());
+  for (const auto &inputName : node.input_names) {
+    auto input = state.valueMap.find(inputName);
+    if (input == state.valueMap.end()) {
+      return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' references undefined value '"
+                            << inputName << "'",
+             failure();
+    }
+    srcs.push_back(input->second);
+  }
+  if (srcs.size() != bodyDto.boundary_input_names.size()) {
+    return emitError(loc) << "AfirBuilder: VectorFunc node '" << node.name << "' has " << srcs.size()
+                          << " srcs but the subgraph names " << bodyDto.boundary_input_names.size() << " boundaries",
+           failure();
+  }
+
+  SmallVector<Value> dsts;
+  SmallVector<Type> resultTypes;
+  if (failed(buildVectorFuncDestinations(builder, loc, node, srcs, dsts, resultTypes))) {
+    return failure();
   }
 
   // 四个可选属性（`AFIR_CommonAttrs` 的 descriptor 三件套加 indexing_maps）在 ODS 生成的
@@ -1421,22 +1639,8 @@ LogicalResult buildVectorFuncNode(OpBuilder &builder, Location loc, const NodeIn
   auto vectorFunc = builder.create<afir::VectorFuncOp>(loc, resultTypes, srcs, dsts, ArrayAttr{}, ArrayAttr{},
                                                        ArrayAttr{}, ArrayAttr{});
 
-  // 使用点的 descriptor 与调度属性，与普通 buffer 形态节点走同一条路
-  // （`appendBufferNodeAttrs`）。这不是装饰：流水同步那一步按「有没有 destination
-  // descs」认一个算子是不是 buffer 形态的（`AFIRPipelineSync.cpp` 的
-  // `isBufferizedOperation`），认不出来就不会给这一段插 enque / deque——产物在 CPU
-  // 模拟器上照样算对，到真机上才是偶发错数据。
-  {
-    SmallVector<NamedAttribute> attrs;
-    // 调度属性那一份按第一个输出取（同一个 VF 的各输出共用一套调度），而 descriptor 要
-    // 逐输出各一份，所以 destination 列表显式传 `node.outputs`。
-    NodeBuildContext attrCtx{builder, loc, node, srcs, node.outputs.front(), Value()};
-    if (failed(appendBufferNodeAttrs(attrCtx, attrs, node.outputs))) {
-      return failure();
-    }
-    for (const NamedAttribute &attr : attrs) {
-      vectorFunc->setAttr(attr.getName(), attr.getValue());
-    }
+  if (failed(setVectorFuncAttrs(builder, loc, node, srcs, vectorFunc))) {
+    return failure();
   }
 
   if (failed(buildVectorFuncRegion(builder, loc, node, state, vectorFunc, srcs))) {
@@ -1812,6 +2016,9 @@ LogicalResult appendTemplateDescriptors(func::FuncOp func, OpBuilder &builder, c
 void mapTemplateInputs(Block *entry, const TemplateInfo &tmpl, llvm::StringMap<Value> &valueMap) {
   for (auto [idx, input] : llvm::enumerate(tmpl.inputs)) {
     valueMap[input.name] = entry->getArgument(idx);
+    for (const auto &alias : input.aliases) {
+      valueMap[alias] = entry->getArgument(idx);
+    }
   }
 }
 

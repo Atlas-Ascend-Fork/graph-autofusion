@@ -24,6 +24,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -75,6 +76,8 @@ void LoadDialects(MLIRContext &context) {
   context.getOrLoadDialect<afir::AFIRDialect>();
   context.getOrLoadDialect<ascendc::AscendCDialect>();
   context.getOrLoadDialect<func::FuncDialect>();
+  context.getOrLoadDialect<scf::SCFDialect>();
+  context.getOrLoadDialect<arith::ArithDialect>();
 }
 
 OwningOpRef<ModuleOp> ParseBufferizedBinary(MLIRContext &context, llvm::StringRef operationName,
@@ -502,6 +505,455 @@ TEST(BinaryElementwiseL2CapabilityTest, ProductRegistrationRejectsMutationAfterF
   ASSERT_TRUE(succeeded(registerAscendCImplementations(registry)));
   ASSERT_TRUE(succeeded(registry.freeze()));
   EXPECT_TRUE(failed(registerAscendCImplementations(registry)));
+}
+
+// 循环体内、支配 op 的无条件写入者：源每轮被重写。
+
+TEST(BinaryElementwiseL2CapabilityTest, RefreshedByWriterBeforeCallInLoop) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  ASSERT_GT(operation->getNumOperands(), 0u);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), true);
+}
+
+// 写入者在 op 之后：本轮读到的仍是上一轮的值，不算刷新。
+
+TEST(BinaryElementwiseL2CapabilityTest, NotRefreshedWhenWriterFollowsCall) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  ASSERT_GT(operation->getNumOperands(), 0u);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
+}
+
+// 写入者在 scf.if 内、op 在 if 外：不是每轮重写。
+
+TEST(BinaryElementwiseL2CapabilityTest, NotRefreshedByConditionalWriter) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>, %cond: i1) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    scf.if %cond {
+      %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+      scf.yield
+    }
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  ASSERT_GT(operation->getNumOperands(), 0u);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
+}
+
+// 写入者与 op 在同一个 scf.if 体内：op 执行时写入者已在本轮执行过。
+
+TEST(BinaryElementwiseL2CapabilityTest, RefreshedInsideSameConditionalRegion) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>, %cond: i1) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    scf.if %cond {
+      %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+      %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+      scf.yield
+    }
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  ASSERT_GT(operation->getNumOperands(), 0u);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), true);
+}
+
+// 写入者在循环外：源是循环不变量。
+
+TEST(BinaryElementwiseL2CapabilityTest, NotRefreshedByWriterOutsideLoop) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+  %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+  %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+  scf.for %i = %c0 to %c1 step %c1 {
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  ASSERT_GT(operation->getNumOperands(), 0u);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
+}
+
+// 写入者与 op 在同一个嵌套循环体内。
+
+TEST(BinaryElementwiseL2CapabilityTest, RefreshedInSameNestedLoop) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    scf.for %j = %c0 to %c1 step %c1 {
+      %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+      %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+      %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+      %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    }
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  ASSERT_GT(operation->getNumOperands(), 0u);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), true);
+}
+
+// 写入者在更深一层循环、op 在外层：写入者不保证每轮执行。
+
+TEST(BinaryElementwiseL2CapabilityTest, NotRefreshedBySiblingNestedLoop) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    scf.for %j = %c0 to %c1 step %c1 {
+      %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+    }
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  ASSERT_GT(operation->getNumOperands(), 0u);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
+}
+
+// 块参数（函数入参）没有循环体内的写入者。
+TEST(BinaryElementwiseL2CapabilityTest, NotRefreshedForBlockArgumentSource) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%p: !ascendc.local_tensor<1x1x32xf32>, %c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %m = afir.maximum %p, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  EXPECT_FALSE(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)));
+}
+
+// 写入者只写了同一块存储的另一个子区域：源并没有被重写。
+TEST(BinaryElementwiseL2CapabilityTest, NotRefreshedByWriterOfAnotherSubregion) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %raw = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+  %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+  scf.for %i = %c0 to %c1 step %c1 {
+    %part = ascendc.local_tensor.subindex %raw[%c0] : !ascendc.local_tensor<1x2x32xf32>, index, !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %part, %part outs(%part) {afir.operand_descs = [#full, #full], afir.destination_descs = [#full], afir.result_descs = [#full]} : (!ascendc.local_tensor<1x2x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    %m = afir.maximum %raw, %c outs(%dst) {afir.operand_descs = [#full, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x2x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  EXPECT_FALSE(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)));
+}
+
+// 源本身是子区域视图、写入者写整块：没有区间覆盖分析，保守地按“未证明覆盖”处理。
+TEST(BinaryElementwiseL2CapabilityTest, NotRefreshedWhenCoverageCannotBeProven) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %raw = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+  %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+  %src = ascendc.local_tensor.subindex %raw[%c0] : !ascendc.local_tensor<1x2x32xf32>, index, !ascendc.local_tensor<1x2x32xf32>
+  scf.for %i = %c0 to %c1 step %c1 {
+    %w = afir.add %raw, %raw outs(%raw) {afir.operand_descs = [#full, #full], afir.destination_descs = [#full], afir.result_descs = [#full]} : (!ascendc.local_tensor<1x2x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#full, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x2x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  EXPECT_FALSE(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)));
+}
+
+// 写入者在循环体一级、op 在 scf.if 内：写入者每轮都执行，执行次数不少于 op，安全。
+
+TEST(BinaryElementwiseL2CapabilityTest, AcceptsRefreshWhenConsumerInNestedRegion) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>, %cond: i1) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+    scf.if %cond {
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+      scf.yield
+    }
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), true);
+}
+
+// 写入者带 exec_condition（缓存型）：不是每轮重写，即使同区域也拒绝。
+
+TEST(BinaryElementwiseL2CapabilityTest, RejectsRefreshFromCachedWriter) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1, exec_condition = cache_block_split_fused_brc_axis>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
+}
+
+// op 之后同一轮还有读者：op 写进同一存储后源已被冲掉。
+
+TEST(BinaryElementwiseL2CapabilityTest, RejectsReaderAfterCall) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    %dst2 = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %m2 = afir.maximum %src, %c outs(%dst2) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  Operation *operation = nullptr;
+  module->walk([&](Operation *candidate) {
+    if (operation == nullptr && candidate->getName().getStringRef() == "afir.maximum") {
+      operation = candidate;
+    }
+  });
+  ASSERT_NE(operation, nullptr);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
+}
+
+// 读者在嵌套循环里：op 支配内层循环，因此支配其中的读者，必须拦住。
+
+TEST(BinaryElementwiseL2CapabilityTest, RejectsReaderInNestedLoop) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    scf.for %j = %c0 to %c1 step %c1 {
+      %dst2 = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+      %m2 = afir.maximum %src, %c outs(%dst2) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    }
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
+}
+
+// op 之后对源建子视图：非 destination-style 的使用，按读处理。
+
+TEST(BinaryElementwiseL2CapabilityTest, RejectsNonDestinationUseAfterCall) {
+  MLIRContext context;
+  LoadDialects(context);
+  const std::string ir = R"mlir(
+#bcast = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"32">], strides = [#afir.expr<"0">, #afir.expr<"0">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+#full = #afir.tensor_desc<axis = [0, 1, 2], repeats = [#afir.expr<"1">, #afir.expr<"2">, #afir.expr<"32">], strides = [#afir.expr<"64">, #afir.expr<"32">, #afir.expr<"1">], vectorized_axis = [0, 2], vectorized_strides = [#afir.expr<"0">, #afir.expr<"1">], role = <compute>>
+func.func @test(%c: !ascendc.local_tensor<1x2x32xf32>) {
+  %buf = ascendc.tbuf : <veccalc>
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.for %i = %c0 to %c1 step %c1 {
+    %src = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x1x32xf32>
+    %dst = ascendc.tbuf.get_tensor %buf : !ascendc.tbuf<veccalc>, !ascendc.local_tensor<1x2x32xf32>
+    %w = afir.add %src, %src outs(%src) {afir.operand_descs = [#bcast, #bcast], afir.destination_descs = [#bcast], afir.result_descs = [#bcast]} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x1x32xf32>), !ascendc.local_tensor<1x1x32xf32> -> !ascendc.local_tensor<1x1x32xf32>
+    %m = afir.maximum %src, %c outs(%dst) {afir.operand_descs = [#bcast, #full], afir.destination_descs = [#full], afir.result_descs = [#full], afir.sched = #afir.sched<axis = [0, 1, 2], loop_axis = 1>} : (!ascendc.local_tensor<1x1x32xf32>, !ascendc.local_tensor<1x2x32xf32>), !ascendc.local_tensor<1x2x32xf32> -> !ascendc.local_tensor<1x2x32xf32>
+    %sub = ascendc.local_tensor.subindex %src[%c0] : !ascendc.local_tensor<1x1x32xf32>, index, !ascendc.local_tensor<1x1x32xf32>
+  }
+  return
+}
+)mlir";
+  auto module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto *operation = FindOperation(*module, "afir.maximum");
+  ASSERT_NE(operation, nullptr);
+  EXPECT_EQ(elementwise::isSourceViewRewrittenEachIteration(operation, operation->getOperand(0)), false);
 }
 
 TEST(BinaryElementwiseL2CapabilityTest, SingletonScalarCannotAliasOutput) {

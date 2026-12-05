@@ -85,7 +85,11 @@ using elementwise::kF16;
 using elementwise::kF32;
 using elementwise::kI16;
 using elementwise::kI32;
+using elementwise::kI64;
+using elementwise::kI8;
 using elementwise::kUI16;
+using elementwise::kUI32;
+using elementwise::kUI64;
 using elementwise::kUI8;
 
 constexpr unsigned kBinaryInputCount = 2;
@@ -103,7 +107,24 @@ constexpr uint32_t kArithmeticElementTypes = kF16 | kF32 | kI16 | kI32;
 // 两侧都不供的类型——两份拷贝（这里和 ODS）同时错，所以「ODS == 注册处」那种等号判据照不
 // 出来，是 `OdsElementTypesAgreeWithRegistrationsAndLegacy` 的判据二（ODS ⊆ legacy 两列并集）
 // 抓到的。两个 op 不一致的位要写在各自的注册处，不要塞进共用常量。
+// 例外：`floor_div` 的 reg 行不含这里的 ui8——`FloorDivExtend` 分派没有 uint8_t 分支
+// （见注册处注释），所以它在自己的注册处单写集合，不用这个共用常量。
 constexpr uint32_t kArithmeticRegElementTypes = kArithmeticElementTypes | kUI8 | kUI16;
+
+// 比较族的元素类型集合（从注册函数里移出：该函数已超长，不再往里加行）。mem 侧 i64
+// 仅接 tensor 形态，标量形态与 `lt` 的 tensor 形态不接——compare.h 的 int64 标量重载
+// 只支持 EQ/NE，且调度的 tmp 容量未保证 TmpDupInt64 的写入空间；reg 侧收满可建模集合。
+constexpr uint32_t kCompareMemElementTypes = kF16 | kF32 | kI32;
+constexpr uint32_t kCompareMemI64TensorElementTypes = kCompareMemElementTypes | kI64;
+// 第二波扩表（i8 / ui32 / ui64）后 reg 侧收满可建模集合；legacy reg 列还多一个 bool，
+// 仍建模不出来。
+constexpr uint32_t kCompareRegElementTypes =
+    kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kBF16 | kI64 | kI8 | kUI32 | kUI64;
+// `logical_and` / `logical_or` / `logical_xor` 两侧共用的元素类型表：mem 侧 `REG_ASC_IR`
+// 的 `T1` 是这五个加 i64。reg 侧更宽，i8 / ui32 / ui64 在第二波扩表后建模并接入，
+// 只剩 bool 仍建模不出来；reg 侧还多一个 ui16。
+constexpr uint32_t kLogicalElementTypes = kUI8 | kI16 | kI32 | kF16 | kF32 | kI64;
+constexpr uint32_t kLogicalRegElementTypes = kLogicalElementTypes | kUI16 | kBF16 | kI8 | kUI32 | kUI64;
 
 // 调度分给这个节点的 tmp buffer 与选中的调用之间是什么关系。
 //
@@ -180,6 +201,8 @@ struct BinaryElementwiseMapping {
   uint32_t resultIndex = 0;
   ascend::ExecutionSpec executionSpec{ascend::ProcessorType::AICore, ascend::AICoreUnit::Vector,
                                       ascend::ExecutionModel::SIMD, ascend::InstructionForm::MemoryBased};
+  bool singletonBroadcast = false;
+  bool broadcastInline = false;
 };
 
 // 两个输入 + 一个目的地的类型，按生成顺序取出来而不是按 AFIR 操作数顺序：`lhs`
@@ -241,6 +264,34 @@ std::optional<unsigned> scalarTensorInput(Operation *op, ScalarOperand form) {
   return std::nullopt;
 }
 
+// The scalar/scalar overload in true_div.h computes one quotient and duplicates
+// it. A singleton tensor plus an SSA scalar has the same semantics.
+std::optional<unsigned> singletonTrueDivInput(Operation *op) {
+  if (!isa<afir::TrueDivOp>(op)) {
+    return std::nullopt;
+  }
+  auto partition = afir::getOperandPartition(op);
+  if (failed(partition) || partition->inputCount != 2 || partition->destinationCount != 1) {
+    return std::nullopt;
+  }
+  auto inputs = partition->inputs(op);
+  auto destination = dyn_cast<ascendc::LocalTensorType>(partition->destinations(op)[0].getType());
+  if (!destination) {
+    return std::nullopt;
+  }
+  for (unsigned index = 0; index < 2; ++index) {
+    auto type = dyn_cast<ascendc::LocalTensorType>(inputs[index].getType());
+    if (type && inputs[1 - index].getType() == type.getElementType() &&
+        isSupportedElementType(kF16 | kF32 | kI32, type.getElementType()) &&
+        afir::elementwise::matchesResultElementRule(type.getElementType(), destination.getElementType(),
+                                                    ResultElementRule::SameOrF32ForI32) &&
+        elementwise::isSingletonTensorInput(op, index)) {
+      return index;
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<BinaryOperandOrder> binaryOperandOrder(Operation *op, ScalarOperand form) {
   auto partition = afir::getOperandPartition(op);
   if (failed(partition) || partition->inputCount != kBinaryInputCount) {
@@ -257,8 +308,13 @@ std::optional<BinaryOperandOrder> binaryOperandOrder(Operation *op, ScalarOperan
 // `recordedScalarReadEvents` 的属性，与 `materializeScalarOperand` 真正下降时的来源一致——
 // 否则门禁会在属性缺席、就地分析又非空时通过，而下降因属性读到空集合必然失败。
 elementwise::LocalViewCompatibility checkBinaryLocalViews(Operation *op, ScalarOperand form, bool allowInPlaceAnalysis,
-                                                          bool *wholeTensor = nullptr) {
+                                                          bool *wholeTensor = nullptr, bool broadcastInline = false) {
   auto scalar = scalarTensorInput(op, form);
+  if (form != ScalarOperand::None) {
+    if (auto singleton = singletonTrueDivInput(op)) {
+      scalar = singleton;
+    }
+  }
   if (scalar) {
     auto partition = afir::getOperandPartition(op);
     SmallVector<ascendc::HardEvent> events =
@@ -272,7 +328,7 @@ elementwise::LocalViewCompatibility checkBinaryLocalViews(Operation *op, ScalarO
     scalars.push_back(*scalar);
   }
   elementwise::ElementwiseLocalView view;
-  auto result = elementwise::prepareElementwiseLocalView(op, scalars, false, view);
+  auto result = elementwise::prepareElementwiseLocalView(op, scalars, broadcastInline, view, false, broadcastInline);
   if (result == elementwise::LocalViewCompatibility::Compatible && wholeTensor) {
     *wholeTensor = !view.vectorPlan;
   }
@@ -334,16 +390,6 @@ class BinaryElementwiseCapabilityProvider final : public ascend::instruction::Ca
     if (!operation || !mapping_ || !elementwise::hasCanonicalDescriptors(operation)) {
       return CapabilitySupport::unsupported(CapabilityReason::MissingInformation);
     }
-    bool wholeTensor = true;
-    const elementwise::LocalViewCompatibility compatibility =
-        checkBinaryLocalViews(operation, mapping_->scalarOperand, /*allowInPlaceAnalysis=*/true, &wholeTensor);
-    if (compatibility == elementwise::LocalViewCompatibility::UnsupportedShape) {
-      return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
-    }
-    if (compatibility == elementwise::LocalViewCompatibility::MissingInformation) {
-      return CapabilitySupport::unsupported(CapabilityReason::MissingInformation);
-    }
-
     ascend::FeatureState executionSupport = context.target.getExecutionSupport(mapping_->executionSpec);
     if (executionSupport == ascend::FeatureState::Unavailable) {
       return CapabilitySupport::unsupported(CapabilityReason::TargetFeatureUnavailable);
@@ -351,6 +397,19 @@ class BinaryElementwiseCapabilityProvider final : public ascend::instruction::Ca
     if (executionSupport == ascend::FeatureState::Unknown) {
       return CapabilitySupport::undetermined(CapabilityReason::TargetFeatureNotModeled);
     }
+    if (singletonTrueDivInput(operation).has_value() != mapping_->singletonBroadcast) {
+      return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
+    }
+    bool wholeTensor = true;
+    const elementwise::LocalViewCompatibility compatibility = checkBinaryLocalViews(
+        operation, mapping_->scalarOperand, /*allowInPlaceAnalysis=*/true, &wholeTensor, mapping_->broadcastInline);
+    if (compatibility == elementwise::LocalViewCompatibility::UnsupportedShape) {
+      return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
+    }
+    if (compatibility == elementwise::LocalViewCompatibility::MissingInformation) {
+      return CapabilitySupport::unsupported(CapabilityReason::MissingInformation);
+    }
+
     if (std::optional<CapabilitySupport> family = elementwise::checkApiFamily(mapping_->family, context)) {
       return *family;
     }
@@ -423,8 +482,11 @@ class BinaryElementwiseCapabilityProvider final : public ascend::instruction::Ca
     return CapabilitySupport::unsupported(CapabilityReason::UnsupportedType);
   }
 
-  CapabilitySupport queryBroadcastInline(Operation *, const ascend::instruction::BroadcastInlineQuery &,
-                                         const ascend::instruction::QueryContext &) const override {
+  CapabilitySupport queryBroadcastInline(Operation *operation, const ascend::instruction::BroadcastInlineQuery &,
+                                         const ascend::instruction::QueryContext &context) const override {
+    if (mapping_->broadcastInline) {
+      return queryLowering(operation, context);
+    }
     // This lowering requires all tensor operands and the result to have the same shape.  AFIR's
     // broadcast semantics do not imply that this particular AscendC implementation supports inline broadcast.
     return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
@@ -443,9 +505,9 @@ struct BinaryOperandTiles {
 };
 
 template <typename SourceOp>
-LogicalResult checkConversionLocalViews(SourceOp op, ScalarOperand form) {
+LogicalResult checkConversionLocalViews(SourceOp op, ScalarOperand form, bool broadcastInline = false) {
   const elementwise::LocalViewCompatibility compatibility =
-      checkBinaryLocalViews(op, form, /*allowInPlaceAnalysis=*/false);
+      checkBinaryLocalViews(op, form, /*allowInPlaceAnalysis=*/false, nullptr, broadcastInline);
   if (compatibility != elementwise::LocalViewCompatibility::Compatible) {
     return failure();
   }
@@ -494,7 +556,7 @@ FailureOr<Value> applyBinaryVectorizedWindow(BinaryOperandTiles &tiles, const af
 template <typename SourceOp, typename OpAdaptor>
 FailureOr<BinaryOperandTiles> materializeOperandTiles(SourceOp op, OpAdaptor adaptor, BinaryOperandOrder order,
                                                       ConversionPatternRewriter &rewriter, ScalarOperand form,
-                                                      bool compactTail) {
+                                                      bool compactTail, bool broadcastInline = false) {
   Value operands[kBinaryInputCount] = {adaptor.getLhs(), adaptor.getRhs()};
   FailureOr<std::optional<unsigned>> scalarIndex = materializeScalarOperand(op, operands, rewriter, form);
   if (failed(scalarIndex)) {
@@ -509,7 +571,7 @@ FailureOr<BinaryOperandTiles> materializeOperandTiles(SourceOp op, OpAdaptor ada
     scalarIndices.push_back(**scalarIndex);
   }
   elementwise::ElementwiseLocalView view;
-  if (elementwise::prepareElementwiseLocalView(op, scalarIndices, compactTail, view) !=
+  if (elementwise::prepareElementwiseLocalView(op, scalarIndices, compactTail, view, false, broadcastInline) !=
       elementwise::LocalViewCompatibility::Compatible) {
     return failure();
   }
@@ -522,8 +584,8 @@ FailureOr<BinaryOperandTiles> materializeOperandTiles(SourceOp op, OpAdaptor ada
   if (failed(ordered)) {
     return failure();
   }
-  FailureOr<VectorizedWindow> window =
-      materializeVectorizedSegments(op, rewriter, *segments, view.extentSource, *ordered, /*apiWindowSize=*/1);
+  FailureOr<VectorizedWindow> window = materializeVectorizedSegments(op, rewriter, *segments, view.extentSource,
+                                                                     *ordered, view.apiWindowSize, view.physicalSpan);
   if (failed(window)) {
     return failure();
   }
@@ -563,12 +625,12 @@ class BinaryElementwiseConversionPattern final : public OpConversionPattern<Sour
     if (!order) {
       return rewriter.notifyMatchFailure(op, "the selected implementation expects a different operand form");
     }
-    if (failed(checkConversionLocalViews(op, mapping_->scalarOperand))) {
+    if (failed(checkConversionLocalViews(op, mapping_->scalarOperand, mapping_->broadcastInline))) {
       return rewriter.notifyMatchFailure(op, "incompatible elementwise local views");
     }
 
-    FailureOr<BinaryOperandTiles> tiles =
-        materializeOperandTiles(op, adaptor, *order, rewriter, mapping_->scalarOperand, compactTail_);
+    FailureOr<BinaryOperandTiles> tiles = materializeOperandTiles(
+        op, adaptor, *order, rewriter, mapping_->scalarOperand, compactTail_, mapping_->broadcastInline);
     if (failed(tiles)) {
       return rewriter.notifyMatchFailure(op, "cannot build a supported AFIR elementwise plan");
     }
@@ -630,6 +692,9 @@ class BinaryScalarDirectionConversionPattern final : public OpConversionPattern<
     if (!adaptor.getDestination()) {
       return rewriter.notifyMatchFailure(op, "buffer-form binary elementwise op requires a destination");
     }
+    if (auto singleton = singletonTrueDivInput(op)) {
+      return rewriteSingletonBroadcast(op, adaptor, *singleton, rewriter);
+    }
     const std::optional<BinaryOperandOrder> order = binaryOperandOrder(op, ScalarOperand::Any);
     if (!order) {
       return rewriter.notifyMatchFailure(op, "the selected implementation expects one tile and one scalar");
@@ -664,6 +729,57 @@ class BinaryScalarDirectionConversionPattern final : public OpConversionPattern<
   }
 
  private:
+  Value materializeSingletonQuotient(Location location, MutableArrayRef<Value> operands,
+                                     ConversionPatternRewriter &rewriter) const {
+    Type inputType = operands[0].getType();
+    for (Value &operand : operands) {
+      if (inputType.isInteger(32)) {
+        operand = rewriter.create<arith::SIToFPOp>(location, rewriter.getF32Type(), operand);
+      } else if (inputType.isF16()) {
+        operand = rewriter.create<arith::ExtFOp>(location, rewriter.getF32Type(), operand);
+      }
+    }
+    Value quotient = rewriter.create<arith::DivFOp>(location, operands[0], operands[1]);
+    if (inputType.isF16()) {
+      quotient = rewriter.create<arith::TruncFOp>(location, inputType, quotient);
+    }
+    return quotient;
+  }
+
+  LogicalResult rewriteSingletonBroadcast(SourceOp op, OpAdaptor adaptor, unsigned singleton,
+                                          ConversionPatternRewriter &rewriter) const {
+    elementwise::ElementwiseLocalView view;
+    if (elementwise::prepareElementwiseLocalView(op, {singleton}, compactTail_, view) !=
+            elementwise::LocalViewCompatibility::Compatible ||
+        !view.vectorPlan) {
+      return failure();
+    }
+    Value operands[] = {adaptor.getLhs(), adaptor.getRhs()};
+    // Capture the source before any output write, including when storage is shared.
+    auto scalar = materializeScalarRead(op, operands[singleton], recordedScalarReadEvents(op, singleton), rewriter);
+    if (failed(scalar)) {
+      return failure();
+    }
+    operands[singleton] = *scalar;
+    Value quotient = materializeSingletonQuotient(op.getLoc(), operands, rewriter);
+    auto ordered = orderTilesForPlan(*view.vectorPlan, operands, adaptor.getDestination());
+    if (failed(ordered)) {
+      return failure();
+    }
+    auto window = materializeVectorizedSegments(op, rewriter, *view.vectorPlan, view.extentSource, *ordered,
+                                                /*apiWindowSize=*/1);
+    if (failed(window) || window->tiles.size() != 1 || window->extents.size() != 1) {
+      return failure();
+    }
+    auto duplicate =
+        rewriter.create<ascendc::DuplicateL2Op>(op.getLoc(), window->tiles.front(), quotient, window->extents.front());
+    if (failed(setExecutionSpec(duplicate, mapping_->executionSpec))) {
+      return failure();
+    }
+    rewriter.replaceOp(op, adaptor.getDestination());
+    return success();
+  }
+
   ImplementationKey key_;
   std::shared_ptr<const BinaryElementwiseMapping> mapping_;
   bool compactTail_;
@@ -890,14 +1006,16 @@ template <typename SourceOp, typename TargetOp, ScalarOperand Scalar = ScalarOpe
           TmpBufferUse Tmp = TmpBufferUse::None>
 LogicalResult registerBinary(ImplementationRegistry &registry, llvm::StringRef id, ApiFamily family,
                              uint32_t elementTypes = kArithmeticElementTypes,
-                             ResultElementRule resultElementType = ResultElementRule::Same) {
+                             ResultElementRule resultElementType = ResultElementRule::Same,
+                             bool broadcastInline = false) {
   if (failed(elementwise::checkFamilyMatchesHeader<TargetOp>(family))) {
     return failure();
   }
   elementwise::recordRegisteredFamily(SourceOp::getOperationName(), id, family, elementTypes);
+  BinaryElementwiseMapping mapping{family, Scalar, resultElementType, elementTypes, schedulerGivesTmpBuffer(Tmp)};
+  mapping.broadcastInline = broadcastInline;
   return registry.registerImplementation<SourceOp, BinaryElementwiseMapping, BinaryElementwiseCapabilityProvider>(
-      ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()},
-      BinaryElementwiseMapping{family, Scalar, resultElementType, elementTypes, schedulerGivesTmpBuffer(Tmp)},
+      ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()}, mapping,
       createPatternRegistration<SourceOp, TargetOp, Scalar, Tmp>());
 }
 
@@ -924,7 +1042,8 @@ LogicalResult registerCompare(ImplementationRegistry &registry, llvm::StringRef 
 }
 
 // 标量右操作数的一类。`Adds` / `Muls` / `Maxs` / `Mins` 两张支持表上是同一个调用、
-// 都不要 tmp buffer，所以家族恒为 `Any`。
+// 都不要 tmp buffer，所以主行保持 `Any`；reg 侧更宽的集合在注册处另起 `extend_reg_base`
+// 行。Level 2 标量 API 的 dtype 白名单比 tensor-tensor 窄。
 template <typename SourceOp, typename TargetOp>
 LogicalResult registerScalarBinary(ImplementationRegistry &registry, llvm::StringRef id) {
   // `Any`：这四个 op 的标量格两侧都是 `2nd+swap(2nd)`，而且都可交换——标量在左生成的是
@@ -938,15 +1057,17 @@ LogicalResult registerScalarBinary(ImplementationRegistry &registry, llvm::Strin
 template <typename SourceOp, typename TargetOp, TmpBufferUse Tmp>
 LogicalResult registerScalarBinaryDirection(ImplementationRegistry &registry, llvm::StringRef id, ApiFamily family,
                                             uint32_t elementTypes,
-                                            ResultElementRule resultElementType = ResultElementRule::Same) {
+                                            ResultElementRule resultElementType = ResultElementRule::Same,
+                                            bool singletonBroadcast = false) {
   if (failed(elementwise::checkFamilyMatchesHeader<TargetOp>(family))) {
     return failure();
   }
   elementwise::recordRegisteredFamily(SourceOp::getOperationName(), id, family, elementTypes);
+  BinaryElementwiseMapping mapping{family, ScalarOperand::Any, resultElementType, elementTypes,
+                                   schedulerGivesTmpBuffer(Tmp)};
+  mapping.singletonBroadcast = singletonBroadcast;
   return registry.registerImplementation<SourceOp, BinaryElementwiseMapping, BinaryElementwiseCapabilityProvider>(
-      ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()},
-      BinaryElementwiseMapping{family, ScalarOperand::Any, resultElementType, elementTypes,
-                               schedulerGivesTmpBuffer(Tmp)},
+      ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()}, mapping,
       [](RewritePatternSet &patterns, const PatternBuildContext &context, const ImplementationKey &key,
          std::shared_ptr<const BinaryElementwiseMapping> mapping) {
         patterns.add<BinaryScalarDirectionConversionPattern<SourceOp, TargetOp, Tmp>>(
@@ -978,17 +1099,19 @@ LogicalResult registerScalarBinaryInPlace(ImplementationRegistry &registry, llvm
       });
 }
 
-// `afir.axpy`：两张支持表共用同一个扩展包装（tier D1），所以家族恒为 `Shared`、
-// 只有一个 implementation。tmp buffer 恒收，见 pattern 那段。
+// `afir.axpy` 专属的标量-属性注册：两个平台共用同一个扩展包装 `AxpyExtend`（`axpy.h`
+// 中立名），tmp 契约相同。家族与元素类型由实参指定，供 axpy 拆成共用行与 RegBased 行；
+// 头文件校验按 `Shared` 走——中立头对 RegBased 家族不匹配（`headersMatchFamily`）。
 template <typename SourceOp, typename TargetOp>
-LogicalResult registerBinaryScalarAttr(ImplementationRegistry &registry, llvm::StringRef id, uint32_t elementTypes) {
+LogicalResult registerBinaryScalarAttrWithFamily(ImplementationRegistry &registry, llvm::StringRef id, ApiFamily family,
+                                                 uint32_t elementTypes) {
   if (failed(elementwise::checkFamilyMatchesHeader<TargetOp>(ApiFamily::Shared))) {
     return failure();
   }
-  elementwise::recordRegisteredFamily(SourceOp::getOperationName(), id, ApiFamily::Shared, elementTypes);
+  elementwise::recordRegisteredFamily(SourceOp::getOperationName(), id, family, elementTypes);
   return registry.registerImplementation<SourceOp, BinaryElementwiseMapping, BinaryElementwiseCapabilityProvider>(
       ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()},
-      BinaryElementwiseMapping{ApiFamily::Shared, ScalarOperand::None, ResultElementRule::Same, elementTypes,
+      BinaryElementwiseMapping{family, ScalarOperand::None, ResultElementRule::Same, elementTypes,
                                schedulerGivesTmpBuffer(TmpBufferUse::Passed)},
       [](RewritePatternSet &patterns, const PatternBuildContext &context, const ImplementationKey &key,
          std::shared_ptr<const BinaryElementwiseMapping> mapping) {
@@ -1006,6 +1129,7 @@ struct BinaryBrcInlineMapping {
   ApiFamily family = ApiFamily::MemBased;
   ResultElementRule resultElementType = ResultElementRule::Same;
   uint32_t elementTypes = kArithmeticElementTypes;
+  bool needsTmpBuffer = false;
   ascend::ExecutionSpec executionSpec{ascend::ProcessorType::AICore, ascend::AICoreUnit::Vector,
                                       ascend::ExecutionModel::SIMD, ascend::InstructionForm::MemoryBased};
 };
@@ -1038,6 +1162,9 @@ class BinaryBrcInlineCapabilityProvider final : public ascend::instruction::Capa
     if (!areElementTypesSupported(mapping_->resultElementType, mapping_->elementTypes, types->lhs.getElementType(),
                                   types->rhsElement, types->destination.getElementType())) {
       return CapabilitySupport::unsupported(CapabilityReason::UnsupportedType);
+    }
+    if (std::optional<CapabilitySupport> tmpBuffer = elementwise::checkTmpBuffer(operation, mapping_->needsTmpBuffer)) {
+      return *tmpBuffer;
     }
     if (!elementwise::matchBroadcastInlineOperands(operation)) {
       return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
@@ -1115,12 +1242,14 @@ class BinaryBrcInlineConversionPattern final : public OpConversionPattern<Source
 
 // `wrappedApiName` 是被包装的 AscendC API 名称，由 `TargetOp::getAPIName()` 提供；
 // `id` 是 implementation 的注册名。二者独立，emitter 无需维护 AFIR 到 API 名称的映射。
-template <typename SourceOp>
+template <typename SourceOp, TmpBufferUse Tmp = TmpBufferUse::None>
 LogicalResult registerBinaryBrcInline(ImplementationRegistry &registry, llvm::StringRef id,
-                                      llvm::StringRef wrappedApiName) {
+                                      llvm::StringRef wrappedApiName, uint32_t elementTypes = kArithmeticElementTypes) {
+  BinaryBrcInlineMapping mapping;
+  mapping.elementTypes = elementTypes;
+  mapping.needsTmpBuffer = schedulerGivesTmpBuffer(Tmp);
   return registry.registerImplementation<SourceOp, BinaryBrcInlineMapping, BinaryBrcInlineCapabilityProvider>(
-      ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()},
-      BinaryBrcInlineMapping{},
+      ascend::instruction::ImplementationKind::AscendC, ascend::instruction::ImplementationId{id.str()}, mapping,
       [wrappedApiName = wrappedApiName.str()](RewritePatternSet &patterns, const PatternBuildContext &context,
                                               const ImplementationKey &key,
                                               std::shared_ptr<const BinaryBrcInlineMapping> mapping) {
@@ -1129,30 +1258,57 @@ LogicalResult registerBinaryBrcInline(ImplementationRegistry &registry, llvm::St
       });
 }
 
-}  // namespace
-
-LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &registry,
-                                                       ascend::instruction::SelectionPolicyRegistry *) {
+LogicalResult registerArithmeticTensorImplementations(ImplementationRegistry &registry) {
   // 这四个 op 的 tensor-tensor 形态在两套 API 家族上是同一个 `AscendC::` 调用，都不要
-  // tmp buffer，所以各只有一个 implementation，也不查任何 feature。标量变体才有平台差异。
+  // tmp buffer，也不查任何 feature。dtype 供给两侧不同（mem 只收 f16/f32/i16/i32）：
+  // 主行保持 `Any`、只收两列交集（与拆行前逐字相同）；reg 侧多出的位（含第二波扩表的
+  // i8/ui32/ui64）放在拆出的 `extend_reg_base` 行。两行的 dtype 集合**互斥**——reg 行
+  // 刻意不收交集里的任何一位——所以任何 target 上至多一行可选，选择层不需要优先级，
+  // 与 tensor/scalar 形态靠操作数形态互斥同一条设计。reg 集合里的 ui16 只有 `Mul`
+  // 没有——`REG_ASC_IR(Mul)` 不声明 DT_UINT16，其余三个都收；交集位不在 reg 行的窄
+  // 由 `kKnownNarrower` 钉住。收窄依据是 CANN 头的 static_assert，不是实测：
+  // `kernel_operator_vec_binary_scalar_impl.h` 里 Adds(L252)/Muls(L306)/Maxs(L348)/
+  // Mins(L390) 四张 SupportType 表——Adds/Maxs/Mins 无 ui16/ui32，Muls 另无 8 位；
+  // 连续 `Mul`（`kernel_operator_vec_binary_continuous_impl.h` 的 MulImpl）同样无 8 位。
   if (failed(registerBinary<AddOp, ascendc::AddL2Op>(registry, "add.tensor_tensor", ApiFamily::Any)) ||
       failed(registerBinary<MulOp, ascendc::MulL2Op>(registry, "mul.tensor_tensor", ApiFamily::Any)) ||
       failed(registerBinary<MaximumOp, ascendc::MaxL2Op>(registry, "maximum.tensor_tensor", ApiFamily::Any)) ||
-      failed(registerBinary<MinimumOp, ascendc::MinL2Op>(registry, "minimum.tensor_tensor", ApiFamily::Any))) {
+      failed(registerBinary<MinimumOp, ascendc::MinL2Op>(registry, "minimum.tensor_tensor", ApiFamily::Any)) ||
+      failed(registerBinary<AddOp, ascendc::AddL2Op>(registry, "add.tensor_tensor.reg_base", ApiFamily::RegBased,
+                                                     kUI8 | kUI16 | kBF16 | kI64 | kI8 | kUI32 | kUI64)) ||
+      failed(registerBinary<MulOp, ascendc::MulL2Op>(registry, "mul.tensor_tensor.reg_base", ApiFamily::RegBased,
+                                                     kBF16 | kI64 | kUI32 | kUI64)) ||
+      failed(registerBinary<MaximumOp, ascendc::MaxL2Op>(registry, "maximum.tensor_tensor.reg_base",
+                                                         ApiFamily::RegBased,
+                                                         kUI8 | kUI16 | kBF16 | kI64 | kI8 | kUI32 | kUI64)) ||
+      failed(registerBinary<MinimumOp, ascendc::MinL2Op>(registry, "minimum.tensor_tensor.reg_base",
+                                                         ApiFamily::RegBased,
+                                                         kUI8 | kUI16 | kBF16 | kI64 | kI8 | kUI32 | kUI64))) {
     return failure();
   }
 
+  return success();
+}
+
+LogicalResult registerArithmeticBroadcastInlineImplementations(ImplementationRegistry &registry) {
   // 内联广播（brc_inline，第三批，设计见
   // docs/development/2026-11-10-afir-broadcast-inline-design.md）：`afir.add` /
-  // `afir.mul` 的第三个 implementation，只在两个输入满足 `(1, A) op (B, A)` 这个行广播
+  // `afir.mul` / `afir.minimum` / `afir.maximum` 的行广播 implementation，只在两个输入满足
+  // `(1, A) op (B, A)` 这个行广播
   // 形态时命中，与上面那两个 tensor-tensor implementation 的判据互斥（后者要求两个输入
   // 同形）。只接 mem 侧——`brc_inline_api.h` 没有对等的寄存器包装（设计文档「开工前三条
   // 实测结论」第三条）。
   if (failed(registerBinaryBrcInline<AddOp>(registry, "add.row_broadcast_inline", "Add")) ||
-      failed(registerBinaryBrcInline<MulOp>(registry, "mul.row_broadcast_inline", "Mul"))) {
+      failed(registerBinaryBrcInline<MulOp>(registry, "mul.row_broadcast_inline", "Mul")) ||
+      failed(registerBinaryBrcInline<MinimumOp>(registry, "minimum.row_broadcast_inline", "Min")) ||
+      failed(registerBinaryBrcInline<MaximumOp>(registry, "maximum.row_broadcast_inline", "Max"))) {
     return failure();
   }
 
+  return success();
+}
+
+LogicalResult registerArithmeticScalarImplementations(ImplementationRegistry &registry) {
   // tensor-scalar 形态：右操作数是一个标量 SSA 值，建的是 `Adds` / `Muls` / `Maxs` /
   // `Mins`。同一个 AFIR op 的第二个 implementation——选哪个由操作数形态定死，两者的
   // 判据互斥（见 `getTensorTypes`），不靠优先级。
@@ -1162,10 +1318,51 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   if (failed(registerScalarBinary<AddOp, ascendc::AddsL2Op>(registry, "add.tensor_scalar")) ||
       failed(registerScalarBinary<MulOp, ascendc::MulsL2Op>(registry, "mul.tensor_scalar")) ||
       failed(registerScalarBinary<MaximumOp, ascendc::MaxsL2Op>(registry, "maximum.tensor_scalar")) ||
-      failed(registerScalarBinary<MinimumOp, ascendc::MinsL2Op>(registry, "minimum.tensor_scalar"))) {
+      failed(registerScalarBinary<MinimumOp, ascendc::MinsL2Op>(registry, "minimum.tensor_scalar")) ||
+      failed(registerBinary<AddOp, ascendc::AddsL2Op, ScalarOperand::Any>(
+          registry, "add.tensor_scalar.reg_base", ApiFamily::RegBased, kUI8 | kBF16 | kI64 | kI8 | kUI64)) ||
+      failed(registerBinary<MulOp, ascendc::MulsL2Op, ScalarOperand::Any>(registry, "mul.tensor_scalar.reg_base",
+                                                                          ApiFamily::RegBased, kBF16 | kI64 | kUI64)) ||
+      failed(registerBinary<MaximumOp, ascendc::MaxsL2Op, ScalarOperand::Any>(
+          registry, "maximum.tensor_scalar.reg_base", ApiFamily::RegBased, kUI8 | kBF16 | kI64 | kI8 | kUI64)) ||
+      failed(registerBinary<MinimumOp, ascendc::MinsL2Op, ScalarOperand::Any>(
+          registry, "minimum.tensor_scalar.reg_base", ApiFamily::RegBased, kUI8 | kBF16 | kI64 | kI8 | kUI64))) {
     return failure();
   }
+  return success();
+}
 
+}  // namespace
+
+LogicalResult registerArithmeticBinaryImplementations(ImplementationRegistry &registry) {
+  if (failed(registerArithmeticTensorImplementations(registry)) ||
+      failed(registerArithmeticBroadcastInlineImplementations(registry)) ||
+      failed(registerArithmeticScalarImplementations(registry))) {
+    return failure();
+  }
+  return success();
+}
+
+// ui16 / ui32 的 tensor-scalar 单独成族：连续 LocalTensor 接口 `Adds` / `Maxs` / `Mins`
+// 不收这两种类型（`kernel_operator_vec_binary_scalar_impl.h` 的三张 SupportType 表），改走 fork 的
+// reg 侧包装 `AddsExtend` / `MaxsExtend` / `MinsExtend`——包装里是一段寄存器标量接口
+// `MicroAPI::Adds` / `Maxs` / `Mins` 的循环，接法与 `floor_div.tensor.extend_reg_base` 相同。与
+// `registerArithmeticScalarImplementations` 里的 `*.tensor_scalar.reg_base` 三行按 dtype
+// 互斥，所以选择层不需要优先级。
+LogicalResult registerUnsignedScalarArithmeticImplementations(ImplementationRegistry &registry) {
+  constexpr uint32_t unsignedScalarTypes = kUI16 | kUI32;
+  if (failed(registerBinary<AddOp, ascendc::AddsExtendRegBaseOp, ScalarOperand::Any>(
+          registry, "add.tensor_scalar.extend_reg_base", ApiFamily::RegBased, unsignedScalarTypes)) ||
+      failed(registerBinary<MaximumOp, ascendc::MaxsExtendRegBaseOp, ScalarOperand::Any>(
+          registry, "maximum.tensor_scalar.extend_reg_base", ApiFamily::RegBased, unsignedScalarTypes)) ||
+      failed(registerBinary<MinimumOp, ascendc::MinsExtendRegBaseOp, ScalarOperand::Any>(
+          registry, "minimum.tensor_scalar.extend_reg_base", ApiFamily::RegBased, unsignedScalarTypes))) {
+    return failure();
+  }
+  return success();
+}
+
+LogicalResult registerBitwiseAndDivisionImplementations(ImplementationRegistry &registry) {
   // `bitwise_and`：二元一类里第一个两侧调用**不同名**的 op，形状与 `reciprocal` 那条
   // 一样——reg 侧是标准调用、不要 tmp，mem 侧走包装、要 tmp。于是两个 implementation，
   // 各自钉死一张支持表，由 `checkApiFamily` 按 target 分流。
@@ -1173,9 +1370,11 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   // 包装其实一次都没用那块 tmp buffer（`bitwise_and.h` 里它只是个形参），但 legacy 照旧
   // 按 `CalcDefaultTmpSize` 给它留了一块。这里跟着留：少给的话调用的实参个数就对不上。
   //
-  // 没有标量形态——legacy 两侧的 `IsNodeValid` 都明写拒绝标量输入。
-  if (failed(registerBinary<BitwiseAndOp, ascendc::BitwiseAndL2Op>(registry, "bitwise_and.tensor", ApiFamily::RegBased,
-                                                                   kUI8 | kI16 | kUI16 | kI32)) ||
+  // 没有标量形态——legacy 两侧的 `IsNodeValid` 都明写拒绝标量输入。reg 侧比 mem 多收
+  // i64（`REG_ASC_IR` 的 v2 表里有 `DT_INT64`），mem 侧没有，所以只有 reg 那行带上。
+  if (failed(registerBinary<BitwiseAndOp, ascendc::BitwiseAndL2Op>(
+          registry, "bitwise_and.tensor", ApiFamily::RegBased,
+          kUI8 | kI16 | kUI16 | kI32 | kI64 | kI8 | kUI32 | kUI64)) ||
       failed(registerBinary<BitwiseAndOp, ascendc::BitwiseAndExtendOp, ScalarOperand::None, TmpBufferUse::Passed>(
           registry, "bitwise_and.tensor.extend", ApiFamily::MemBased, kUI8 | kI16 | kUI16 | kI32))) {
     return failure();
@@ -1189,9 +1388,11 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   // 四位的转发是等价的，但生成的调用字面必须与 legacy 一致。不带 tmp，没有标量形态
   // （`IsNodeValid` 拒标量）。
   if (failed(registerBinary<BitwiseOrOp, ascendc::BitwiseOrExtendRegBaseOp>(
-          registry, "bitwise_or.tensor", ApiFamily::RegBased, kUI8 | kI16 | kUI16 | kI32)) ||
+          registry, "bitwise_or.tensor", ApiFamily::RegBased,
+          kUI8 | kI16 | kUI16 | kI32 | kI64 | kI8 | kUI32 | kUI64)) ||
       failed(registerBinary<BitwiseXorOp, ascendc::BitwiseXorExtendRegBaseOp>(
-          registry, "bitwise_xor.tensor", ApiFamily::RegBased, kUI8 | kI16 | kUI16 | kI32))) {
+          registry, "bitwise_xor.tensor", ApiFamily::RegBased,
+          kUI8 | kI16 | kUI16 | kI32 | kI64 | kI8 | kUI32 | kUI64))) {
     return failure();
   }
 
@@ -1201,11 +1402,19 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   //   - mem 侧要一块 tmp buffer（装 `Div` 的中间商再交给 `Floor`），reg 侧不要；
   //   - mem 侧的 legacy 注册只给了 f16 / f32，reg 侧连整数一起收。
   //
-  // 于是 id 上只差 `_reg_base` 后缀，和 `neg.tensor.extend` 那一对同一个命名法。
+  // i64 与 legacy 发同一个调用：reg 侧的 `FloorDivExtend` 对 i64 走 SIMT 逐元素实现，那份
+  // 实现对 INT64_MIN / -1 没有溢出保护，这里照收不误，这一格的行为与 legacy 相同；
+  // e2e `load_floor_div_i64_reg_base_store` 只钉除 0 输出 0 和向下取整，不碰这一格。
+  // ui32 / ui64 走 `FloorDivUintImplVF` 的无符号除法分支，没有 INT_MIN / -1 这一格。
+  // i8 与 ui8 不接：`FloorDivExtend` 的分派里既没有 int8_t 分支、也没有 uint8_t 分支
+  // （int16 / int32 一支、uint16 / 32 / 64 一支、half / float 一支），实例化后静默空算。
+  // ui8 是存量问题（此前注册集合一直含它），本波第一次把这张分派表读进注释，顺带把它
+  // 钉住；i8 / ui8 两位由 `kKnownNarrower` 钉住。
   if (failed(registerBinary<FloorDivOp, ascendc::FloorDivExtendOp, ScalarOperand::None, TmpBufferUse::Passed>(
           registry, "floor_div.tensor.extend", ApiFamily::MemBased, kF16 | kF32)) ||
       failed(registerBinary<FloorDivOp, ascendc::FloorDivExtendRegBaseOp>(
-          registry, "floor_div.tensor.extend_reg_base", ApiFamily::RegBased, kArithmeticRegElementTypes))) {
+          registry, "floor_div.tensor.extend_reg_base", ApiFamily::RegBased,
+          kArithmeticElementTypes | kUI16 | kUI32 | kUI64 | kI64))) {
     return failure();
   }
 
@@ -1220,6 +1429,10 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
           registry, "remainder.tensor.extend_reg_base", ApiFamily::RegBased, kF16 | kF32 | kI32 | kBF16))) {
     return failure();
   }
+  return success();
+}
+
+LogicalResult registerSubDivImplementations(ImplementationRegistry &registry) {
   // `sub` / `div`：两侧都是 `BinaryApiCall`，legacy 的两个 impl 类逐行同形（连
   // `IsScalarInputSupported` / `IsInplaceSupported` 都一样），所以一起注册。
   //
@@ -1232,16 +1445,25 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   // 不要 tmp，所以是 `None`。两侧的 id 沿用 `_reg_base` 后缀那套命名。
   //
   // 元素类型：`sub` 的 mem 侧 `REG_ASC_IR` 就是算术那四个；reg 侧多收 ui8 / ui16 / bf16
-  // （都建模得出来，所以都注册上），再多的 i8 / i64 / ui32 / ui64 AFIR 这一层还没有位。
+  // / i64。i8 / ui32 / ui64 在第二波扩表后都已在位并随本行接入。
   // `div` 两侧都只有 f16 / f32。
   if (failed(registerBinary<SubOp, ascendc::SubL2Op, ScalarOperand::None, TmpBufferUse::Unused>(
           registry, "sub.tensor_tensor", ApiFamily::MemBased)) ||
       failed(registerBinary<SubOp, ascendc::SubExtendRegBaseOp>(
-          registry, "sub.tensor_tensor.extend_reg_base", ApiFamily::RegBased, kArithmeticRegElementTypes | kBF16)) ||
+          registry, "sub.tensor_tensor.extend_reg_base", ApiFamily::RegBased,
+          kArithmeticRegElementTypes | kBF16 | kI64 | kI8 | kUI32 | kUI64)) ||
       failed(registerBinary<DivOp, ascendc::DivL2Op, ScalarOperand::None, TmpBufferUse::Unused>(
           registry, "div.tensor_tensor", ApiFamily::MemBased, kF16 | kF32)) ||
       failed(registerBinary<DivOp, ascendc::DivExtendRegBaseOp>(registry, "div.tensor_tensor.extend_reg_base",
                                                                 ApiFamily::RegBased, kF16 | kF32))) {
+    return failure();
+  }
+
+  // 与 legacy 的内联广播 API 一致；Div 只接受浮点类型，不能沿用 Sub 的整数集合。
+  // 两者保留调度分配的 tmp 契约，但内联广播 wrapper 不使用它。
+  if (failed(registerBinaryBrcInline<SubOp, TmpBufferUse::Unused>(registry, "sub.row_broadcast_inline", "Sub")) ||
+      failed(registerBinaryBrcInline<DivOp, TmpBufferUse::Unused>(registry, "div.row_broadcast_inline", "Div",
+                                                                  kF16 | kF32))) {
     return failure();
   }
 
@@ -1263,7 +1485,10 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
           registry, "div.tensor_scalar.extend_reg_base", ApiFamily::RegBased, kF16 | kF32))) {
     return failure();
   }
+  return success();
+}
 
+LogicalResult registerLogicalBinaryImplementations(ImplementationRegistry &registry) {
   // `logical_and` / `logical_or`：这条路上**第一对结果 dtype 与输入无关的 op**，也是
   // 第一对同时注册了 tensor 形态与标量形态的 op。`ResultElementRule::Uint8` 那个
   // 实参就是全部的新东西——目的地恒为 `ui8`，两个输入之间照旧要同 dtype。
@@ -1278,13 +1503,9 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   //   - mem 侧的 apiName 是裸名 `LogicalAnd` 而不是 `LogicalAndExtend`——它照样走扩展头，
   //     所以 id 上仍然用 `_reg_base` 区分两侧，不按 apiName 取名。
   //
-  // 元素类型：mem 侧 `REG_ASC_IR` 的 `T1` 就是这五个。reg 侧更宽（bf16 / i8 / i64 /
-  // ui32 / ui16 / ui64 / bool），AFIR 一个都建模不出来，于是两侧写成同一个集合——
-  // 这是 AFIR 的建模上限，不是 legacy 两侧真的一样。
-  constexpr uint32_t kLogicalElementTypes = kUI8 | kI16 | kI32 | kF16 | kF32;
-  // reg 侧多一个 ui16。原先两侧共用上面那个集合，注释写的是「AFIR 建模上限，不是 legacy
-  // 两侧真的一样」——ui16 恰恰是建模得出来的那一个，于是它被一起漏掉了。
-  constexpr uint32_t kLogicalRegElementTypes = kLogicalElementTypes | kUI16 | kBF16;
+  // 元素类型：mem 侧 `REG_ASC_IR` 的 `T1` 是这五个加 i64。reg 侧更宽（bf16 / i8 /
+  // ui32 / ui64 / bool），那四位 AFIR 建模不出来，于是两侧写在同一个基础集合上——
+  // 差异是 AFIR 的建模上限，不是 legacy 两侧真的一样。
   if (failed(registerBinary<LogicalAndOp, ascendc::LogicalAndExtendOp, ScalarOperand::None, TmpBufferUse::Passed>(
           registry, "logical_and.tensor_tensor", ApiFamily::MemBased, kLogicalElementTypes,
           ResultElementRule::Uint8)) ||
@@ -1300,22 +1521,28 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
       // 只有 reg 侧：legacy 的 mem 侧（`ascir_builtin_ops_v1.cpp`）不注册 `LogicalXor`,
       // 所以没有 `.tensor_tensor` 那一半，也没有标量那一半。
       //
-      // dtype 用 `kLogicalElementTypes` 而不是 reg 那个更宽的集合：legacy 的
-      // `REG_ASC_IR(LogicalXor)` 域里没有 ui16。
+      // dtype 与上面两个同一份 reg 集合：v2 的 `REG_ASC_IR(LogicalXor)` 逐字声明了
+      // ui16 / bf16 / i64（以及第二波接入的 i8 / ui32 / ui64），域与 And / Or 相同。
+      // 早先「Xor 域里没有 ui16」的说法与 legacy 注册表不符，已按 v2 表更正。
       failed(registerBinary<LogicalXorOp, ascendc::LogicalXorExtendRegBaseOp>(
           registry, "logical_xor.tensor_tensor.extend_reg_base", ApiFamily::RegBased, kLogicalRegElementTypes,
           ResultElementRule::Uint8))) {
     return failure();
   }
+  return success();
+}
 
+LogicalResult registerRegOnlyBinaryImplementations(ImplementationRegistry &registry) {
   // 第 6 批的三个二元，全是 reg-only。
   //
   // `fmod` / `mod` **指向同一个 AscendC op**：legacy 两个调度节点的 `GetApiName` 都是
   // `FmodExtend`、头都是 `fmod_reg_base.h`，与 `gelu`（两张支持表同一个调用）同一种情况。
+  // `mod` 的 i8 不涉除法溢出：`FmodSimtCompute` 走 float 中介的 `fmodf`，i8 值域在 float
+  // 里精确可表，INT8_MIN % -1 结果为 0。
   if (failed(registerBinary<FmodOp, ascendc::FmodExtendRegBaseOp, ScalarOperand::None, TmpBufferUse::Passed>(
           registry, "fmod.tensor.extend_reg_base", ApiFamily::RegBased, kF16 | kF32 | kBF16)) ||
       failed(registerBinary<ModOp, ascendc::FmodExtendRegBaseOp, ScalarOperand::None, TmpBufferUse::Passed>(
-          registry, "mod.tensor.extend_reg_base", ApiFamily::RegBased, kF16 | kF32 | kBF16 | kI16 | kUI8)) ||
+          registry, "mod.tensor.extend_reg_base", ApiFamily::RegBased, kF16 | kF32 | kBF16 | kI16 | kUI8 | kI8)) ||
       // `next_after` 只收 f32：`REG_ASC_IR(NextAfter)` 的域只有 `DT_FLOAT`。
       failed(registerBinary<NextAfterOp, ascendc::NextAfterExtendRegBaseOp, ScalarOperand::None, TmpBufferUse::Passed>(
           registry, "next_after.tensor.extend_reg_base", ApiFamily::RegBased, kF32))) {
@@ -1362,7 +1589,10 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
           registry, "hypot.tensor", ApiFamily::RegBased, kF16 | kF32 | kBF16))) {
     return failure();
   }
+  return success();
+}
 
+LogicalResult registerLogicalScalarImplementations(ImplementationRegistry &registry) {
   // 标量形态。三个而不是四个：reg 侧的 `logical_or` 一个标量都不收。
   //
   // 这不是漏了。`LogicalOrAscIrCodegenImplV2` 没有覆写 `IsScalarInputSupported`，也没有
@@ -1389,7 +1619,25 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
           registry, "logical_or.tensor_scalar", ApiFamily::MemBased, kLogicalElementTypes, ResultElementRule::Uint8))) {
     return failure();
   }
+  return success();
+}
 
+// `axpy`：两个平台共用同一个扩展包装 `AxpyExtend`（`axpy.h`，`api_regbase/` 下没有
+// 对应文件）与 tmp 契约。f16/f32 由两侧共用行收；bf16/i64/ui64 只在 reg 侧可选，按
+// 家族拆一行 RegBased 注册。它与上面所有 op 差的不是可用实现，是生成的形状：二元 +
+// 一个由 ODS 属性来的实参 + 一块 tmp buffer，所以走自己的 pattern
+// （`BinaryScalarAttrConversionPattern`），不走 `registerBinary` 那条。
+LogicalResult registerAxpyImplementations(ImplementationRegistry &registry) {
+  if (failed(registerBinaryScalarAttrWithFamily<AxpyOp, ascendc::AxpyExtendContiguousOp>(
+          registry, "axpy.tensor_tensor", ApiFamily::Shared, kF16 | kF32)) ||
+      failed(registerBinaryScalarAttrWithFamily<AxpyOp, ascendc::AxpyExtendContiguousOp>(
+          registry, "axpy.tensor_tensor.reg_base", ApiFamily::RegBased, kBF16 | kI64 | kUI64))) {
+    return failure();
+  }
+  return success();
+}
+
+LogicalResult registerTrueDivPowAxpyImplementations(ImplementationRegistry &registry) {
   // `truediv`：**第一个结果 dtype 逐行不同的 op**，也是第一个 mem 侧要说出**两个**扩展头
   // 的二元 op（`scalar_div.h` + `true_div.h`，`sign` 在一元那边先兑现过前置 A）。
   //
@@ -1411,6 +1659,12 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   // 标量形态只有 mem 侧：v2 的 `IsScalarInputSupported` 对 TrueDiv 返回 false（矩阵
   // `reg_scalar = no`），reg 侧接了就是死代码。mem 侧生成 `TrueDivExtends<T, U, LATTER>`，
   // 三个模板实参——`U` 即使与 `T` 相同也要写出来，否则方向那一位会落到 `U` 的位置上。
+  if (failed(registerScalarBinaryDirection<TrueDivOp, ascendc::TrueDivExtendsOp, TmpBufferUse::Passed>(
+          registry, "truediv.singleton_scalar.duplicate", ApiFamily::MemBased, kF16 | kF32 | kI32,
+          ResultElementRule::SameOrF32ForI32,
+          /*singletonBroadcast=*/true))) {
+    return failure();
+  }
   if (failed(registerBinary<TrueDivOp, ascendc::TrueDivExtendOp, ScalarOperand::None, TmpBufferUse::Passed>(
           registry, "truediv.tensor_tensor.extend", ApiFamily::MemBased, kF16 | kF32 | kI32,
           ResultElementRule::SameOrF32ForI32)) ||
@@ -1437,7 +1691,7 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
           registry, "pow.tensor_tensor", ApiFamily::MemBased, kF16 | kF32 | kI32)) ||
       failed(registerBinary<PowOp, ascendc::PowRegBaseOp, ScalarOperand::None, TmpBufferUse::Passed>(
           registry, "pow.tensor_tensor.extend_reg_base", ApiFamily::RegBased,
-          kArithmeticElementTypes | kUI8 | kUI16 | kBF16))) {
+          kArithmeticElementTypes | kUI8 | kUI16 | kBF16 | kI8 | kUI32))) {
     return failure();
   }
 
@@ -1452,25 +1706,17 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
           registry, "pow.tensor_scalar", ApiFamily::MemBased, kF16 | kF32 | kI32)) ||
       failed(registerScalarBinaryInPlace<PowOp, ascendc::PowRegBaseOp, TmpBufferUse::Passed>(
           registry, "pow.tensor_scalar.extend_reg_base", ApiFamily::RegBased,
-          kArithmeticElementTypes | kUI8 | kUI16 | kBF16))) {
+          kArithmeticElementTypes | kUI8 | kUI16 | kBF16 | kI8 | kUI32))) {
     return failure();
   }
 
-  // `axpy`：**这条路上第一个 tier D1** ——两张支持表共用同一个扩展包装
-  // `AxpyExtend`（`axpy.h`，`api_regbase/` 下没有对应文件）。于是只有一个
-  // implementation、不按 target 分流，id 上也没有 `_reg_base` 那一半。
-  //
-  // 它与上面所有 op 差的不是可用实现，是生成的形状：二元 + 一个由 ODS 属性来的实参
-  // + 一块 tmp buffer。所以它走自己的 pattern（`BinaryScalarAttrConversionPattern`），
-  // 不走 `registerBinary` 那条。
-  //
-  // 元素类型 {f16, f32}：v1 的 `T` 就是这两个。v2 多出 bf16 / u64 / i64，AFIR 这一层
-  // 的 `ElementTypes` 拼不出来，所以一个 implementation 覆两侧不丢东西。
-  if (failed(registerBinaryScalarAttr<AxpyOp, ascendc::AxpyExtendContiguousOp>(registry, "axpy.tensor_tensor",
-                                                                               kF16 | kF32))) {
+  if (failed(registerAxpyImplementations(registry))) {
     return failure();
   }
+  return success();
+}
 
+LogicalResult registerEqualityCompareImplementations(ImplementationRegistry &registry) {
   // 比较族（eq / ne / lt / le / gt / ge）：六个 op 二十四个 implementation，也是这条
   // 路上第一批「一个 AscendC def 服务六个 AFIR op」。差别只有 `CMPMODE`，所以两侧各
   // 一个 tensor-tensor 与一个 tensor-scalar 的 def，模式由模板实参给。
@@ -1485,18 +1731,12 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
   //     reg 侧 `Unused`——`GetCompareSizeV2` 照样分 32 字节，而 `CompareExtend` 的签名里
   //     没有那个形参。这是 `sub` / `div` 之外第二处用上第三档的地方。
   //
-  // 元素类型两侧差得远：mem 侧 legacy 的 `T1` 是 {f16, f32, i32, i64}（`lt` 那一行连
-  // i64 都没有），reg 侧是十二个。AFIR 建模得出来的分别是三个和六个——i64 两侧都有，
-  // 但这一层的位掩码拼不出它。六个 op 在这里是同一对集合：mem 侧 `lt` 少的那个
-  // i64 本来就不在建模范围内，所以不必逐行分。
-  //
-  // 标量形态两侧六个 op 全都收（`OnlySecondInputSupportScalar`）。**swap 方向只有
-  // eq / ne 有，这一轮不接**——那是 L-4。
-  constexpr uint32_t kCompareMemElementTypes = kF16 | kF32 | kI32;
-  constexpr uint32_t kCompareRegElementTypes = kF16 | kF32 | kI16 | kI32 | kUI8 | kUI16 | kBF16;
+  // mem 侧 i64 仅接 tensor-tensor 的 EQ / NE / GT / GE / LE，与 compare.h 的连续
+  // 重载一致。标量重载只接受 EQ / NE，但调度的 tmp 容量未保证 TmpDupInt64 的写入空间。
+  // 因此 mem 侧标量形态暂不接 i64。reg 侧使用独立的包装，不依赖该 tmp。
   if (failed(registerCompare<EqOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::EQ, ScalarOperand::None,
                              TmpBufferUse::Passed>(registry, "eq.tensor_tensor", ApiFamily::MemBased,
-                                                   kCompareMemElementTypes)) ||
+                                                   kCompareMemI64TensorElementTypes)) ||
       failed(registerCompare<EqOp, ascendc::CompareExtendContiguousRegBaseOp, ascendc::CMPMODE::EQ, ScalarOperand::None,
                              TmpBufferUse::Unused>(registry, "eq.tensor_tensor.extend_reg_base", ApiFamily::RegBased,
                                                    kCompareRegElementTypes)) ||
@@ -1508,7 +1748,7 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
                                                                        ApiFamily::RegBased, kCompareRegElementTypes)) ||
       failed(registerCompare<NeOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::NE, ScalarOperand::None,
                              TmpBufferUse::Passed>(registry, "ne.tensor_tensor", ApiFamily::MemBased,
-                                                   kCompareMemElementTypes)) ||
+                                                   kCompareMemI64TensorElementTypes)) ||
       failed(registerCompare<NeOp, ascendc::CompareExtendContiguousRegBaseOp, ascendc::CMPMODE::NE, ScalarOperand::None,
                              TmpBufferUse::Unused>(registry, "ne.tensor_tensor.extend_reg_base", ApiFamily::RegBased,
                                                    kCompareRegElementTypes)) ||
@@ -1517,8 +1757,14 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
                                                    kCompareMemElementTypes)) ||
       failed(registerCompare<NeOp, ascendc::CompareScalarExtendContiguousRegBaseOp, ascendc::CMPMODE::NE,
                              ScalarOperand::Any, TmpBufferUse::Unused>(registry, "ne.tensor_scalar.extend_reg_base",
-                                                                       ApiFamily::RegBased, kCompareRegElementTypes)) ||
-      failed(registerCompare<LtOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::LT, ScalarOperand::None,
+                                                                       ApiFamily::RegBased, kCompareRegElementTypes))) {
+    return failure();
+  }
+  return success();
+}
+
+LogicalResult registerLessEqualCompareImplementations(ImplementationRegistry &registry) {
+  if (failed(registerCompare<LtOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::LT, ScalarOperand::None,
                              TmpBufferUse::Passed>(registry, "lt.tensor_tensor", ApiFamily::MemBased,
                                                    kCompareMemElementTypes)) ||
       failed(registerCompare<LtOp, ascendc::CompareExtendContiguousRegBaseOp, ascendc::CMPMODE::LT, ScalarOperand::None,
@@ -1532,7 +1778,7 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
                                                                        ApiFamily::RegBased, kCompareRegElementTypes)) ||
       failed(registerCompare<LeOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::LE, ScalarOperand::None,
                              TmpBufferUse::Passed>(registry, "le.tensor_tensor", ApiFamily::MemBased,
-                                                   kCompareMemElementTypes)) ||
+                                                   kCompareMemI64TensorElementTypes)) ||
       failed(registerCompare<LeOp, ascendc::CompareExtendContiguousRegBaseOp, ascendc::CMPMODE::LE, ScalarOperand::None,
                              TmpBufferUse::Unused>(registry, "le.tensor_tensor.extend_reg_base", ApiFamily::RegBased,
                                                    kCompareRegElementTypes)) ||
@@ -1541,10 +1787,16 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
                                                    kCompareMemElementTypes)) ||
       failed(registerCompare<LeOp, ascendc::CompareScalarExtendContiguousRegBaseOp, ascendc::CMPMODE::LE,
                              ScalarOperand::Rhs, TmpBufferUse::Unused>(registry, "le.tensor_scalar.extend_reg_base",
-                                                                       ApiFamily::RegBased, kCompareRegElementTypes)) ||
-      failed(registerCompare<GtOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::GT, ScalarOperand::None,
+                                                                       ApiFamily::RegBased, kCompareRegElementTypes))) {
+    return failure();
+  }
+  return success();
+}
+
+LogicalResult registerGreaterEqualCompareImplementations(ImplementationRegistry &registry) {
+  if (failed(registerCompare<GtOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::GT, ScalarOperand::None,
                              TmpBufferUse::Passed>(registry, "gt.tensor_tensor", ApiFamily::MemBased,
-                                                   kCompareMemElementTypes)) ||
+                                                   kCompareMemI64TensorElementTypes)) ||
       failed(registerCompare<GtOp, ascendc::CompareExtendContiguousRegBaseOp, ascendc::CMPMODE::GT, ScalarOperand::None,
                              TmpBufferUse::Unused>(registry, "gt.tensor_tensor.extend_reg_base", ApiFamily::RegBased,
                                                    kCompareRegElementTypes)) ||
@@ -1556,7 +1808,7 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
                                                                        ApiFamily::RegBased, kCompareRegElementTypes)) ||
       failed(registerCompare<GeOp, ascendc::CompareExtendContiguousOp, ascendc::CMPMODE::GE, ScalarOperand::None,
                              TmpBufferUse::Passed>(registry, "ge.tensor_tensor", ApiFamily::MemBased,
-                                                   kCompareMemElementTypes)) ||
+                                                   kCompareMemI64TensorElementTypes)) ||
       failed(registerCompare<GeOp, ascendc::CompareExtendContiguousRegBaseOp, ascendc::CMPMODE::GE, ScalarOperand::None,
                              TmpBufferUse::Unused>(registry, "ge.tensor_tensor.extend_reg_base", ApiFamily::RegBased,
                                                    kCompareRegElementTypes)) ||
@@ -1566,6 +1818,52 @@ LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &r
       failed(registerCompare<GeOp, ascendc::CompareScalarExtendContiguousRegBaseOp, ascendc::CMPMODE::GE,
                              ScalarOperand::Rhs, TmpBufferUse::Unused>(registry, "ge.tensor_scalar.extend_reg_base",
                                                                        ApiFamily::RegBased, kCompareRegElementTypes))) {
+    return failure();
+  }
+  return success();
+}
+
+// Legacy BrcInlineTemplateV2 restricts broadcast inputs to RemovePad's types.
+// Reuse continuous RegBased APIs inside the common vector loop plan: outer
+// broadcast axes carry zero input strides, including alternating/bilateral axes.
+// Do not use the MemBased mask/repeat wrapper on register-based targets.
+LogicalResult registerRegBasedBroadcastInlineImplementations(ImplementationRegistry &registry) {
+  constexpr uint32_t types = kArithmeticElementTypes | kUI16 | kUI32 | kBF16;
+  if (failed(registerBinary<AddOp, ascendc::AddL2Op>(registry, "add.broadcast_inline.reg_base", ApiFamily::RegBased,
+                                                     types, ResultElementRule::Same, true)) ||
+      failed(registerBinary<MulOp, ascendc::MulL2Op>(registry, "mul.broadcast_inline.reg_base", ApiFamily::RegBased,
+                                                     types & ~kUI16, ResultElementRule::Same, true)) ||
+      failed(registerBinary<MinimumOp, ascendc::MinL2Op>(registry, "minimum.broadcast_inline.reg_base",
+                                                         ApiFamily::RegBased, types, ResultElementRule::Same, true)) ||
+      failed(registerBinary<MaximumOp, ascendc::MaxL2Op>(registry, "maximum.broadcast_inline.reg_base",
+                                                         ApiFamily::RegBased, types, ResultElementRule::Same, true)) ||
+      failed(registerBinary<SubOp, ascendc::SubExtendRegBaseOp>(
+          registry, "sub.broadcast_inline.reg_base", ApiFamily::RegBased, types, ResultElementRule::Same, true)) ||
+      failed(registerBinary<DivOp, ascendc::DivExtendRegBaseOp>(registry, "div.broadcast_inline.reg_base",
+                                                                ApiFamily::RegBased, kF16 | kF32,
+                                                                ResultElementRule::Same, true)) ||
+      failed(registerBinary<TrueDivOp, ascendc::DivExtendRegBaseOp>(registry, "truediv.broadcast_inline.reg_base",
+                                                                    ApiFamily::RegBased, kF16 | kF32 | kBF16,
+                                                                    ResultElementRule::Same, true))) {
+    return failure();
+  }
+  return success();
+}
+
+LogicalResult registerBinaryElementwiseImplementations(ImplementationRegistry &registry,
+                                                       ascend::instruction::SelectionPolicyRegistry *) {
+  // 广播与同形 tensor 注册通过 local-view 门禁互斥；其余注册保持原有优先级。
+  if (failed(registerRegBasedBroadcastInlineImplementations(registry)) ||
+      failed(registerArithmeticBinaryImplementations(registry)) ||
+      failed(registerUnsignedScalarArithmeticImplementations(registry)) ||
+      failed(registerBitwiseAndDivisionImplementations(registry)) || failed(registerSubDivImplementations(registry)) ||
+      failed(registerLogicalBinaryImplementations(registry)) ||
+      failed(registerRegOnlyBinaryImplementations(registry)) ||
+      failed(registerLogicalScalarImplementations(registry)) ||
+      failed(registerTrueDivPowAxpyImplementations(registry)) ||
+      failed(registerEqualityCompareImplementations(registry)) ||
+      failed(registerLessEqualCompareImplementations(registry)) ||
+      failed(registerGreaterEqualCompareImplementations(registry))) {
     return failure();
   }
   return success();

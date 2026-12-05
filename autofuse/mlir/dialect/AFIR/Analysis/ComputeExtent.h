@@ -33,11 +33,14 @@ Value findAxisValue(func::FuncOp func, Operation *user, int64_t axisId, AxisValu
 SymbolBindingMap collectTilingParamBindings(func::FuncOp func);
 FailureOr<int64_t> getLiteralStride(ExprAttr expression);
 FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *op, AscGraphAttrGroupsAttr graph,
-                                                  ArrayRef<ExprAttr> extents);
+                                                  ArrayRef<ExprAttr> extents,
+                                                  ArrayRef<int64_t> nominalFallbackAxes = {});
 FailureOr<Value> materializeExpression(OpBuilder &builder, Location location, ExprAttr expression,
                                        const SymbolBindingMap &bindings);
-// ActualSize bindings must dominate the computation. Missing tail bindings fail.
-FailureOr<Value> materializeActualSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment);
+// In-scope split axes require dominating ActualSize bindings; outside the paired
+// loop, a dominating AxisSize binding describes the whole tile.
+FailureOr<Value> materializeActualSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,
+                                                ArrayRef<int64_t> nominalFallbackAxes = {});
 FailureOr<Value> materializeSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,
                                           int64_t scheduledAxis, Value tailAwareSize);
 }  // namespace mlir::afir

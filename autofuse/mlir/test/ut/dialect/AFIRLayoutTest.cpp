@@ -9,6 +9,9 @@
  */
 #include "dialect/AFIR/IR/AFIR.h"
 
+#include <limits>
+#include <string>
+
 #include <gtest/gtest.h>
 
 #include "mlir/IR/AffineExpr.h"
@@ -43,6 +46,30 @@ class AFIRLayoutTest : public ::testing::Test {
 
   MLIRContext context;
 };
+
+TEST_F(AFIRLayoutTest, RankUpperBoundProtectsAffineDimensionArithmetic) {
+  constexpr int64_t maxRank = std::numeric_limits<unsigned>::max() - 2U;
+  ScopedDiagnosticHandler handler(&context, [](Diagnostic &) { return success(); });
+  auto emitError = [&] { return mlir::emitError(UnknownLoc::get(&context)); };
+  for (auto outer : {afir::LayoutOrder::RowMajor, afir::LayoutOrder::ColMajor}) {
+    for (auto tiling : {afir::TileOrder::None, afir::TileOrder::RowMajor, afir::TileOrder::ColMajor}) {
+      const SmallVector<int64_t> tile =
+          tiling == afir::TileOrder::None ? SmallVector<int64_t>{} : SmallVector<int64_t>{16, 16};
+      // Only verify parameters: materializing a map of this rank would exhaust memory.
+      EXPECT_TRUE(succeeded(afir::LayoutAttr::verify(emitError, outer, tiling, tile, maxRank)));
+      for (int64_t rank : {maxRank + 1, maxRank + 2, maxRank + 3, maxRank + 4, std::numeric_limits<int64_t>::max()}) {
+        SCOPED_TRACE(rank);
+        EXPECT_TRUE(failed(afir::LayoutAttr::verify(emitError, outer, tiling, tile, rank)));
+      }
+    }
+  }
+}
+
+TEST_F(AFIRLayoutTest, ParsingRejectsRankAboveAffineLimit) {
+  ScopedDiagnosticHandler handler(&context, [](Diagnostic &) { return success(); });
+  const int64_t rank = static_cast<int64_t>(std::numeric_limits<unsigned>::max()) + 1;
+  EXPECT_FALSE(parseAttribute("#afir.layout<outer = row_major, rank = " + std::to_string(rank) + ">", &context));
+}
 
 // ND：连续行优先，与不写 layout 等价。
 TEST_F(AFIRLayoutTest, RowMajorUntiledIsIdentity) {

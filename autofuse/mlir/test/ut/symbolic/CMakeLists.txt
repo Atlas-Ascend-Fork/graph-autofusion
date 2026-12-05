@@ -6,6 +6,12 @@ add_afir_gtest(AFIRSymbolicSupportTest
 
 add_afir_gtest(AFIRSymbolicTest
   SOURCES AFIRSymbolicTest.cpp
-  LIBS AFIRTransforms MLIRFuncDialect
+  LIBS AFIRTransforms AFIRAnalysis MLIRFuncDialect
   COMMENT "Running AFIR symbolic materializer unit tests"
+)
+
+add_afir_gtest(AFIRSymbolicLoweringTest
+  SOURCES SymbolicLoweringTest.cpp
+  LIBS AFIRTransforms MLIRFuncDialect MLIRParser
+  COMMENT "Running AFIR symbolic lowering unit tests"
 )

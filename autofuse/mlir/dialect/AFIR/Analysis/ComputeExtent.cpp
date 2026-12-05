@@ -10,10 +10,12 @@
 
 #include "dialect/AFIR/Analysis/ComputeExtent.h"
 #include "dialect/AFIR/Support/SymbolicExpression.h"
+#include "dialect/AFIR/IR/SymbolicBuilder.h"
 #include "dialect/AFIR/Support/SymbolicExpressionDetail.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::afir {
@@ -92,23 +94,83 @@ static bool axisCanHaveTail(AxisAttr axis) {
   return isSplitInner && axis.getSplitPairOtherId() >= 0;
 }
 
+// 实际 SSA 循环绑定优先于调度前缀，避免在尾块循环内回退到整块长度。
+static bool isInsidePairedLoop(func::FuncOp func, Operation *op, int64_t pairedAxis) {
+  if (findAxisValue(func, op, pairedAxis, AxisValueRole::AxisIndex)) {
+    return true;
+  }
+  for (Operation *parent = op->getParentOp(); parent != func.getOperation(); parent = parent->getParentOp()) {
+    if (hasAxisBinding(parent, pairedAxis, AxisValueRole::Loop)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 调度前缀里的派生轴也激活其来源轴（如 BlockInner -> TileOuter）。
+// 前缀之外的配对循环尚未进入或已经退出，读取的是整块，而不是某次迭代的尾块。
+static FailureOr<llvm::SmallDenseSet<int64_t>> collectActiveAxes(Operation *op, AscGraphAttrGroupsAttr graph) {
+  auto sched = op->getAttrOfType<ScheduleAttr>(kSchedAttrName);
+  if (!sched) {
+    return failure();
+  }
+  llvm::SmallDenseSet<int64_t> active;
+  SmallVector<int64_t> pending;
+  if (sched.getLoopAxis() >= 0) {
+    auto end = llvm::find(sched.getAxis(), sched.getLoopAxis());
+    if (end == sched.getAxis().end()) {
+      return failure();
+    }
+    pending.append(sched.getAxis().begin(), std::next(end));
+  }
+  llvm::DenseMap<int64_t, AxisAttr> axes;
+  for (AxisAttr axis : graph.getAxes()) {
+    axes.try_emplace(axis.getId(), axis);
+  }
+  while (!pending.empty()) {
+    int64_t id = pending.pop_back_val();
+    if (!active.insert(id).second) {
+      continue;
+    }
+    auto found = axes.find(id);
+    if (found == axes.end()) {
+      return failure();
+    }
+    pending.append(found->second.getFrom().begin(), found->second.getFrom().end());
+  }
+  return active;
+}
+
 // 将 extent 中的轴尺寸符号替换为 ActualSize，等价于 legacy ActualSize(expr)。
-// 可能有尾块的轴缺少绑定时必须失败，不得用标称范围代替。
+// 活跃切分轴缺少尾块绑定时必须失败；配对循环之外使用显式 AxisSize 绑定。
 FailureOr<SymbolBindingMap> collectExtentBindings(func::FuncOp func, Operation *op, AscGraphAttrGroupsAttr graph,
-                                                  ArrayRef<ExprAttr> extents) {
+                                                  ArrayRef<ExprAttr> extents, ArrayRef<int64_t> nominalFallbackAxes) {
   SymbolBindingMap bindings = collectTilingParamBindings(func);
   llvm::SetVector<StringRef> boundToActual;
   llvm::SetVector<StringRef> needsActual;
+  auto activeAxes = collectActiveAxes(op, graph);
   for (AxisAttr axis : graph.getAxes()) {
     // 仅替换裸尺寸符号；无尾块的派生 outer 表达式不参与替换。
     if (!axis.getSize()) {
       continue;
     }
     const StringRef symbol = axis.getSize().getValue().getValue();
-    if (axisCanHaveTail(axis)) {
-      needsActual.insert(symbol);
+    const bool canHaveTail = axisCanHaveTail(axis);
+    const bool insidePairedLoop = canHaveTail && isInsidePairedLoop(func, op, axis.getSplitPairOtherId());
+    if (canHaveTail) {
+      // A caller may cover the full tile on a broadcast axis outside its split loop.
+      // Inside the loop a missing tail binding is still an error.
+      const bool requiresActual = !llvm::is_contained(nominalFallbackAxes, axis.getId()) || insidePairedLoop;
+      if (requiresActual) {
+        needsActual.insert(symbol);
+      }
     }
-    if (Value actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::ActualSize)) {
+    Value actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::ActualSize);
+    if (!actual && canHaveTail && !insidePairedLoop && succeeded(activeAxes) &&
+        !activeAxes->contains(axis.getSplitPairOtherId())) {
+      actual = findAxisValue(func, op, axis.getId(), afir::AxisValueRole::AxisSize);
+    }
+    if (actual) {
       bindings[axis.getSize()] = actual;
       boundToActual.insert(symbol);
     }
@@ -158,7 +220,12 @@ FailureOr<Value> materializeExpression(OpBuilder &builder, Location location, Ex
     }
     resolved[*key] = getOrCreateTilingParam(builder, func.getBody().front(), symbol).getResult();
   }
-  return materializeSymbolicExpr(builder, location, expression, resolved, builder.getIndexType());
+  FailureOr<Value> value = materializeSymbolicExpr(builder, location, expression, resolved, builder.getIndexType());
+  if (succeeded(value)) {
+    // 描述符的 stride / extent 语义上非负；打上声明供符号下降的减法门禁识别。
+    markNonNegative(value->getDefiningOp(), builder.getContext());
+  }
+  return value;
 }
 
 FailureOr<Value> materializeSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,
@@ -183,13 +250,14 @@ FailureOr<Value> materializeSegmentExtent(Operation *op, OpBuilder &builder, con
   return extent;
 }
 
-FailureOr<Value> materializeActualSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment) {
+FailureOr<Value> materializeActualSegmentExtent(Operation *op, OpBuilder &builder, const VectorSegment &segment,
+                                                ArrayRef<int64_t> nominalFallbackAxes) {
   auto func = op->getParentOfType<func::FuncOp>();
   auto graph = func ? func->getAttrOfType<AscGraphAttrGroupsAttr>(kAscGraphAttrName) : AscGraphAttrGroupsAttr();
   if (!graph || segment.axisExtents.empty()) {
     return failure();
   }
-  auto bindings = collectExtentBindings(func, op, graph, segment.axisExtents);
+  auto bindings = collectExtentBindings(func, op, graph, segment.axisExtents, nominalFallbackAxes);
   if (failed(bindings)) {
     return failure();
   }

@@ -80,23 +80,42 @@ bool AppendKernelFeatureRules(const aclmdlRISpecSKFeature &feature, const std::s
 }
 
 bool ConvertDebugPerOpMaxCoreNum(const aclmdlRISpecSKFeature &feature, const std::string &field,
-                                 std::vector<KernelOptionRule> &output) {
+                                 const aclmdlRISpecOptions &, std::vector<KernelOptionRule> &output) {
   return AppendKernelFeatureRules(feature, field, {"-D__ASCENDC_SUPER_KERNEL_DEBUG__"}, output);
 }
 
-bool ConvertDcciDisableOnKernel(const aclmdlRISpecSKFeature &feature, const std::string &field,
-                                std::vector<KernelOptionRule> &output) {
-  // 对齐静态 sub-combine：非空名单启用所有 kernel 的 Get/SetValue DCCI，
-  // 仅命中名单的 kernel 设置 SK_BIND disableDcci；两者不可共用同一个宏。
-  if (feature.kernelNameCount != 0) {
-    output.push_back({".*", {"-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}});
+bool ConvertDcciDisableOnKernel(const aclmdlRISpecSKFeature &currentFeature, const std::string &,
+                                const aclmdlRISpecOptions &options, std::vector<KernelOptionRule> &output) {
+  // 第一个 disable feature 统一处理所有 DCCI 名单，避免重复转换产生 -D、-U、-D 的顺序。
+  const auto firstDisable = std::find_if(options.specSKFeatures, options.specSKFeatures + options.specSKFeatureCount,
+                                         [](const aclmdlRISpecSKFeature &feature) {
+                                           return std::string_view(feature.feature) == "DCCI_DISABLE_ON_KERNEL";
+                                         });
+  if (&currentFeature != firstDisable) {
+    return true;
   }
-  return AppendKernelFeatureRules(feature, field, {"-D__ASCENDC_SUPER_KERNEL_DISABLE_DCCI__"}, output);
+  // InitSk 已保证 disable 名单非空；sub-combine 全局启用 GM DCCI，与是否命中名单无关。
+  // 先保存全局 -D，再保存 before/after 的 -U；Get 按规则顺序追加参数，
+  // 因此命中 before/after 的 kernel 最终取消宏定义，且不受输入 feature 排列顺序影响。
+  output.push_back({".*", {"-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}});
+  for (size_t i = 0; i < options.specSKFeatureCount; ++i) {
+    const auto &feature = options.specSKFeatures[i];
+    const std::string_view name(feature.feature);
+    if (name != "DCCI_BEFORE_KERNEL_START" && name != "DCCI_AFTER_KERNEL_END") {
+      continue;
+    }
+    if (!AppendKernelFeatureRules(feature, "specSKFeatures[" + std::to_string(i) + "]",
+                                  {"-U__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"}, output)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 struct SkConverter {
   const char *feature;
-  bool (*convert)(const aclmdlRISpecSKFeature &, const std::string &, std::vector<KernelOptionRule> &);
+  bool (*convert)(const aclmdlRISpecSKFeature &, const std::string &, const aclmdlRISpecOptions &,
+                  std::vector<KernelOptionRule> &);
 };
 // 集中登记当前需要处理的SK feature转换入口；convert为nullptr或表外feature暂不处理。
 constexpr SkConverter SK_OPTIONS[] = {
@@ -178,19 +197,26 @@ bool CompileOptionFeature::InitSk(const aclmdlRISpecOptions *options) {
   if (!CheckArray(options->specSKFeatures, options->specSKFeatureCount, "specSKFeatures")) {
     return false;
   }
+  // DCCI 转换会读取整个 feature 数组，因此先统一校验名称和名单数量，再执行转换。
+  for (size_t i = 0; i < options->specSKFeatureCount; ++i) {
+    const auto &feature = options->specSKFeatures[i];
+    if (feature.feature == nullptr || feature.feature[0] == '\0') {
+      return Invalid("specSKFeatures[" + std::to_string(i) + "].feature", "feature must not be null or empty");
+    }
+    if (feature.kernelNameCount == 0) {
+      return Invalid("specSKFeatures[" + std::to_string(i) + "].kernelNameCount", "kernel list must not be empty");
+    }
+  }
   for (size_t i = 0; i < options->specSKFeatureCount; ++i) {
     const auto &feature = options->specSKFeatures[i];
     const auto field = "specSKFeatures[" + std::to_string(i) + "]";
-    if (feature.feature == nullptr || feature.feature[0] == '\0') {
-      return Invalid(field + ".feature", "feature must not be null or empty");
-    }
     const auto converter = std::find_if(std::begin(SK_OPTIONS), std::end(SK_OPTIONS), [&](const SkConverter &item) {
       return std::string_view(item.feature) == feature.feature;
     });
     if (converter == std::end(SK_OPTIONS) || converter->convert == nullptr) {
       continue;
     }
-    if (!converter->convert(feature, field, rules_[CompileOptionType::SK])) {
+    if (!converter->convert(feature, field, *options, rules_[CompileOptionType::SK])) {
       return Invalid(field + "." + converter->feature, "invalid SK feature configuration");
     }
   }

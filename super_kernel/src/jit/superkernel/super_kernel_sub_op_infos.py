@@ -402,8 +402,8 @@ param_offset={self.wait_param_offset + index}\n"
                         ERR_CODE,
                         (
                             f"sub operator {self.kernel_name} early-start mode set:{self.early_start_set_flag}, \
-wait:{self.early_start_wait_flag}, donot match with super kernel early-start mode: False, please check whether sub\
-operator inherits super kernel opton."
+wait:{self.early_start_wait_flag}, do not match with super kernel early-start mode: False, please check whether sub \
+operator inherits super kernel option."
                         ),
                     )
                 if (
@@ -414,8 +414,8 @@ operator inherits super kernel opton."
                         ERR_CODE,
                         (
                             f"sub operator {self.kernel_name} split_mode: {self.split_mode_in_json}, \
-donot match with super kernel split_mode: {self.split_mode} please check whether sub\
-operator inherits super kernel opton."
+does not match super kernel split_mode: {self.split_mode}; please check whether sub \
+operator inherits super kernel option."
                         ),
                     )
         except Exception as err:

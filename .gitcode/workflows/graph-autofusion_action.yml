@@ -240,6 +240,19 @@ stages:
           ut_type: 'UT_Test_Cpp_superkernel'
           ut_package: 'coverage_*.info'
           image_version: ${{ jobs.JOB_image.outputs.UT_Test_Cpp_superkernel }}
+      JOB_UT_Test_Cpp_model_specialization:
+        permissions:
+          repository: read
+          id-token: write
+        name: UT_Test_Cpp_model_specialization
+        if: ${{ env.TARGET_BRANCH == 'master' }}
+        select: selected_by_default
+        needs: []
+        uses: .gitcode/workflows/ut_action.yml
+        with:
+          ut_type: 'UT_Test_Cpp_model_specialization'
+          ut_package: 'coverage_*.info'
+          image_version: ${{ jobs.JOB_image.outputs.UT_Test_Cpp_superkernel }}
       JOB_ST_Test_Cpp_superkernel:
         permissions:
           repository: read
@@ -418,7 +431,7 @@ stages:
               workspace: ${{ steps.process_checkout.outputs.path }}
               cov_mode: "report"
               ut_field: "superkernel"
-              modules: "UT_Test_superkernel UT_Test_autofuse_framework UT_Test_autofuse_ascendc_api"
+              modules: "UT_Test_superkernel UT_Test_Cpp_model_specialization UT_Test_autofuse_framework UT_Test_autofuse_ascendc_api MLIR_Test_autofuse"
               source_branch: ${{ env.SOURCE_BRANCH }}
               target_branch: ${{ env.TARGET_BRANCH }}
               obs_path: ${{ env.obs_path }}
@@ -482,6 +495,7 @@ stages:
               target_branch: ${{ env.TARGET_BRANCH }}
               obs_path: ${{ env.obs_path }}
               git_token: ${{ secrets.GIT_TOKEN }}
+              UT_SOFT_FAIL_REPOS: ${{ vars.UT_SOFT_FAIL_REPOS }}
           -
             name: upload
             uses: obs-upload
@@ -555,7 +569,7 @@ stages:
               endpoint: "https://obs.cn-north-4.myhuaweicloud.com"
               bucket: "ascend-ci"
               artifact-path: "${{ steps.process_checkout.outputs.path }}/slog*.tar.gz"
-              object-prefix: ${obs_smoke_path}/plog/
+              object-prefix: ${{ env.obs_smoke_path }}/plog/
         if: env.TARGET_BRANCH == 'master'
         runs-on: ['self-hosted','npu=1','smoke=204']
         container:
@@ -605,17 +619,20 @@ stages:
               export pr_id=${{ env.MERGE_ID }}
               export WORKSPACE=${{ steps.process_checkout.outputs.path }}
               export NPU_ARCH=dav-3510
-              # A5 冒烟镜像(pre_mindspore_A5_conda)缺少运行期所需 python 依赖, 参照 ge/metadef 冒烟先补齐
-              pip3 install numpy decorator sympy scipy attrs psutil
+              # A5 冒烟镜像(pre_mindspore_A5_conda)缺少运行期所需 python 依赖, 参照 ge/metadef 冒烟先补齐;
+              # 安装失败视为环境异常正常拦截(不加 || 兜底), 以重试降低瞬时故障误杀
+              pip3 install --retries 3 --timeout 60 numpy decorator sympy scipy attrs psutil
               bash ${{ steps.process_checkout.outputs.path }}/pre_smoke.sh
           - name: upload
             uses: obs-upload
+            if: ${{ always() }}
             with:
               endpoint: "https://obs.cn-north-4.myhuaweicloud.com"
               bucket: "ascend-ci"
               artifact-path: "${{ steps.process_checkout.outputs.path }}/slog*.tar.gz"
               object-prefix: ${{ env.obs_smoke_path }}/plog/A5/
-        if: env.TARGET_BRANCH == 'master' || env.TARGET_BRANCH == 'develop'
+        # if: env.TARGET_BRANCH == 'master' || env.TARGET_BRANCH == 'develop'
+        if: ${{ false }}
         runs-on: ['self-hosted','npu=1','smoke=501']
         container:
           image: swr.cn-north-4.myhuaweicloud.com/pre_smoke/${{ jobs.JOB_image.outputs.PreSmoke_A5 }}

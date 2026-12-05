@@ -12,11 +12,16 @@
 #define AUTOFUSE_MLIR_CONVERSION_AFIRTOASCENDC_TILINGSCHEMA_H
 
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 
 namespace mlir::ascend::kernel {
+
+// Append the shared ATT layout: block_dim, selectors, then ub_size.
+void appendCommonTilingFields(MLIRContext *context, ArrayRef<StringAttr> selectors, SmallVectorImpl<Attribute> &types,
+                              SmallVectorImpl<Attribute> &names);
 
 // Checked, read-only view of an EmitAsc tiling structure. The MLIRContext owns
 // its storage; field order and integer widths are preserved.
