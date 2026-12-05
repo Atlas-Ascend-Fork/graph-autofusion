@@ -170,6 +170,32 @@ inline std::unordered_map<std::string, std::string> GetCacheReuseInfo(
   return cache_reuse_info;
 }
 
+inline void RemoveWorkspaceDependentCacheReuse(const FusedParsedScheduleResult &fused_parsed_schedule_result,
+                                               std::unordered_map<std::string, std::string> &cache_reuse_info) {
+  // Group cache cannot be reused when either endpoint depends on workspace.
+  // Use the same filtered relations for group bodies and the schedule-group tail
+  // so the latter does not emit cache declarations for groups that do not expose
+  // a GroupLevelCache type.
+  std::unordered_set<std::string> workspace_groups;
+  for (const auto &asc_graph : fused_parsed_schedule_result) {
+    for (const auto &result : asc_graph.second) {
+      for (const auto &group_graphs : result.second.groups_tiling_model_info) {
+        if (std::any_of(group_graphs.second.cbegin(), group_graphs.second.cend(),
+                        [](const auto &model_info) { return !model_info.workspace_size_map.empty(); })) {
+          workspace_groups.insert(group_graphs.second[0].schedule_group_ident.GetGroupPrefix());
+        }
+      }
+    }
+  }
+  for (auto iter = cache_reuse_info.begin(); iter != cache_reuse_info.end();) {
+    if (workspace_groups.count(iter->first) != 0U || workspace_groups.count(iter->second) != 0U) {
+      iter = cache_reuse_info.erase(iter);
+    } else {
+      ++iter;
+    }
+  }
+}
+
 inline void SaveVarRelationsInfo(
     VarRelations &var_relations, size_t asc_graph_id, size_t impl_graph_id,
     const std::map<size_t, std::map<size_t, std::map<std::string, af::Expression>>> &schedule_result_var_relations) {
@@ -228,32 +254,12 @@ af::Status TilingCodeGenerator::GenTilingCode(const std::string &op_type,
   }
 
   generated_headers_.clear();
-  GenTilingHead(op_type, all_model_infos, config, tiling_res, enable_group_parallels);
+  GE_ASSERT_SUCCESS(GenTilingHead(op_type, all_model_infos, config, tiling_res, enable_group_parallels),
+                    "Generate tiling head failed.");
   GELOGD("Got model infos size %zu of op type = %s.", all_model_infos.size(), op_type.c_str());
 
   std::unordered_map<std::string, std::string> cache_reuse_info = GetCacheReuseInfo(fused_parsed_schedule_result);
-  // Group cache cannot be reused when either endpoint depends on workspace.
-  // Use the same filtered relations for group bodies and the schedule-group tail
-  // so the latter does not emit cache declarations for groups that do not expose
-  // a GroupLevelCache type.
-  std::unordered_set<std::string> workspace_groups;
-  for (const auto &asc_graph : fused_parsed_schedule_result) {
-    for (const auto &result : asc_graph.second) {
-      for (const auto &group_graphs : result.second.groups_tiling_model_info) {
-        if (std::any_of(group_graphs.second.cbegin(), group_graphs.second.cend(),
-                        [](const auto &model_info) { return !model_info.workspace_size_map.empty(); })) {
-          workspace_groups.insert(group_graphs.second[0].schedule_group_ident.GetGroupPrefix());
-        }
-      }
-    }
-  }
-  for (auto iter = cache_reuse_info.begin(); iter != cache_reuse_info.end();) {
-    if (workspace_groups.count(iter->first) != 0U || workspace_groups.count(iter->second) != 0U) {
-      iter = cache_reuse_info.erase(iter);
-    } else {
-      ++iter;
-    }
-  }
+  RemoveWorkspaceDependentCacheReuse(fused_parsed_schedule_result, cache_reuse_info);
   uint32_t cache_capacity = static_cast<uint32_t>(all_model_infos.size()) * 2;
   GE_ASSERT_SUCCESS(GenScheduleGroupTilingBodies(op_type, fused_parsed_schedule_result, config, cache_reuse_info,
                                                  cache_capacity, enable_group_parallels, tiling_res),
@@ -262,7 +268,7 @@ af::Status TilingCodeGenerator::GenTilingCode(const std::string &op_type,
   GenTilingParams params = {op_type, all_model_infos, config, cache_reuse_info};
   GenTilingTailExtParams ext_params = {schedule_result_score_func, var_relations, enable_group_parallels,
                                        workspace_tensor_id_set, group_num};
-  GenTilingTail(params, tiling_res, ext_params);
+  GE_ASSERT_SUCCESS(GenTilingTail(params, tiling_res, ext_params), "Generate tiling tail failed.");
   GE_ASSERT_SUCCESS(TilingCodeGenImpl::FinishGeneratedHeaders(generated_headers_, config.tiling_data_type_name,
                                                               config.is_autofuse, tiling_res),
                     "Finish generated tiling headers failed.");

@@ -55,6 +55,13 @@ void OverridePgoConfigByOptions(TilingCodeGenConfig &generator_config,
   }
 }
 
+af::Status ValidateHighPerfPgoConfig(const TilingCodeGenConfig &generator_config) {
+  GE_ASSERT_TRUE(!(generator_config.type == TilingImplType::HIGH_PERF && generator_config.enable_autofuse_pgo),
+                 "HighPerf does not support PGO. Set --autofuse_enable_pgo=false or use "
+                 "--autofuse_att_algorithm=AxesReorder.");
+  return af::SUCCESS;
+}
+
 af::Status InitializeConfigByEnvOrIni(TilingCodeGenConfig &generator_config) {
   // ATT的配置初始化，当前前端不支持传入配置文件的目录，所以这里直接使用默认的配置文件路径
   const auto res = AutoFuseConfig::MutableAttStrategyConfig().Init();
@@ -153,6 +160,7 @@ bool GenTilingImpl(const std::string &op_name, const std::vector<af::AscGraph> &
     TilingCodeGenConfig generator_config;
     InitializeConfig(generator_config, inner_options);
     GE_ASSERT_SUCCESS(InitializeConfigByEnvOrIni(generator_config));
+    GE_ASSERT_SUCCESS(ValidateHighPerfPgoConfig(generator_config));
     TilingCodeGenerator generator;
     GE_ASSERT_SUCCESS(generator.GenTilingCode(op_name, model_info_list, generator_config), "Get tiling func failed.");
     return true;
@@ -195,8 +203,9 @@ bool GenTilingImplAutoFuseV3(const std::string &op_name, const ascir::FusedSched
   generator_config.is_autofuse = true;
   generator_config.is_inductor_scene = is_inductor_scene;
   generator_config.is_cube = ascgen_utils::IsCubeFusedScheduled(fused_schedule_result);
-  InitializeConfigByEnvOrIni(generator_config);
+  GE_ASSERT_SUCCESS(InitializeConfigByEnvOrIni(generator_config));
   OverridePgoConfigByOptions(generator_config, options);
+  GE_ASSERT_SUCCESS(ValidateHighPerfPgoConfig(generator_config));
   TilingCodeGenerator generator;
   FusedParsedScheduleResult fused_parsed_schedule_result;
   GE_ASSERT_SUCCESS(GetModelInfoMap(fused_schedule_result, options, fused_parsed_schedule_result, is_inductor_scene));
