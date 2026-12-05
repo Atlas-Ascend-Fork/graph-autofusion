@@ -12,7 +12,7 @@
 
 template <typename T, AscendC::PaddingMode mode = AscendC::PaddingMode::Normal>
 inline __aicore__ void DataCopyPadExtend(const AscendC::LocalTensor<T> &dst, const AscendC::GlobalTensor<T> &src,
-                                         uint32_t block_count, uint32_t block_len, uint32_t src_stride,
+                                         uint32_t block_count, uint32_t block_len, int64_t src_stride,
                                          uint32_t dst_stride) {
   uint32_t align_num = AscendC::ONE_BLK_SIZE / sizeof(T);
   AscendC::DataCopyExtParams param;
@@ -27,7 +27,7 @@ inline __aicore__ void DataCopyPadExtend(const AscendC::LocalTensor<T> &dst, con
 
 template <typename T, AscendC::PaddingMode mode = AscendC::PaddingMode::Normal>
 inline __aicore__ void DataCopyPadExtend(const AscendC::LocalTensor<T> &dst, const AscendC::GlobalTensor<T> &src,
-                                         uint32_t block_count, uint32_t block_len, uint32_t src_stride,
+                                         uint32_t block_count, uint32_t block_len, int64_t src_stride,
                                          uint32_t dst_stride, const AscendC::LoopModeParams &loop_params) {
   uint32_t align_num = AscendC::ONE_BLK_SIZE / sizeof(T);
   AscendC::DataCopyExtParams param;
