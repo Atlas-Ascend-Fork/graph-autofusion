@@ -8,17 +8,11 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-// i32/ui32 在 mem 档 transpose 的能力面（MF3025）：dtype 放行 + perm 收窄的 gtest 层钉子。
-// lit（afir-transpose-mem-extend-i32 / -unsupported）覆盖选型与下降的端到端行为；本文件
-// 直接查 `transpose.ub_ub_extend` 的 capability，把「放行」与「收窄」各自钉成一个断言：
-//   - ND2ND_ONLY + i32 → Supported（prep 链先跑：kernel-body-signature 物化 canonical tiling
-//     实参，loop-generate/memory-allocate 把操作数转成 local_tensor，否则 checkTransposeForm
-//     的 LocalTensorType 转型到不了）；
-//   - 3D 021 perm + i32 → Unsupported(UnsupportedShape)：scoping 的拒绝位。该形态的 fold
-//     是成功的（021 在 21 项表内），UnsupportedShape 只能来自 perm 收窄；
-//   - 同一 3D 形态 + f16 → Unsupported(MissingInformation)：dtype 条件性的差分钉——
-//     scoping 只对 32 位整型生效，f16 走到 api tiling 字段检查才拒。若有人删掉收窄，
-//     i32 的 reason 会翻成 MissingInformation，第二条立刻红。
+// i32/ui32 在 mem 档 transpose 的能力面（MF3025）：与 legacy 注册表对齐。
+// 直接查 `transpose.ub_ub_extend` 的 capability：
+//   - ND2ND_ONLY + i32 → Supported（prep 链物化 canonical tiling 实参并转 local_tensor）；
+//   - 3D 021 perm + i32 → Unsupported(MissingInformation)：dtype/perm 均过，拒绝发生在
+//     api tiling 字段检查（最小模块不带 api_tiling_field）。
 
 #include "conversion/AFIRToAscendC/AFIRToAscendCPasses.h"
 #include "conversion/AFIRToAscendC/RegisterAscendCImplementations.h"
@@ -84,9 +78,7 @@ std::unique_ptr<ascend::instruction::ImplementationRegistry> CreateRegistry(MLIR
 
 // i32 的 2D ND2ND_ONLY 正格（与 lit afir-transpose-mem-extend-i32.mlir 同一张图）：
 // GM 入参 + canonical kernel ABI 声明（api_tiling_fields），经 prep 链后操作数为 local_tensor。
-// i32 的 2D ND2ND_ONLY 正格（与 lit afir-transpose-mem-extend-i32.mlir 同一张图）：
-// GM 入参 + canonical kernel ABI 声明（api_tiling_fields）。长 IR 放命名空间作用域——
-// CodeCheck 的超大函数（NBNC）按函数体计，百行字面量放函数内会被计入。
+// i32 的 2D ND2ND_ONLY 正格（与 lit afir-transpose-mem-extend-i32.mlir 同一张图）。
 constexpr llvm::StringLiteral kND2NDOnlyModule = R"MLIR(
 #axes2d = #afir.asc_graph<
   tiling_key = 0,
@@ -177,14 +169,7 @@ OwningOpRef<ModuleOp> ParseND2NDOnlyTranspose(MLIRContext &context) {
   return parseSourceString<ModuleOp>(kND2NDOnlyModule, &context);
 }
 
-// 3D 021 perm 的最小格（与 lit afir-transpose-unsupported 的 @i32_non_nd2nd 同一张图）：
-// 操作数直接就是 local_tensor，capability 查询无需 prep 链；不写 api_tiling_field——
-// i32 的拒绝位在 perm 收窄（先于字段检查），f16 则走到字段检查（MissingInformation），
-// 两条 reason 的差分就是收窄的 dtype 条件性钉子。
-// 3D 021 perm 的模板（与 lit afir-transpose-unsupported 的 @i32_non_nd2nd 同一张图）：
-// {TYPE} 占位符替换为元素类型拼写。操作数直接就是 local_tensor，capability 查询无需
-// prep 链；不写 api_tiling_field——i32 的拒绝位在 perm 收窄（先于字段检查），f16 则走到
-// 字段检查（MissingInformation），两条 reason 的差分就是收窄的 dtype 条件性钉子。
+// 3D 021 perm 的模板（与 lit afir-transpose-unsupported 的 @i32_field 同一张图）。
 constexpr llvm::StringLiteral kNonND2NDTemplate = R"MLIR(module {
   func.func @non_nd2nd(%input: !ascendc.local_tensor<?x?x?x{TYPE}>,
                        %destination: !ascendc.local_tensor<?x?x?x{TYPE}>,
@@ -238,9 +223,11 @@ const ascend::instruction::Candidate *FindMemCandidate(const ascend::instruction
 }
 
 afir::TransposeOp FindTranspose(ModuleOp module) {
-  afir::TransposeOp found;
-  module->walk([&](afir::TransposeOp op) { found = op; });
-  return found;
+  // walk 深入函数体找嵌套的 transpose；指针按 nullptr 初始化（与
+  // BinaryElementwiseL2CapabilityTest 的 FindOperation 同款写法）。
+  Operation *found = nullptr;
+  module->walk([&](afir::TransposeOp op) { found = op.getOperation(); });
+  return dyn_cast_or_null<afir::TransposeOp>(found);
 }
 
 TEST(TransposeMemCapabilityTest, SupportsITensorForND2NDOnlyPermutation) {
@@ -272,7 +259,7 @@ TEST(TransposeMemCapabilityTest, SupportsITensorForND2NDOnlyPermutation) {
   EXPECT_EQ(memCandidate->support.getState(), ascend::instruction::SupportState::Supported);
 }
 
-TEST(TransposeMemCapabilityTest, RejectsITensorForNonND2NDPermutation) {
+TEST(TransposeMemCapabilityTest, NonND2NDPermutationIsNotBlockedForITensor) {
   MLIRContext context;
   LoadDialects(context);
   auto registry = CreateRegistry(context);
@@ -280,6 +267,7 @@ TEST(TransposeMemCapabilityTest, RejectsITensorForNonND2NDPermutation) {
   auto target = CreateMemProfile();
   ASSERT_TRUE(target);
 
+  // i32 + 3D 021 perm：dtype/perm 检查均过，拒绝发生在 api tiling 字段检查。
   OwningOpRef<ModuleOp> module = ParseNonND2NDTranspose(context, "i32");
   ASSERT_TRUE(module);
   afir::TransposeOp transpose = FindTranspose(*module);
@@ -291,12 +279,10 @@ TEST(TransposeMemCapabilityTest, RejectsITensorForNonND2NDPermutation) {
   const auto *memCandidate = FindMemCandidate(*candidates);
   ASSERT_NE(memCandidate, nullptr);
   EXPECT_EQ(memCandidate->support.getState(), ascend::instruction::SupportState::Unsupported);
-  // 021 在 21 项 perm 表内、descriptor/maps/dtype 均过——UnsupportedShape 只能来自
-  // perm 收窄（i32/ui32 的 mem 档仅收 ND2ND_ONLY）。
-  EXPECT_EQ(memCandidate->support.getReason(), ascend::instruction::CapabilityReason::UnsupportedShape);
+  EXPECT_EQ(memCandidate->support.getReason(), ascend::instruction::CapabilityReason::MissingInformation);
 }
 
-TEST(TransposeMemCapabilityTest, NonND2NDRejectionIsConditionalOnIntegerElementType) {
+TEST(TransposeMemCapabilityTest, NonND2NDPermutationTreatsF16SameAsITensor) {
   MLIRContext context;
   LoadDialects(context);
   auto registry = CreateRegistry(context);
@@ -304,7 +290,7 @@ TEST(TransposeMemCapabilityTest, NonND2NDRejectionIsConditionalOnIntegerElementT
   auto target = CreateMemProfile();
   ASSERT_TRUE(target);
 
-  // 同一张 3D 图换成 f16：收窄不适用，拒绝发生在 api tiling 字段检查。
+  // 同一张 3D 图换 f16：与 i32 同因拒绝，perm 处理不因 dtype 而异。
   OwningOpRef<ModuleOp> module = ParseNonND2NDTranspose(context, "f16");
   ASSERT_TRUE(module);
   afir::TransposeOp transpose = FindTranspose(*module);

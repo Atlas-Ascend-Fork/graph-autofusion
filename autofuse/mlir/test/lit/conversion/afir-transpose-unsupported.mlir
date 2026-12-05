@@ -11,10 +11,10 @@
 //   - `@bf16_tile`：**dtype 的家族分界**。bf16 在 ODS 类型集内、reg 侧收（`RangeType` 按
 //     位宽选索引），mem 侧不收（`TransDataTo5HD` 通路没有 bf16 形态）。reg 侧的正例在
 //     `afir-transpose-reg-base-bf16.mlir`；本文件只钉「mem 拒」这一半。
-//   - `@i32_non_nd2nd`：**perm 收窄（2026-12-04）**。i32/ui32 在 mem 档只收
-//     ND2ND_ONLY（真机实证仅覆盖该形态）；本格用 3D perm 折成 021 钉「其余 perm 拒
-//     收」。dtype 检查已放行，拒绝发生在 `queryLowering` 的 perm 收窄。详见下方分片
-//     注释与 `Implementations/Transpose.cpp`。
+//   - `@i32_field`：**api tiling 字段缺失**。i32 已在 mem 档放行（与 legacy 对齐），
+//     本格用 3D perm 的最小形态钉「perm 检查不设限」——dtype/descriptor/maps/perm 折
+//     叠全过，拒绝发生在 `getApiTilingFieldType` 的字段检查（MissingInformation）。
+//     与 `@no_tmp` 同层：拒绝位在信息完整性，不在 dtype 或 perm。
 //   - `@no_tmp`：**tmp 缺席**。两个包装的形参都要 tmp（mem 的摆位区 / reg 的 Gather 索引
 //     缓冲），`checkTmpBuffer` 两档同判——950 上同样拒，所以本文件不做 950 的 run。
 //   - `@no_maps`：**索引映射缺失**。简单形态下 maps 是可选的（memref 形态缺 maps 是
@@ -49,15 +49,14 @@ module {
 
 // -----
 
-// perm 收窄（2026-12-04）：i32 在 mem 档**只收 ND2ND_ONLY**——真机实证（MF3025）只覆盖
-// 该形态；本分片用 3D perm `[0, 2, 1]`（折成 `TRANSPOSE_ND2ND_021`）钉「其余 perm 拒
-// 收」：dtype 检查已放行（`isSupportedTransposeElementType`），拒绝发生在
-// `queryLowering` 的 perm 收窄。f16 的同 perm 是正例（`afir-transpose-mem-extend.mlir`
-// 的 `@kept_transpose_tile`），差异只剩 dtype。正例（i32 + ND2ND_ONLY）在
-// `afir-transpose-mem-extend-i32.mlir`。收窄的依据与放开条件见
-// `Implementations/Transpose.cpp` 的 `queryLowering` 注释。
+// i32 已在 mem 档放行（与 legacy 注册表对齐，全 perm 形态）；本分片用 3D perm
+// `[0, 2, 1]`（折成 `TRANSPOSE_ND2ND_021`）钉「3D perm 不被 dtype 挡」：dtype 检查
+// 过（`isSupportedTransposeElementType`）、perm 折叠过（21 项表内），拒绝发生在
+// api tiling 字段检查（最小模块不带 `api_tiling_field`）。f16 的同 perm 正例在
+// `afir-transpose-mem-extend.mlir` 的 `@kept_transpose_tile`；i32 的 2D 正例在
+// `afir-transpose-mem-extend-i32.mlir`。
 module {
-  func.func @i32_non_nd2nd(%input: !ascendc.local_tensor<?x?x?xi32>,
+  func.func @i32_field(%input: !ascendc.local_tensor<?x?x?xi32>,
                            %destination: !ascendc.local_tensor<?x?x?xi32>,
                            %tmp: !ascendc.local_tensor<?xui8>) {
     %result = afir.transpose %input outs(%destination) tmp(%tmp) {
