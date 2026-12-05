@@ -93,8 +93,11 @@ constexpr size_t kTransposeMaxWindowDims = 4;
 // The reg wrapper uses 1/2/4-byte Gather: ui32 (4 bytes) joined with the second
 // wave dtype table, while i64 (8 bytes) stays outside the supported type predicate
 // and is recorded as a matrix exception.
-constexpr uint32_t kTransposeMemElementTypes =
-    elementwise::kF16 | elementwise::kF32 | elementwise::kI16 | elementwise::kUI16;
+// 与 legacy 注册表对齐（DT_INT32/DT_UINT32）。i32 尾轴行距按 32B 布局折算 8 元素，与
+// ConfusionTranspose 公式的 16 元素失配；部分失配形态仍通过，出错条件取决于 builtin
+// scatter_vnchwconv_b32（无源码），待 legacy 统一分析修复。
+constexpr uint32_t kTransposeMemElementTypes = elementwise::kF16 | elementwise::kF32 | elementwise::kI16 |
+                                               elementwise::kUI16 | elementwise::kI32 | elementwise::kUI32;
 constexpr uint32_t kTransposeRegElementTypes = elementwise::kF16 | elementwise::kF32 | elementwise::kI16 |
                                                elementwise::kI32 | elementwise::kUI16 | elementwise::kBF16 |
                                                elementwise::kUI32;
@@ -348,27 +351,15 @@ bool hasTwoIndexingMaps(Operation *op) {
 // dtype 口径 A（用户确认）：与 legacy 注册表逐字一致——mem 6 种
 // （`ascir_builtin_ops_v1.cpp:688`），reg 再加 bf16（`ascir_builtin_ops_v2.cpp:1073`）。
 // v2 的 bool 不收：AFIR 无 I1 通路（设计文档「不做的事 ③」）。
-// **口径 A 修订（2026-10-22，用户确认）：mem 档摘除 i32/ui32。** 4 字节整型在 mem 档
-// （ConfusionTranspose 公式 + v1 布局规则）下布局与公式错位，数值必错：
-//   - 公式写死尾轴 16 元素对齐（`att/.../api/confusion_transpose.cpp` 的
-//     `secondAxisAlign = ALIGN_UP(width, 16)`，dtype 无关）；
-//   - v1 布局只对 `DT_FLOAT` 的 transpose 图提 64B（`platform/v1/alignment_strategy.cpp`
-//     的 `SetAlignWidth`），其余 32B——4 字节整型折算 8 元素 ≠ 16（f16/bf16 是 2 字节，
-//     32B/2B=16 恰好重合，float 系不受影响）。
-// legacy 生产同错（同一调度器、同一公式；legacy ST 因手搓布局恰好掩盖，全树无 int32
-// 用例）。实测证据与恢复条件见设计文档
-// `2026-10-19-afir-transpose-e2e-design.md` 收尾结论「int32」两条。reg 档不受影响
-// （regbase 显式传 dims/strides，布局与公式无耦合），保留口径 A。
-// The type predicate also covers ui32, which has no registry-mask bit.
-// Both i32/ui32 are reg-only; bf16 is registered explicitly and is also reg-only.
+
 bool isSupportedTransposeElementType(ApiFamily family, Type type) {
   if (type.isF16() || type.isF32() || type.isSignlessInteger(kHalfElementBits) ||
       type.isUnsignedInteger(kHalfElementBits)) {
     return true;
   }
-  // i32 / ui32：mem 档摘除（见上方「口径 A 修订」），仅 reg 档保留。
+  // i32 / ui32 两个家族都支持，与 legacy 注册表对齐。
   if (type.isSignlessInteger(32) || type.isUnsignedInteger(32)) {
-    return family == ApiFamily::RegBased;
+    return true;
   }
   return family == ApiFamily::RegBased && type.isBF16();
 }
@@ -670,10 +661,9 @@ LogicalResult registerTransposeImplementations(ascend::instruction::Implementati
   // 侧表登记走 `RemovePad` 先例：布局族但**有**家族概念（两张供给表各一个包装），mem / reg
   // 各记一行，`EveryElementwiseOpCoversBothApiFamilies` 的双侧覆盖断言因此管得到它。dtype
   // 集合按家族各记可建模子集（`kTransposeMemElementTypes` / `kTransposeRegElementTypes`），
-  // 真实判据在 `isSupportedTransposeElementType`；ui32 在 `ElementTypes` 中无位；bf16 已显式登记。
+  // 真实判据在 `isSupportedTransposeElementType`。
   // legacy 声明的 i64 因 8 字节 base case 不支持而未接入，ODS 拒收行为由
-  // afir-transpose-dtype-boundaries.mlir 看护，不通过无位的掩码静默宣称支持。mem 侧因摘除 i32/ui32 比 legacy
-  // 窄，窄差登记在 `ElementTypeMatrixTest` 的 `kKnownNarrower`。
+  // afir-transpose-dtype-boundaries.mlir 看护，不通过无位的掩码静默宣称支持。
   // `Nddma` 不登记的理由（无家族概念、不给集合会撞 `OnlyCastPair` 的钉死名单）在这里都不成立。
   constexpr llvm::StringLiteral kRegId = "transpose.ub_ub_reg_base";
   constexpr llvm::StringLiteral kMemId = "transpose.ub_ub_extend";
