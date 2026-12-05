@@ -4859,9 +4859,11 @@ TEST_F(TestCodegenTiling, CvCommonOnlyAttInputExcludesCubeGroups) {
   EXPECT_NE(generated.kernel.find("class AutoFusionVectorDB;"), std::string::npos);
 }
 
-static void CreateBmmOutputWidthGraph(af::AscGraph &graph, bool dynamic) {
+static void CreateBmmOutputWidthGraph(af::AscGraph &graph, bool dynamic, bool broadcast_m = false,
+                                      bool broadcast_n = true) {
   ascir::ShareGraph::CreateMatmulOutputBroadcastGraph(
-      graph, dynamic ? ascir::CvBroadcastShapeMode::kDynamicN : ascir::CvBroadcastShapeMode::kStatic);
+      graph, dynamic ? ascir::CvBroadcastShapeMode::kDynamicN : ascir::CvBroadcastShapeMode::kStatic, broadcast_m,
+      broadcast_n);
   const auto matmul = graph.FindNode("matmul");
   auto matmul_attr = matmul->attr.ir_attr->DownCastTo<af::ascir_op::MatMul::AscMatMulIrAttrDef>();
   int64_t transpose_a = 0, transpose_b = 0;
@@ -4886,6 +4888,32 @@ static void CreateBmmOutputWidthGraph(af::AscGraph &graph, bool dynamic) {
     }
   }
   ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+}
+
+TEST_F(TestCodegenTiling, StaticBmmNmBroadcastOptsIntoPairedAivColumns) {
+  for (const bool broadcast_m : {false, true}) {
+    for (const bool broadcast_n : {false, true}) {
+      if (!broadcast_m && !broadcast_n) {
+        continue;
+      }
+      SCOPED_TRACE(::testing::Message() << "broadcast_m=" << broadcast_m << ", broadcast_n=" << broadcast_n);
+      af::AscGraph graph("bmm_static_column_distribution");
+      ASSERT_NO_FATAL_FAILURE(CreateBmmOutputWidthGraph(graph, false, broadcast_m, broadcast_n));
+      optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+      ascir::FusedScheduledResult fused;
+      ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+      codegen::CodegenResult generated;
+      codegen::Codegen generator(codegen::CodegenOptions{});
+      ASSERT_EQ(generator.GenerateForInductor(fused, generated), af::SUCCESS);
+      EXPECT_EQ(generated.kernel.find("kSplitNmColumns = true") != std::string::npos, broadcast_m && broadcast_n);
+      if (broadcast_m && broadcast_n) {
+        EXPECT_NE(generated.kernel.find("column_begin = second ? split_column : 0"), std::string::npos);
+        EXPECT_NE(generated.kernel.find("source_batch * vector_batch_stride + column_begin + column"),
+                  std::string::npos);
+        EXPECT_NE(generated.kernel.find("vector_offset, cv_m_size, width"), std::string::npos);
+      }
+    }
+  }
 }
 
 TEST_F(TestCodegenTiling, BmmRuntimeFullNRetryPreservesCapacityAndOriginalCandidate) {
