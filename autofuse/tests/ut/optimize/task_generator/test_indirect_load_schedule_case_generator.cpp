@@ -36,6 +36,8 @@
 #include "task_generator/indirect_load_schedule_case_generator.h"
 #include "task_generator/indirect_load/indirect_load_simt_emission.h"
 #include "task_generator/indirect_load/indirect_load_view_layout.h"
+#include "task_generator/indirect_load/indirect_load_output_analysis.h"
+#include "task_generator/indirect_load/indirect_load_ub_feasibility.h"
 
 namespace {
 constexpr int64_t kSimtDcacheSize = 32 * 1024;
@@ -2335,6 +2337,187 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SimtAcceptsPermutedGappedInputLayout
             (std::vector<af::Expression>{af::Symbol(1L), af::Symbol(276900L), af::Symbol(2769L), af::Symbol(71L)}));
   EXPECT_EQ(logical_view.input.physical_repeats,
             (std::vector<af::Expression>{af::Symbol(71L), af::Symbol(51L), af::Symbol(51L), af::Symbol(20L)}));
+}
+
+struct PlaneGraphView {
+  std::vector<af::AxisId> axes;
+  std::vector<af::Expression> repeats;
+  std::vector<af::Expression> strides;
+};
+
+// rand_fuzz_0136 形态的 gather 段：输入表为转置+间隙视图（table_sizes/table_strides，gather 轴
+// stride=1 位于 dim0），index 为标量广播（源头收敛，SK 窗口触发器不命中），IL axis=0，
+// 输出 (1, table_sizes[1..3])。返回 IL 输出视图供后继链使用。
+PlaneGraphView AddPlaneGather(af::AscGraph &graph, const std::vector<int64_t> &table_sizes,
+                              const std::vector<int64_t> &table_strides, af::ascir_op::IndirectLoad &indirect_load) {
+  std::vector<af::AxisId> table_axes;
+  std::vector<af::Expression> table_repeats;
+  std::vector<af::Expression> table_strides_expr;
+  PlaneGraphView view;
+  for (size_t dim = 0UL; dim < table_sizes.size(); ++dim) {
+    const auto size = graph.CreateSizeVar(table_sizes[dim]);
+    table_repeats.emplace_back(size);
+    table_strides_expr.emplace_back(af::Symbol(table_strides[dim]));
+    table_axes.emplace_back(graph.CreateAxis(("plane_table" + std::to_string(dim)).c_str(), size).id);
+    view.repeats.emplace_back(dim == 0UL ? af::ops::One : size);
+    view.axes.emplace_back(graph.CreateAxis(("plane_output" + std::to_string(dim)).c_str(), view.repeats.back()).id);
+  }
+  const int64_t t2 = table_sizes[2];
+  const int64_t t3 = table_sizes[3];
+  view.strides = {af::Symbol(table_sizes[1] * t2 * t3), af::Symbol(t2 * t3), af::Symbol(t3), af::ops::One};
+  af::ascir_op::Data table("table", graph);
+  table.ir_attr.SetIndex(0);
+  SetNodeView(table, af::DT_FLOAT, table_axes, table_repeats, table_strides_expr);
+  af::ascir_op::Load table_load("table_load");
+  table_load.x = table.y;
+  SetNodeView(table_load, af::DT_FLOAT, table_axes, table_repeats, table_strides_expr);
+  const std::vector<af::Expression> scalar_repeats(view.repeats.size(), af::ops::One);
+  const std::vector<af::Expression> scalar_strides(view.repeats.size(), af::ops::Zero);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, view.axes, scalar_repeats, scalar_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, view.axes, scalar_repeats, scalar_strides);
+  af::ascir_op::Broadcast index_broadcast("index_broadcast");
+  index_broadcast.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  index_broadcast.x = index_load.y;
+  SetNodeView(index_broadcast, af::DT_INT32, view.axes, view.repeats,
+              {af::ops::Zero, af::Symbol(t2 * t3), af::Symbol(t3), af::ops::One});
+  indirect_load.x1 = table_load.y;
+  indirect_load.x2 = index_broadcast.y;
+  indirect_load.ir_attr.SetAxis(0L);
+  SetNodeView(indirect_load, af::DT_FLOAT, view.axes, view.repeats, view.strides);
+  return view;
+}
+
+// IL 输出后的逐元素链（Abs→Exp2）与沿 reduce_axis 的 Sum 归约，Store/Output 收尾。
+void AddPlaneReduceTail(const af::AscOpOutput &il_output, const PlaneGraphView &view, size_t reduce_axis) {
+  af::ascir_op::Abs abs("plane_abs");
+  abs.x = il_output;
+  SetNodeView(abs, af::DT_FLOAT, view.axes, view.repeats, view.strides);
+  SetVectorApi(abs);
+  af::ascir_op::Exp2 exp2("plane_exp2");
+  exp2.x = abs.y;
+  SetNodeView(exp2, af::DT_FLOAT, view.axes, view.repeats, view.strides);
+  SetVectorApi(exp2);
+  auto reduce_repeats = view.repeats;
+  auto reduce_strides = view.strides;
+  reduce_repeats[reduce_axis] = af::ops::One;
+  reduce_strides[reduce_axis] = af::ops::Zero;
+  af::ascir_op::Sum sum("sum");
+  sum.x = exp2.y;
+  sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  sum.attr.sched.axis = view.axes;
+  SetNodeView(sum, af::DT_FLOAT, view.axes, reduce_repeats, reduce_strides);
+  af::ascir_op::Store store("store");
+  store.x = sum.y;
+  SetNodeView(store, af::DT_FLOAT, view.axes, reduce_repeats, reduce_strides);
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, view.axes, reduce_repeats, reduce_strides);
+}
+
+// [边界化平面 UB 不可行] rand_fuzz_0136 形态：收敛 index + 转置/间隙输入表 + 归约轴在
+// gather 轴之后（reduce_axis 指定归约轴，1 为中间轴归约、3 为尾轴归约）。
+af::AscGraph BuildBoundaryPlaneReduceGraph(const std::vector<int64_t> &table_sizes,
+                                           const std::vector<int64_t> &table_strides, size_t reduce_axis) {
+  af::AscGraph graph("indirect_load_boundary_plane_ut_graph");
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  const auto view = AddPlaneGather(graph, table_sizes, table_strides, indirect_load);
+  AddPlaneReduceTail(indirect_load.y, view, reduce_axis);
+  return graph;
+}
+
+void SetBoundaryPlanePlatform(int64_t ub_size) {
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = ub_size;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+}
+
+// 0136 形态的输入表（[100,100,39,71] 原张量的转置 + 切片视图）与装得下平面的小表。
+const std::vector<int64_t> kPlaneTableSizes = {71L, 51L, 51L, 20L};
+const std::vector<int64_t> kPlaneTableStrides = {1L, 276900L, 2769L, 71L};
+const std::vector<int64_t> kSmallPlaneTableSizes = {3L, 2L, 2L, 2L};
+const std::vector<int64_t> kSmallPlaneTableStrides = {1L, 100L, 20L, 5L};
+
+// [边界化平面] IsSimtUbInfeasible 的 R 域：归约轴在非尾轴时按"归约轴 × 后缀"整平面计。
+// 0136 形态 [1,51,51,20] f32 沿 dim1 归约：尾轴口径 5×80+32K≈33KB 判可行，平面口径
+// 5×208080+32K≈1.07MB 判不可行；同一张表沿尾轴归约仍按尾轴计（可行）；小表平面可行。
+// index 源头收敛，SK 窗口触发器不命中——中间轴归约形态此前无任何触发器可用。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtUbInfeasibleCountsBoundaryPlaneForMiddleAxisReduce) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto middle = BuildBoundaryPlaneReduceGraph(kPlaneTableSizes, kPlaneTableStrides, 1UL);
+  const auto middle_il = middle.FindNode("indirect_load");
+  ASSERT_NE(middle_il, nullptr);
+  EXPECT_TRUE(optimize::indirect_load_detail::HasNonTailPostReduceAxis(middle_il));
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSkWindowUbInfeasible(middle_il));
+  EXPECT_TRUE(optimize::indirect_load_detail::IsSimtUbInfeasible(middle, middle_il));
+
+  auto tail = BuildBoundaryPlaneReduceGraph(kPlaneTableSizes, kPlaneTableStrides, 3UL);
+  const auto tail_il = tail.FindNode("indirect_load");
+  ASSERT_NE(tail_il, nullptr);
+  EXPECT_FALSE(optimize::indirect_load_detail::HasNonTailPostReduceAxis(tail_il));
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSimtUbInfeasible(tail, tail_il));
+
+  auto small = BuildBoundaryPlaneReduceGraph(kSmallPlaneTableSizes, kSmallPlaneTableStrides, 1UL);
+  const auto small_il = small.FindNode("indirect_load");
+  ASSERT_NE(small_il, nullptr);
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSimtUbInfeasible(small, small_il));
+}
+
+// [边界化平面] 0136 形态图级回归：修复前 SIMT 内联候选生成后被 UB 过滤淘汰（1.1MB），SK
+// 候选因三个触发器均不命中而留作普通 SK、被输入布局校验拒绝，零候选。修复后平面触发器
+// 命中，SK 候选重定向为分段 SIMT（仅 output 边界，IL 段按 SIMT 走升序跨度布局证明），
+// 与内联 SIMT 候选一并注册；普通 SK 仍被布局校验拒绝。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkRedirectsToSegmentedSimtForBoundaryPlaneUbInfeasible) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto graph = BuildBoundaryPlaneReduceGraph(kPlaneTableSizes, kPlaneTableStrides, 1UL);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  auto segmented = graphs.end();
+  for (auto iter = graphs.begin(); iter != graphs.end(); ++iter) {
+    const auto candidate = iter->FindNode("indirect_load");
+    if (candidate != nullptr && ascir::GetTemplateIdOrDefault(*candidate) == ascir::TemplateId::kIndirectLoadSimt &&
+        ascir::IsSkSegmentedSimt(*candidate)) {
+      segmented = iter;
+      break;
+    }
+  }
+  ASSERT_NE(segmented, graphs.end());
+  // 分段形态只保留 output 边界：IL 段以 SIMT 语义从 GM 直读输入/index。
+  EXPECT_NE(segmented->FindNode("indirect_load_sk_output_workspace"), nullptr);
+  EXPECT_EQ(segmented->FindNode("indirect_load_sk_input_workspace"), nullptr);
+  EXPECT_EQ(segmented->FindNode("indirect_load_sk_index_workspace"), nullptr);
+  ascgen_utils::indirect_load::TemplateLogicalView logical_view;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(segmented->FindNode("indirect_load"), logical_view),
+            af::SUCCESS);
+  EXPECT_EQ(logical_view.input.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSK), graphs.end());
+}
+
+// [边界化平面] 平面装得下（小表）时平面触发器不命中：不注册分段候选。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkKeepsInlineSimtWhenBoundaryPlaneFitsUb) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto graph = BuildBoundaryPlaneReduceGraph(kSmallPlaneTableSizes, kSmallPlaneTableStrides, 1UL);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> scores;
+  ASSERT_EQ(generator.Generate(graph, graphs, scores), af::SUCCESS);
+  ASSERT_FALSE(graphs.empty());
+  for (const auto &candidate_graph : graphs) {
+    const auto candidate = candidate_graph.FindNode("indirect_load");
+    EXPECT_FALSE(candidate != nullptr && ascir::IsSkSegmentedSimt(*candidate));
+  }
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsInvalidLogicalLayout) {

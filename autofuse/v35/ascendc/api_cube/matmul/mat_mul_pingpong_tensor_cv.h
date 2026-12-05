@@ -264,8 +264,9 @@ class TensorCVKernel {
       auto tileB = asc::te::squeeze<0>(subB);
       auto tileBias = gmBias.slice(AscendC::MakeCoord(0L, coordN), AscendC::MakeShape(1L, shapeN));
       ProblemShape validShape{shapeM, shapeN, k, asc::te::get<Blaze::Gemm::MNK_B>(shape)};
+      // Each scalar batch tile is replicated only within its owning Cube/AIV pair.
       const bool replicateScalar =
-          splitNmColumns && params.mmadParams.splitM && m == 1 && n == 1 && shapeM == 1 && shapeN == 1 && batch == 1;
+          splitNmColumns && params.mmadParams.splitM && m == 1 && n == 1 && shapeM == 1 && shapeN == 1;
       auto ub =
           asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, CType>(0), MakeLayoutC{}(shapeM, shapeN));
       if ASCEND_IS_AIC {

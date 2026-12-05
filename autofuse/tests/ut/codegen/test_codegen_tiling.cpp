@@ -2775,6 +2775,54 @@ TEST_F(TestCodegenTiling, LargeTilingKeyShouldLogComponentKeysOnHost) {
   EXPECT_EQ(count_logs(small_source), 0U);
 }
 
+TEST_F(TestCodegenTiling, LargeTilingKeyDynamicShouldUseDefaultLaunchTilingKey) {
+  const auto count_logs = [](const std::string &source) {
+    const std::string marker = "AllKernel Lookup end: tilingKey=";
+    size_t count = 0U;
+    size_t pos = 0U;
+    while ((pos = source.find(marker, pos)) != std::string::npos) {
+      ++count;
+      pos += marker.size();
+    }
+    return count;
+  };
+
+  auto multi = GenTilingKeyCountResult({{10U, 10U, 10U, 10U}}, af::Symbol(1));
+  multi.origin_vars = {af::Symbol("dyn0")};
+  ASSERT_FALSE(ascgen_utils::IsTilingKeyCountWithinLimit(multi));
+  ASSERT_FALSE(ascgen_utils::IsFrontendStaticSchedResult(multi));
+
+  const auto files = this->Generate(multi, {}, "", "0");
+  const auto &source = files.at(codegen::kTilingDefAndConstIdentify);
+  // 动态超限时设备侧回落parse分发，二进制仅注册默认key 0，host不得下发真实key
+  EXPECT_EQ(source.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_NE(source.find("context->SetTilingKey(0U)"), std::string::npos);
+  EXPECT_EQ(count_logs(source), 1U);
+}
+
+TEST_F(TestCodegenTiling, WithinLimitDynamicShouldUseComputedLaunchTilingKey) {
+  auto small = GenTilingKeyCountResult({{3U}}, af::Symbol(1));
+  small.origin_vars = {af::Symbol("dyn0")};
+  ASSERT_TRUE(ascgen_utils::IsTilingKeyCountWithinLimit(small));
+  ASSERT_FALSE(ascgen_utils::IsFrontendStaticSchedResult(small));
+
+  const auto files = this->Generate(small, {}, "", "0");
+  const auto &source = files.at(codegen::kTilingDefAndConstIdentify);
+  EXPECT_NE(source.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_EQ(source.find("context->SetTilingKey(0U)"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, StaticOverLimitShouldUseComputedLaunchTilingKey) {
+  const auto multi = GenTilingKeyCountResult({{10U, 10U, 10U, 10U}}, af::Symbol(1));
+  ASSERT_FALSE(ascgen_utils::IsTilingKeyCountWithinLimit(multi));
+  ASSERT_TRUE(ascgen_utils::IsFrontendStaticSchedResult(multi));
+
+  const auto files = this->Generate(multi, {}, "", "0");
+  const auto &source = files.at(codegen::kTilingDefAndConstIdentify);
+  EXPECT_NE(source.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_EQ(source.find("context->SetTilingKey(0U)"), std::string::npos);
+}
+
 TEST_F(TestCodegenTiling, LargeTilingKeyComponentLogShouldSkipEmptyGroupResult) {
   const auto count_logs = [](const std::string &source) {
     const std::string marker = "AllKernel Lookup end: tilingKey=";
@@ -4811,9 +4859,11 @@ TEST_F(TestCodegenTiling, CvCommonOnlyAttInputExcludesCubeGroups) {
   EXPECT_NE(generated.kernel.find("class AutoFusionVectorDB;"), std::string::npos);
 }
 
-static void CreateBmmOutputWidthGraph(af::AscGraph &graph, bool dynamic) {
+static void CreateBmmOutputWidthGraph(af::AscGraph &graph, bool dynamic, bool broadcast_m = false,
+                                      bool broadcast_n = true) {
   ascir::ShareGraph::CreateMatmulOutputBroadcastGraph(
-      graph, dynamic ? ascir::CvBroadcastShapeMode::kDynamicN : ascir::CvBroadcastShapeMode::kStatic);
+      graph, dynamic ? ascir::CvBroadcastShapeMode::kDynamicN : ascir::CvBroadcastShapeMode::kStatic, broadcast_m,
+      broadcast_n);
   const auto matmul = graph.FindNode("matmul");
   auto matmul_attr = matmul->attr.ir_attr->DownCastTo<af::ascir_op::MatMul::AscMatMulIrAttrDef>();
   int64_t transpose_a = 0, transpose_b = 0;
@@ -4838,6 +4888,32 @@ static void CreateBmmOutputWidthGraph(af::AscGraph &graph, bool dynamic) {
     }
   }
   ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+}
+
+TEST_F(TestCodegenTiling, StaticBmmNmBroadcastOptsIntoPairedAivColumns) {
+  for (const bool broadcast_m : {false, true}) {
+    for (const bool broadcast_n : {false, true}) {
+      if (!broadcast_m && !broadcast_n) {
+        continue;
+      }
+      SCOPED_TRACE(::testing::Message() << "broadcast_m=" << broadcast_m << ", broadcast_n=" << broadcast_n);
+      af::AscGraph graph("bmm_static_column_distribution");
+      ASSERT_NO_FATAL_FAILURE(CreateBmmOutputWidthGraph(graph, false, broadcast_m, broadcast_n));
+      optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+      ascir::FusedScheduledResult fused;
+      ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+      codegen::CodegenResult generated;
+      codegen::Codegen generator(codegen::CodegenOptions{});
+      ASSERT_EQ(generator.GenerateForInductor(fused, generated), af::SUCCESS);
+      EXPECT_EQ(generated.kernel.find("kSplitNmColumns = true") != std::string::npos, broadcast_m && broadcast_n);
+      if (broadcast_m && broadcast_n) {
+        EXPECT_NE(generated.kernel.find("column_begin = second ? split_column : 0"), std::string::npos);
+        EXPECT_NE(generated.kernel.find("source_batch * vector_batch_stride + column_begin + column"),
+                  std::string::npos);
+        EXPECT_NE(generated.kernel.find("vector_offset, cv_m_size, width"), std::string::npos);
+      }
+    }
+  }
 }
 
 TEST_F(TestCodegenTiling, BmmRuntimeFullNRetryPreservesCapacityAndOriginalCandidate) {
@@ -6229,6 +6305,94 @@ TEST_F(TestCodegenTiling, WrapperBackfillsWorkspaceAndBlockDim) {
   EXPECT_NE(tiling_impl.find("GetWorkspaceSize(sol.tiling_data, workspace_size)"), std::string::npos);
   // Block dim must be dynamically extracted from tiling_data
   EXPECT_NE(tiling_impl.find("sol.tiling_data.get_block_dim()"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, TopnFiltersZeroBlockDimCandidates) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  auto tiling_files = this->GenerateForInductor(fused_schedule_result);
+  ASSERT_TRUE(tiling_files.find(codegen::kTilingDefAndConstIdentify) != tiling_files.end());
+  const auto &tiling_impl = tiling_files.at(codegen::kTilingDefAndConstIdentify);
+  EXPECT_NE(tiling_impl.find("if (raw_candidate.tiling_data.get_block_dim() == 0U) { continue; }"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, TopnSkipsZeroBlockDimDefaultCandidate) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  auto tiling_files = this->GenerateForInductor(fused_schedule_result);
+  ASSERT_TRUE(tiling_files.find(codegen::kTilingDefAndConstIdentify) != tiling_files.end());
+  const auto &tiling_impl = tiling_files.at(codegen::kTilingDefAndConstIdentify);
+  const std::string default_guard =
+      "if (!default_repr.empty() && !found_default_candidate && default_tiling.get_block_dim() != 0U) {";
+  EXPECT_NE(tiling_impl.find(default_guard), std::string::npos);
+  // The measured (PGO runtime callback) path emits the default candidate separately and must apply the same filter.
+  std::stringstream measured_ss;
+  this->GenTopnAppendMeasuredDefault(measured_ss, false);
+  EXPECT_NE(measured_ss.str().find("if (!default_repr.empty() && !found_default_candidate && "
+                                   "default_tiling.get_block_dim() != 0U) {"),
+            std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, HostAbiRejectsZeroBlockDimExport) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  const auto inductor_code = this->GenTilingFuncForInductor(fused_schedule_result, fused_schedule_result,
+                                                            "AutofuseTiling", "AutofuseTilingData");
+  const auto direct_code = this->GenTilingFunc({}, fused_schedule_result, "AutofuseTiling", "AutofuseTilingData", "48");
+  const std::string guard =
+      "if (*blockDim == 0U) {\n    OP_LOGE(OP_NAME, \"AutofuseTiling selected zero block_dim.\");\n"
+      "    return -1;\n  }";
+  EXPECT_NE(inductor_code.find(guard), std::string::npos);
+  EXPECT_NE(direct_code.find(guard), std::string::npos);
+  EXPECT_LT(inductor_code.find("*blockDim = tiling->get_block_dim();"), inductor_code.find(guard));
+  EXPECT_LT(direct_code.find("*blockDim = tiling->get_block_dim();"), direct_code.find(guard));
+}
+
+TEST_F(TestCodegenTiling, HostAbiExecutesZeroBlockDimFailFast) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  const auto inductor_code = this->GenTilingFuncForInductor(fused_schedule_result, fused_schedule_result,
+                                                            "AutofuseTiling", "AutofuseTilingData");
+  const auto begin = inductor_code.find("extern \"C\" int64_t AutofuseTiling(");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = inductor_code.find("\n}\n", begin);
+  ASSERT_NE(end, std::string::npos);
+  const auto tiling_func = inductor_code.substr(begin, end + 3U - begin);
+
+  const std::string stubs = R"(
+#include <cstdint>
+#define OP_LOGE(name, fmt, ...) ((void)0)
+#define OP_NAME "Autofuse"
+struct AutofuseTilingData {
+  uint32_t block_dim = 0U;
+  uint32_t ub_size = 0U;
+  uint32_t get_block_dim() const { return block_dim; }
+  void set_block_dim(uint32_t value) { block_dim = value; }
+  void set_ub_size(uint32_t value) { ub_size = value; }
+};
+struct ResLimit { uint32_t valid_num; uint32_t aiv_num; uint32_t aic_num; uint32_t ub_size; uint32_t resv[10]; };
+inline ResLimit GetResLimit(const ResLimit *) { return ResLimit{1U, 48U, 0U, 256U * 1024U, {}}; }
+namespace optiling {
+uint32_t g_tiling_block_dim = 0U;
+bool GetTiling(AutofuseTilingData &tiling, int32_t, double *) {
+  tiling.set_block_dim(g_tiling_block_dim);
+  return true;
+}
+}
+bool GetWorkspaceSize(const AutofuseTilingData &, uint64_t &size) { size = 0U; return true; }
+)";
+  const std::string main = R"(
+int main() {
+  AutofuseTilingData tiling{};
+  uint64_t workspace = 0U;
+  uint32_t block_dim = 0U;
+  if (AutofuseTiling(0, 0, &tiling, &workspace, &block_dim, nullptr) != -1 || block_dim != 0U) {
+    return 1;
+  }
+  optiling::g_tiling_block_dim = 2U;
+  if (AutofuseTiling(0, 0, &tiling, &workspace, &block_dim, nullptr) != 0 || block_dim != 2U) {
+    return 2;
+  }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(stubs + tiling_func + main));
 }
 
 TEST_F(TestCodegenTiling, TopnWrapperPrintsCompleteFinalTilingDataInChunks) {

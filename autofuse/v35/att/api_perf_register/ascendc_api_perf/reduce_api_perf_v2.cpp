@@ -1559,19 +1559,26 @@ af::Status BuildLogicalReduceCost(const ReduceApiPerfContext &context, const Red
 af::Status BuildValidatedReduceExecContext(const ReduceApiPerfContext &context, const ReduceOpCostModel &model,
                                            ReduceApiPerfContext &exec_context) {
   GE_ASSERT_SUCCESS(ValidateReduceContext(context));
+  GE_ASSERT_SUCCESS(ValidateReduceDtype(context, model));
   exec_context = context;
+  std::string input_exec_dtype = context.node_detail.input_dtype[0];
   if (IsLogicalReduce(model) || IsProdReduce(model)) {
-    const auto &input_exec_dtype = IsProdReduce(model) ? GetProdReduceExecDtype(context.node_detail.input_dtype[0])
-                                                       : GetLogicalReduceExecDtype(context.node_detail.input_dtype[0]);
+    input_exec_dtype = IsProdReduce(model) ? GetProdReduceExecDtype(context.node_detail.input_dtype[0])
+                                           : GetLogicalReduceExecDtype(context.node_detail.input_dtype[0]);
     const auto &output_exec_dtype = IsProdReduce(model)
                                         ? GetProdReduceExecDtype(context.node_detail.output_dtype[0])
                                         : GetLogicalReduceExecDtype(context.node_detail.output_dtype[0]);
     exec_context.node_detail.input_dtype[0] = input_exec_dtype;
     exec_context.node_detail.output_dtype[0] = output_exec_dtype;
   }
-  const af::Status dtype_status = ValidateReduceDtype(exec_context, model);
-  if (dtype_status != af::SUCCESS) {
-    return dtype_status;
+  if (model.op_kind == ReduceOpKind::kAny && input_exec_dtype == kUInt8) {
+    constexpr uint32_t packWidth = 8U;
+    exec_context.node_detail.input_dtype[0] = kUInt64;
+    exec_context.node_detail.output_dtype[0] = kUInt64;
+    if (exec_context.node_detail.input_dims.size() == 2UL) {
+      exec_context.node_detail.input_dims[1] =
+          af::sym::Ceiling(exec_context.node_detail.input_dims[1] / CreateExpr(packWidth));
+    }
   }
   return af::SUCCESS;
 }
@@ -1654,7 +1661,11 @@ af::Status ReduceMaxPerf(const ReduceApiPerfContext &context, PerfOutputInfo &pe
 }
 
 af::Status ReduceAnyPerf(const ReduceApiPerfContext &context, PerfOutputInfo &perf) {
-  const ReduceOpCostModel model = {ascendcperf_v2::MaxPerf, kReduceAny, kMax, ReduceOpKind::kAny};
+  ReduceOpCostModel model = {ascendcperf_v2::MaxPerf, kReduceAny, kMax, ReduceOpKind::kAny};
+  if (!context.node_detail.input_dtype.empty() &&
+      (context.node_detail.input_dtype[0] == kBool || context.node_detail.input_dtype[0] == kUInt8)) {
+    model.binary_op = kOr;
+  }
   return ReduceApiPerf(context, model, perf);
 }
 

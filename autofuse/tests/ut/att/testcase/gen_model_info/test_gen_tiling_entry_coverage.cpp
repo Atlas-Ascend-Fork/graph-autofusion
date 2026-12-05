@@ -146,6 +146,28 @@ TEST_F(GenTilingEntryCoverageTest, ExplicitPgoOptionOverridesEnvironmentInBothDi
   }
 }
 
+TEST_F(GenTilingEntryCoverageTest, HighPerfRejectsPgoBeforeGeneratingCode) {
+  auto graph = MakeGraph();
+  const auto schedules = Schedule(graph);
+  setenv("AUTOFUSE_FLAGS", "--autofuse_enable_pgo=false", 1);
+  std::map<std::string, std::string> options{
+      {kGenConfigType, "HighPerf"}, {kTilingDataTypeName, "EntryTilingData"}, {kInternalEnableAutofusePgo, "true"}};
+  std::map<std::string, std::string> generated;
+  EXPECT_FALSE(GenTilingImplAutoFuseV3("HighPerfPgo", schedules, options, generated, false));
+  EXPECT_TRUE(generated.empty());
+}
+
+TEST_F(GenTilingEntryCoverageTest, HighPerfWithoutPgoGeneratesCode) {
+  auto graph = MakeGraph();
+  const auto schedules = Schedule(graph);
+  setenv("AUTOFUSE_FLAGS", "--autofuse_enable_pgo=true", 1);
+  std::map<std::string, std::string> options{
+      {kGenConfigType, "HighPerf"}, {kTilingDataTypeName, "EntryTilingData"}, {kInternalEnableAutofusePgo, "false"}};
+  std::map<std::string, std::string> generated;
+  ASSERT_TRUE(GenTilingImplAutoFuseV3("HighPerfWithoutPgo", schedules, options, generated, false));
+  EXPECT_NE(generated.find(kTilingHeadIdentify), generated.end());
+}
+
 TEST_F(GenTilingEntryCoverageTest, ConvertsMissingWorkspaceOutputExceptionToFailure) {
   auto graph = MakeGraph();
   af::Operator workspace("missing_output", "Workspace");

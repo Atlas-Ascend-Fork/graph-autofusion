@@ -12,6 +12,7 @@
 #define AUTOFUSE_PATTERN_FUSION_UNITTEST_CPP_O_D_PASS_RUNNER_V1_H
 
 #include "optimize/platform/common/pass_runner.h"
+#include "optimize/graph_pass/bool_select_cast_elimination_pass.h"
 #include "optimize/graph_pass/broadcast_backward_pass.h"
 #include "optimize/graph_pass/redundant_broadcast_eliminate_pass.h"
 #include "optimize/graph_pass/broadcast_const_to_store.h"
@@ -26,6 +27,7 @@ namespace optimize {
 class PassRunnerV1 final : public BasePassRunner {
  public:
   explicit PassRunnerV1() : BasePassRunner() {
+    this->RegisterPass<BoolSelectCastEliminationPass>();
     this->RegisterPass<PowEquivSubstitutionPass>();
     this->RegisterPass<BroadcastConstToStorePass>();
     this->RegisterPass<ScalarTo1DTensorPass>();

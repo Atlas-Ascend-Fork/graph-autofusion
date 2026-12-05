@@ -1424,6 +1424,43 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ReduceAnyAllUseLogicalReduceEntrypoints) {
   EXPECT_EQ(PipeString(all_perf, PipeType::AIV_VEC).find("reduce_ar_normal_align_case"), std::string::npos);
 }
 
+TEST_F(UTestReduceMinMaxApiPerfV2, ReduceAnyUInt8CostDiffersFromMax) {
+  using ascendcapi_v2::ReduceApiPerfContext;
+  using ascendcapi_v2::ReduceMergeMode;
+  using ascendcapi_v2::ReducePattern;
+
+  ReduceApiPerfContext context;
+  context.node_detail = MakeNodeDetail(kUInt8, {CreateExpr(8), CreateExpr(64)});
+  context.pattern = ReducePattern::kRA;
+  context.is_reuse_source = true;
+  context.merge_mode = ReduceMergeMode::kNone;
+
+  PerfOutputInfo any_perf;
+  PerfOutputInfo max_perf;
+  ASSERT_EQ(ascendcapi_v2::ReduceAnyPerf(context, any_perf), af::SUCCESS);
+  ASSERT_EQ(ascendcapi_v2::ReduceMaxPerf(context, max_perf), af::SUCCESS);
+  ASSERT_NE(FindBreakdownItem(any_perf, "reduce_body_perf"), nullptr);
+  ASSERT_NE(FindBreakdownItem(max_perf, "reduce_body_perf"), nullptr);
+  EXPECT_NE(Str(any_perf.pipe_res.at(PipeType::AIV_VEC)), Str(max_perf.pipe_res.at(PipeType::AIV_VEC)));
+}
+
+TEST_F(UTestReduceMinMaxApiPerfV2, ReduceAnyBoolAndUInt8UsePackedB64Cost) {
+  auto ar_context = MakeArContext(kUInt8, {CreateExpr(8), CreateExpr(64)});
+  auto ra_context = MakeRaContext(kBool, {CreateExpr(8), CreateExpr(64)});
+  auto all_context = MakeArContext(kUInt8, {CreateExpr(8), CreateExpr(64)});
+
+  PerfOutputInfo any_ar_perf;
+  PerfOutputInfo any_ra_perf;
+  PerfOutputInfo all_perf;
+  ASSERT_EQ(ascendcapi_v2::ReduceAnyPerf(ar_context, any_ar_perf), af::SUCCESS);
+  ASSERT_EQ(ascendcapi_v2::ReduceAnyPerf(ra_context, any_ra_perf), af::SUCCESS);
+  ASSERT_EQ(ascendcapi_v2::ReduceAllPerf(all_context, all_perf), af::SUCCESS);
+
+  ASSERT_NE(FindBreakdownItem(any_ar_perf, "reduce_ar_b64_align_perf"), nullptr);
+  ASSERT_NE(FindBreakdownItem(any_ra_perf, "reduce_ra_b64_align_perf"), nullptr);
+  EXPECT_EQ(FindBreakdownItem(all_perf, "reduce_ar_b64_align_perf"), nullptr);
+}
+
 TEST_F(UTestReduceMinMaxApiPerfV2, ReduceAnyAllInt64UseB64Cost) {
   auto ar_context = MakeArContext(kInt64, {CreateExpr(8), CreateExpr(64)});
   auto ra_context = MakeRaContext(kInt64, {CreateExpr(8), CreateExpr(64)});

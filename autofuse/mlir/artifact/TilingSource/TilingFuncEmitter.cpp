@@ -429,6 +429,7 @@ FailureOr<std::string> EmitAbi(const TilingProgramSpec &spec) {
       << "U);\n"
       << "  if (!optiling::GetTiling(*tiling, -1, nullptr)) { return -1; }\n"
       << "  *blockDim = tiling->get_block_dim();\n"
+      << "  if (*blockDim == 0U) { return -1; }\n"
       << "  if (!CalculateWorkspaceSize(*tiling, *workspaceSize)) { return -1; }\n"
       << "  return 0;\n}\n";
   out << GenInductorTilingV2(spec.shape_params, "AutofuseTiling", "AutofuseTilingData");

@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <limits>
 #include <queue>
 #include <map>
 #include <numeric>
@@ -22,6 +23,7 @@
 #include "common_utils.h"
 #include "arg_reduce_utils.h"
 #include "node_utils.h"
+#include "common/platform_context.h"
 #include "optimize/graph_pass/softmax_pattern_fusion_pass.h"
 #include "reduce_schedule_case_generator.h"
 #include "task_generator/node_partition_utils.h"
@@ -60,6 +62,62 @@ void LogNormLoops(const char *tag, const std::vector<std::pair<af::AscNodePtr, a
            loop_start_end[i].first->GetOpDescBarePtr()->GetId(), loop_start_end[i].second->GetName().c_str(),
            loop_start_end[i].second->GetOpDescBarePtr()->GetId());
   }
+}
+
+bool TryGetReduceOutputCount(const af::AscNodePtr &node, int64_t &output_count) {
+  int64_t count = 1L;
+  for (const auto &repeat : node->outputs[0].attr.repeats) {
+    int64_t value = 0L;
+    if (!repeat.GetConstValue(value) || value <= 0L) {
+      return false;
+    }
+    if (count > std::numeric_limits<int64_t>::max() / value) {
+      return false;
+    }
+    count *= value;
+  }
+  output_count = count;
+  return true;
+}
+
+bool ShouldSkipFullyParallelBoolAnyRCoreTask(const ScheduleTask &task) {
+  bool has_any = false;
+  for (const auto &grouped_graph : task.grouped_graphs) {
+    for (const auto &node : grouped_graph.GetAllNodes()) {
+      if (!ScheduleUtils::IsReduce(node)) {
+        continue;
+      }
+      if (node->GetType() != "Any") {
+        return false;
+      }
+      const auto &input_dtype = node->inputs[0].attr.dtype;
+      if (input_dtype != ge::DT_BOOL && input_dtype != ge::DT_UINT8) {
+        return false;
+      }
+      has_any = true;
+    }
+  }
+  if (!has_any) {
+    return false;
+  }
+
+  ge::PlatformInfo platform_info;
+  if (!ge::PlatformContext::GetInstance().TryGetInitializedPlatformInfo(platform_info) || platform_info.aiv_num <= 0) {
+    return false;
+  }
+  for (const auto &grouped_graph : task.grouped_graphs) {
+    for (const auto &node : grouped_graph.GetAllNodes()) {
+      if (!ScheduleUtils::IsReduce(node)) {
+        continue;
+      }
+      int64_t output_count = 0L;
+      if (!TryGetReduceOutputCount(node, output_count) || output_count < platform_info.aiv_num) {
+        return false;
+      }
+    }
+  }
+  GELOGI("Task only contains Any and static output count reaches AIV count, skip R-core template generation.");
+  return true;
 }
 
 bool IsTailRepeatProductLargeEnough(const std::vector<ascir::SizeExpr> &repeats) {
@@ -402,6 +460,69 @@ Status ReducePartitionCaseGenerator::GeneratorAllLoadTask(ascir::HintGraph &opti
   return ge::GRAPH_SUCCESS;
 }
 
+bool ReducePartitionCaseGenerator::ShouldSkipRCoreTask(const ScheduleTask &task) {
+  for (const auto &grouped_graph : task.grouped_graphs) {
+    if (!HasReduce(grouped_graph)) {
+      continue;
+    }
+    if (!IsOnlyHasOneOrLessReduce(grouped_graph)) {
+      GELOGW("Grouped graph [%s] of graph [%s] contains more than one reduce node, skip R-core template generation.",
+             grouped_graph.GetName().c_str(), task.optimize_graph.GetName().c_str());
+      return true;
+    }
+  }
+  if (HasArgReduce(task) && !SupportsArgReduceRCore(task)) {
+    GELOGI("Task contains ArgReduce op without v2 R-core support, skip R-core template generation");
+    return true;
+  }
+  return ShouldSkipFullyParallelBoolAnyRCoreTask(task);
+}
+
+Status ReducePartitionCaseGenerator::BuildRCoreTask(ascir::HintGraph &optimize_graph, const ScheduleTask &task,
+                                                    ScheduleTask &new_task, bool &task_generated) {
+  task_generated = false;
+  std::vector<::ascir::ImplGraph> new_task_grouped_graphs;
+  std::map<size_t, std::vector<size_t>> map;
+  size_t phase_2_graph_size = 0;
+  for (size_t i = 0; i < task.grouped_graphs.size(); i++) {
+    GE_ASSERT_TRUE(IsOnlyHasOneOrLessReduce(task.grouped_graphs[i]));
+    if (!HasReduce(task.grouped_graphs[i])) {
+      ::ascir::ImplGraph graph((task.grouped_graphs[i].GetName() + "_r_multicore").c_str());
+      graph.CopyFrom(task.grouped_graphs[i]);
+      new_task_grouped_graphs.emplace_back(std::move(graph));
+      continue;
+    }
+    ascir::ImplGraph phase_graph((task.grouped_graphs[i].GetName() + "_r_multicore_phase_graph").c_str());
+    phase_graph.CopyFrom(task.grouped_graphs[i]);
+    af::AscNodePtr reduce_node;
+    for (auto node : phase_graph.GetAllNodes()) {
+      if (ScheduleUtils::IsReduce(node)) {
+        reduce_node = node;
+        break;
+      }
+    }
+    GE_CHECK_NOTNULL(reduce_node);
+    GE_ASSERT_TRUE(IsNotPartitionReduce(reduce_node, NODE_COUNT_AFTER_REDUCE));
+    ascir::ImplGraph phase_1_graph((task.grouped_graphs[i].GetName() + "_r_multicore_phase_1_graph").c_str());
+    ascir::ImplGraph phase_2_graph((task.grouped_graphs[i].GetName() + "_r_multicore_phase_2_graph").c_str());
+    GE_CHK_STATUS_RET(RMulticorePhase2Graph(phase_2_graph, phase_1_graph, phase_graph, reduce_node).Construct());
+    ascir::utils::DumpGraph(phase_2_graph, "phase2graph_construct");
+    GE_ASSERT_SUCCESS(ascgen_utils::SetTemplateSemanticNameForGraph(phase_1_graph, semantic::kReducePhase1));
+    GE_ASSERT_SUCCESS(ascgen_utils::SetTemplateSemanticNameForGraph(phase_2_graph, semantic::kReducePhase2));
+    new_task_grouped_graphs.emplace_back(std::move(phase_1_graph));
+    new_task_grouped_graphs.emplace_back(std::move(phase_2_graph));
+    map[i + phase_2_graph_size] = {i + phase_2_graph_size + 1};
+    phase_2_graph_size++;
+  }
+  if (phase_2_graph_size == 0) {
+    return ge::GRAPH_SUCCESS;
+  }
+  new_task = ScheduleTask{optimize_graph, new_task_grouped_graphs, task.score_func, map, ReduceTemplateType::kRCore};
+  new_task.semantic_name = semantic::kReduceRCore;
+  task_generated = true;
+  return ge::GRAPH_SUCCESS;
+}
+
 Status ReducePartitionCaseGenerator::GeneratorRCoreTask(ascir::HintGraph &optimize_graph,
                                                         std::vector<ScheduleTask> &tasks) const {
   std::vector<ScheduleTask> new_tasks;
@@ -410,48 +531,18 @@ Status ReducePartitionCaseGenerator::GeneratorRCoreTask(ascir::HintGraph &optimi
       continue;
     }
     // R 轴分核生成的 task 级门控: 分量结构前提与 ArgReduce 平台能力共用一次遍历检测,
-    // 满足任一条件即整体跳过, 由 Common/AllLoad 模板兜底。
+    // 满足任一条件即整体跳过, 由 Common/AllLoad 模板兜底; bool Any 达到 AIV 输出数时
+    // 跳过重型 R-core 模板, 保留单 kernel 全并行路径。
     if (ShouldSkipRCoreTask(task)) {
       continue;
     }
-    std::vector<::ascir::ImplGraph> new_task_grouped_graphs;
-    std::map<size_t, std::vector<size_t>> map;
-    size_t phase_2_graph_size = 0;
-    for (size_t i = 0; i < task.grouped_graphs.size(); i++) {
-      if (!HasReduce(task.grouped_graphs[i])) {
-        ::ascir::ImplGraph graph((task.grouped_graphs[i].GetName() + "_r_multicore").c_str());
-        graph.CopyFrom(task.grouped_graphs[i]);
-        new_task_grouped_graphs.emplace_back(std::move(graph));
-        continue;
-      }
-      ascir::ImplGraph phase_graph((task.grouped_graphs[i].GetName() + "_r_multicore_phase_graph").c_str());
-      phase_graph.CopyFrom(task.grouped_graphs[i]);
-      af::AscNodePtr reduce_node;
-      for (auto node : phase_graph.GetAllNodes()) {
-        if (ScheduleUtils::IsReduce(node)) {
-          reduce_node = node;
-          break;
-        }
-      }
-      GE_CHECK_NOTNULL(reduce_node);
-      GE_ASSERT_TRUE(IsNotPartitionReduce(reduce_node, NODE_COUNT_AFTER_REDUCE));
-      ascir::ImplGraph phase_1_graph((task.grouped_graphs[i].GetName() + "_r_multicore_phase_1_graph").c_str());
-      ascir::ImplGraph phase_2_graph((task.grouped_graphs[i].GetName() + "_r_multicore_phase_2_graph").c_str());
-      GE_CHK_STATUS_RET(RMulticorePhase2Graph(phase_2_graph, phase_1_graph, phase_graph, reduce_node).Construct());
-      ascir::utils::DumpGraph(phase_2_graph, "phase2graph_construct");
-      GE_ASSERT_SUCCESS(ascgen_utils::SetTemplateSemanticNameForGraph(phase_1_graph, semantic::kReducePhase1));
-      GE_ASSERT_SUCCESS(ascgen_utils::SetTemplateSemanticNameForGraph(phase_2_graph, semantic::kReducePhase2));
-      new_task_grouped_graphs.emplace_back(std::move(phase_1_graph));
-      new_task_grouped_graphs.emplace_back(std::move(phase_2_graph));
-      map[i + phase_2_graph_size] = {i + phase_2_graph_size + 1};
-      phase_2_graph_size++;
-    }
-    if (phase_2_graph_size == 0) {
+    ScheduleTask new_task{optimize_graph, {}, task.score_func, {}, ReduceTemplateType::kRCore};
+    bool task_generated = false;
+    GE_CHK_STATUS_RET(BuildRCoreTask(optimize_graph, task, new_task, task_generated), "BuildRCoreTask failed");
+    if (!task_generated) {
       continue;
     }
-    ScheduleTask new_task{optimize_graph, new_task_grouped_graphs, task.score_func, map, ReduceTemplateType::kRCore};
-    new_task.semantic_name = semantic::kReduceRCore;
-    new_tasks.push_back(new_task);
+    new_tasks.push_back(std::move(new_task));
   }
   tasks.insert(tasks.end(), new_tasks.begin(), new_tasks.end());
   return ge::GRAPH_SUCCESS;
@@ -498,6 +589,19 @@ Status ReducePartitionCaseGenerator::GeneratorNormRecomputeTask(ascir::HintGraph
   norm_recompute_copy_count_ = 0UL;
   GE_CHK_STATUS_RET(PartitionNormByRecompute(recompute_graph), "PartitionNormByRecompute failed");
   ascir::utils::DumpGraph(recompute_graph, "after_partition_norm_recompute");
+
+  // 兜底校验: 重计算切分只拆散 reduce 回溯命中的最近一层多输出分叉, 嵌套分叉结构(外层分叉
+  // 点与 reduce 之间存在内层分叉点, 回溯命中内层即止)处理后仍可能残留 fork-reconverge 环;
+  // 环未消解说明该图不满足重计算模板"以重算代替切环"的生成前提, 丢弃该模板交由其余模板竞争。
+  const auto residual_loops = FindNormLoops(recompute_graph);
+  if (!residual_loops.empty()) {
+    GELOGI(
+        "Graph[%s] still has %zu norm loop(s) after PartitionNormByRecompute (e.g. [%s]->[%s]), skip "
+        "NormRecompute task.",
+        recompute_graph.GetName().c_str(), residual_loops.size(), residual_loops.front().first->GetNamePtr(),
+        residual_loops.front().second->GetNamePtr());
+    return ge::GRAPH_SUCCESS;
+  }
 
   // 重计算新增节点数超上限时丢弃该模板(重算开销过大, 该图交由其余模板竞争)
   if (norm_recompute_copy_count_ > kNormRecomputeMaxAddedNodes) {
@@ -1452,33 +1556,18 @@ bool ReducePartitionCaseGenerator::HasReduce(const ascir::ImplGraph &impl_graph)
   return false;
 }
 
-// R 轴分核生成的 task 级门控, 一次遍历同时检测两个跳过条件, 满足任一即整体跳过该 task 的
-// R-core 模板生成(不报错), 由 Common/AllLoad 模板兜底:
-// 1) 某个连通分量内出现多个 reduce: 模板按"每分量至多一个 reduce"的 Phase1/Phase2 结构
-//    展开, 多 reduce 分量仅处理首个 reduce 会丢弃其余 reduce 的计算;
-// 2) 含 ArgReduce 与 ArgReduceWithValue(输出索引/值+索引的 ArgReduce 系算子)且当前平台
-//    未注册其 R 轴分核的 v2 实现(依赖 v2 平台的注册与 Reg 指令): v1 不放开, v2 放开。
-bool ReducePartitionCaseGenerator::ShouldSkipRCoreTask(const ScheduleTask &task) {
-  bool has_arg_reduce = false;
+bool ReducePartitionCaseGenerator::HasArgReduce(const ScheduleTask &task) {
   for (const auto &grouped_graph : task.grouped_graphs) {
     if (!HasReduce(grouped_graph)) {
       continue;
     }
-    if (!IsOnlyHasOneOrLessReduce(grouped_graph)) {
-      GELOGW("Grouped graph [%s] of graph [%s] contains more than one reduce node, skip R-core template generation.",
-             grouped_graph.GetName().c_str(), task.optimize_graph.GetName().c_str());
-      return true;
-    }
     for (const auto &node : grouped_graph.GetAllNodes()) {
+      // 匹配 ArgReduce 与 ArgReduceWithValue：两者都是输出索引/值+索引的 ArgReduce 系算子，
+      // 在 v2 平台放开 RCore 分核，在 v1 平台一致拦截（跨版本行为对称）。
       if (ScheduleUtils::IsReduce(node) && ascgen_utils::IsArgReduceFrontend(node->GetType())) {
-        has_arg_reduce = true;
-        break;
+        return true;
       }
     }
-  }
-  if (has_arg_reduce && !SupportsArgReduceRCore(task)) {
-    GELOGI("Task contains ArgReduce op without v2 R-core support, skip R-core template generation");
-    return true;
   }
   return false;
 }

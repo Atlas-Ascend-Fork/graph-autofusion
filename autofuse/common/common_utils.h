@@ -316,10 +316,30 @@ af::Expression GetTensorSize(const af::AscTensor &tensor);
 inline constexpr char kRuntimeAlignFuncName[] = "get_g_basen_basem_align";
 
 inline std::string RuntimeAlignExprToCode(const std::string &expr_str) {
-  if (expr_str == kRuntimeAlignFuncName) {
-    return std::string(kRuntimeAlignFuncName) + "()";
+  const std::string func_name(kRuntimeAlignFuncName);
+  const auto is_identifier_char = [](char c) {
+    return ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) || ((c >= '0') && (c <= '9')) || (c == '_');
+  };
+  std::string code;
+  size_t search_pos = 0U;
+  while (search_pos < expr_str.size()) {
+    const size_t pos = expr_str.find(func_name, search_pos);
+    if (pos == std::string::npos) {
+      code.append(expr_str, search_pos, std::string::npos);
+      break;
+    }
+    code.append(expr_str, search_pos, pos - search_pos);
+    code.append(func_name);
+    const size_t end_pos = pos + func_name.size();
+    const bool is_identifier = ((pos == 0U) || !is_identifier_char(expr_str[pos - 1U])) &&
+                               ((end_pos == expr_str.size()) || !is_identifier_char(expr_str[end_pos]));
+    const size_t next_pos = expr_str.find_first_not_of(" \t", end_pos);
+    if (is_identifier && ((next_pos == std::string::npos) || (expr_str[next_pos] != '('))) {
+      code.append("()");
+    }
+    search_pos = end_pos;
   }
-  return expr_str;
+  return code;
 }
 af::Expression CalculateOneWorkspaceSize(const af::AscNodePtr &workspace_nodes);
 af::Expression CalculateWorkspaceSize(const std::vector<af::AscNodePtr> &workspace_nodes);

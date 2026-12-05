@@ -2800,6 +2800,353 @@ Status IndirectLoadRegApiCall::EmitEmbeddingBagRowsInvocation(const TPipe &tpipe
   return af::SUCCESS;
 }
 
+namespace simt_vector_tail {
+// 输出链上 Load 的向量形态分类。
+struct SimtVectorTailLoad {
+  bool dense{false};
+  std::string gm;
+};
+
+struct SimtVectorTailOp {
+  const char *op{nullptr};
+  std::vector<std::string> inputs;
+  bool is_result{false};
+};
+
+// 输出链的向量执行计划：稠密 Load（整块搬运）、轴局部 Load（一行进 UB 后按行复制）、逐点二元运算。
+struct SimtVectorTailPlan {
+  std::vector<SimtVectorTailLoad> dense_loads;
+  std::vector<SimtVectorTailLoad> local_loads;
+  std::vector<SimtVectorTailOp> ops;
+  uint32_t span{0U};
+  uint32_t cache_bytes{0U};
+};
+
+// 视图在 gather 轴之前各维不随坐标变化、之后各维与输出同形且稠密：不同取值共后缀积个。
+bool IsSimtSuffixLocalView(const ascgen_utils::indirect_load::LogicalTensorView &view,
+                           const ascgen_utils::indirect_load::LogicalTensorView &output, int64_t axis) {
+  if (view.sizes.size() != output.sizes.size() || axis < 0L || static_cast<size_t>(axis) >= view.sizes.size()) {
+    return false;
+  }
+  af::Expression suffix = af::sym::kSymbolOne;
+  for (size_t dim = view.sizes.size(); dim-- > static_cast<size_t>(axis);) {
+    const auto dense_stride = suffix;
+    suffix = suffix * view.sizes[dim];
+    if (af::SymbolicUtils::StaticCheckEq(view.sizes[dim], output.sizes[dim]) != af::TriBool::kTrue ||
+        af::SymbolicUtils::StaticCheckEq(view.strides[dim], dense_stride) != af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  for (int64_t dim = axis; dim > 0L; --dim) {
+    const auto size = view.sizes[static_cast<size_t>(dim - 1L)];
+    const auto stride = view.strides[static_cast<size_t>(dim - 1L)];
+    if (af::SymbolicUtils::StaticCheckEq(size, af::Symbol(1)) != af::TriBool::kTrue &&
+        af::SymbolicUtils::StaticCheckEq(stride, af::sym::kSymbolZero) != af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 调度会把普通节点的视图按模板轴空间合并/拆分，dense 判定复用标量链路同一口径。
+bool IsSimtDenseLoad(const ascgen_utils::indirect_load::SimtLoadMetadata &load,
+                     const ascgen_utils::indirect_load::LogicalTensorView &output) {
+  const bool by_address = !load.use_logical_offset &&
+                          load.address_source == ascgen_utils::indirect_load::SimtLoadAddressSource::kOutputOffset;
+  return by_address || ascgen_utils::indirect_load::IsDenseEquivalentView(load.physical_view, output);
+}
+
+const char *SimtVectorOpName(const af::AscNodePtr &node) {
+  const std::string type = node->GetType();
+  static const std::map<std::string, const char *> kOps = {{"Add", "Add"}, {"Mul", "Mul"}};
+  const auto found = kOps.find(type);
+  return found == kOps.end() ? nullptr : found->second;
+}
+}  // namespace simt_vector_tail
+using namespace simt_vector_tail;
+
+bool IndirectLoadRegApiCall::ClassifySimtVectorTailLoad(const af::AscNodePtr &node, const std::string &input_dtype,
+                                                        const std::string &gm_name,
+                                                        std::map<ascir::TensorId, std::string> &names,
+                                                        SimtVectorTailPlan &plan) const {
+  const auto tensor = node->outputs()[0];
+  std::string dtype;
+  GE_ASSERT_SUCCESS(Tensor::DtypeName(tensor->attr.dtype, dtype));
+  if (dtype != input_dtype) {
+    return false;
+  }
+  const auto load = simt_output_loads_.find(node->GetName());
+  GE_ASSERT_TRUE(load != simt_output_loads_.end(), "SIMT load[%s] metadata is missing.", node->GetNamePtr());
+  // 整块搬运只能从缓冲区起点读取：带常量偏移、或偏移不能静态确定的读取保持逐元素形态。
+  af::Expression load_offset = af::ops::Zero;
+  if (node->attr.ir_attr != nullptr) {
+    (void)node->attr.ir_attr->GetAttrValue("offset", load_offset);
+  }
+  if (af::SymbolicUtils::StaticCheckEq(load_offset, af::ops::Zero) != af::TriBool::kTrue) {
+    return false;
+  }
+  SimtVectorTailLoad info;
+  info.gm = gm_name;
+  if (IsSimtDenseLoad(load->second, logical_view_.output)) {
+    info.dense = true;
+    names[tensor->attr.mem.tensor_id] = "vt_d" + std::to_string(plan.dense_loads.size());
+    plan.dense_loads.emplace_back(info);
+    return true;
+  }
+  if (IsSimtSuffixLocalView(load->second.physical_view, logical_view_.output, axis_)) {
+    names[tensor->attr.mem.tensor_id] = "vt_l" + std::to_string(plan.local_loads.size());
+    plan.local_loads.emplace_back(info);
+    return true;
+  }
+  return false;
+}
+
+// 逐点二元运算：两个操作数取自定义的名字表（取表值为 vt_g），结果为链尾时直接写输出 tile。
+bool IndirectLoadRegApiCall::PlanSimtVectorTailOp(const af::AscNodePtr &node,
+                                                  std::map<ascir::TensorId, std::string> &names,
+                                                  SimtVectorTailPlan &plan) const {
+  SimtVectorTailOp op;
+  op.op = SimtVectorOpName(node);
+  if (op.op == nullptr || node->inputs.Size() != 2UL || plan.ops.size() >= 8UL) {
+    return false;
+  }
+  for (size_t i = 0UL; i < 2UL; ++i) {
+    const auto id = node->inputs()[i]->attr.mem.tensor_id;
+    if (id == simt_value_tensor_id_) {
+      op.inputs.emplace_back("vt_g");
+      continue;
+    }
+    const auto found = names.find(id);
+    if (found == names.end()) {
+      return false;
+    }
+    op.inputs.emplace_back(found->second);
+  }
+  op.is_result = node->outputs()[0]->attr.mem.tensor_id == output_chains_[0].result_tensor_id;
+  names[node->outputs()[0]->attr.mem.tensor_id] = op.is_result ? "vt_o" : "vt_t" + std::to_string(plan.ops.size());
+  plan.ops.emplace_back(op);
+  return true;
+}
+
+bool IndirectLoadRegApiCall::PlanSimtVectorTail(const std::string &input_dtype, SimtVectorTailPlan &plan) const {
+  const auto &chain = output_chains_[0];
+  std::map<ascir::TensorId, std::string> names;
+  for (const auto &node : chain.nodes) {
+    if (af::ops::IsOps<af::ascir_op::Store>(node)) {
+      continue;
+    }
+    // Transpose / Broadcast 在 SIMT 里是纯视图变化（下标由各 Load 自己的视图决定），向量链同样透传。
+    if (af::ops::IsOps<af::ascir_op::Transpose>(node) || af::ops::IsOps<af::ascir_op::Broadcast>(node)) {
+      const auto found = names.find(node->inputs()[0]->attr.mem.tensor_id);
+      if (found == names.end()) {
+        return false;
+      }
+      names[node->outputs()[0]->attr.mem.tensor_id] = found->second;
+      continue;
+    }
+    if (simt_output_loads_.count(node->GetName()) != 0UL) {
+      // 与 Context 初始化同源：按 value tensor 找到底层 GM 张量，变量名为 global_<gm_tensor_id>。
+      const auto tensor_id = node->outputs()[0]->attr.mem.tensor_id;
+      const auto gm_meta = std::find_if(simt_gm_tensors_.begin(), simt_gm_tensors_.end(),
+                                        [tensor_id](const ascgen_utils::indirect_load::SimtGmTensorMetadata &m) {
+                                          return m.value_tensor_id == tensor_id && !m.is_scalar;
+                                        });
+      if (gm_meta == simt_gm_tensors_.end()) {
+        return false;
+      }
+      if (!ClassifySimtVectorTailLoad(node, input_dtype,
+                                      std::string(kGlobalTensorNamePrefix) + std::to_string(gm_meta->gm_tensor_id),
+                                      names, plan)) {
+        return false;
+      }
+      continue;
+    }
+    if (!PlanSimtVectorTailOp(node, names, plan)) {
+      return false;
+    }
+  }
+  return std::any_of(plan.ops.begin(), plan.ops.end(), [](const SimtVectorTailOp &op) { return op.is_result; }) &&
+         !plan.dense_loads.empty();
+}
+
+// 缓冲声明：稠密输入与输出用双缓冲队列，取表值/轴局部行及其展开、中间结果用单缓冲。
+void IndirectLoadRegApiCall::EmitSimtVectorTailLocalLoad(std::stringstream &ss, const std::string &ind,
+                                                         const std::string &input_dtype, const SimtVectorTailPlan &plan,
+                                                         size_t index) const {
+  ss << ind << "TBuf<TPosition::VECCALC> vt_l" << index << "_row_buf;" << std::endl;
+  ss << ind << "GetTPipePtr()->InitBuffer(vt_l" << index << "_row_buf, vt_span * sizeof(" << input_dtype << "));"
+     << std::endl;
+  ss << ind << "TBuf<TPosition::VECCALC> vt_l" << index << "_buf;" << std::endl;
+  ss << ind << "GetTPipePtr()->InitBuffer(vt_l" << index << "_buf, vt_count * sizeof(" << input_dtype << "));"
+     << std::endl;
+  ss << ind << "LocalTensor<" << input_dtype << "> vt_l" << index << "_row = vt_l" << index << "_row_buf.Get<"
+     << input_dtype << ">();" << std::endl;
+  ss << ind << "LocalTensor<" << input_dtype << "> vt_l" << index << " = vt_l" << index << "_buf.Get<" << input_dtype
+     << ">();" << std::endl;
+  ss << ind << "DataCopy(vt_l" << index << "_row, " << plan.local_loads[index].gm << "[0], vt_span);" << std::endl;
+  ss << ind << "const int32_t vt_ev" << index
+     << " = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));" << std::endl;
+  ss << ind << "SetFlag<HardEvent::MTE2_V>(vt_ev" << index << ");" << std::endl;
+  ss << ind << "WaitFlag<HardEvent::MTE2_V>(vt_ev" << index << ");" << std::endl;
+}
+
+void IndirectLoadRegApiCall::EmitSimtVectorTailBuffers(std::stringstream &ss, const std::string &indent,
+                                                       const std::string &input_dtype,
+                                                       const SimtVectorTailPlan &plan) const {
+  // kernel 入口按总数据量对大输入关闭了 L2 缓存；整块搬运下这会让读取落到内存，进入向量分支后恢复。
+  for (const auto &load : plan.dense_loads) {
+    ss << indent << "  " << load.gm << ".SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);" << std::endl;
+  }
+  const std::string ind = indent + "  ";
+  for (size_t i = 0UL; i < plan.dense_loads.size(); ++i) {
+    ss << ind << "TQue<QuePosition::VECIN, 2> vt_qd" << i << ";" << std::endl;
+    ss << ind << "GetTPipePtr()->InitBuffer(vt_qd" << i << ", 2U, vt_count * sizeof(" << input_dtype << "));"
+       << std::endl;
+  }
+  ss << ind << "TQue<QuePosition::VECOUT, 2> vt_qo;" << std::endl;
+  ss << ind << "GetTPipePtr()->InitBuffer(vt_qo, 2U, vt_count * sizeof(" << input_dtype << "));" << std::endl;
+  ss << ind << "TBuf<TPosition::VECCALC> vt_g_buf;" << std::endl;
+  ss << ind << "GetTPipePtr()->InitBuffer(vt_g_buf, vt_count * sizeof(" << input_dtype << "));" << std::endl;
+  ss << ind << "LocalTensor<" << input_dtype << "> vt_g = vt_g_buf.Get<" << input_dtype << ">();" << std::endl;
+  for (size_t i = 0UL; i < plan.local_loads.size(); ++i) {
+    EmitSimtVectorTailLocalLoad(ss, ind, input_dtype, plan, i);
+  }
+  size_t tmp_index = 0UL;
+  for (const auto &op : plan.ops) {
+    if (op.is_result) {
+      continue;
+    }
+    ss << ind << "TBuf<TPosition::VECCALC> vt_t" << tmp_index << "_buf;" << std::endl;
+    ss << ind << "GetTPipePtr()->InitBuffer(vt_t" << tmp_index << "_buf, vt_count * sizeof(" << input_dtype << "));"
+       << std::endl;
+    ss << ind << "LocalTensor<" << input_dtype << "> vt_t" << tmp_index << " = vt_t" << tmp_index << "_buf.Get<"
+       << input_dtype << ">();" << std::endl;
+    ++tmp_index;
+  }
+}
+
+// 单个 tile：搬运稠密输入，取表值/轴局部行按行复制展开，向量计算，结果写回 GM。
+void IndirectLoadRegApiCall::EmitSimtVectorTailTile(std::stringstream &ss, const std::string &ind,
+                                                    const std::string &input_dtype,
+                                                    const SimtVectorTailPlan &plan) const {
+  for (size_t i = 0UL; i < plan.dense_loads.size(); ++i) {
+    ss << ind << "  LocalTensor<" << input_dtype << "> vt_d" << i << " = vt_qd" << i << ".AllocTensor<" << input_dtype
+       << ">();" << std::endl;
+    ss << ind << "  DataCopy(vt_d" << i << ", " << plan.dense_loads[i].gm << "[vt_base], vt_count);" << std::endl;
+    ss << ind << "  vt_qd" << i << ".EnQue(vt_d" << i << ");" << std::endl;
+  }
+  ss << ind << "  for (uint32_t vt_r = 0U; vt_r < vt_rows; ++vt_r) {" << std::endl;
+  ss << ind << "    Copy(vt_g[vt_r * vt_span], vt_cache, vt_span);" << std::endl;
+  for (size_t i = 0UL; i < plan.local_loads.size(); ++i) {
+    ss << ind << "    Copy(vt_l" << i << "[vt_r * vt_span], vt_l" << i << "_row, vt_span);" << std::endl;
+  }
+  ss << ind << "  }" << std::endl;
+  for (size_t i = 0UL; i < plan.dense_loads.size(); ++i) {
+    ss << ind << "  vt_d" << i << " = vt_qd" << i << ".DeQue<" << input_dtype << ">();" << std::endl;
+  }
+  size_t tmp_index = 0UL;
+  for (const auto &op : plan.ops) {
+    if (op.is_result) {
+      ss << ind << "  LocalTensor<" << input_dtype << "> vt_o = vt_qo.AllocTensor<" << input_dtype << ">();"
+         << std::endl;
+    }
+    ss << ind << "  " << op.op << "(" << (op.is_result ? "vt_o" : "vt_t" + std::to_string(tmp_index)) << ", "
+       << op.inputs[0] << ", " << op.inputs[1] << ", vt_count);" << std::endl;
+    if (!op.is_result) {
+      ++tmp_index;
+    }
+  }
+  ss << ind << "  vt_qo.EnQue(vt_o);" << std::endl;
+  for (size_t i = 0UL; i < plan.dense_loads.size(); ++i) {
+    ss << ind << "  vt_qd" << i << ".FreeTensor(vt_d" << i << ");" << std::endl;
+  }
+  ss << ind << "  vt_o = vt_qo.DeQue<" << input_dtype << ">();" << std::endl;
+  ss << ind << "  DataCopy(" << std::string(kGlobalTensorNamePrefix)
+     << std::to_string(output_chains_[0].target_tensor_id) << "[vt_base], vt_o, vt_count);" << std::endl;
+  ss << ind << "  vt_qo.FreeTensor(vt_o);" << std::endl;
+}
+
+// 适用前提：输出链只有一路且直接写全局内存，写入位置等于输出下标；kernel 内没有其他片上缓冲——
+// 向量尾链按固定的缓冲预算申请，不扣除已占用的部分。
+bool IndirectLoadRegApiCall::IsSimtVectorTailApplicable(const TPipe &tpipe) const {
+  if (output_chains_.size() != 1UL || output_chains_[0].local_target || node == nullptr) {
+    return false;
+  }
+  const auto &chain = output_chains_[0];
+  const auto &sizes = logical_view_.output.sizes;
+  // 与逐元素写回同一口径：目标视图的尺寸与输出逻辑视图不同（调度合并后的视图）或步长相同时，
+  // 写入位置等于输出下标；其余情况逐元素形态要按目标步长逐维计算，整块写回无法表达。
+  const bool view_matches_logical = chain.target_sizes.size() == sizes.size() &&
+                                    chain.target_strides.size() == sizes.size() && chain.target_sizes == sizes;
+  const bool linear_store = !view_matches_logical || chain.target_strides == logical_view_.output.strides;
+  if (!linear_store || af::SymbolicUtils::StaticCheckEq(chain.target_offset, af::ops::Zero) != af::TriBool::kTrue) {
+    return false;
+  }
+  if (!tpipe.bufs.empty()) {
+    return false;
+  }
+  // 直接读取全局内存的 SIMT 输入会登记队列但不分配缓冲。
+  for (const auto &que : tpipe.ques) {
+    if (!que.second.skip_init_for_simt_direct_gm) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 输出链能全部翻译成向量指令时发射「缓存声明 + 运行期对齐判定 + tile 循环 + 逐元素回退」并返回 true。
+bool IndirectLoadRegApiCall::GenerateSimtVectorTail(
+    const TPipe &tpipe, std::stringstream &ss, const std::string &input_dtype, const std::string &body_ref,
+    const std::string &case_ref, const std::string &params_ref, const std::string &actual_size_expr,
+    const std::string &output_offset_expr, const std::string &targets_fields, const std::string &indent) const {
+  if (!IsSimtVectorTailApplicable(tpipe)) {
+    return false;
+  }
+  SimtVectorTailPlan plan;
+  plan.cache_bytes = ascgen_utils::indirect_load::CalcSimtGatherCacheBytes(node);
+  plan.span = static_cast<uint32_t>(simt_policy_.output_axis_span);
+  std::string value_dtype;
+  GE_ASSERT_SUCCESS(Tensor::DtypeName(output_chains_[0].dtype, value_dtype));
+  if (plan.cache_bytes == 0U || plan.span == 0U || value_dtype != input_dtype ||
+      !PlanSimtVectorTail(input_dtype, plan)) {
+    return false;
+  }
+  // tile = 行数 × 后缀积；所有片上缓冲合计不超过 kVectorTailUbBudgetBytes 时，从 8 行起逐次减半。
+  constexpr uint32_t kVectorTailUbBudgetBytes = 160U * 1024U;
+  constexpr uint32_t kVectorTailMaxRows = 8U;
+  const uint32_t tile_count = static_cast<uint32_t>(plan.dense_loads.size()) * 2U + 2U + 1U +
+                              static_cast<uint32_t>(plan.local_loads.size()) + static_cast<uint32_t>(plan.ops.size());
+  uint32_t rows = kVectorTailMaxRows;
+  while (rows > 1U && tile_count * rows * plan.cache_bytes > kVectorTailUbBudgetBytes) {
+    rows /= 2U;
+  }
+  const std::string ind = indent + "  ";
+  const auto neg = [this]() { return negative_index_support_ ? ", true" : ""; };
+  ss << indent << "TBuf<TPosition::VECCALC> vt_cache_buf;" << std::endl;
+  ss << indent << "GetTPipePtr()->InitBuffer(vt_cache_buf, " << plan.cache_bytes << "U);" << std::endl;
+  ss << indent << "auto vt_cache = vt_cache_buf.Get<" << input_dtype << ">();" << std::endl;
+  // 本核元素范围按 tile 对齐时取表一次进缓存、输出链按 tile 用向量指令计算；否则回退逐元素形态。
+  ss << indent << "if (static_cast<uint32_t>(" << actual_size_expr << ") % (" << rows << "U * " << plan.span
+     << "U) == 0U && static_cast<uint64_t>(" << output_offset_expr << ") % " << plan.span << "U == 0U) {" << std::endl;
+  ss << ind << "AscendC::IndirectLoadSimtFillGatherCache<" << input_dtype << ", " << body_ref << ", " << case_ref
+     << neg() << ">(input_ptr, vt_cache, context, " << params_ref << ");" << std::endl;
+  ss << ind << "constexpr uint32_t vt_span = " << plan.span << "U, vt_rows = " << rows
+     << "U, vt_count = vt_span * vt_rows;" << std::endl;
+  EmitSimtVectorTailBuffers(ss, indent, input_dtype, plan);
+  ss << ind << "const uint32_t vt_tiles = static_cast<uint32_t>(" << actual_size_expr << ") / vt_count;" << std::endl;
+  ss << ind << "for (uint32_t vt_i = 0U; vt_i < vt_tiles; ++vt_i) {" << std::endl;
+  ss << ind << "  const uint64_t vt_base = static_cast<uint64_t>(" << output_offset_expr << ") + vt_i * vt_count;"
+     << std::endl;
+  EmitSimtVectorTailTile(ss, ind, input_dtype, plan);
+  ss << ind << "}" << std::endl;
+  ss << indent << "} else {" << std::endl;
+  ss << ind << "AscendC::IndirectLoadSimt<" << input_dtype << ", " << body_ref << ", " << case_ref << neg()
+     << ">(input_ptr, " << body_ref << "::OutputTargets{" << targets_fields << "}, context, static_cast<uint32_t>("
+     << actual_size_expr << "), " << output_offset_expr << ", " << params_ref << ");" << std::endl;
+  ss << indent << "}" << std::endl;
+  return true;
+}
+
 Status IndirectLoadRegApiCall::GenerateSimtInvocation(
     const TPipe &tpipe, const std::string &input_dtype, const std::string &outer_tb_var,
     const ascgen_utils::indirect_load::SimtIndexPrepassPlan *prepass_plan, std::stringstream &ss) const {
@@ -2976,7 +3323,7 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
   const auto emit_simt_call = [&](const std::string &body_ref, const std::string &case_ref,
                                   const std::string &params_ref, const std::string &offset_arg,
                                   const std::string &indent) {
-    ss << indent << "AscendC::IndirectLoadSimt<" << input_dtype << ", " << body_ref << ", " << case_ref
+    ss << indent << "AscendC::IndirectLoadSimt" << "<" << input_dtype << ", " << body_ref << ", " << case_ref
        << (negative_index_support_ ? ", true" : "") << ">(\n";
     ss << indent << "    input_ptr, " << body_ref << "::OutputTargets{" << targets_fields << "}, context, "
        << "static_cast<uint32_t>(" << actual_size_expr << "), " << offset_arg << ", " << params_ref << ");"
@@ -3000,6 +3347,14 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
     if (IsEmbeddingBagReduceEmission()) {
       GE_ASSERT_SUCCESS(
           EmitEmbeddingBagRowsInvocation(tpipe, input_dtype, body_name, output_offset_expr, actual_size_expr, ss));
+      return af::SUCCESS;
+    }
+    // 输出链可全部用向量指令表达时，取表一次进 UB，按 tile 向量计算。
+    if (!split_local_row_store && grouped_direct_gm && node != nullptr &&
+        ascgen_utils::indirect_load::CalcSimtGatherCacheBytes(node) > 0U &&
+        GenerateSimtVectorTail(tpipe, ss, input_dtype, body_name + "<true>", "IndirectLoadSimtCase",
+                               "indirect_load_simt_params", actual_size_expr, output_offset_expr, targets_fields,
+                               "  ")) {
       return af::SUCCESS;
     }
     emit_simt_call_by_row_align(body_name, "IndirectLoadSimtCase", "indirect_load_simt_params", output_offset_expr,
@@ -3065,11 +3420,25 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
     EmitSimtPolicyParams(tpipe, simt_policy_, rank, axis_, ss, "uint32_t", "_u32");
     const std::string u32_offset_arg = "static_cast<uint32_t>(" + output_offset_expr + ")";
     ss << "  if (indirect_load_simt_use_u32) {" << std::endl;
-    emit_simt_call_by_row_align(body_name + "_u32", "IndirectLoadSimtCase_u32", "indirect_load_simt_params_u32",
-                                u32_offset_arg, "    ");
+    if (!split_local_row_store && grouped_direct_gm && node != nullptr &&
+        ascgen_utils::indirect_load::CalcSimtGatherCacheBytes(node) > 0U &&
+        GenerateSimtVectorTail(tpipe, ss, input_dtype, body_name + "_u32", "IndirectLoadSimtCase_u32",
+                               "indirect_load_simt_params_u32", actual_size_expr, u32_offset_arg, targets_fields,
+                               "    ")) {
+    } else {
+      emit_simt_call_by_row_align(body_name + "_u32", "IndirectLoadSimtCase_u32", "indirect_load_simt_params_u32",
+                                  u32_offset_arg, "      ");
+    }
     ss << "  } else {" << std::endl;
-    emit_simt_call_by_row_align(body_name + "_u64", "IndirectLoadSimtCase_u64", "indirect_load_simt_params_u64",
-                                u32_offset_arg, "    ");
+    if (!split_local_row_store && grouped_direct_gm && node != nullptr &&
+        ascgen_utils::indirect_load::CalcSimtGatherCacheBytes(node) > 0U &&
+        GenerateSimtVectorTail(tpipe, ss, input_dtype, body_name + "_u64", "IndirectLoadSimtCase_u64",
+                               "indirect_load_simt_params_u64", actual_size_expr, u32_offset_arg, targets_fields,
+                               "    ")) {
+    } else {
+      emit_simt_call_by_row_align(body_name + "_u64", "IndirectLoadSimtCase_u64", "indirect_load_simt_params_u64",
+                                  u32_offset_arg, "      ");
+    }
     ss << "  }" << std::endl;
   }
   return af::SUCCESS;

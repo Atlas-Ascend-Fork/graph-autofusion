@@ -13,14 +13,23 @@
 #include "autofuse_tiling_data.h"
 #include "tikicpulib.h"
 
+#ifdef REDUCE_ANY_FULL_PARALLEL
+extern "C" int64_t AutofuseTiling(AutofuseTilingData *tiling, uint64_t *workspaceSize, uint32_t *blockDim,
+                                  uint32_t aiv_num, uint32_t ub_size);
+#else
 extern "C" int64_t AutofuseTiling(uint32_t s0, uint32_t s1, AutofuseTilingData *tiling, uint64_t *workspaceSize,
                                   uint32_t *blockDim, uint32_t aiv_num, uint32_t ub_size);
+#endif
 extern "C" __global__ __aicore__ void KERNEL_NAME(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling);
 
 class E2EBackendReduceAnyDtypeStoreCode : public testing::Test {};
 
 TEST_F(E2EBackendReduceAnyDtypeStoreCode, CalculateCorrect) {
+#ifdef REDUCE_ANY_FULL_PARALLEL
+  constexpr int kRows = 48;
+#else
   constexpr int kRows = 2;
+#endif
   constexpr int kCols = 16;
   constexpr int kInputSize = kRows * kCols;
   uint32_t block_dim = 48;
@@ -35,7 +44,11 @@ TEST_F(E2EBackendReduceAnyDtypeStoreCode, CalculateCorrect) {
   }
 
   uint64_t workspace_size = 0;
+#ifdef REDUCE_ANY_FULL_PARALLEL
+  ASSERT_EQ(AutofuseTiling(&tiling_data, &workspace_size, &block_dim, 48, 192 * 1024), 0);
+#else
   ASSERT_EQ(AutofuseTiling(kRows, kCols, &tiling_data, &workspace_size, &block_dim, 48, 192 * 1024), 0);
+#endif
   AscendC::SetKernelMode(KernelMode::AIV_MODE);
   ICPU_RUN_KF(KERNEL_NAME, tiling_data.block_dim, reinterpret_cast<uint8_t *>(input),
               reinterpret_cast<uint8_t *>(output), nullptr, reinterpret_cast<uint8_t *>(&tiling_data));

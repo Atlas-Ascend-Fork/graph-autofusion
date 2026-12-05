@@ -13,6 +13,8 @@
  */
 
 #include <cmath>
+#include <limits>
+#include <utility>
 #include "gtest/gtest.h"
 #include "test_api_utils.h"
 #include "tikicpulib.h"
@@ -21,6 +23,8 @@
 #include "duplicate.h"
 // 保持在duplicate.h之后
 #include "compare.h"
+// int64标量大小比较（GT/GE/LE）的实现位于compare_v2.h，需保持在compare.h之后
+#include "compare_v2.h"
 
 using namespace AscendC;
 
@@ -174,6 +178,100 @@ class TestApiCompareUT : public testing::Test {
     AscendC::GmFree(param.src0);
   }
 
+  // int64 输入与标量的大小比较（LT/LE/GT/GE）：输入取值覆盖标量两侧、负数与 int64 极值。
+  // 输出预填 2，用于识别没有写入的元素；tmp_bytes 用于构造临时空间不足的场景。
+  static void CompareScalarInt64OrderTest(CMPMODE mode, uint32_t size, uint32_t tmp_bytes = TMP_UB_SIZE) {
+    CompareInputParam<uint8_t, int64_t> param{};
+    param.size = size;
+    param.mode = mode;
+    param.src1 = 5;
+    param.y = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * param.size));
+    param.exp = static_cast<bool *>(AscendC::GmAlloc(sizeof(bool) * param.size));
+    param.src0 = static_cast<int64_t *>(AscendC::GmAlloc(sizeof(int64_t) * param.size));
+    for (uint32_t i = 0; i < param.size; i++) {
+      param.src0[i] = static_cast<int64_t>(i) % 21 - 10;
+      param.y[i] = 2;
+    }
+    param.src0[0] = INT64_MIN;
+    param.src0[1] = INT64_MAX;
+    param.src0[2] = param.src1;
+    for (uint32_t i = 0; i < param.size; i++) {
+      param.exp[i] = Int64CompareExpect(mode, param.src0[i], param.src1);
+    }
+
+    // 构造Api调用函数
+    auto kernel = [&param, tmp_bytes] {
+      TPipe tpipe;
+      TBuf<TPosition::VECCALC> x1buf, ybuf, tmp;
+      tpipe.InitBuffer(x1buf, sizeof(int64_t) * param.size);
+      tpipe.InitBuffer(ybuf, sizeof(uint8_t) * AlignUp(param.size, ONE_BLK_SIZE / sizeof(uint8_t)));
+      tpipe.InitBuffer(tmp, tmp_bytes);
+
+      LocalTensor<int64_t> l_x1 = x1buf.Get<int64_t>();
+      LocalTensor<uint8_t> l_y = ybuf.Get<uint8_t>();
+      LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
+
+      GmToUb(l_x1, param.src0, param.size);
+      GmToUb(l_y, param.y, param.size);
+      CompareScalarExtend(l_y, l_x1, param.src1, param.mode, param.size, l_tmp);
+      UbToGm(param.y, l_y, param.size);
+    };
+
+    // 调用kernel
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+
+    // 验证结果
+    uint32_t diff_count = Valid(param);
+    EXPECT_EQ(diff_count, 0) << "mode " << static_cast<int>(mode) << " size " << size << " tmp_bytes " << tmp_bytes;
+    AscendC::GmFree(param.y);
+    AscendC::GmFree(param.exp);
+    AscendC::GmFree(param.src0);
+  }
+
+  // 其他类型的标量比较在分配规则给出的最小 tmp 下（int32/float 为 1120 字节，float16 为 2208 字节）结果正确。
+  // 输出预填 2，用于识别没有写入的元素。
+  template <typename I>
+  static void CompareScalarMinTmpTest(CMPMODE mode, uint32_t size, uint32_t tmp_bytes) {
+    CompareInputParam<uint8_t, I> param{};
+    param.size = size;
+    param.mode = mode;
+    CreateInput(param, 4.5f);
+    param.y = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * param.size));
+    for (uint32_t i = 0; i < param.size; i++) {
+      param.y[i] = 2;
+    }
+
+    // 构造Api调用函数
+    auto kernel = [&param, tmp_bytes] {
+      TPipe tpipe;
+      TBuf<TPosition::VECCALC> x1buf, ybuf, tmp;
+      tpipe.InitBuffer(x1buf, sizeof(I) * param.size);
+      tpipe.InitBuffer(ybuf, sizeof(uint8_t) * AlignUp(param.size, ONE_BLK_SIZE / sizeof(uint8_t)));
+      tpipe.InitBuffer(tmp, tmp_bytes);
+
+      LocalTensor<I> l_x1 = x1buf.Get<I>();
+      LocalTensor<uint8_t> l_y = ybuf.Get<uint8_t>();
+      LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
+
+      GmToUb(l_x1, param.src0, param.size);
+      GmToUb(l_y, param.y, param.size);
+      CompareScalarExtend(l_y, l_x1, param.src1, param.mode, param.size, l_tmp);
+      UbToGm(param.y, l_y, param.size);
+    };
+
+    // 调用kernel
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+
+    // 验证结果
+    uint32_t diff_count = Valid(param);
+    EXPECT_EQ(diff_count, 0) << "mode " << static_cast<int>(mode) << " tmp_bytes " << tmp_bytes;
+    AscendC::GmFree(param.y);
+    AscendC::GmFree(param.exp);
+    AscendC::GmFree(param.src0);
+  }
+
   /* -------------------- 输入是两个tensor相关的测试基础方法定义-------------------- */
 
   template <typename O, typename I>
@@ -303,6 +401,47 @@ class TestApiCompareUT : public testing::Test {
     ICPU_RUN_KF(kernel, 1);
 
     // 验证结果
+    uint32_t diff_count = Valid(param.y, param.exp, param.size);
+    EXPECT_EQ(diff_count, 0) << "of  " << param.size;
+    AscendC::GmFree(param.y);
+    AscendC::GmFree(param.exp);
+    AscendC::GmFree(param.src0);
+    AscendC::GmFree(param.src1);
+  }
+
+  /* -------------------- 特殊浮点值（NaN/Inf/±0）的 tensor-tensor 测试基础方法定义-------------------- */
+
+  template <typename O, typename I>
+  static void SpecialValueTensorCompareTest(uint32_t size, CMPMODE mode) {
+    TensorCompareInputParam<O, I> param{};
+    param.size = size;
+    param.mode = mode;
+    param.y = static_cast<O *>(AscendC::GmAlloc(sizeof(O) * param.size));
+    param.exp = static_cast<bool *>(AscendC::GmAlloc(sizeof(bool) * param.size));
+    param.src0 = static_cast<I *>(AscendC::GmAlloc(sizeof(I) * param.size));
+    param.src1 = static_cast<I *>(AscendC::GmAlloc(sizeof(I) * param.size));
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::pair<float, float> cases[] = {
+        {nan, 1.5f}, {1.5f, nan}, {nan, nan},   {2.5f, 2.5f}, {2.5f, -2.5f}, {0.0f, -0.0f},
+        {inf, inf},  {inf, -inf}, {-inf, -inf}, {nan, inf},   {inf, nan},    {-1.75f, -1.75f},
+    };
+    for (uint32_t i = 0; i < param.size; i++) {
+      auto values = cases[i % (sizeof(cases) / sizeof(cases[0]))];
+      if (i == param.size - 1) {
+        values.first = nan;  // 最后一个元素固定为 NaN，覆盖 tail 只有 1 个元素的场景
+      }
+      param.src0[i] = static_cast<I>(values.first);
+      param.src1[i] = static_cast<I>(values.second);
+      const bool equal = static_cast<float>(param.src0[i]) == static_cast<float>(param.src1[i]);
+      param.exp[i] = mode == CMPMODE::EQ ? equal : !equal;
+    }
+
+    auto kernel = [&param] { InvokeKernelWithTwoTensorInput(param); };
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+
     uint32_t diff_count = Valid(param.y, param.exp, param.size);
     EXPECT_EQ(diff_count, 0) << "of  " << param.size;
     AscendC::GmFree(param.y);
@@ -475,6 +614,13 @@ TEST_F(TestApiCompareUT, Compare_Ne_int64_uint8) {
                                 CMPMODE::NE);
   CompareTest<uint8_t, int64_t>((13 * ONE_REPEAT_BYTE_SIZE + ONE_BLK_SIZE - sizeof(int64_t)) / sizeof(int64_t),
                                 CMPMODE::NE);
+}
+// 场景25：LT-int64（a < b，交换操作数后按 GT 比较）
+TEST_F(TestApiCompareUT, Compare_Lt_int64_uint8) {
+  TensorCompareTest<uint8_t, int64_t>(ONE_REPEAT_BYTE_SIZE / sizeof(int64_t), CMPMODE::LT);
+  TensorCompareTest<uint8_t, int64_t>((ONE_REPEAT_BYTE_SIZE + ONE_BLK_SIZE) / sizeof(int64_t), CMPMODE::LT);
+  TensorCompareTest<uint8_t, int64_t>((ONE_REPEAT_BYTE_SIZE - sizeof(int64_t)) / sizeof(int64_t), CMPMODE::LT);
+  TensorCompareTest<uint8_t, int64_t>(300, CMPMODE::LT);
 }
 
 // 场景41：GE-float
@@ -912,6 +1058,32 @@ TEST_F(TestApiCompareUT, Compare_Ne_input_tensor_float_output_uint8) {
                                     CMPMODE::NE);
 }
 
+// 特殊值：浮点 NE 遇 NaN 必须为真、EQ 遇 NaN 必须为假。底层 Compare 的 NE 对 NaN 返回 0，不能直接当作 NE 结果。
+// 长度覆盖单元素 tail、不足一个 repeat、整 repeat、repeat+1、内部块边界（2688）前后以及多块。
+TEST_F(TestApiCompareUT, Compare_Ne_input_tensor_float_output_uint8_with_special_values) {
+  for (uint32_t size : {1u, 7u, 63u, 64u, 65u, 2687u, 2688u, 2689u, 5441u}) {
+    SpecialValueTensorCompareTest<uint8_t, float>(size, CMPMODE::NE);
+  }
+}
+
+TEST_F(TestApiCompareUT, Compare_Ne_input_tensor_half_output_uint8_with_special_values) {
+  for (uint32_t size : {1u, 7u, 127u, 128u, 129u, 2687u, 2688u, 2689u, 5505u}) {
+    SpecialValueTensorCompareTest<uint8_t, half>(size, CMPMODE::NE);
+  }
+}
+
+TEST_F(TestApiCompareUT, Compare_Eq_input_tensor_float_output_uint8_with_special_values) {
+  for (uint32_t size : {1u, 7u, 63u, 64u, 65u, 2687u, 2688u, 2689u, 5441u}) {
+    SpecialValueTensorCompareTest<uint8_t, float>(size, CMPMODE::EQ);
+  }
+}
+
+TEST_F(TestApiCompareUT, Compare_Eq_input_tensor_half_output_uint8_with_special_values) {
+  for (uint32_t size : {1u, 7u, 127u, 128u, 129u, 2687u, 2688u, 2689u, 5505u}) {
+    SpecialValueTensorCompareTest<uint8_t, half>(size, CMPMODE::EQ);
+  }
+}
+
 // 场景22：NE-half
 TEST_F(TestApiCompareUT, Compare_Ne_input_tensor_half_output_uint8) {
   TensorCompareTest<uint8_t, half>(ONE_BLK_SIZE / sizeof(half), CMPMODE::NE);
@@ -1153,5 +1325,74 @@ TEST_F(TestApiCompareUT, Compare_Lt_input_tensor_int32_output_uint8) {
 }
 
 /* End: 输入是两个tensor的 compare 测试--------------------------------------- */
+
+// 场景68b：int64 标量 EQ/NE 的临时空间放不下减法方案的中间结果（按每个元素 40 字节分配时不超过 58 个元素）时，
+// 退化为逐元素比较。修复前此处按 0 步长循环，设备侧死循环。
+TEST_F(TestApiCompareUT, Compare_Scalar_int64_EqNe_SmallTmp_uint8) {
+  for (CMPMODE mode : {CMPMODE::EQ, CMPMODE::NE}) {
+    // 58 个元素对应 2320 字节（放不下）；59 个元素对应 2360 字节（恰好放下一块）
+    for (uint32_t size : {32U, 58U, 59U}) {
+      CompareInputParam<uint8_t, int64_t> param{};
+      param.size = size;
+      param.mode = mode;
+      CreateInput(param, 4.5f);
+      param.y = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * param.size));
+      for (uint32_t i = 0; i < param.size; i++) {
+        param.y[i] = 2;
+      }
+
+      // 构造Api调用函数
+      auto kernel = [&param, size] {
+        TPipe tpipe;
+        TBuf<TPosition::VECCALC> x1buf, ybuf, tmp;
+        tpipe.InitBuffer(x1buf, sizeof(int64_t) * param.size);
+        tpipe.InitBuffer(ybuf, sizeof(uint8_t) * AlignUp(param.size, ONE_BLK_SIZE / sizeof(uint8_t)));
+        tpipe.InitBuffer(tmp, size * 5U * sizeof(int64_t));
+
+        LocalTensor<int64_t> l_x1 = x1buf.Get<int64_t>();
+        LocalTensor<uint8_t> l_y = ybuf.Get<uint8_t>();
+        LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
+
+        GmToUb(l_x1, param.src0, param.size);
+        GmToUb(l_y, param.y, param.size);
+        CompareScalarExtend(l_y, l_x1, param.src1, param.mode, param.size, l_tmp);
+        UbToGm(param.y, l_y, param.size);
+      };
+
+      // 调用kernel
+      AscendC::SetKernelMode(KernelMode::AIV_MODE);
+      ICPU_RUN_KF(kernel, 1);
+
+      // 验证结果
+      uint32_t diff_count = Valid(param);
+      EXPECT_EQ(diff_count, 0) << "mode " << static_cast<int>(mode) << " size " << size;
+      AscendC::GmFree(param.y);
+      AscendC::GmFree(param.exp);
+      AscendC::GmFree(param.src0);
+    }
+  }
+}
+
+// 场景68c：int32/float/float16 标量比较在分配规则给出的最小 tmp 下 6 种模式结果正确
+TEST_F(TestApiCompareUT, Compare_Scalar_MinTmp_uint8) {
+  for (CMPMODE mode : {CMPMODE::EQ, CMPMODE::NE, CMPMODE::LT, CMPMODE::LE, CMPMODE::GT, CMPMODE::GE}) {
+    CompareScalarMinTmpTest<int32_t>(mode, 32, 1120);
+    CompareScalarMinTmpTest<float>(mode, 32, 1120);
+    CompareScalarMinTmpTest<half>(mode, 32, 2208);
+  }
+}
+
+// 场景68：LT/LE/GT/GE-int64（输入是tensor和标量）
+TEST_F(TestApiCompareUT, Compare_Scalar_int64_Order_uint8) {
+  for (CMPMODE mode : {CMPMODE::LT, CMPMODE::LE, CMPMODE::GT, CMPMODE::GE}) {
+    // 整行（1088=34行）、带尾巴（1088+20，尾巴超过单块的4个元素）、只有尾巴（20、7）
+    CompareScalarInt64OrderTest(mode, 1088);
+    CompareScalarInt64OrderTest(mode, 1108);
+    CompareScalarInt64OrderTest(mode, 20);
+    CompareScalarInt64OrderTest(mode, 7);
+    // 临时空间按每个元素 40 字节分配时恰好放不下标量块加一行中间结果（32 个元素得到 1280 字节，需要 1312 字节）
+    CompareScalarInt64OrderTest(mode, 32, ONE_REPEAT_BYTE_SIZE * 5);
+  }
+}
 
 }  // namespace af

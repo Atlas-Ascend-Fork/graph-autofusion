@@ -564,11 +564,40 @@ void PrependBatchPrefixToBroadcastGraph(af::AscGraph &graph, const std::vector<i
   }
 }
 
-void BuildOutputBroadcastGraph(af::AscGraph &graph, int mask, const std::vector<int64_t> &batch_shape = {}) {
+void AddOutputBroadcastBias(af::AscGraph &graph, const af::AscNodePtr &mm) {
+  constexpr int32_t kBiasDataIndex = 3;
+  constexpr int32_t kBiasInputIndex = 2;
+  constexpr int32_t kTensorOutputIndex = 0;
+  const auto &attr = mm->outputs[kTensorOutputIndex].attr;
+  Data bias("bias", graph);
+  bias.ir_attr.SetIndex(kBiasDataIndex);
+  // Frontend hints declare the common batch/M/N scheduling domain even for
+  // rank-1 bias tensors. Preserve that domain when partitioning renumbers axes.
+  bias.attr.sched.axis = attr.axis;
+  bias.y.dtype = af::DT_FLOAT;
+  *bias.y.axis = {attr.axis.back()};
+  *bias.y.repeats = {attr.repeats.back()};
+  *bias.y.strides = {af::ops::One};
+  Load bias_load("bias_load");
+  bias_load.x = bias.y;
+  *bias_load.y.axis = {attr.axis.back()};
+  *bias_load.y.repeats = {attr.repeats.back()};
+  *bias_load.y.strides = {af::ops::One};
+  bias_load.y.dtype = af::DT_FLOAT;
+  bias_load.attr.sched.axis = attr.axis;
+  ASSERT_EQ(af::GraphUtils::AddEdge(graph.FindNode("bias_load")->GetOutDataAnchor(kTensorOutputIndex),
+                                    mm->GetInDataAnchor(kBiasInputIndex)),
+            af::GRAPH_SUCCESS);
+}
+
+void BuildOutputBroadcastGraph(af::AscGraph &graph, int mask, const std::vector<int64_t> &batch_shape = {},
+                               bool with_bias = false) {
   const bool broadcast_m = (mask & 2) != 0;
   const bool broadcast_n = (mask & 1) != 0;
   if (batch_shape.empty()) {
     ConstructMatMulAndAdd(graph);
+  } else if (with_bias) {
+    ConstructMatMulAndAdd<BatchMatMulBias>(graph);
   } else {
     ConstructMatMulAndAdd<BatchMatMul>(graph);
   }
@@ -595,6 +624,9 @@ void BuildOutputBroadcastGraph(af::AscGraph &graph, int mask, const std::vector<
   }
   if (!batch_shape.empty()) {
     PrependBatchPrefixToBroadcastGraph(graph, batch_shape);
+  }
+  if (with_bias) {
+    ASSERT_NO_FATAL_FAILURE(AddOutputBroadcastBias(graph, mm));
   }
   ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
 }
@@ -678,29 +710,47 @@ TEST_F(CubeScheduleCaseGeneratorTest, ConsumerInsertedAxisDoesNotBecomeBmmBatchA
   constexpr int64_t kFirstBatchExtent = 2;
   constexpr int64_t kSecondBatchExtent = 3;
   constexpr int kBroadcastNMask = 1;
+  constexpr int32_t kTensorOutputIndex = 0;
   for (const auto &batch_shape :
        {std::vector<int64_t>{kFirstBatchExtent}, std::vector<int64_t>{kFirstBatchExtent, kSecondBatchExtent}}) {
     SCOPED_TRACE(batch_shape.size());
-    af::AscGraph graph("bmm_consumer_inserted_axis");
-    BuildOutputBroadcastGraph(graph, kBroadcastNMask, batch_shape);
-    auto &native_output = graph.FindNode("matmul")->outputs[0].attr;
-    // The consumer has an extra trailing axis, not a native Cube batch/M/N axis.
-    native_output.axis.pop_back();
-    native_output.repeats.pop_back();
-    native_output.strides.pop_back();
+    for (const bool with_bias : {false, true}) {
+      SCOPED_TRACE(with_bias);
+      af::AscGraph graph("bmm_consumer_inserted_axis");
+      BuildOutputBroadcastGraph(graph, kBroadcastNMask, batch_shape, with_bias);
+      auto &native_output = graph.FindNode("matmul")->outputs[kTensorOutputIndex].attr;
+      // The consumer has an extra trailing axis, not a native Cube batch/M/N axis.
+      native_output.axis.pop_back();
+      native_output.repeats.pop_back();
+      native_output.strides.pop_back();
+      std::vector<ScheduleTask> tasks;
+      optimize::CubeFusionCaseGenerator generator;
+      ASSERT_EQ(generator.GeneratorTask(graph, tasks, OptimizerOptions{}), af::SUCCESS);
+      bool has_common = false;
+      for (const auto &task : tasks) {
+        has_common = has_common || task.cube_type == ascir::CubeTemplateType::kCommon;
+        for (const auto &subgraph : task.grouped_graphs) {
+          for (const auto &node : subgraph.GetAllNodes()) {
+            EXPECT_TRUE(ascir::GetCvBroadcastShape(*node).empty());
+          }
+        }
+      }
+      EXPECT_TRUE(has_common);
+    }
+  }
+}
+
+TEST_F(CubeScheduleCaseGeneratorTest, BatchMatMulBiasStaticMBroadcastKeepsUbAndCommonCandidates) {
+  constexpr int kBroadcastMMask = 2;
+  constexpr int kBroadcastMNMask = 3;
+  constexpr int64_t kBatchExtent = 4;
+  for (const int mask : {kBroadcastMMask, kBroadcastMNMask}) {
+    af::AscGraph graph("baddbmm_output_broadcast");
+    ASSERT_NO_FATAL_FAILURE(BuildOutputBroadcastGraph(graph, mask, {kBatchExtent}, true));
     std::vector<ScheduleTask> tasks;
     optimize::CubeFusionCaseGenerator generator;
     ASSERT_EQ(generator.GeneratorTask(graph, tasks, OptimizerOptions{}), af::SUCCESS);
-    bool has_common = false;
-    for (const auto &task : tasks) {
-      has_common = has_common || task.cube_type == ascir::CubeTemplateType::kCommon;
-      for (const auto &subgraph : task.grouped_graphs) {
-        for (const auto &node : subgraph.GetAllNodes()) {
-          EXPECT_TRUE(ascir::GetCvBroadcastShape(*node).empty());
-        }
-      }
-    }
-    EXPECT_TRUE(has_common);
+    CheckOutputBroadcastTasks(tasks, graph, mask);
   }
 }
 

@@ -33,7 +33,9 @@ enum class IndirectLoadSimtCase : uint8_t {
 template <IndirectLoadSimtCase Case, typename OffsetT, int32_t Rank, int32_t Axis, uint64_t InnerSpan = 0U,
           uint64_t OutputAxisSpan = 0U, uint64_t InputAxisStride = 0U, uint64_t InputAxisSpan = 0U,
           uint64_t InputStrideMask = 0U, uint64_t IndexStrideMask = 0U>
-struct IndirectLoadSimtCaseTag {};
+struct IndirectLoadSimtCaseTag {
+  static constexpr uint64_t kOutputAxisSpan = OutputAxisSpan;
+};
 
 template <int32_t Rank>
 struct IndirectLoadSimtShapeLayout {
@@ -1092,6 +1094,32 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename Fu
   }
 }
 
+// 把输出下标 [0, Span) 各自的取表值取进 UB 缓存；逐元素的取表结果只取决于 gather 轴及其后各维时，
+// 后续计算可直接按周期读缓存。
+template <uint32_t ThreadNum, uint32_t Span, typename X, typename FusedBody, typename Context, typename AddressPolicy,
+          bool NegativeSupport = false>
+__simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtCacheFillKernel(
+    __gm__ X *x, __ubuf__ X *cache, Context context, AddressPolicy address_policy) {
+  using OffsetT = typename AddressPolicy::OffsetType;
+  for (uint32_t i = threadIdx.x; i < Span; i += blockDim.x) {
+    const OffsetT output_index = static_cast<OffsetT>(i);
+    const auto address = address_policy.GetAddress(output_index);
+    // 与 IndirectLoadSimtKernel 一致：负索引先在有符号域回绕再转无符号 OffsetT。
+    const auto raw_index = FusedBody::Index(output_index, address.index_offset, context);
+    auto signed_index = raw_index;
+    if constexpr (NegativeSupport && AddressPolicy::kUsesInputAxis) {
+      signed_index =
+          IndirectLoadSimtNormalizeNegativeIndex(raw_index, static_cast<decltype(raw_index)>(context.input_axis_size));
+    }
+    const OffsetT indirect_index = static_cast<OffsetT>(signed_index);
+    OffsetT input_offset = address.input_base;
+    if constexpr (AddressPolicy::kUsesInputAxis) {
+      input_offset += indirect_index * address_policy.input_axis_stride;
+    }
+    cache[i] = x[input_offset];
+  }
+}
+
 template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
 __aicore__ inline void DispatchIndirectLoadSimt(__gm__ X *x, typename FusedBody::OutputTargets targets, Context context,
                                                 uint32_t actual_size, typename AddressPolicy::OffsetType output_offset,
@@ -1168,6 +1196,26 @@ __aicore__ inline void IndirectLoadSimt(
   } else {
     PipeBarrier<PIPE_V>();
   }
+}
+
+// 一次取表进 UB 缓存，供向量代码按周期广播读取。cache 须能容纳 CaseTag::kOutputAxisSpan 个元素；
+// 取表结果是否只随 gather 轴及其后各维变化由代码生成侧判定（CalcSimtGatherCacheBytes）。
+template <typename X, typename FusedBody, typename CaseTag, bool NegativeSupport = false, typename Context>
+__aicore__ inline void IndirectLoadSimtFillGatherCache(__gm__ X *x, LocalTensor<X> cache, Context context,
+                                                       const IndirectLoadSimtParams<CaseTag> &params) {
+  static_assert(FusedBody::kGmOutputCount > 0U && FusedBody::kUbOutputCount == 0U,
+                "IndirectLoad SIMT gather cache requires GM output targets only.");
+  using Selector = Internal::IndirectLoadSimtCaseSelector<CaseTag>;
+  using Policy = typename Selector::Policy;
+  constexpr uint32_t kSpan = static_cast<uint32_t>(CaseTag::kOutputAxisSpan);
+  static_assert(kSpan > 0U && kSpan * sizeof(X) <= 4096U,
+                "IndirectLoad SIMT gather cache span must be in (0, 4096 / sizeof(X)].");
+  constexpr uint32_t kFillThreads = kSpan <= 64U ? 64U : (kSpan <= 256U ? 256U : 1024U);
+  const typename Selector::Policy address_policy = Selector::MakePolicy(params);
+  Simt::VF_CALL<
+      Internal::IndirectLoadSimtCacheFillKernel<kFillThreads, kSpan, X, FusedBody, Context, Policy, NegativeSupport>>(
+      Simt::Dim3(kFillThreads), x, (__ubuf__ X *)cache.GetPhyAddr(), context, address_policy);
+  PipeBarrier<PIPE_ALL>();
 }
 
 template <typename X, typename FusedBody, typename CaseTag, bool NegativeSupport = false, typename Context>

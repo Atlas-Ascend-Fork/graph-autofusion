@@ -1787,6 +1787,7 @@ std::string TilingLib::GenPlainInductorTilingTail(const ascir::FusedScheduledRes
   ss << "  tiling->set_ub_size(limit->ub_size - 256);" << std::endl;
   ss << "  if (!optiling::GetTiling(*tiling, -1, nullptr)) {return -1;}" << std::endl;
   ss << "  *blockDim = tiling->get_block_dim();" << std::endl;  // Only consider 48 for now
+  AppendTilingBlockDimExportGuard(ss);
   ss << "  using namespace optiling;" << std::endl;
   ss << "  if (!GetWorkspaceSize(*tiling, *workspaceSize)) {" << std::endl;
   ss << "    return -1;" << std::endl;
@@ -1906,6 +1907,9 @@ std::string TilingLib::GenTilingFunc(const std::map<std::string, std::string> &s
   ss << pgo_shape_dim.tiling_set_shape_dim.str();
   ss << "  tiling->set_block_dim(aiv_num);" << std::endl;
   ss << "  tiling->set_ub_size(ub_size);" << std::endl;
+  if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
+    ss << "  set_g_basen_basem_align(basen_basem_align);" << std::endl;
+  }
 
   if (!ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
     ss << "  if (!optiling::GetTiling(*tiling, -1, nullptr)) {" << std::endl;
@@ -1913,6 +1917,7 @@ std::string TilingLib::GenTilingFunc(const std::map<std::string, std::string> &s
     ss << "  }" << std::endl;
   }
   ss << "  *blockDim = tiling->get_block_dim();" << std::endl;  // Only consider 48 for now
+  AppendTilingBlockDimExportGuard(ss);
   ss << "  if (!GetWorkspaceSize(*tiling, *workspaceSize) ||" << std::endl;
   ss << "      !CheckedWorkspaceAdd(*workspaceSize, 16ULL * 1024ULL * 1024ULL, *workspaceSize)) {" << std::endl;
   ss << "    return -1;" << std::endl;
@@ -2432,8 +2437,15 @@ std::string TilingLib::GenNonCubeFusionTilingBody(const ascir::FusedScheduledRes
   if (tiling_key < 0) {
     return ge::GRAPH_FAILED;
   }
-  context->SetTilingKey(static_cast<uint64_t>(tiling_key));
 )";
+    // 静态场景kernel按编译期tiling_key定制编译；动态超限场景设备侧已回落parse-tiling-data分发，
+    // 二进制仅注册默认key 0，若仍下发真实key会因运行时查不到func handle失败(ret 107000)。
+    if (ascgen_utils::IsTilingKeyCountWithinLimit(fused_schedule_result) ||
+        IsFrontendStaticSchedResult(fused_schedule_result)) {
+      ss << "  context->SetTilingKey(static_cast<uint64_t>(tiling_key));" << std::endl;
+    } else {
+      ss << "  context->SetTilingKey(0U);" << std::endl;
+    }
     if (ShouldLogTilingKeyComponents(fused_schedule_result)) {
       ss << GenTilingKeyComponentLog(fused_schedule_result);
     }

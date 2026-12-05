@@ -427,4 +427,11 @@ void AppendCvIterBatchUbStageSize(std::stringstream &ss, const std::string &tili
         "  }\n";
 }
 
+void AppendTilingBlockDimExportGuard(std::stringstream &ss) {
+  ss << "  if (*blockDim == 0U) {" << std::endl;
+  ss << "    OP_LOGE(OP_NAME, \"AutofuseTiling selected zero block_dim.\");" << std::endl;
+  ss << "    return -1;" << std::endl;
+  ss << "  }" << std::endl;
+}
+
 }  // namespace codegen

@@ -10,6 +10,7 @@
 
 #include "gtest/gtest.h"
 #include "base/base_types.h"
+#include "common_utils.h"
 #define private public
 #include "generator/solver_pass_gen/general_solver/general_solver_gen.h"
 
@@ -423,4 +424,54 @@ TEST_F(UTTEST_GENERAL_SOLVER_GEN_02, test_create_config) {
 
   solver_->CreateConfig();
   EXPECT_EQ(solver_->invoke_codes_, expect_codes);
+}
+
+TEST_F(UTTEST_GENERAL_SOLVER_GEN_02, test_runtime_align_expr_to_code) {
+  const std::string func_name = ascgen_utils::kRuntimeAlignFuncName;
+  EXPECT_EQ(ascgen_utils::RuntimeAlignExprToCode(func_name), func_name + "()");
+  EXPECT_EQ(ascgen_utils::RuntimeAlignExprToCode("(2 * " + func_name + ") / x0"), "(2 * " + func_name + "()) / x0");
+  EXPECT_EQ(ascgen_utils::RuntimeAlignExprToCode(func_name + " ()"), func_name + " ()");
+  const std::string similar_identifiers = "prefix_" + func_name + " " + func_name + "_suffix";
+  EXPECT_EQ(ascgen_utils::RuntimeAlignExprToCode(similar_identifiers), similar_identifiers);
+}
+
+TEST_F(UTTEST_GENERAL_SOLVER_GEN_02, test_general_solver_emits_runtime_align_function_calls) {
+  GeneralSolverGen solver("Case0", "TilingData");
+  const Expr x0 = CreateExpr("x0");
+  const Expr runtime_align = CreateExpr(ascgen_utils::kRuntimeAlignFuncName);
+  solver.SetSearchArgs({x0});
+  solver.SetObj({{PipeType::AIC_MTE1, x0 * runtime_align}});
+  solver.SetBufferCons({{HardwareDef::UB, x0 * runtime_align}});
+  solver.SetCutCons({(x0 * runtime_align) - CreateExpr(128)});
+  solver.SetExprRelation({{x0, x0 * runtime_align}}, {{x0, x0}});
+  solver.SetMaxValue({{x0, CreateExpr(128) / runtime_align}});
+  solver.SetMinValue({{x0, CreateExpr(1) / runtime_align}});
+  solver.SetInitValue({{x0, CreateExpr(64) / runtime_align}});
+  solver.SetInnestDim({x0});
+  solver.SetHeadCost(CreateExpr(1));
+
+  const std::string generated_code = solver.GenSolverClassImpl() + solver.GenSolverFuncImpl();
+  const std::string func_name = ascgen_utils::kRuntimeAlignFuncName;
+  size_t pos = 0U;
+  while ((pos = generated_code.find(func_name, pos)) != std::string::npos) {
+    const size_t end_pos = pos + func_name.size();
+    ASSERT_LE(end_pos + 2U, generated_code.size());
+    EXPECT_EQ(generated_code.substr(end_pos, 2U), "()");
+    pos = end_pos + 2U;
+  }
+  EXPECT_NE(generated_code.find(func_name + "()"), std::string::npos);
+  EXPECT_EQ(generated_code.find(func_name + "()()"), std::string::npos);
+}
+
+TEST_F(UTTEST_GENERAL_SOLVER_GEN_02, test_core_num_member_uses_double_arithmetic) {
+  GeneralSolverGen solver("Case0", "TilingData");
+  solver.SetBufferCons({{HardwareDef::CORENUM, CreateExpr(0)}});
+
+  solver.GenClassDef();
+  EXPECT_NE(solver.impl_codes_.find("double block_dim{0};"), std::string::npos);
+  EXPECT_EQ(solver.impl_codes_.find("uint64_t block_dim{0};"), std::string::npos);
+
+  solver.impl_codes_.clear();
+  solver.GenBuffFunc();
+  EXPECT_NE(solver.impl_codes_.find("return (-1 * block_dim);"), std::string::npos);
 }

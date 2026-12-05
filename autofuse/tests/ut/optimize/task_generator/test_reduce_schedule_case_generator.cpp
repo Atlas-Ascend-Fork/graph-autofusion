@@ -13,11 +13,13 @@
 #include "ascir_ops_utils.h"
 #include "ascir_utils.h"
 #include "asc_graph_utils.h"
+#include "ascgraph_info_complete.h"
 #include "ascir_ops.h"
 #include "common_utils.h"
 #include "task_generator/schedule_case_generator.h"
 #include "task_generator/reduce_schedule_case_generator.h"
 #include "asc_graph_builder.h"
+#include "common/platform_context.h"
 
 namespace schedule {
 using namespace optimize;
@@ -81,6 +83,13 @@ bool HasReduceTemplateType(const std::vector<ScheduleTask> &tasks, ReduceTemplat
   }
   return false;
 }
+
+class PlatformContextReset {
+ public:
+  ~PlatformContextReset() {
+    ge::PlatformContext::GetInstance().Reset();
+  }
+};
 
 // 统计公共任务(kCommon)各子图内指定名字的节点个数: 子图划分与子图内合并动作都作用在
 // 公共任务上, RCore/AllLoad 任务由其派生, 不计入避免重复统计
@@ -747,6 +756,124 @@ TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NoAllLoadForEmptyRepeats) {
   EXPECT_FALSE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
 }
 
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_SkipRCoreForFullyParallelAny) {
+  PlatformContextReset platform_reset;
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.aiv_num = 48;
+  platform_info.ub_size = 245760;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  auto graph = AscGraphBuilder("reduce_skip_rcore_for_fully_parallel_any")
+                   .Loops({Sym(48), Sym(64)})
+                   .Data("data", 0, ge::DT_UINT8)
+                   .Load("load", "data")
+                   .Reduce<af::ascir_op::Any>("any", "load", {1})
+                   .Store("store", "any")
+                   .Output("output", "store", 0, ge::DT_UINT8)
+                   .Build();
+  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
+  EXPECT_FALSE(HasReduceTemplateType(tasks, ReduceTemplateType::kRCore));
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_KeepsRCoreWhenAnyOutputIsSmall) {
+  PlatformContextReset platform_reset;
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.aiv_num = 48;
+  platform_info.ub_size = 245760;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  auto graph = AscGraphBuilder("reduce_keeps_rcore_when_any_output_is_small")
+                   .Loops({Sym(16), Sym(64)})
+                   .Data("data", 0, ge::DT_UINT8)
+                   .Load("load", "data")
+                   .Reduce<af::ascir_op::Any>("any", "load", {1})
+                   .Store("store", "any")
+                   .Output("output", "store", 0, ge::DT_UINT8)
+                   .Build();
+  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kRCore));
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_KeepsRCoreWhenAnyIsDynamic) {
+  PlatformContextReset platform_reset;
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.aiv_num = 48;
+  platform_info.ub_size = 245760;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  auto output_size = Sym("output_size");
+  auto graph = AscGraphBuilder("reduce_keeps_rcore_when_any_is_dynamic")
+                   .Loops({output_size, Sym(64)})
+                   .Data("data", 0, ge::DT_UINT8)
+                   .Load("load", "data")
+                   .Reduce<af::ascir_op::Any>("any", "load", {1})
+                   .Store("store", "any")
+                   .Output("output", "store", 0, ge::DT_UINT8)
+                   .Build();
+  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kRCore));
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_KeepsRCoreForInt64Any) {
+  PlatformContextReset platform_reset;
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.aiv_num = 48;
+  platform_info.ub_size = 245760;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  auto graph = AscGraphBuilder("reduce_keeps_rcore_for_int64_any")
+                   .Loops({Sym(48), Sym(64)})
+                   .Data("data", 0, ge::DT_INT64)
+                   .Load("load", "data")
+                   .Reduce<af::ascir_op::Any>("any", "load", {1})
+                   .Store("store", "any")
+                   .Output("output", "store", 0, ge::DT_INT64)
+                   .Build();
+  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kRCore));
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_KeepsRCoreWhenPlatformInfoIsUnavailable) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+
+  auto graph = AscGraphBuilder("reduce_keeps_rcore_when_platform_info_unavailable")
+                   .Loops({Sym(48), Sym(64)})
+                   .Data("data", 0, ge::DT_UINT8)
+                   .Load("load", "data")
+                   .Reduce<af::ascir_op::Any>("any", "load", {1})
+                   .Store("store", "any")
+                   .Output("output", "store", 0, ge::DT_UINT8)
+                   .Build();
+  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kRCore));
+}
+
 TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_AllLoadForSoftmaxWithUnchangedTailRepeat) {
   af::AscGraph graph("reduce_all_load_for_softmax_with_unchanged_tail_repeat");
   ConstructFourAxisSoftmax(graph);
@@ -1386,5 +1513,42 @@ TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormRecompute_SameConsumerEdg
   EXPECT_EQ(GetInputSourceName(sq_node, 0UL), q_copies[0]->GetName());
   EXPECT_EQ(GetInputSourceName(sq_node, 1UL), q_copies[0]->GetName());
   EXPECT_EQ(GetInputSourceName(z_node, 0UL), "q");
+}
+
+// 嵌套分叉结构: 外层 load0 分叉 {element0, element1}, 内层 element1 分叉 {reduce0, reduce1},
+// element0 分支与 reduce0 分支在 merge 汇聚(存在经过 load0 的 norm 环):
+//   load0 ──► element0 ─────────────────► merge ──► store0 ──► output0
+//     │                                       ▲
+//     └──► element1 ──► reduce0 ──────────────┘
+//                 └──► reduce1 ──► store1 ──► output1
+// FindInputMultiOutputNode 从 reduce0 沿输入方向 BFS 命中最近的(内层)多输出节点 element1 即止,
+// 外层分叉点 load0 被遮蔽: 重计算切分只拆散 element1 的分叉(reduce1 改接副本链), 原 load0 的
+// 两个消费者 element0/原 element1 均未改接, 经 load0 的 fork-reconverge 环残留。
+// 兜底校验检出残留环, 判定不符合重计算模板生成条件, 丢弃该模板, 图由 Common/AllLoad 兜底。
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormRecompute_NestedForkResidualLoopDropsTask) {
+  auto graph = AscGraphBuilder("reduce_norm_recompute_nested_fork_residual_loop")
+                   .Loops({Sym(128), Sym(64)})
+                   .Data("data0", 0)
+                   .Load("load0", "data0")
+                   .Abs("element0", "load0")
+                   .Relu("element1", "load0")
+                   .Sum("reduce0", "element1", {1})
+                   .Sum("reduce1", "element1", {1})
+                   .Mul("merge", "element0", "reduce0")
+                   .Store("store0", "merge")
+                   .Output("output0", "store0", 0)
+                   .Store("store1", "reduce1")
+                   .Output("output1", "store1", 1)
+                   .Build();
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+
+  // 残留环未消解, NormRecompute 模板被兜底丢弃
+  EXPECT_EQ(FindTaskBySemanticName(tasks, ascgen_utils::template_semantic::kReduceNormRecompute), nullptr);
+  // 图仍由其余模板兜底
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
 }
 }  // namespace schedule

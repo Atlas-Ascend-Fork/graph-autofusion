@@ -673,7 +673,7 @@ inline __aicore__ void CompareExtendInt32(const AscendC::LocalTensor<uint8_t> &d
   }
 }
 
-// int64 比较（EQ/NE/GT/GE/LE）的临时空间需求。必须与下面 *Once 实现里的 carve 逻辑严格一致，
+// int64 比较（EQ/NE/LT/LE/GT/GE）的临时空间需求。必须与下面 *Once 实现里的 carve 逻辑严格一致，
 // 用于按 tmp_buf 实际可用大小对 repeat_times 分块，避免调用方少配 tmp_buf 时读写越界。
 inline __aicore__ uint32_t Int64CompareAlignedBytes(uint32_t bytes) {
   return (bytes + ONE_BLK_SIZE - 1U) / ONE_BLK_SIZE * ONE_BLK_SIZE;
@@ -958,7 +958,7 @@ inline __aicore__ void CompareExtendInt64EqNeOnce(const AscendC::LocalTensor<uin
 }
 
 // last_axis 不足一个 repeat（< 32 个 int64 元素）时：逐元素标量比较（EQ/NE）。
-// 与 GtGeLe 尾块同理：尾块行宽不是 8 B 的整数 block，向量实现的打包/步长无法同时自洽。
+// 与 Ordering 尾块同理：尾块行宽不是 8 B 的整数 block，向量实现的打包/步长无法同时自洽。
 template <CMPMODE mode>
 inline __aicore__ void CompareExtendInt64EqNeTail(const AscendC::LocalTensor<uint8_t> &dst,
                                                   const AscendC::LocalTensor<int64_t> &src0,
@@ -973,7 +973,8 @@ inline __aicore__ void CompareExtendInt64EqNeTail(const AscendC::LocalTensor<uin
     const uint32_t output_base = row * output_last_dim_stride;
     for (uint32_t idx = 0U; idx < last_axis; ++idx) {
       const int64_t value0 = src0.GetValue(input_base + idx);
-      const int64_t value1 = src1_is_one_block ? src1.GetValue(idx) : src1.GetValue(input_base + idx);
+      // 单块数据源只有首个 int64 有效，不能随 idx 前移（idx >= 4 会读到块外）
+      const int64_t value1 = src1_is_one_block ? src1.GetValue(0) : src1.GetValue(input_base + idx);
       const bool equal = (value0 == value1);
       const uint8_t result =
           (mode == CMPMODE::EQ) ? static_cast<uint8_t>(equal ? 1 : 0) : static_cast<uint8_t>(equal ? 0 : 1);
@@ -1017,8 +1018,8 @@ inline __aicore__ void CompareExtendInt64EqNe(const AscendC::LocalTensor<uint8_t
   }
 }
 
-// GtGeLe 计算的中间缓冲布局：按 repeat_times × max(last_axis, elem_in_one_repeat) 切分 tmp_buf
-struct Int64GtGeLeCtx {
+// Ordering 计算的中间缓冲布局：按 repeat_times × max(last_axis, elem_in_one_repeat) 切分 tmp_buf
+struct Int64OrderingCtx {
   AscendC::LocalTensor<uint16_t> src0_bits;
   AscendC::LocalTensor<uint16_t> src1_bits;
   AscendC::LocalTensor<int32_t> sub_res;
@@ -1029,7 +1030,7 @@ struct Int64GtGeLeCtx {
 };
 
 // 一次比较调用的行布局参数：三个分支仅在这些量上不同
-struct Int64GtGeLeRowParams {
+struct Int64OrderingRowParams {
   uint32_t mask;              // 本段有效元素数
   uint8_t calc_stride;        // 中间缓冲（sign/value）的 repeat 步长，单位 block
   uint8_t result_stride;      // sign_res 累加与回写的 repeat 步长，单位 block
@@ -1037,13 +1038,13 @@ struct Int64GtGeLeRowParams {
   uint8_t dst_repeat_stride;  // 输出张量的 repeat 步长，单位 block
 };
 
-inline __aicore__ Int64GtGeLeCtx MakeInt64GtGeLeCtx(AscendC::LocalTensor<uint8_t> &tmp_buf, uint32_t repeat_times,
-                                                    uint32_t last_axis) {
+inline __aicore__ Int64OrderingCtx MakeInt64OrderingCtx(AscendC::LocalTensor<uint8_t> &tmp_buf, uint32_t repeat_times,
+                                                        uint32_t last_axis) {
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
   const uint32_t lanes = last_axis < elem_in_one_repeat ? elem_in_one_repeat : last_axis;
   const uint32_t quadruple_cal_cnt = 4U * repeat_times * lanes;
   const uint32_t double_cal_cnt = 2U * repeat_times * lanes;
-  Int64GtGeLeCtx ctx;
+  Int64OrderingCtx ctx;
   uint32_t offset = 0U;
   ctx.src0_bits = KernelUtils::NewTensor<uint16_t>(tmp_buf, offset, quadruple_cal_cnt);
   offset += DivCeil(quadruple_cal_cnt * sizeof(uint16_t), ONE_BLK_SIZE) * ONE_BLK_SIZE;
@@ -1061,11 +1062,11 @@ inline __aicore__ Int64GtGeLeCtx MakeInt64GtGeLeCtx(AscendC::LocalTensor<uint8_t
 }
 
 // 步骤 1~8：符号位与数值位分别相减、转 half、加权求和，结果落在 ctx.sign_res / ctx.value_res
-inline __aicore__ void CompareInt64GtGeLeRows(Int64GtGeLeCtx &ctx, const AscendC::LocalTensor<int64_t> &src0_row,
-                                              const AscendC::LocalTensor<int64_t> &src1_row, const uint32_t mask,
-                                              const uint32_t repeat_times, const uint8_t src_repeat_stride,
-                                              const uint8_t calc_stride, const uint8_t value_src_stride,
-                                              const bool src0_is_one_block, const bool src1_is_one_block) {
+inline __aicore__ void CompareInt64OrderingRows(Int64OrderingCtx &ctx, const AscendC::LocalTensor<int64_t> &src0_row,
+                                                const AscendC::LocalTensor<int64_t> &src1_row, const uint32_t mask,
+                                                const uint32_t repeat_times, const uint8_t src_repeat_stride,
+                                                const uint8_t calc_stride, const uint8_t value_src_stride,
+                                                const bool src0_is_one_block, const bool src1_is_one_block) {
   AscendC::LocalTensor<int32_t> src0_bits_tmp = ctx.src0_bits.ReinterpretCast<int32_t>();
   AscendC::LocalTensor<int32_t> src1_bits_tmp = ctx.src1_bits.ReinterpretCast<int32_t>();
   // step 1. 取 src0 / src1 的符号位
@@ -1085,11 +1086,14 @@ inline __aicore__ void CompareInt64GtGeLeRows(Int64GtGeLeCtx &ctx, const AscendC
   // step 5. 取 src0 / src1 的数值位
   AscendC::Duplicate(ctx.inner_dup, uint32_t(0x7FFFFFFF), ctx.inner_dup.GetSize());
   AscendC::PipeBarrier<PIPE_V>();
-  repeat_params = {1, 1, 1, calc_stride, src_repeat_stride, src_repeat_stride};
+  // 掩码 inner_dup 是同一数值的填充，repeat 步长取 0，每个 repeat 都读其首个 repeat 范围。
+  // 不能让它随输入行步长 src_repeat_stride 前移：inner_dup 的容量按中间结果的行步长规划，
+  // 输入行步长更大时，一次处理的行数较多后最后几行会读到缓冲区之外。
+  repeat_params = {1, 1, 1, calc_stride, src_repeat_stride, 0};
   AscendC::LocalTensor<uint16_t> src0_tmp = src0_row.ReinterpretCast<uint16_t>();
   AscendC::And(ctx.src0_bits, src0_tmp, ctx.inner_dup_tmp, mask * 4, repeat_times, repeat_params);
   if (src1_is_one_block) {
-    repeat_params = {1, 0, 1, calc_stride, 0, src_repeat_stride};
+    repeat_params = {1, 0, 1, calc_stride, 0, 0};
   }
   AscendC::LocalTensor<uint16_t> src1_tmp = src1_row.ReinterpretCast<uint16_t>();
   AscendC::And(ctx.src1_bits, src1_tmp, ctx.inner_dup_tmp, mask * 4, repeat_times, repeat_params);
@@ -1110,28 +1114,39 @@ inline __aicore__ void CompareInt64GtGeLeRows(Int64GtGeLeCtx &ctx, const AscendC
                            half(4), half(1));
 }
 
-// 步骤 9~10：符号位与数值位结果相加，按 GT / (GE|LE) 归一化成 0/1 后 cast 写回 dst_row
+// 步骤 9~10：符号位与数值位结果相加，按 LT / GT / GE / LE 归一化成 0/1 后 cast 写回 dst_row
 template <CMPMODE mode>
-inline __aicore__ void FinishInt64GtGeLeRow(Int64GtGeLeCtx &ctx, const AscendC::LocalTensor<uint8_t> &dst_row,
-                                            const Int64GtGeLeRowParams &row, const uint32_t repeat_times,
-                                            const uint32_t out_cnt) {
+inline __aicore__ void FinishInt64OrderingRow(Int64OrderingCtx &ctx, const AscendC::LocalTensor<uint8_t> &dst_row,
+                                              const Int64OrderingRowParams &row, const uint32_t repeat_times,
+                                              const uint32_t out_cnt) {
   BinaryRepeatParams repeat_params = {1, 1, 1, row.result_stride, 4, 4};
   AscendC::PipeBarrier<PIPE_V>();
   AscendC::Add(ctx.sign_res, ctx.sign_res, ctx.value_res, row.mask, repeat_times, repeat_params);
   AscendC::PipeBarrier<PIPE_V>();
   UnaryRepeatParams unary_repeat_params = {1, 1, row.result_stride, row.result_stride};
+  if constexpr (mode == CMPMODE::LE) {
+    // LE：src0 - src1 <= 0，等价于差值取反后按 GE 归一化
+    AscendC::Muls(ctx.sign_res, ctx.sign_res, half(-1), row.mask, repeat_times, unary_repeat_params);
+    AscendC::PipeBarrier<PIPE_V>();
+  }
   if (mode == CMPMODE::GT) {
     // GT：差值 > 0 记 1，其余记 0
     AscendC::Maxs(ctx.sign_res, ctx.sign_res, half(0), row.mask, repeat_times, unary_repeat_params);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Mins(ctx.sign_res, ctx.sign_res, half(1), row.mask, repeat_times, unary_repeat_params);
   } else {
-    // GE / LE：差值加 1 后夹到 [0, 1]
+    // 先把差值夹到 [-1, 0]
     AscendC::Maxs(ctx.sign_res, ctx.sign_res, half(-1), row.mask, repeat_times, unary_repeat_params);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Mins(ctx.sign_res, ctx.sign_res, half(0), row.mask, repeat_times, unary_repeat_params);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Adds(ctx.sign_res, ctx.sign_res, half(1), row.mask, repeat_times, unary_repeat_params);
+    if (mode == CMPMODE::LT) {
+      // LT：差值 < 0 记 1，其余记 0
+      AscendC::Muls(ctx.sign_res, ctx.sign_res, half(-1), row.mask, repeat_times, unary_repeat_params);
+    } else {
+      // GE（LE 的差值已取反）：差值加 1 后夹到 [0, 1]
+      AscendC::Adds(ctx.sign_res, ctx.sign_res, half(1), row.mask, repeat_times, unary_repeat_params);
+    }
   }
   // step 10. cast 成 int8 写回输出
   unary_repeat_params = {1, 1, row.dst_repeat_stride, row.result_stride};
@@ -1140,31 +1155,31 @@ inline __aicore__ void FinishInt64GtGeLeRow(Int64GtGeLeCtx &ctx, const AscendC::
 }
 
 template <CMPMODE mode>
-inline __aicore__ void CompareExtendInt64GtGeLeOnce(const AscendC::LocalTensor<uint8_t> &dst,   // output
-                                                    const AscendC::LocalTensor<int64_t> &src0,  // input 0 is a tensor
-                                                    const AscendC::LocalTensor<int64_t> &src1,  // input 1 is a tensor
-                                                    const uint8_t repeat_times, const uint32_t last_axis,
-                                                    const uint32_t input_last_dim_stride,
-                                                    const uint32_t output_last_dim_stride,
-                                                    AscendC::LocalTensor<uint8_t> &tmp_buf,
-                                                    const bool src1_is_one_block,
-                                                    const uint32_t output_mask_count = 0U) {
+inline __aicore__ void CompareExtendInt64OrderingOnce(const AscendC::LocalTensor<uint8_t> &dst,   // output
+                                                      const AscendC::LocalTensor<int64_t> &src0,  // input 0 is a tensor
+                                                      const AscendC::LocalTensor<int64_t> &src1,  // input 1 is a tensor
+                                                      const uint8_t repeat_times, const uint32_t last_axis,
+                                                      const uint32_t input_last_dim_stride,
+                                                      const uint32_t output_last_dim_stride,
+                                                      AscendC::LocalTensor<uint8_t> &tmp_buf,
+                                                      const bool src1_is_one_block,
+                                                      const uint32_t output_mask_count = 0U) {
   const uint8_t dst_repeat_stride = output_last_dim_stride / ONE_BLK_SIZE;  // 输出均为 uint8_t，无需乘类型大小
   const uint8_t src_repeat_stride = input_last_dim_stride * sizeof(int64_t) / ONE_BLK_SIZE;
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
-  Int64GtGeLeCtx ctx = MakeInt64GtGeLeCtx(tmp_buf, repeat_times, last_axis);
+  Int64OrderingCtx ctx = MakeInt64OrderingCtx(tmp_buf, repeat_times, last_axis);
 
   if (last_axis < elem_in_one_repeat) {
     // 整行一次处理：中间缓冲按 ceil(mask/32) block 取步长；sign_res 累加与回写按 ceil(mask/16) block 取步长，
     // 否则 last_axis 不是 16 的整数倍时 repeat 之间会互相覆盖。
     const uint8_t calc_stride = static_cast<uint8_t>(DivCeil(last_axis, (ONE_BLK_SIZE / sizeof(uint64_t))));
     // 小轴分支 step 6 的操作数 stride 与 And 一致，取 src_repeat_stride
-    Int64GtGeLeRowParams row{last_axis, calc_stride,
-                             static_cast<uint8_t>(DivCeil(last_axis, (ONE_BLK_SIZE / sizeof(half)))), src_repeat_stride,
-                             dst_repeat_stride};
-    CompareInt64GtGeLeRows(ctx, src0, src1, row.mask, repeat_times, src_repeat_stride, row.calc_stride,
-                           row.value_src_stride, src0.GetSize() * sizeof(int64_t) == ONE_BLK_SIZE, src1_is_one_block);
-    FinishInt64GtGeLeRow<mode>(ctx, dst, row, repeat_times, output_mask_count == 0U ? row.mask : output_mask_count);
+    Int64OrderingRowParams row{last_axis, calc_stride,
+                               static_cast<uint8_t>(DivCeil(last_axis, (ONE_BLK_SIZE / sizeof(half)))),
+                               src_repeat_stride, dst_repeat_stride};
+    CompareInt64OrderingRows(ctx, src0, src1, row.mask, repeat_times, src_repeat_stride, row.calc_stride,
+                             row.value_src_stride, src0.GetSize() * sizeof(int64_t) == ONE_BLK_SIZE, src1_is_one_block);
+    FinishInt64OrderingRow<mode>(ctx, dst, row, repeat_times, output_mask_count == 0U ? row.mask : output_mask_count);
     return;
   }
 
@@ -1176,33 +1191,33 @@ inline __aicore__ void CompareExtendInt64GtGeLeOnce(const AscendC::LocalTensor<u
     // step 6 的操作数同用该步长；sign/value（half 域）累加与写回恒为 2 个 block
     const uint32_t mask = elem_in_one_repeat;
     const uint8_t seg_calc_stride = static_cast<uint8_t>(DivCeil(mask, (ONE_BLK_SIZE / sizeof(uint64_t))));
-    Int64GtGeLeRowParams row{mask, seg_calc_stride, 2U, seg_calc_stride, dst_repeat_stride};
+    Int64OrderingRowParams row{mask, seg_calc_stride, 2U, seg_calc_stride, dst_repeat_stride};
     const bool src0_is_one_block = src0[outer_for * elem_in_one_repeat].GetSize() * sizeof(int64_t) == ONE_BLK_SIZE;
-    CompareInt64GtGeLeRows(ctx, src0[outer_for * elem_in_one_repeat],
-                           src1_is_one_block ? src1 : src1[outer_for * elem_in_one_repeat], mask, repeat_times,
-                           src_repeat_stride, row.calc_stride, row.value_src_stride, src0_is_one_block,
-                           src1_is_one_block);
-    FinishInt64GtGeLeRow<mode>(ctx, dst[outer_for * elem_in_one_repeat], row, repeat_times, mask);
+    CompareInt64OrderingRows(ctx, src0[outer_for * elem_in_one_repeat],
+                             src1_is_one_block ? src1 : src1[outer_for * elem_in_one_repeat], mask, repeat_times,
+                             src_repeat_stride, row.calc_stride, row.value_src_stride, src0_is_one_block,
+                             src1_is_one_block);
+    FinishInt64OrderingRow<mode>(ctx, dst[outer_for * elem_in_one_repeat], row, repeat_times, mask);
   }
   if (element_reminder != 0U) {
     const uint8_t seg_calc_stride = static_cast<uint8_t>(DivCeil(element_reminder, (ONE_BLK_SIZE / sizeof(uint64_t))));
-    Int64GtGeLeRowParams row{element_reminder, seg_calc_stride, 2U, seg_calc_stride, dst_repeat_stride};
+    Int64OrderingRowParams row{element_reminder, seg_calc_stride, 2U, seg_calc_stride, dst_repeat_stride};
     const bool src0_is_one_block =
         src0[element_extent * elem_in_one_repeat].GetSize() * sizeof(int64_t) == ONE_BLK_SIZE;
-    CompareInt64GtGeLeRows(ctx, src0[element_extent * elem_in_one_repeat],
-                           src1_is_one_block ? src1 : src1[element_extent * elem_in_one_repeat], element_reminder,
-                           repeat_times, src_repeat_stride, row.calc_stride, row.value_src_stride, src0_is_one_block,
-                           src1_is_one_block);
-    FinishInt64GtGeLeRow<mode>(ctx, dst[element_extent * elem_in_one_repeat], row, repeat_times, element_reminder);
+    CompareInt64OrderingRows(ctx, src0[element_extent * elem_in_one_repeat],
+                             src1_is_one_block ? src1 : src1[element_extent * elem_in_one_repeat], element_reminder,
+                             repeat_times, src_repeat_stride, row.calc_stride, row.value_src_stride, src0_is_one_block,
+                             src1_is_one_block);
+    FinishInt64OrderingRow<mode>(ctx, dst[element_extent * elem_in_one_repeat], row, repeat_times, element_reminder);
   }
 }
 
-// last_axis 不足一个 repeat（< 32 个 int64 元素）时：逐元素标量比较（GT/GE/LE）。
-// 说明：int64 GtGeLe 的向量实现只在“输入行步长 = 一个完整 32 元素 repeat”时正确；
+// last_axis 不足一个 repeat（< 32 个 int64 元素）时：逐元素标量比较（LT/LE/GT/GE）。
+// 说明：int64 Ordering 的向量实现只在“输入行步长 = 一个完整 32 元素 repeat”时正确；
 // 曾尝试 9 种向量化/重排方案（含 DataCopy 块拷贝 + MTE2->V 显式同步的 staging），均未得到正确结果。
 // 尾块用标量保证正确性。
 template <CMPMODE mode>
-inline __aicore__ void CompareExtendInt64GtGeLeTail(
+inline __aicore__ void CompareExtendInt64OrderingTail(
     const AscendC::LocalTensor<uint8_t> &dst, const AscendC::LocalTensor<int64_t> &src0,
     const AscendC::LocalTensor<int64_t> &src1, const uint8_t repeat_times, const uint32_t last_axis,
     const uint32_t input_last_dim_stride, const uint32_t output_last_dim_stride, AscendC::LocalTensor<uint8_t> &tmp_buf,
@@ -1213,10 +1228,13 @@ inline __aicore__ void CompareExtendInt64GtGeLeTail(
     const uint32_t output_base = row * output_last_dim_stride;
     for (uint32_t idx = 0U; idx < last_axis; ++idx) {
       const int64_t value0 = src0.GetValue(input_base + idx);
-      const int64_t value1 = src1_is_one_block ? src1.GetValue(idx) : src1.GetValue(input_base + idx);
+      // 单块数据源只有首个 int64 有效，不能随 idx 前移（idx >= 4 会读到块外）
+      const int64_t value1 = src1_is_one_block ? src1.GetValue(0) : src1.GetValue(input_base + idx);
       uint8_t result = 0;
       if constexpr (mode == CMPMODE::LE) {
         result = (value0 <= value1) ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
+      } else if constexpr (mode == CMPMODE::LT) {
+        result = (value0 < value1) ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
       } else if constexpr (mode == CMPMODE::GT) {
         result = (value0 > value1) ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
       } else {
@@ -1229,25 +1247,26 @@ inline __aicore__ void CompareExtendInt64GtGeLeTail(
 
 // 按 tmp_buf 实际可用大小对 repeat_times 分块：调用方少配 tmp_buf 时只会多跑几条指令，不会越界。
 template <CMPMODE mode>
-inline __aicore__ void CompareExtendInt64GtGeLe(const AscendC::LocalTensor<uint8_t> &dst,   // output
-                                                const AscendC::LocalTensor<int64_t> &src0,  // input 0 is a tensor
-                                                const AscendC::LocalTensor<int64_t> &src1,  // input 1 is a tensor
-                                                const uint8_t repeat_times, const uint32_t last_axis,
-                                                const uint32_t input_last_dim_stride,
-                                                const uint32_t output_last_dim_stride,
-                                                AscendC::LocalTensor<uint8_t> &tmp_buf, const bool src1_is_one_block) {
+inline __aicore__ void CompareExtendInt64Ordering(const AscendC::LocalTensor<uint8_t> &dst,   // output
+                                                  const AscendC::LocalTensor<int64_t> &src0,  // input 0 is a tensor
+                                                  const AscendC::LocalTensor<int64_t> &src1,  // input 1 is a tensor
+                                                  const uint8_t repeat_times, const uint32_t last_axis,
+                                                  const uint32_t input_last_dim_stride,
+                                                  const uint32_t output_last_dim_stride,
+                                                  AscendC::LocalTensor<uint8_t> &tmp_buf,
+                                                  const bool src1_is_one_block) {
   if (repeat_times == 0U) {
     return;
   }
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
   if (last_axis < elem_in_one_repeat) {
-    CompareExtendInt64GtGeLeTail<mode>(dst, src0, src1, repeat_times, last_axis, input_last_dim_stride,
-                                       output_last_dim_stride, tmp_buf, src1_is_one_block);
+    CompareExtendInt64OrderingTail<mode>(dst, src0, src1, repeat_times, last_axis, input_last_dim_stride,
+                                         output_last_dim_stride, tmp_buf, src1_is_one_block);
     return;
   }
   const uint32_t max_rt = Int64CompareMaxRepeats(tmp_buf.GetSize(), repeat_times, last_axis, false);
   if (max_rt == 0U) {
-    KERNEL_LOG(KERNEL_ERROR, "tmp_buf is too small for int64 compare(GT/GE/LE): size=%u, need=%u for one repeat.",
+    KERNEL_LOG(KERNEL_ERROR, "tmp_buf is too small for int64 compare(LT/LE/GT/GE): size=%u, need=%u for one repeat.",
                tmp_buf.GetSize(), Int64CompareTmpBytes(1U, last_axis, false));
     ASSERT(false);
     return;
@@ -1255,7 +1274,7 @@ inline __aicore__ void CompareExtendInt64GtGeLe(const AscendC::LocalTensor<uint8
   const bool src0_is_one_block = src0.GetSize() * sizeof(int64_t) == ONE_BLK_SIZE;
   for (uint32_t offset = 0U; offset < repeat_times; offset += max_rt) {
     const uint32_t rpt = KernelUtils::Min(max_rt, static_cast<uint32_t>(repeat_times) - offset);
-    CompareExtendInt64GtGeLeOnce<mode>(
+    CompareExtendInt64OrderingOnce<mode>(
         dst[offset * output_last_dim_stride], src0[src0_is_one_block ? 0U : offset * input_last_dim_stride],
         src1_is_one_block ? src1 : src1[offset * input_last_dim_stride], static_cast<uint8_t>(rpt), last_axis,
         input_last_dim_stride, output_last_dim_stride, tmp_buf, src1_is_one_block);
@@ -1285,10 +1304,6 @@ inline __aicore__ void CompareExtendRepeat(const AscendC::LocalTensor<uint8_t> &
       }
     }
   } else if constexpr (AscendC::IsSameType<T, int64_t>::value) {
-    if constexpr (mode != CMPMODE::EQ && mode != CMPMODE::NE && mode != CMPMODE::GT && mode != CMPMODE::GE &&
-                  mode != CMPMODE::LE) {
-      ASSERT(false && "CompareExtend mode only supports EQ/NE/GT/GE/LE when DataType is int64.");
-    }
     if constexpr (mode == CMPMODE::EQ || mode == CMPMODE::NE) {
       if (input_last_dim_stride * sizeof(int64_t) / ONE_BLK_SIZE <= max_stride &&
           output_last_dim_stride / ONE_BLK_SIZE <= max_stride) {
@@ -1301,16 +1316,16 @@ inline __aicore__ void CompareExtendRepeat(const AscendC::LocalTensor<uint8_t> &
                                        input_last_dim_stride, output_last_dim_stride, tmp_buf, src1_is_one_block);
         }
       }
-    } else if constexpr (mode == CMPMODE::LE || mode == CMPMODE::GT || mode == CMPMODE::GE) {
+    } else if constexpr (mode == CMPMODE::LT || mode == CMPMODE::LE || mode == CMPMODE::GT || mode == CMPMODE::GE) {
       if (input_last_dim_stride * sizeof(int64_t) / ONE_BLK_SIZE <= max_stride &&
           output_last_dim_stride / ONE_BLK_SIZE <= max_stride) {
-        CompareExtendInt64GtGeLe<mode>(dst, src0, src1, repeat_times, last_axis, input_last_dim_stride,
-                                       output_last_dim_stride, tmp_buf, src1_is_one_block);
+        CompareExtendInt64Ordering<mode>(dst, src0, src1, repeat_times, last_axis, input_last_dim_stride,
+                                         output_last_dim_stride, tmp_buf, src1_is_one_block);
       } else {
         for (uint8_t i = 0; i < repeat_times; ++i) {
-          CompareExtendInt64GtGeLe<mode>(dst[i * output_last_dim_stride], src0[i * input_last_dim_stride],
-                                         src1[src1_is_one_block ? 0 : i * input_last_dim_stride], 1, 0,
-                                         input_last_dim_stride, output_last_dim_stride, tmp_buf, src1_is_one_block);
+          CompareExtendInt64Ordering<mode>(dst[i * output_last_dim_stride], src0[i * input_last_dim_stride],
+                                           src1[src1_is_one_block ? 0 : i * input_last_dim_stride], 1, 0,
+                                           input_last_dim_stride, output_last_dim_stride, tmp_buf, src1_is_one_block);
         }
       }
     }
@@ -1379,5 +1394,48 @@ inline __aicore__ void CompareExtend(const AscendC::LocalTensor<uint8_t> &dst, c
                                      const uint32_t output_last_dim_stride, AscendC::LocalTensor<uint8_t> &tmp_buf) {
   CompareExtend<T, mode>(dst, src0, src1, first_axis, last_axis, input_last_dim_stride, output_last_dim_stride, tmp_buf,
                          src1.GetSize() * sizeof(T));
+}
+
+// int64 数据与标量的大小比较（LT/LE/GT/GE）。src1 是调用方把标量复制满一个块后的单块数据源。
+// 数据按 32 个元素一行交给 CompareExtend（其内部按 tmp_buf 实际大小分批），不足一行的尾巴走逐元素比较。
+// tmp_buf 放不下 Int64CompareTmpBytes(1U, ONE_REPEAT_BYTE_SIZE / sizeof(int64_t), false) 时整体退化为逐元素比较。
+template <CMPMODE mode>
+inline __aicore__ void CompareScalarExtendInt64OrderingImpl(const AscendC::LocalTensor<uint8_t> &dst,
+                                                            const AscendC::LocalTensor<int64_t> &src0,
+                                                            const AscendC::LocalTensor<int64_t> &src1,
+                                                            const uint32_t cal_cnt,
+                                                            AscendC::LocalTensor<uint8_t> &tmp_buf) {
+  constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
+  if (tmp_buf.GetSize() < Int64CompareTmpBytes(1U, elem_in_one_repeat, false)) {
+    // 临时空间放不下一行向量处理的中间结果时，整体退化为逐元素比较
+    CompareExtendInt64OrderingTail<mode>(dst, src0, src1, 1U, cal_cnt, cal_cnt, cal_cnt, tmp_buf, true);
+    return;
+  }
+  const uint32_t rows = cal_cnt / elem_in_one_repeat;
+  const uint32_t reminder = cal_cnt - rows * elem_in_one_repeat;
+  if (rows > 0U) {
+    CompareExtend<int64_t, mode>(dst, src0, src1, rows, elem_in_one_repeat, elem_in_one_repeat, elem_in_one_repeat,
+                                 tmp_buf, ONE_BLK_SIZE);
+  }
+  if (reminder > 0U) {
+    CompareExtend<int64_t, mode>(dst[rows * elem_in_one_repeat], src0[rows * elem_in_one_repeat], src1, 1U, reminder,
+                                 reminder, reminder, tmp_buf, ONE_BLK_SIZE);
+  }
+}
+
+inline __aicore__ void CompareScalarExtendInt64Ordering(const AscendC::LocalTensor<uint8_t> &dst,
+                                                        const AscendC::LocalTensor<int64_t> &src0,
+                                                        const AscendC::LocalTensor<int64_t> &src1, const CMPMODE mode,
+                                                        const uint32_t cal_cnt,
+                                                        AscendC::LocalTensor<uint8_t> &tmp_buf) {
+  if (mode == CMPMODE::GT) {
+    CompareScalarExtendInt64OrderingImpl<CMPMODE::GT>(dst, src0, src1, cal_cnt, tmp_buf);
+  } else if (mode == CMPMODE::GE) {
+    CompareScalarExtendInt64OrderingImpl<CMPMODE::GE>(dst, src0, src1, cal_cnt, tmp_buf);
+  } else if (mode == CMPMODE::LE) {
+    CompareScalarExtendInt64OrderingImpl<CMPMODE::LE>(dst, src0, src1, cal_cnt, tmp_buf);
+  } else if (mode == CMPMODE::LT) {
+    CompareScalarExtendInt64OrderingImpl<CMPMODE::LT>(dst, src0, src1, cal_cnt, tmp_buf);
+  }
 }
 #endif  // __ASCENDC_API_COMPARE_V2_H__

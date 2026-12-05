@@ -917,6 +917,62 @@ void FillTailWindowMetrics(const LogicalTensorView &input, const LogicalTensorVi
 }
 }  // namespace
 
+// gather 轴之前各维的 index/input stride 全为 0（轴局部）时，取表
+// 结果只取决于 gather 轴及其后各维坐标，不同取值共 gather 轴后缀积个。该积可静态确定、与策略
+// 元数据的 OutputAxisSpan 一致且不超过 4KB 时，返回按 32B 对齐的缓存字节数，否则返回 0。
+uint32_t CalcSimtGatherCacheBytes(const af::AscNodePtr &node) {
+  IndirectLoadLoweringMetadata metadata;
+  if (!HasLoweringMetadata(node) || GetLoweringMetadata(node, metadata) != af::SUCCESS) {
+    return 0U;
+  }
+  const auto &policy = metadata.simt.policy;
+  if (policy.policy != SimtAddressPolicy::kEmbedding && policy.policy != SimtAddressPolicy::kStrided) {
+    return 0U;
+  }
+  const auto &sizes = metadata.logical_view.output.sizes;
+  if (metadata.axis < 0L || static_cast<size_t>(metadata.axis) >= sizes.size() || policy.output_axis_span == 0ULL) {
+    return 0U;
+  }
+  const uint64_t below_axis = (1ULL << static_cast<uint64_t>(metadata.axis)) - 1ULL;
+  if (((policy.input_stride_mask | policy.index_stride_mask) & below_axis) != 0ULL) {
+    return 0U;
+  }
+  if (node == nullptr) {
+    return 0U;
+  }
+  af::Expression suffix = af::sym::kSymbolOne;
+  for (size_t dim = static_cast<size_t>(metadata.axis); dim < sizes.size(); ++dim) {
+    suffix = suffix * sizes[dim];
+  }
+  if (af::SymbolicUtils::StaticCheckEq(suffix, af::Symbol(static_cast<int64_t>(policy.output_axis_span))) !=
+      af::TriBool::kTrue) {
+    return 0U;
+  }
+  if (node->inputs().size() <= kInputTensorIndex) {
+    return 0U;
+  }
+  const uint64_t bytes = policy.output_axis_span *
+                         static_cast<uint64_t>(af::GetSizeByDataType(node->inputs()[kInputTensorIndex]->attr.dtype));
+  // 输出总元素数不足不同取值个数的 4 倍（kGatherCacheMinReuse）时，填充缓存的取表次数与逐元素取表
+  // 相当，不启用。
+  constexpr int64_t kGatherCacheMinReuse = 4;
+  af::Expression total = af::sym::kSymbolOne;
+  for (const auto &size : sizes) {
+    total = total * size;
+  }
+  if (af::SymbolicUtils::StaticCheckGe(total, af::Symbol(kGatherCacheMinReuse) * suffix) != af::TriBool::kTrue) {
+    return 0U;
+  }
+  // 上限 4KB：动态 UB 按本口径预留，而缓存只在本核一次调用的形态下启用，预留不宜过大。
+  constexpr uint64_t kGatherCacheUbLimit = 4096ULL;
+  if (bytes == 0ULL || bytes > kGatherCacheUbLimit) {
+    return 0U;
+  }
+  // 缓存按 32 字节对齐申请。
+  constexpr uint64_t kUbAlignBytes = 32ULL;
+  return static_cast<uint32_t>((bytes + kUbAlignBytes - 1ULL) / kUbAlignBytes * kUbAlignBytes);
+}
+
 af::Status AnalyzeIndirectLoadAccess(const af::AscNodePtr &node, const TemplateLogicalView &logical_view,
                                      IndirectLoadAccessInfo &info) {
   GE_ASSERT_NOTNULL(node);
