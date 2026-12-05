@@ -695,50 +695,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtKerne
   }
 }
 
-// [8B 宽读] 仿单算子 Embedding XDtypeImprove 的搬运提宽：kEmbedding 形态下数据 dtype 小于 8B
-// 且行内布局满足宽单元对齐时，表与输出按 8B 宽单元处理——每个宽单元只做一次地址计算与一次
-// 索引装载，load/store 各一次搬运 8 / sizeof(X) 个元素；单元内元素仍逐个经过 FusedBody::Outputs
-// （计算型 body 拆包-计算-拼包），结果按单 GM 目标拼包后整宽写出，与逐元素路径语义一致。
-// （16B struct 在 __gm__ 地址空间无赋值重载、SIMT API 无 128b 向量访存入口，8B 为 SIMT C++
-// 可用的最大标量宽单元。）
-template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy>
-__simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtWideKernel(
-    __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, uint32_t actual_size,
-    typename AddressPolicy::OffsetType output_offset, AddressPolicy address_policy) {
-  using OffsetT = typename AddressPolicy::OffsetType;
-  using WideT = uint64_t;
-  constexpr uint32_t kRatio = sizeof(WideT) / sizeof(X);
-  union WideElements {
-    WideT raw;
-    X elements[kRatio];
-  };
-  const uint32_t wide_size = actual_size / kRatio;
-  const OffsetT wide_offset = output_offset / static_cast<OffsetT>(kRatio);
-  __gm__ WideT *wide_x = reinterpret_cast<__gm__ WideT *>(x);
-  __gm__ WideT *wide_y = reinterpret_cast<__gm__ WideT *>(targets.output0);
-  for (uint32_t i = threadIdx.x; i < wide_size; i += blockDim.x) {
-    const OffsetT output_index = output_offset + static_cast<OffsetT>(i) * static_cast<OffsetT>(kRatio);
-    const auto address = address_policy.GetAddress(output_index);
-    const OffsetT indirect_index = static_cast<OffsetT>(FusedBody::Index(output_index, address.index_offset, context));
-    OffsetT input_offset = address.input_base;
-    if constexpr (AddressPolicy::kUsesInputAxis) {
-      input_offset += indirect_index * address_policy.input_axis_stride;
-    }
-    WideElements in;
-    in.raw = wide_x[input_offset / static_cast<OffsetT>(kRatio)];
-    WideElements out;
-    for (uint32_t r = 0U; r < kRatio; ++r) {
-      // [8B 宽读] 宽单元不跨行（行宽按宽单元对齐且 payload_stride==1），coord_axis 与
-      // axis_prefix 单元内不变；output_index 逐元素精确，Outputs 语义与泛型路径逐元素一致。
-      const typename FusedBody::OutputPack outputs =
-          FusedBody::Outputs(in.elements[r], output_index + static_cast<OffsetT>(r), address.index_offset,
-                             address.coord_axis, address.axis_prefix, context);
-      out.elements[r] = outputs.output0;
-    }
-    wide_y[wide_offset + static_cast<OffsetT>(i)] = out.raw;
-  }
-}
-
 template <uint32_t ThreadNum, typename X, typename FusedBody, typename Context, typename AddressPolicy,
           bool NegativeSupport = false>
 __aicore__ inline void LaunchIndirectLoadSimt(__gm__ X *x, typename FusedBody::OutputTargets targets, Context context,
@@ -1138,73 +1094,6 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename Fu
   }
 }
 
-// [8B 宽读] 宽路径模板形态资格判定（独立 constexpr 谓词，收敛 codecheck 圈复杂度）：仅单 GM
-// 输出、无 UB 输出、数据 dtype 小于 8B 且整除、X 为主输出 dtype 时，宽单元读写才是字节等价的
-// 纯搬运；kEmbedding 形态（IndexStrideMask==0）保证同一宽单元内 gather 索引不变。
-template <typename X, typename FusedBody, typename AddressPolicy>
-inline __aicore__ constexpr bool IndirectLoadSimtWideEligible() {
-  return AddressPolicy::kEmbedding && FusedBody::kGmOutputCount == 1U && FusedBody::kUbOutputCount == 0U &&
-         sizeof(X) < 8U && (8U % sizeof(X)) == 0U && std::is_same<X, typename FusedBody::PrimaryOutputType>::value;
-}
-
-// [8B 宽读] 宽单元运行时对齐判定（独立 helper，收敛 codecheck 圈复杂度）：inner 维
-// payload_stride==1（shape[3]==1）、行距（input_axis_stride）/行宽（shape[1]）/元素数/tile
-// 偏移均按宽单元整除，保证单元不跨行、表内偏移可整除；表与输出 GM 指针 8B 对齐（与单算子
-// Embedding XDtypeImprove 的对齐条件一致）。
-template <typename X, typename FusedBody, typename AddressPolicy>
-__aicore__ inline bool IndirectLoadSimtWideAligned(__gm__ X *x, typename FusedBody::OutputTargets targets,
-                                                   uint32_t actual_size,
-                                                   typename AddressPolicy::OffsetType output_offset,
-                                                   AddressPolicy address_policy) {
-  constexpr uint32_t kRatio = 8U / sizeof(X);
-  return address_policy.shape[3] == 1U && address_policy.input_axis_stride % kRatio == 0U &&
-         address_policy.shape[1] % kRatio == 0U && actual_size % kRatio == 0U &&
-         output_offset % static_cast<typename AddressPolicy::OffsetType>(kRatio) == 0U &&
-         (reinterpret_cast<uint64_t>(x) & 7U) == 0U && (reinterpret_cast<uint64_t>(targets.output0) & 7U) == 0U;
-}
-
-// [8B 宽读] 宽单元参选：形态资格与对齐判定分别见上述谓词/helper，任一不满足整体回退泛型
-// 逐元素路径；负索引支持（NegativeSupport）开启时同样不参选——宽单元地址计算未覆盖索引回绕
-// 语义，回退泛型逐元素路径（其已带回绕）。
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false>
-__aicore__ inline bool TryIndirectLoadSimtWide(__gm__ X *x, typename FusedBody::OutputTargets targets, Context context,
-                                               uint32_t actual_size, typename AddressPolicy::OffsetType output_offset,
-                                               AddressPolicy address_policy) {
-  if constexpr (NegativeSupport || !IndirectLoadSimtWideEligible<X, FusedBody, AddressPolicy>()) {
-    return false;
-  } else {
-    if (!IndirectLoadSimtWideAligned<X, FusedBody, AddressPolicy>(x, targets, actual_size, output_offset,
-                                                                  address_policy)) {
-      return false;
-    }
-    constexpr uint32_t kRatio = 8U / sizeof(X);
-    const uint32_t wide_size = actual_size / kRatio;
-    if (wide_size <= 32U) {
-      Simt::VF_CALL<IndirectLoadSimtWideKernel<32U, X, FusedBody, Context, AddressPolicy>>(
-          Simt::Dim3(32U), x, targets, context, actual_size, output_offset, address_policy);
-    } else if (wide_size <= 128U) {
-      Simt::VF_CALL<IndirectLoadSimtWideKernel<128U, X, FusedBody, Context, AddressPolicy>>(
-          Simt::Dim3(128U), x, targets, context, actual_size, output_offset, address_policy);
-    } else if (wide_size <= 256U) {
-      Simt::VF_CALL<IndirectLoadSimtWideKernel<256U, X, FusedBody, Context, AddressPolicy>>(
-          Simt::Dim3(256U), x, targets, context, actual_size, output_offset, address_policy);
-    } else if (wide_size <= 512U) {
-      Simt::VF_CALL<IndirectLoadSimtWideKernel<512U, X, FusedBody, Context, AddressPolicy>>(
-          Simt::Dim3(512U), x, targets, context, actual_size, output_offset, address_policy);
-    } else if (wide_size <= 1024U) {
-      Simt::VF_CALL<IndirectLoadSimtWideKernel<1024U, X, FusedBody, Context, AddressPolicy>>(
-          Simt::Dim3(1024U), x, targets, context, actual_size, output_offset, address_policy);
-    } else if constexpr (IndirectLoadUse2048Threads<AddressPolicy>()) {
-      Simt::VF_CALL<IndirectLoadSimtWideKernel<2048U, X, FusedBody, Context, AddressPolicy>>(
-          Simt::Dim3(2048U), x, targets, context, actual_size, output_offset, address_policy);
-    } else {
-      Simt::VF_CALL<IndirectLoadSimtWideKernel<1024U, X, FusedBody, Context, AddressPolicy>>(
-          Simt::Dim3(1024U), x, targets, context, actual_size, output_offset, address_policy);
-    }
-    return true;
-  }
-}
-
 // 把输出下标 [0, Span) 各自的取表值取进 UB 缓存；逐元素的取表结果只取决于 gather 轴及其后各维时，
 // 后续计算可直接按周期读缓存。
 template <uint32_t ThreadNum, uint32_t Span, typename X, typename FusedBody, typename Context, typename AddressPolicy,
@@ -1243,12 +1132,6 @@ __aicore__ inline void DispatchIndirectLoadSimt(__gm__ X *x, typename FusedBody:
   }
   if (TryIndirectLoadSimtEmbeddingRows<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
           x, targets, context, actual_size, output_offset, address_policy)) {
-    return;
-  }
-  // [8B 宽读] Rows 未覆盖的 embedding 形态（行宽不在 Rows 固定档或非 float）在此参选，
-  // 不满足宽单元对齐条件时回退泛型逐元素路径。
-  if (TryIndirectLoadSimtWide<X, FusedBody, Context, AddressPolicy, NegativeSupport>(x, targets, context, actual_size,
-                                                                                     output_offset, address_policy)) {
     return;
   }
   // A tile fitting in one warp needs no additional idle warps.
