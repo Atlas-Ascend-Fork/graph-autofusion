@@ -755,6 +755,55 @@ static bool IsCacheInputInvariantOnLoopAxis(const af::AscNodePtr &node, const Ti
   return true;
 }
 
+static bool IsReusedInLoop(const ApiTensor *tensor, const Loop *loop) {
+  return tensor != nullptr && tensor->write != nullptr && tensor->write->owner_loop == loop;
+}
+
+static bool HasReusedLoadQueue(const ApiCall &call, const TPipe &tpipe) {
+  if (call.type != Load::Type || !call.enable_cache || !IsValidCacheCondition(call.exec_condition)) {
+    return false;
+  }
+  for (const auto &output : call.outputs) {
+    const auto *tensor = tpipe.GetTensor(output.id);
+    if (tensor == nullptr || tensor->alloc_type != af::AllocType::kAllocTypeQueue ||
+        tensor->position != af::Position::kPositionVecIn) {
+      continue;
+    }
+    const auto *shared = &output;
+    while (shared->share_prev != nullptr) {
+      shared = shared->share_prev;
+    }
+    // Reuse of any tensor in this share group can overwrite the cached Load.
+    for (; shared != nullptr; shared = shared->share_next) {
+      if (IsReusedInLoop(shared->reuse_from, call.owner_loop) || IsReusedInLoop(shared->reuse_next, call.owner_loop)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool HasReusedQueueLoadInCacheChain(const ApiCall &call, const TPipe &tpipe) {
+  std::vector<const ApiCall *> pending{&call};
+  std::set<const ApiCall *> visited;
+  while (!pending.empty()) {
+    const auto *current = pending.back();
+    pending.pop_back();
+    if (!visited.insert(current).second || call.owner_loop != current->owner_loop) {
+      continue;
+    }
+    if (HasReusedLoadQueue(*current, tpipe)) {
+      return true;
+    }
+    for (const auto *input : current->inputs) {
+      if (input != nullptr && input->write != nullptr) {
+        pending.push_back(input->write);
+      }
+    }
+  }
+  return false;
+}
+
 static std::string GetCacheGuardCondition(const ApiCall &call, bool is_enable_cache, bool is_double_tile,
                                           bool has_reduce_node, bool is_cache_input_invariant) {
   if (!is_enable_cache) {
@@ -778,6 +827,25 @@ static std::string GetCacheGuardCondition(const ApiCall &call, bool is_enable_ca
     return kEnCacheFusedBroadcastAxis;
   }
   return "";
+}
+
+static std::string GetLoopCacheGuard(const ApiCall &call, const TPipe &tpipe, ascir::AxisId axis_id, size_t axis_count,
+                                     bool has_reduce_node) {
+  const auto &tiler = tpipe.tiler;
+  const bool is_enable_cache = tiler.GetAxis(axis_id).is_split_b && call.enable_cache;
+  const bool is_double_tile_graph = IsReduceDoubleTile(tiler, tpipe, has_reduce_node);
+  const bool is_double_tile = is_double_tile_graph && axis_count > kDoubleTileAxisSize;
+  const bool is_input_invariant = !has_reduce_node || IsCacheInputInvariantOnLoopAxis(call.node, tiler, axis_id);
+  auto guard = GetCacheGuardCondition(call, is_enable_cache, is_double_tile, has_reduce_node, is_input_invariant);
+  if (!guard.empty() && has_reduce_node && !is_double_tile_graph &&
+      tpipe.cv_fusion_type == ascir::CubeTemplateType::kDefault && HasReusedQueueLoadInCacheChain(call, tpipe)) {
+    guard.clear();
+  }
+  if (is_enable_cache && has_reduce_node && !is_double_tile && !is_input_invariant) {
+    GELOGD("Node[%s][%s] cache guard skipped because GM offset depends on loop axis[%ld]", call.node_name.c_str(),
+           call.type.c_str(), axis_id);
+  }
+  return guard;
 }
 
 // CommonQueueSplit锚点判定: 圈复杂度超标项, 原样保留不拆分; 唯一调用方
@@ -854,206 +922,202 @@ void TPipe::PrepareCommonQueueSplitPlan(const Loop &loop, const af::AscGraph &gr
   }
 }
 
+static ApiCall *FindLoopBodyCall(const Loop &loop, const std::string &name, size_t &body_index) {
+  for (size_t i = 0UL; i < loop.bodys.size(); ++i) {
+    const auto &body = loop.bodys[i];
+    auto *call = body.type == LoopType::CALL ? body.call : FindApiCallByNodeName(body.loop, name);
+    if (call != nullptr && call->node_name == name) {
+      body_index = i;
+      return call;
+    }
+  }
+  return nullptr;
+}
+
+Status Loop::AllocSimtFusedMember(ApiCall &member, const ApiCall &primary, bool emitted_before, const TPipe &tpipe,
+                                  std::stringstream &ss) const {
+  if (IsFindInUsedCalls(&member)) {
+    // An ancestor already declared the output; suppress its body lifecycle emission.
+    member.skip_api_emit = true;
+    return af::SUCCESS;
+  }
+  if (emitted_before) {
+    GELOGW(
+        "SIMT fused group: member[%s] is emitted before primary[%s] (unexpected topological order); its "
+        "execution is suppressed by the fused primary, only a duplicate declaration is at risk.",
+        member.node_name.c_str(), primary.node_name.c_str());
+    const auto behavior =
+        ascgen_utils::indirect_load::GetTemplateBehavior(std::dynamic_pointer_cast<af::AscNode>(member.node));
+    if (behavior.skips_ub_lifecycle) {
+      GE_CHK_STATUS_RET(member.AllocOutputs(tpipe, ss), "Codegen alloc SIMT fused member[%s] outputs failed.",
+                        member.node_name.c_str());
+      GELOGI("SIMT fused group: member[%s] outputs declared before primary[%s] in loop body.", member.node_name.c_str(),
+             primary.node_name.c_str());
+    }
+    return af::SUCCESS;
+  }
+  // Declare later members at the primary to avoid use-before-declaration and duplicate allocation.
+  GE_CHK_STATUS_RET(member.AllocOutputs(tpipe, ss), "Codegen alloc SIMT fused member[%s] outputs failed.",
+                    member.node_name.c_str());
+  member.skip_api_emit = true;
+  GELOGI("SIMT fused group: member[%s] declared at primary[%s] emission point (order after).", member.node_name.c_str(),
+         primary.node_name.c_str());
+  return af::SUCCESS;
+}
+
+Status Loop::PrepareSimtFusedOutputs(const TPipe &tpipe, const TPipe *mm_queue_pipe, size_t body_index,
+                                     std::stringstream &ss) {
+  auto &primary = *bodys[body_index].call;
+  const auto node = std::dynamic_pointer_cast<af::AscNode>(primary.node);
+  if (node == nullptr || !af::ops::IsOps<af::ascir_op::IndirectLoad>(node) ||
+      !ascgen_utils::indirect_load::IsSimtFusedPrimary(node) ||
+      ascgen_utils::indirect_load::GetSimtFusedMergeInfo(node).register_merge) {
+    return af::SUCCESS;
+  }
+  const auto &primary_tpipe =
+      mm_queue_pipe != nullptr && tpipe.common_queue_split_plan->UsesMmQueue(primary) ? *mm_queue_pipe : tpipe;
+  if (ascgen_utils::indirect_load::GetTemplateBehavior(node).skips_ub_lifecycle && !IsFindInUsedCalls(&primary)) {
+    GE_CHK_STATUS_RET(primary.AllocOutputs(primary_tpipe, ss), "Codegen alloc SIMT fused primary[%s] outputs failed.",
+                      primary.node_name.c_str());
+  }
+  std::set<const ApiCall *> unique_members;
+  for (const auto &name : ascgen_utils::indirect_load::GetSimtFusedMemberNames(node)) {
+    if (name == primary.node_name) {
+      continue;
+    }
+    size_t member_index = 0UL;
+    auto *member = FindLoopBodyCall(*this, name, member_index);
+    if (member == nullptr) {
+      // Members outside this subtree retain the ancestor cross-loop declaration mechanism.
+      GELOGW(
+          "SIMT fused group: member[%s] of primary[%s] is not found in the current loop subtree; its "
+          "outputs are left to the ancestor cross-loop mechanism.",
+          name.c_str(), primary.node_name.c_str());
+      continue;
+    }
+    GE_ASSERT_TRUE(unique_members.emplace(member).second,
+                   "SIMT fused group of primary[%s]: member[%s] resolves to a duplicate call.",
+                   primary.node_name.c_str(), name.c_str());
+    // Each member selects its own queue rather than inheriting the primary's queue.
+    const auto &member_tpipe =
+        mm_queue_pipe != nullptr && tpipe.common_queue_split_plan->UsesMmQueue(*member) ? *mm_queue_pipe : tpipe;
+    GE_CHK_STATUS_RET(AllocSimtFusedMember(*member, primary, member_index < body_index, member_tpipe, ss),
+                      "Codegen alloc SIMT fused member failed");
+  }
+  return af::SUCCESS;
+}
+
+Status Loop::GenerateCachedCall(ApiCall &call, const TPipe &tpipe, const TPipe &call_tpipe,
+                                std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
+                                CacheContext &cache_context) const {
+  std::string generated_call;
+  std::string cache_guard;
+  using Mode = ascir_param::CacheExecutionMode;
+  Mode cache_mode = Mode::kNoGuard;
+  if (axis_id != af::kIdNone && compute_stage == ComputeStage::kDefault) {
+    const bool is_double_tile =
+        IsReduceDoubleTile(tpipe.tiler, tpipe, is_graph_has_reduce_node) && current_axis.size() > kDoubleTileAxisSize;
+    cache_guard = GetLoopCacheGuard(call, call_tpipe, axis_id, current_axis.size(), is_graph_has_reduce_node);
+    if (!cache_guard.empty()) {
+      cache_mode = is_double_tile ? Mode::kReduceDoubleTile
+                                  : (call.exec_condition == af::ExecuteCondition::kCacheBlockSplitOriginBroadcastAxis
+                                         ? Mode::kOriginBroadcast
+                                         : Mode::kFusedBroadcast);
+      ss << "if (" << cache_guard << ") {" << std::endl;
+    }
+  }
+  GE_CHK_STATUS_RET(call.Generate(call_tpipe, current_axis, generated_call), "Codegen generate call failed");
+  // Publish the actual guard only after successful generation, including kNoGuard.
+  GE_CHK_STATUS_RET(ascir_param::CollectCacheExecution(cache_context, call.node, current_axis, axis_id, cache_mode,
+                                                       call.enable_cache_with_condition),
+                    "Record cache execution failed");
+  ss << generated_call;
+  if (!cache_guard.empty()) {
+    ss << "}" << std::endl;
+  }
+  return af::SUCCESS;
+}
+
+Status Loop::GenerateCallBody(const TPipe &tpipe, const TPipe *mm_queue_pipe, size_t body_index,
+                              std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
+                              CacheContext &cache_context) {
+  auto &call = *bodys[body_index].call;
+  if (call.unit == af::ComputeUnit::kUnitNone || call.skip_api_emit) {
+    return af::SUCCESS;
+  }
+  const auto &call_tpipe =
+      mm_queue_pipe != nullptr && tpipe.common_queue_split_plan->UsesMmQueue(call) ? *mm_queue_pipe : tpipe;
+  const auto behavior =
+      ascgen_utils::indirect_load::GetTemplateBehavior(std::dynamic_pointer_cast<af::AscNode>(call.node));
+  // SIMT input and output lifecycles remain independent, including post-reduce outputs.
+  if (!behavior.skips_input_lifecycle) {
+    GE_CHK_BOOL_RET_STATUS(call.WaitInputs(call_tpipe, ss), af::FAILED, "Func WaitInputs return false");
+  }
+  if (!IsFindInUsedCalls(&call) && !behavior.skips_ub_lifecycle) {
+    GE_CHK_STATUS_RET(call.AllocOutputs(call_tpipe, ss), "Codegen alloc outputs failed");
+  }
+  GE_CHK_STATUS_RET(PrepareSimtFusedOutputs(tpipe, mm_queue_pipe, body_index, ss), "Prepare SIMT fused outputs failed");
+  GE_CHK_STATUS_RET(GenerateCachedCall(call, tpipe, call_tpipe, current_axis, ss, cache_context),
+                    "Generate cached call failed");
+  if (!behavior.skips_ub_lifecycle) {
+    if (!IsFindInUsedCalls(&call)) {
+      GE_CHK_BOOL_RET_STATUS(call.SyncOutputs(call_tpipe, ss), af::FAILED, "Func SyncOutputs return false");
+    }
+    if (!behavior.skips_input_lifecycle) {
+      GE_CHK_BOOL_RET_STATUS(call.FreeInputs(call_tpipe, ss), af::FAILED, "Func FreeInputs return false");
+    }
+    GE_CHK_BOOL_RET_STATUS(call.FreeUnusedOutputs(call_tpipe, ss), af::FAILED, "Func FreeUnusedOutputs fails");
+  }
+  ss << std::endl;
+  return af::SUCCESS;
+}
+
+Status Loop::GenerateNestedLoop(const Tiler &tiler, const TPipe &tpipe, Loop &loop,
+                                const std::vector<ApiCall *> &cross_loop_calls,
+                                std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
+                                CacheContext &cache_context) {
+  for (auto *call : cross_loop_calls) {
+    GE_CHK_STATUS_RET(call->AllocOutputs(tpipe, ss), "Codegen alloc outputs failed");
+    used_calls.insert(call);
+  }
+  loop.compute_stage = compute_stage;
+  auto nested_cache_context = cache_context;
+  GE_CHK_STATUS_RET(loop.GenerateLoop(tiler, tpipe, current_axis, ss, nested_cache_context),
+                    "Generate loop for body failed");
+  // A/R bindings leave scope; control retains the inner update to the outer mutable flag.
+  cache_context.bindings[ReduceCondition::kControl] = nested_cache_context.bindings[ReduceCondition::kControl];
+  for (auto *call : cross_loop_calls) {
+    GE_CHK_BOOL_RET_STATUS(call->SyncOutputs(tpipe, ss), af::FAILED, "Func SyncOutputs return false");
+  }
+  used_calls.clear();
+  return af::SUCCESS;
+}
+
 Status Loop::GenerateBody(const Tiler &tiler, const TPipe &tpipe, std::vector<ascir::AxisId> &current_axis,
                           std::stringstream &ss, CacheContext &cache_context) {
   std::map<ascir::AxisId, std::map<Loop *, std::vector<ApiCall *>>> api_calls_cross_loop;
-  if (this->bodys.size() > 1) {
+  if (bodys.size() > 1) {
     CollectTensorCrossLoop(api_calls_cross_loop);
   }
-  auto &cross_loop_map = api_calls_cross_loop[this->axis_id];
+  auto &cross_loop_map = api_calls_cross_loop[axis_id];
   static const std::vector<ApiCall *> kEmptyCrossLoopCalls;
   const auto mm_queue_pipe = MakeCommonMmQueuePipe(tpipe);
-
-  for (size_t body_index = 0UL; body_index < this->bodys.size(); ++body_index) {
-    const auto &body = this->bodys[body_index];
-    if ((body.type == LoopType::CALL) && (body.call->api_call_context.scene == ApiScene::kCVFuseUBLoad ||
-                                          body.call->api_call_context.stage != this->compute_stage)) {
+  for (size_t body_index = 0UL; body_index < bodys.size(); ++body_index) {
+    const auto &body = bodys[body_index];
+    if (body.type == LoopType::CALL && (body.call->api_call_context.scene == ApiScene::kCVFuseUBLoad ||
+                                        body.call->api_call_context.stage != compute_stage)) {
       continue;
     }
     if (body.type == LoopType::LOOP) {
       auto it = cross_loop_map.find(body.loop);
       const auto &cross_loop_calls = it == cross_loop_map.end() ? kEmptyCrossLoopCalls : it->second;
-      for (auto call : cross_loop_calls) {
-        GE_CHK_STATUS_RET(call->AllocOutputs(tpipe, ss), "Codegen alloc outputs failed");
-        used_calls.insert(call);
-      }
-      body.loop->compute_stage = this->compute_stage;
-      auto nested_cache_context = cache_context;
-      GE_CHK_STATUS_RET(body.loop->GenerateLoop(tiler, tpipe, current_axis, ss, nested_cache_context),
-                        "Generate loop for body failed");
-      // A/R 的绑定随循环退出；control 保留内层对外层可变标志的最后一次更新。
-      cache_context.bindings[ReduceCondition::kControl] = nested_cache_context.bindings[ReduceCondition::kControl];
-      for (auto call : cross_loop_calls) {
-        GE_CHK_BOOL_RET_STATUS(call->SyncOutputs(tpipe, ss), af::FAILED, "Func SyncOutputs return false");
-      }
-      used_calls.clear();
+      GE_CHK_STATUS_RET(GenerateNestedLoop(tiler, tpipe, *body.loop, cross_loop_calls, current_axis, ss, cache_context),
+                        "Generate nested loop failed");
     } else {
-      if (body.call->unit == af::ComputeUnit::kUnitNone || body.call->skip_api_emit) {
-        continue;
-      }
-      const auto &call_tpipe =
-          mm_queue_pipe != nullptr && tpipe.common_queue_split_plan->UsesMmQueue(*body.call) ? *mm_queue_pipe : tpipe;
-      const auto behavior =
-          ascgen_utils::indirect_load::GetTemplateBehavior(std::dynamic_pointer_cast<af::AscNode>(body.call->node));
-      // SIMT IndirectLoad 的 input0/input1 不进入通用 Wait/Free；输出生命周期仍由 skips_ub_lifecycle 单独控制。
-      if (!behavior.skips_input_lifecycle) {
-        GE_CHK_BOOL_RET_STATUS(body.call->WaitInputs(call_tpipe, ss), af::FAILED, "Func WaitInputs return false");
-      }
-      if (!IsFindInUsedCalls(body.call) && !behavior.skips_ub_lifecycle) {
-        GE_CHK_STATUS_RET(body.call->AllocOutputs(call_tpipe, ss), "Codegen alloc outputs failed");
-      }
-      // [SIMT 融合组·循环体发射路径] 非提升形态（如共享 Reduce 终端的 L3：post-Reduce
-      // 使 primary 行为复位、不可被 FindIndirectLoadOpCall 发现，不经 hoist 点）下
-      // fused 调用经本路径发射，ftgt 逐成员引用 UB 局部目标——拓扑序在 primary 之后
-      // 的成员声明落在其自身循环体位置（fused 调用之后，use-before-declaration）；
-      // 在前者依赖前导段/祖先 cross-loop 归类。成员的独立执行由 IsSimtFusedMemberEmitted
-      // 抑制（其 Generate 仅输出注释，与 SetSimtFusedPrimary 同点原子设置），全组唯一
-      // 执行者是 fused 调用；skip_api_emit 在此基础上抑制成员循环体发射的冗余生命
-      // 周期文本。在 primary 发射点统一补声明：位置在后的成员补声明并置 skip——
-      // 抑制其循环体发射（亦防重复 AllocOutputs——redefinition）；位置在前的成员
-      // 仅当 skips_ub_lifecycle（通用 AllocOutputs 未覆盖）时补声明。buf 型 UB 目标
-      // 无 que 生命周期、SIMT 输入不进通用 Wait/Free，跳过成员循环体发射无泄漏。
-      // L2（寄存器归并）value 不落 UB、OutputTargets 走 GM 输出链，整块跳过。
-      const auto fused_primary_node = std::dynamic_pointer_cast<af::AscNode>(body.call->node);
-      if (fused_primary_node != nullptr && af::ops::IsOps<af::ascir_op::IndirectLoad>(fused_primary_node) &&
-          ascgen_utils::indirect_load::IsSimtFusedPrimary(fused_primary_node) &&
-          !ascgen_utils::indirect_load::GetSimtFusedMergeInfo(fused_primary_node).register_merge) {
-        if (behavior.skips_ub_lifecycle && !IsFindInUsedCalls(body.call)) {
-          GE_CHK_STATUS_RET(body.call->AllocOutputs(call_tpipe, ss),
-                            "Codegen alloc SIMT fused primary[%s] outputs failed.", body.call->node_name.c_str());
-        }
-        const auto member_names = ascgen_utils::indirect_load::GetSimtFusedMemberNames(fused_primary_node);
-        const size_t primary_body_index = body_index;
-        std::set<const ApiCall *> unique_members;
-        for (const auto &member_name : member_names) {
-          if (member_name == body.call->node_name) {
-            continue;
-          }
-          ApiCall *member_call = nullptr;
-          size_t member_body_index = 0UL;
-          for (size_t scan_index = 0UL; scan_index < this->bodys.size(); ++scan_index) {
-            if (this->bodys[scan_index].type == LoopType::CALL) {
-              if (this->bodys[scan_index].call != nullptr && this->bodys[scan_index].call->node_name == member_name) {
-                member_call = this->bodys[scan_index].call;
-                member_body_index = scan_index;
-                break;
-              }
-            } else if (ApiCall *call = FindApiCallByNodeName(this->bodys[scan_index].loop, member_name);
-                       call != nullptr) {
-              member_call = call;
-              member_body_index = scan_index;
-              break;
-            }
-          }
-          if (member_call == nullptr) {
-            // 不在本循环子树内的成员沿用前导段/祖先 cross-loop 机制（与 hoist 点同口径，
-            // 不作硬性约束——同一张图不应因提升与否改变可编译性）
-            GELOGW(
-                "SIMT fused group: member[%s] of primary[%s] is not found in the current loop subtree; its "
-                "outputs are left to the ancestor cross-loop mechanism.",
-                member_name.c_str(), body.call->node_name.c_str());
-            continue;
-          }
-          // 名表重复名/多名同解析：同一 ApiCall 被多次 AllocOutputs 会 redefinition，
-          // 与 hoist 点同口径校验
-          GE_ASSERT_TRUE(unique_members.emplace(member_call).second,
-                         "SIMT fused group of primary[%s]: member[%s] resolves to a duplicate call.",
-                         body.call->node_name.c_str(), member_name.c_str());
-          if (IsFindInUsedCalls(member_call)) {
-            // 祖先 cross-loop 已声明：跳过本点声明，skip 抑制该成员循环体发射
-            member_call->skip_api_emit = true;
-            continue;
-          }
-          // 成员 AllocOutputs 按成员自身判定 MM queue（不借用 primary 的 call_tpipe，
-          // 防将来 MM-queue 分裂覆盖 IndirectLoad 时从错误 queue 分配）
-          const auto &member_tpipe =
-              mm_queue_pipe != nullptr && tpipe.common_queue_split_plan->UsesMmQueue(*member_call) ? *mm_queue_pipe
-                                                                                                   : tpipe;
-          if (member_body_index < primary_body_index) {
-            // 位置在前的成员已发射完毕：post-Reduce 形态通用 AllocOutputs 已声明；
-            // skips_ub_lifecycle 形态其通用路径未声明，此处补齐。适用范围：生产形态
-            // 成员按拓扑序位于 primary 之后（GetAllNodes 首个 IndirectLoad 为 primary），
-            // 出现本分支即该约定被破坏——记录可见；同层更早兄弟循环的 cross-loop 声明
-            // 因 used_calls 逐 body 清空无法回查，该形态下可能重复声明（当前无覆盖场景）。
-            GELOGW(
-                "SIMT fused group: member[%s] is emitted before primary[%s] (unexpected topological order); its "
-                "execution is suppressed by the fused primary, only a duplicate declaration is at risk.",
-                member_name.c_str(), body.call->node_name.c_str());
-            const auto member_behavior = ascgen_utils::indirect_load::GetTemplateBehavior(
-                std::dynamic_pointer_cast<af::AscNode>(member_call->node));
-            if (member_behavior.skips_ub_lifecycle) {
-              GE_CHK_STATUS_RET(member_call->AllocOutputs(member_tpipe, ss),
-                                "Codegen alloc SIMT fused member[%s] outputs failed.", member_name.c_str());
-              GELOGI("SIMT fused group: member[%s] outputs declared before primary[%s] in loop body.",
-                     member_name.c_str(), body.call->node_name.c_str());
-            }
-            continue;
-          }
-          // 位置在后的成员：本点统一补声明并置 skip。成员执行本身已由 IsSimtFusedMemberEmitted
-          // 抑制（其 Generate 仅输出注释，fused 调用是全组唯一执行者）；置 skip 只为抑制本成员
-          // 循环体位置重复的 Wait/AllocOutputs（redefinition）与冗余生命周期文本
-          GE_CHK_STATUS_RET(member_call->AllocOutputs(member_tpipe, ss),
-                            "Codegen alloc SIMT fused member[%s] outputs failed.", member_name.c_str());
-          member_call->skip_api_emit = true;
-          GELOGI("SIMT fused group: member[%s] declared at primary[%s] emission point (order after).",
-                 member_name.c_str(), body.call->node_name.c_str());
-        }
-      }
-      std::string call;
-      std::string cache_guard;
-      using Mode = ascir_param::CacheExecutionMode;
-      Mode cache_mode = Mode::kNoGuard;
-
-      if (this->axis_id != af::kIdNone && this->compute_stage == ComputeStage::kDefault) {
-        auto axis = tiler.GetAxis(this->axis_id);
-        const bool is_enable_cache = axis.is_split_b && body.call->enable_cache;
-        // 双 Tile Reduce 的 A/R 缓存有独立的刷新协议；普通 Reduce 才需要额外检查
-        // 缓存链的 GM 地址是否随当前 loop axis 变化。
-        const bool is_double_tile = IsReduceDoubleTile(tiler, tpipe, this->is_graph_has_reduce_node) &&
-                                    current_axis.size() > kDoubleTileAxisSize;
-        const bool is_cache_input_invariant =
-            !this->is_graph_has_reduce_node || IsCacheInputInvariantOnLoopAxis(body.call->node, tiler, this->axis_id);
-        cache_guard = GetCacheGuardCondition(*body.call, is_enable_cache, is_double_tile,
-                                             this->is_graph_has_reduce_node, is_cache_input_invariant);
-        if (is_enable_cache && this->is_graph_has_reduce_node && !is_double_tile && !is_cache_input_invariant) {
-          GELOGD("Node[%s][%s] cache guard skipped because GM offset depends on loop axis[%ld]",
-                 body.call->node_name.c_str(), body.call->type.c_str(), this->axis_id);
-        }
-        if (!cache_guard.empty()) {
-          cache_mode = is_double_tile
-                           ? Mode::kReduceDoubleTile
-                           : (body.call->exec_condition == af::ExecuteCondition::kCacheBlockSplitOriginBroadcastAxis
-                                  ? Mode::kOriginBroadcast
-                                  : Mode::kFusedBroadcast);
-          ss << "if (" << cache_guard << ") {" << std::endl;
-        }
-      }
-      GE_CHK_STATUS_RET(body.call->Generate(call_tpipe, current_axis, call), "Codegen generate call failed");
-      // 调用生成成功后发布实际条件；无 guard 时也记录 kNoGuard，避免 ATT 自行推断缓存。
-      GE_CHK_STATUS_RET(ascir_param::CollectCacheExecution(cache_context, body.call->node, current_axis, this->axis_id,
-                                                           cache_mode, body.call->enable_cache_with_condition),
-                        "Record cache execution failed");
-      ss << call;
-
-      if (!cache_guard.empty()) {
-        ss << "}" << std::endl;
-      }
-
-      // post-reduce SIMT 需要保留输出 Alloc/Sync/Free，因此不能与输入生命周期共用一个开关。
-      if (!behavior.skips_ub_lifecycle) {
-        if (!IsFindInUsedCalls(body.call)) {
-          GE_CHK_BOOL_RET_STATUS(body.call->SyncOutputs(call_tpipe, ss), af::FAILED, "Func SyncOutputs return false");
-        }
-        if (!behavior.skips_input_lifecycle) {
-          GE_CHK_BOOL_RET_STATUS(body.call->FreeInputs(call_tpipe, ss), af::FAILED, "Func FreeInputs return false");
-        }
-        GE_CHK_BOOL_RET_STATUS(body.call->FreeUnusedOutputs(call_tpipe, ss), af::FAILED,
-                               "Func FreeUnusedOutputs fails");
-      }
-      ss << std::endl;
+      GE_CHK_STATUS_RET(GenerateCallBody(tpipe, mm_queue_pipe.get(), body_index, current_axis, ss, cache_context),
+                        "Generate call body failed");
     }
   }
-
   return af::SUCCESS;
 }
 

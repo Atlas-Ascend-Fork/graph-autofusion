@@ -56,6 +56,11 @@ Reduce/Broadcast 链上的 cache guard 会跳过重复的 Load/Broadcast 调用�
 
 缓存只在 `WaitInputs`/`AllocOutputs` 之后、`SyncOutputs`/`FreeInputs` 之前包住一次 API 调用，buffer 生命周期不受 guard 影响；这一骨架见 6.2.2。
 
+普通 Reduce 的广播缓存还需要检查参数 Load 的队列内容是否存活：若同一循环实例内，Load 所在 share group
+存在与其他张量的存储复用，则该 Load 及同循环内依赖它的缓存调用每轮正常执行，实际条件记录为 `kNoGuard`。
+该保护沿用分配结果，不修改队列、缓冲数、图结构或 API 选择，因此继承既有模板语义名称；独占队列、仅共用而无
+复用的队列、兄弟循环、CV 及双 Tile A/R 路径保持原行为。相关回归同时检查生成 guard、依赖链及 ATT 记录。
+
 ### 3.3 与外部 tiling 库的依赖
 
 Host 侧 tiling 函数的实际生成逻辑位于外部 gen_tiling 库中，Codegen 通过函数指针（`TilingLibCodegenFunc`，指向 gen_tiling.so 的 `CodegenTiling` 符号）回调生成，再由 Codegen 负责组装头文件、拼接翻译单元。这意味着：
