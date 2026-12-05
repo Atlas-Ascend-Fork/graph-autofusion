@@ -499,6 +499,19 @@ Status ReducePartitionCaseGenerator::GeneratorNormRecomputeTask(ascir::HintGraph
   GE_CHK_STATUS_RET(PartitionNormByRecompute(recompute_graph), "PartitionNormByRecompute failed");
   ascir::utils::DumpGraph(recompute_graph, "after_partition_norm_recompute");
 
+  // 兜底校验: 重计算切分只拆散 reduce 回溯命中的最近一层多输出分叉, 嵌套分叉结构(外层分叉
+  // 点与 reduce 之间存在内层分叉点, 回溯命中内层即止)处理后仍可能残留 fork-reconverge 环;
+  // 环未消解说明该图不满足重计算模板"以重算代替切环"的生成前提, 丢弃该模板交由其余模板竞争。
+  const auto residual_loops = FindNormLoops(recompute_graph);
+  if (!residual_loops.empty()) {
+    GELOGI(
+        "Graph[%s] still has %zu norm loop(s) after PartitionNormByRecompute (e.g. [%s]->[%s]), skip "
+        "NormRecompute task.",
+        recompute_graph.GetName().c_str(), residual_loops.size(), residual_loops.front().first->GetNamePtr(),
+        residual_loops.front().second->GetNamePtr());
+    return ge::GRAPH_SUCCESS;
+  }
+
   // 重计算新增节点数超上限时丢弃该模板(重算开销过大, 该图交由其余模板竞争)
   if (norm_recompute_copy_count_ > kNormRecomputeMaxAddedNodes) {
     GELOGI("Graph[%s] NormRecompute adds %zu nodes, exceeds the limit %zu, skip NormRecompute task.",

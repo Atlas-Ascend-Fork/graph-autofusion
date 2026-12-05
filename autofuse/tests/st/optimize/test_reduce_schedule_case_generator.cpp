@@ -12,6 +12,8 @@
 
 #include "ascendc_ir.h"
 #include "ascir_ops.h"
+#include "asc_graph_builder.h"
+#include "common_utils.h"
 #include "task_generator/reduce_schedule_case_generator.h"
 
 using namespace af::ascir_op;
@@ -21,6 +23,15 @@ namespace {
 bool HasReduceTemplateType(const std::vector<ScheduleTask> &tasks, ReduceTemplateType reduce_type) {
   for (const auto &task : tasks) {
     if (task.reduce_type == reduce_type) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasTemplateSemanticName(const std::vector<ScheduleTask> &tasks, const std::string &semantic_name) {
+  for (const auto &task : tasks) {
+    if (task.semantic_name == semantic_name) {
       return true;
     }
   }
@@ -143,6 +154,40 @@ TEST(ReduceScheduleCaseGeneratorSt, TestReduce_AllLoadSoftmaxUnchangedTailRepeat
   ReducePartitionCaseGenerator generator;
   OptimizerOptions options;
   EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
+}
+
+// 嵌套分叉结构: 外层 load0 分叉 {element0, element1}, 内层 element1 分叉 {reduce0, reduce1},
+// element0 分支与 reduce0 分支在 merge 汇聚(存在经过 load0 的 norm 环):
+//   load0 ──► element0 ──────────────► merge ──► store0 ──► output0
+//     │                                     ▲
+//     └──► element1 ──► reduce0 ────────────┘
+//                 └──► reduce1 ──► store1 ──► output1
+// FindInputMultiOutputNode 从 reduce0 沿输入方向 BFS 命中最近的(内层)多输出节点 element1 即止,
+// 外层分叉点 load0 被遮蔽, 重计算切分只拆散 element1 的分叉, 经 load0 的 fork-reconverge 环
+// 残留。兜底校验检出残留环, 判定不符合重计算模板生成条件, 丢弃该模板, 图由 Common/AllLoad 兜底。
+TEST(ReduceScheduleCaseGeneratorSt, TestReduce_NormRecomputeNestedForkResidualLoopSkipsTemplate) {
+  auto graph = af::testing::AscGraphBuilder("REDUCE_NORM_RECOMPUTE_NESTED_FORK")
+                   .Loops({af::testing::Sym(128), af::testing::Sym(64)})
+                   .Data("data0", 0)
+                   .Load("load0", "data0")
+                   .Abs("element0", "load0")
+                   .Relu("element1", "load0")
+                   .Sum("reduce0", "element1", {1})
+                   .Sum("reduce1", "element1", {1})
+                   .Mul("merge", "element0", "reduce0")
+                   .Store("store0", "merge")
+                   .Output("output0", "store0", 0)
+                   .Store("store1", "reduce1")
+                   .Output("output1", "store1", 1)
+                   .Build();
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  EXPECT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  // 残留环未消解, NormRecompute 模板被兜底丢弃; 图仍由其余模板兜底
+  EXPECT_FALSE(HasTemplateSemanticName(tasks, ascgen_utils::template_semantic::kReduceNormRecompute));
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
 }
 }  // namespace optimize
