@@ -18,9 +18,6 @@ namespace ascir {
 constexpr int32_t kFloatAlignSize = 8;
 constexpr int32_t kPerformanceOptimization = 256;
 constexpr int32_t kBlockSize = 32;
-// fp32 Sum/Mean 多轮累加启用 Kahan 补偿时，round 结果 tmp_buf 需要额外 2 行
-// （补偿量 c 与暂存 t），加上原始 round 结果行共 3 行
-constexpr int32_t kKahanAccumulateRows = 3;
 
 static AscGraphAttr *GetOrCreateGraphAttrsGroup(const ComputeGraphPtr &graph) {
   GE_CHECK_NOTNULL_EXEC(graph, return nullptr;);
@@ -106,38 +103,6 @@ static void AppendNonAccumulationLoopBuffers(const AscNode &node, ge::DataType d
   }
 }
 
-// 累加类 reduce（Sum/Mean/Prod）高阶 API tmp 尺寸：a.UB * r.UB 基础上，Prod 预留性能
-// 优化余量、AR 场景补一个 block；int8 Sum 加宽路径取加宽输入/输出缓冲之和的较大值
-static Expression GetAccumulationApiSize(const AscNode &node, ge::DataType dtype, bool is_ar, bool needs_widened_tmp,
-                                         const Expression &a_in_ub_exp, const Expression &r_in_ub_exp) {
-  Expression api_size = GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), dtype);
-  if (node.GetType() == "Prod") {
-    api_size = sym::Add(api_size, Symbol(kPerformanceOptimization));
-  }
-  if (is_ar) {
-    api_size = sym::Add(api_size, Symbol(kBlockSize));
-  }
-  if (needs_widened_tmp) {
-    const auto widened_input = sym::Align(GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), ge::DT_INT16), kBlockSize);
-    const auto widened_output = sym::Align(GetByteSize(a_in_ub_exp, ge::DT_INT16), kBlockSize);
-    api_size = sym::Max(api_size, sym::Add(widened_input, widened_output));
-  }
-  return api_size;
-}
-
-// 累加类 reduce 的 round 结果缓冲尺寸。fp32 RA 模式多轮(跨 tile)串行 Add 累加的舍入误差
-// 会随累加深度近似线性放大；输入沿被减轴为广播时(各核累加数据一致)，误差逐核同号、
-// phase2 规约再放大 block_dim 倍。codegen 侧 RegReduceApiCall 对该场景改用 Kahan 补偿
-// 累加，此处按 3 行申请 round 结果缓冲。
-static Expression GetAccumulationRoundSize(const AscNode &node, ge::DataType dtype, bool is_ar,
-                                           const Expression &output_size) {
-  Expression a_size = GetByteSize(output_size, dtype);
-  if ((node.GetType() == "Sum" || node.GetType() == "Mean") && !is_ar && dtype == ge::DT_FLOAT) {
-    a_size = sym::Mul(a_size, Symbol(kKahanAccumulateRows));
-  }
-  return a_size;
-}
-
 std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSizeV2(const AscNode &node) {
   std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_desc;
   AscNodeInputs node_inputs = node.inputs;
@@ -164,14 +129,25 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSizeV2(const AscNode &node
   const auto output_size = isAr ? GetAlignSize(a_in_ub_exp) : a_in_ub_exp;
   if (IsNeedAccumulation(node)) {
     // 高阶API使用  a.UB * r.UB， ar场景需要加一个block，生命周期为-1
-    Expression api_size = GetAccumulationApiSize(node, dtype, isAr, needs_widened_tmp, a_in_ub_exp, r_in_ub_exp);
+    Expression api_size = GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), dtype);
+    if (node.GetType() == "Prod") {
+      api_size = sym::Add(api_size, Symbol(kPerformanceOptimization));
+    }
+    if (isAr) {
+      api_size = sym::Add(api_size, Symbol(kBlockSize));
+    }
+    if (needs_widened_tmp) {
+      const auto widened_input = sym::Align(GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), ge::DT_INT16), kBlockSize);
+      const auto widened_output = sym::Align(GetByteSize(a_in_ub_exp, ge::DT_INT16), kBlockSize);
+      api_size = sym::Max(api_size, sym::Add(widened_input, widened_output));
+    }
     if (!is_reuse_source || needs_widened_tmp) {
       TmpBufDesc desc2 = {api_size, -1};
       tmp_buf_desc.emplace_back(std::make_unique<TmpBufDesc>(desc2));
     }
 
     // UB 间
-    Expression a_size = GetAccumulationRoundSize(node, dtype, isAr, output_size);
+    Expression a_size = GetByteSize(output_size, dtype);
     TmpBufDesc desc3 = {a_size, 0};
     tmp_buf_desc.emplace_back(std::make_unique<TmpBufDesc>(desc3));
   } else {

@@ -82,61 +82,13 @@ void AppendReduceMeanPostProcess(const TPipe &tpipe, const Tensor &x, const Tens
   ReduceMeanCodeGen(mutable_dtype_name, tpipe, x, y, post_process);
 }
 
-void AppendMultiReducePostProcess(const TPipe &tpipe, const Tensor &x, const Tensor &y,
-                                  const std::vector<ascir::AxisId> &current_axis, const std::string &output_name,
-                                  const std::string &dtype_name, const std::string &instr_type,
-                                  const std::string &round_buf_tiling_size, std::vector<std::string> &post_process) {
+void AppendMultiReducePostProcess(const TPipe &tpipe, const Tensor &y, const std::vector<ascir::AxisId> &current_axis,
+                                  const std::string &output_name, const std::string &dtype_name,
+                                  const std::string &instr_type, std::vector<std::string> &post_process) {
   post_process.emplace_back("AscendC::PipeBarrier<PIPE_V>();\n");
   post_process.emplace_back("uint32_t temp_size = " + KernelUtils::SizeAlign() + "(" + y.actual_size.Str() +
                             ", 32/sizeof(" + dtype_name + "));\n");
-  // fp32 RA 模式 Sum/Mean 的跨 tile 串行 Add 累加改为 Kahan 补偿累加：
-  // 串行 Add 把小增量(单轮 reduce 结果)累入大累加器，舍入误差随累加深度近似线性增长；
-  // 输入沿被减轴为广播时各核累加数据一致，误差逐核同号，phase2 规约再放大 block_dim 倍。
-  // Kahan 补偿把累加误差压到终值 1~2 ulp，代价是每轮 4 个 temp_size 元素级短向量 op + 1 次拷贝。
-  // 仅限 RA：其 reduce dst 行宽为 last(内含 SizeAlign(8) 因子，行偏移天然 32B 对齐)；
-  // AR 模式 dst 行宽为 first，行布局不同，保持原串行路径。
-  // 缓冲约束：Kahan 需要 tmp_reduce 3 行(row0 结果/row1 补偿量 c/row2 暂存 t)。非 ATT 模式
-  // InitBuffer 直接取 desc(已按 3 行申请)天然满足；ATT 模式 tiling 的 b<size> 值由搜索侧给出、
-  // 不保证跟随 desc(实测按旧 1 行公式给值)，须运行时守卫，缓冲不足时回退原串行 Add，绝不越界。
-  const bool use_kahan = (instr_type == "Add") && (dtype_name == "float") && (x.dtype == ge::DT_FLOAT) && !x.isAr;
-  const std::string loop_var = tpipe.tiler.GetAxis(current_axis.back()).Str();
-  if (use_kahan) {
-    if (!round_buf_tiling_size.empty()) {
-      post_process.emplace_back("if (static_cast<uint64_t>(" + round_buf_tiling_size +
-                                ") >= 3ULL * static_cast<uint64_t>(last) * sizeof(" + dtype_name + ")) {\n");
-    }
-    post_process.emplace_back("LocalTensor<" + dtype_name + "> tmp_kahan_c = tmp_reduce[last];\n");
-    post_process.emplace_back("LocalTensor<" + dtype_name + "> tmp_kahan_t = tmp_reduce[2 * last];\n");
-    post_process.emplace_back("if (" + loop_var + " == 0) {\n");
-    post_process.emplace_back("DataCopyExtend(" + output_name + "[0], tmp_reduce[0], temp_size);\n");
-    // 首轮 c = x - x = 0（tmp_reduce 当前为本轮有效结果，非未初始化内存，无 NaN 风险）
-    post_process.emplace_back("AscendC::Sub(tmp_kahan_c[0], tmp_reduce[0], tmp_reduce[0], temp_size);\n");
-    post_process.emplace_back("} else {\n");
-    // y = x - c
-    post_process.emplace_back("AscendC::Sub(tmp_reduce[0], tmp_reduce[0], tmp_kahan_c[0], temp_size);\n");
-    // t = out + y
-    post_process.emplace_back("AscendC::Add(tmp_kahan_t[0], " + output_name + "[0], tmp_reduce[0], temp_size);\n");
-    // e = t - out（累加器与结果同号且量级接近，Sterbenz 保证该减法精确）
-    post_process.emplace_back("AscendC::Sub(" + output_name + "[0], tmp_kahan_t[0], " + output_name +
-                              "[0], temp_size);\n");
-    // c = e - y
-    post_process.emplace_back("AscendC::Sub(tmp_kahan_c[0], " + output_name + "[0], tmp_reduce[0], temp_size);\n");
-    // out = t
-    post_process.emplace_back("DataCopyExtend(" + output_name + "[0], tmp_kahan_t[0], temp_size);\n");
-    post_process.emplace_back("}\n");
-    if (!round_buf_tiling_size.empty()) {
-      post_process.emplace_back("} else {\n");
-      post_process.emplace_back("if (" + loop_var + " == 0) {\n");
-      post_process.emplace_back("DataCopyExtend(" + output_name + "[0], tmp_reduce[0], temp_size);\n");
-      post_process.emplace_back("} else {\n");
-      post_process.emplace_back("AscendC::" + instr_type + "(" + output_name + "[0], tmp_reduce[0], " + output_name +
-                                "[0], temp_size);\n");
-      post_process.emplace_back("}\n");
-      post_process.emplace_back("}\n");
-    }
-    return;
-  }
-  post_process.emplace_back("if (" + loop_var + " == 0) {\n");
+  post_process.emplace_back("if (" + tpipe.tiler.GetAxis(current_axis.back()).Str() + " == 0) {\n");
   post_process.emplace_back("DataCopyExtend(" + output_name + "[0], tmp_reduce[0], temp_size);\n");
   post_process.emplace_back("} else {\n");
   post_process.emplace_back("AscendC::" + instr_type + "(" + output_name + "[0], tmp_reduce[0], " + output_name +
@@ -188,13 +140,13 @@ Status PrepareReduceApiParam(const TPipe &tpipe, const Tensor &x, const Tensor &
 void AppendReducePostProcess(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &x,
                              const Tensor &y, const std::string &api_name, const std::string &output_name,
                              const std::string &dtype_name, const std::string &instr_type, bool need_multi_reduce,
-                             const std::string &round_buf_tiling_size, CodegenApiParam &api_param) {
+                             CodegenApiParam &api_param) {
   if (!need_multi_reduce && api_name == "ReduceMean") {
     // Mean算子在非multi_reduce时需要额外的后处理（除法）
     AppendReduceMeanPostProcess(tpipe, x, y, dtype_name, api_param.api_post_process);
   }
   if (need_multi_reduce) {
-    AppendMultiReducePostProcess(tpipe, x, y, current_axis, output_name, dtype_name, instr_type, round_buf_tiling_size,
+    AppendMultiReducePostProcess(tpipe, y, current_axis, output_name, dtype_name, instr_type,
                                  api_param.api_post_process);
   }
 }
@@ -309,17 +261,12 @@ Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<asc
                     "Codegen(reg reduce) prepare api param failed for node %s", this->node_name.c_str());
 
   bool need_multi_reduce = IsNeedMultiReduce(tpipe.tiler, x, y, current_axis.back());
-  std::string round_buf_tiling_size;  // ATT 模式下 round 结果 tiling 参数名，供 Kahan 缓冲守卫使用
 
   if (need_multi_reduce) {
     int64_t life_time_axis_id = 0L;
     int64_t tmp_reduce_id = -1L;
     GE_CHK_STATUS_RET(GetReduceTmpBufferId(this->tmp_buf_id, life_time_axis_id, "tmp_reduce_id", tmp_reduce_id));
     AppendMultiReduceTmp(tpipe, dtype_name, tmp_reduce_id, api_param->api_pre_process);
-    if (tpipe.UsingAttCalcQbtSize()) {
-      // ATT 模式 InitBuffer 取 tiling 值而非 desc，Kahan 守卫需引用该 tiling 参数
-      round_buf_tiling_size = "t->b" + std::to_string(tmp_reduce_id) + "_size";
-    }
   }
 
   // need_multi_reduce 时输出到 tmp_reduce[0]
@@ -334,7 +281,7 @@ Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<asc
   api_param->cal_count = CombinedExprFactory::SymbolVar("tmp_reduce_shape");
 
   AppendReducePostProcess(tpipe, current_axis, x, y, this->api_name_, output_name, dtype_name, instr_type,
-                          need_multi_reduce, round_buf_tiling_size, *api_param);
+                          need_multi_reduce, *api_param);
 
   api_param->semantic_feature = BuildReduceSemanticFeature(x.isAr, is_reuse_source_ == "true", need_multi_reduce);
 
