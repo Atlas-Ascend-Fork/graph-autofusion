@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <algorithm>
 #include <limits>
 #include <queue>
 #include <map>
@@ -401,6 +402,18 @@ bool HasOrderedLayerNormReduce(const ascir::HintGraph &graph) {
   for (const auto &node : graph.GetAllNodes()) {
     if (IsNativeLayerNormReduce(node) && IsFullTailReduce(node)) {
       return true;
+    }
+  }
+  return false;
+}
+
+// 同一入口下的候选都来自同一张提示图, 任一调度图含原生 LayerNorm 有序归约即命中
+bool ContainsOrderedLayerNormReduce(const std::vector<ascir::ScheduledResult> &results) {
+  for (const auto &result : results) {
+    for (const auto &group : result.schedule_groups) {
+      if (std::any_of(group.impl_graphs.begin(), group.impl_graphs.end(), HasOrderedLayerNormReduce)) {
+        return true;
+      }
     }
   }
   return false;
@@ -868,11 +881,6 @@ Status ReducePartitionCaseGenerator::GeneratorTask(ascir::HintGraph &optimize_gr
            optimize_graph.GetName().c_str());
     return ge::GRAPH_SUCCESS;
   }
-  if (HasOrderedLayerNormReduce(optimize_graph) && CanFullLoadReduceFuse(optimize_graph)) {
-    GELOGI("Graph %s contains native LayerNorm reduce with a full contiguous tail, generate AllLoad task only.",
-           optimize_graph.GetName().c_str());
-    return GeneratorAllLoadTask(optimize_graph, tasks);
-  }
   const bool force_all_load = ShouldForceAllLoad(optimize_graph);
   const bool norm_recompute = ShouldNormRecompute(optimize_graph);
   GELOGI("Graph %s force AllLoad = %d, norm recompute = %d, begin to generate reduce tasks.",
@@ -894,6 +902,38 @@ Status ReducePartitionCaseGenerator::GeneratorTask(ascir::HintGraph &optimize_gr
   GE_CHK_STATUS_RET(GeneratorAllLoadTask(optimize_graph, tasks));
   GELOGI("After AllLoadTask, graph %s has %zu task(s).", optimize_graph.GetName().c_str(), tasks.size());
   return ge::GRAPH_SUCCESS;
+}
+
+// 原生 LayerNorm 的有序归约只在 AllLoad 模板下成立, 但整行放不进 UB 时 AllLoad 会被 UB 过滤淘汰,
+// 因此生成期保留通用模板作为回退, 过滤之后再优先选择 AllLoad, 避免性能打分改写数值对齐结果。
+Status ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(
+    ascir::FusedScheduledResult &fused_scheduled_result) {
+  // is_reduce_mem_reuse 只在 AllLoad 模板置位
+  const auto is_all_load_template = [](const ascir::ScheduledResult &result) { return result.is_reduce_mem_reuse; };
+  const char *graph_name = fused_scheduled_result.fused_graph_name.GetString();
+  const std::string log_graph_name = (graph_name != nullptr && graph_name[0] != '\0') ? graph_name : "<unknown>";
+  for (auto &scheduled_results : fused_scheduled_result.node_idx_to_scheduled_results) {
+    if (!ContainsOrderedLayerNormReduce(scheduled_results)) {
+      continue;
+    }
+    if (!std::any_of(scheduled_results.begin(), scheduled_results.end(), is_all_load_template)) {
+      GELOGW(
+          "Graph %s has native LayerNorm ordered reduce but no AllLoad template survives the UB filter, "
+          "fall back to the other reduce templates and the ordered accumulation no longer applies.",
+          log_graph_name.c_str());
+      continue;
+    }
+    const size_t kept =
+        static_cast<size_t>(std::count_if(scheduled_results.begin(), scheduled_results.end(), is_all_load_template));
+    scheduled_results.erase(std::remove_if(scheduled_results.begin(), scheduled_results.end(),
+                                           [&is_all_load_template](const ascir::ScheduledResult &result) {
+                                             return !is_all_load_template(result);
+                                           }),
+                            scheduled_results.end());
+    GELOGI("Graph %s has native LayerNorm ordered reduce, keep %zu AllLoad template(s) and drop %zu other template(s).",
+           log_graph_name.c_str(), kept, scheduled_results.size() - kept);
+  }
+  return af::SUCCESS;
 }
 
 // 判断是否为 R/RA 结构：首轴为 reduce 轴

@@ -500,22 +500,21 @@ enum class ReduceTemplateType {
 
 #### 3. 模板选择逻辑
 
+`GeneratorTask` 对含 reduce 的图同时生成多种模板候选，再由 UB 过滤和运行期打分选出最终模板：
+
 ```cpp
 Status ReducePartitionCaseGenerator::GeneratorTask(...) {
-  bool is_norm_like_reduce = optimize::NormLikeReduceChecker::IsNormLikeReduceGraph(optimize_graph);
-
-  if (is_norm_like_reduce) {
-    // Norm-like场景：仅生成AllLoad模板
-    GELOGI("Graph satisfies norm-like reduce, only generate AllLoad tasks");
-    GE_CHK_STATUS_RET(GeneratorAllLoadTask(optimize_graph, tasks));
-  } else {
-    // 非Norm-like场景：生成所有模板类型
-    GE_CHK_STATUS_RET(GeneratorGeneralTask(optimize_graph, tasks));    // Common
-    GE_CHK_STATUS_RET(GeneratorRCoreTask(optimize_graph, tasks));      // RCore
-    GE_CHK_STATUS_RET(GeneratorAllLoadTask(optimize_graph, tasks));    // AllLoad
-  }
+  GE_CHK_STATUS_RET(GeneratorGeneralTask(optimize_graph, tasks));    // Common
+  GE_CHK_STATUS_RET(GeneratorRCoreTask(optimize_graph, tasks));      // RCore（force AllLoad、ArgReduce 多 R 轴时跳过）
+  GE_CHK_STATUS_RET(GeneratorNormRecomputeTask(optimize_graph, tasks));  // NormRecompute（仅 norm recompute 场景）
+  GE_CHK_STATUS_RET(GeneratorAllLoadTask(optimize_graph, tasks));    // AllLoad
 }
 ```
+
+**原生 LayerNorm 的有序归约**：GE 下发的原生 LayerNorm 会把归约 `Sum` 标记为 `native_layernorm_reduce`。该归约的有序累加（`ReduceSumOrdered64`）只在 AllLoad 模板下成立，因此最终选择时需要优先 AllLoad；但 AllLoad 要求整行放进 UB，行过大时会被 `StaticUbTemplateFilter` 淘汰。为避免此时无模板可选，这类图照常生成全部候选，并在 UB 过滤之后由 `ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm` 处理：
+
+- AllLoad 候选仍然存在：只保留 AllLoad 候选，数值对齐结果不被性能打分改写。
+- AllLoad 候选被淘汰：保留其余候选作为回退，归约恢复为通用多轮累加，不再与独立算子逐位对齐。
 
 #### 4. 三种模板详解
 

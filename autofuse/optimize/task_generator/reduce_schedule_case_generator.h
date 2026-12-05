@@ -35,6 +35,8 @@ class ReducePartitionCaseGenerator : public FusionCaseGenerator {
                              std::vector<std::string> &score_functions);
   Status GenerateAllLoadCase(ascir::HintGraph &graph, std::vector<ascir::ImplGraph> &graphs,
                              const std::vector<std::string> &score_functions);
+  // 必须在 StaticUbTemplateFilter 之后调用: 只在 AllLoad 候选通过 UB 过滤时才丢弃其余候选, 否则保留通用模板回退
+  static Status PreferAllLoadForOrderedLayerNorm(ascir::FusedScheduledResult &fused_scheduled_result);
 
  private:
   struct Citation {
