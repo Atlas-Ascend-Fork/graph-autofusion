@@ -1981,3 +1981,52 @@ TEST(CodegenKernel, LoadGatherRegApiCall_WhenValueDtypeIsInt64) {
   ASSERT_NE(api_param, nullptr);
   EXPECT_EQ(api_param->semantic_feature, "Adaptive");
 }
+
+// padded 布局契约：消费方必须尊重声明行距，
+// dst 行距（vectorized_strides[0]）为显式 padding（大于列宽对齐值）时，Gather 生成的
+// DataCopyPadExtend 必须按【声明的 padded 行距】计算行偏移，按【列 actual_size】作为
+// 拷贝长度——禁止回退为"行距=列宽"的紧凑假设（否则与 store 侧按声明行距的读取错位）。
+TEST(CodegenKernel, LoadGatherRegApiCall_DstRowPaddedUsesDeclaredStride) {
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+
+  af::AscGraph graph("test");
+  auto current_axis = CreateGraphAttrAxisIsNotLastAxisAndTwoVecAxis<af::DT_FLOAT>(graph, tiler, 2);
+
+  auto node = graph.FindNode("gather");
+  node->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+
+  // 构造显式 padded 行距：原 stride 为 Align(列宽, 8)，乘 2 得到不可被误判为紧凑的 padding 值。
+  // 必须先改再 AddTensor（tpipe 持有张量快照，AddTensor 之后的节点修改不会传播进 codegen）。
+  auto &dst_attr = node->outputs[0].attr;
+  const auto aligned_stride = dst_attr.vectorized_strides[0];
+  const auto padded_stride = af::sym::Mul(aligned_stride, af::Symbol(2));
+  dst_attr.vectorized_strides[0] = padded_stride;
+
+  tpipe.AddTensor(node->inputs[0]);
+  tpipe.AddTensor(node->inputs[1]);
+  tpipe.AddTensor(node->outputs[0]);
+
+  codegen::ApiTensor x1;
+  codegen::ApiTensor x2;
+  x1.id = node->inputs[0].attr.mem.tensor_id;
+  x2.id = node->inputs[1].attr.mem.tensor_id;
+
+  codegen::GatherRegApiCall call("GatherExtend");
+  EXPECT_EQ(call.Init(node), 0);
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+
+  std::string result;
+  auto status = call.Generate(tpipe, current_axis, result);
+  EXPECT_EQ(status, af::SUCCESS);
+
+  // 行偏移必须引用声明（padded）行距：Size(vectorized_strides[0]) 以符号或对齐表达式渲染，
+  // 不得坍缩为列 actual_size。
+  ASSERT_NE(result.find("DataCopyPadExtend"), std::string::npos);
+  std::cout << "[GatherPaddedDst] emitted:\n" << result << std::endl;
+  const std::string stride_rendered = tiler.Size(padded_stride);
+  std::cout << "[GatherPaddedDst] stride_rendered = " << stride_rendered << std::endl;
+  EXPECT_NE(result.find(stride_rendered), std::string::npos)
+      << "emitted code must reference declared padded row stride: " << stride_rendered;
+}
