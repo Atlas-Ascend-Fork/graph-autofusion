@@ -252,15 +252,28 @@ af::Status CreateSimtGroupTileSplit(af::AscGraph &graph, const af::AscNodePtr &i
   return CreateFixedTileSplit(graph, outer.id, split.outer, split.inner, group_size);
 }
 
+// [R5 广播投影轴留窗口切分] 轴子集切分：outer 只含剔除广播投影轴后的真实维度，
+// 广播维与连续维留在 inner（向量化窗口）侧。调度期 outer 单轴走 single-axis 分支
+// （无折叠检查）、inner 走 merge_tensor_axis=false 路径（广播视图保留窗口编码），
+// 调度器零改动。缺省（nullptr）保持既有前缀切分（boundary 语义）。
+static af::Status BuildTemplateAxisView(af::AscGraph &graph, const std::vector<af::AxisId> &output_axes,
+                                        size_t boundary, const std::vector<af::AxisId> *outer_axes_override,
+                                        af::AxisId &outer_axis, af::AxisId &inner_axis) {
+  if (outer_axes_override != nullptr) {
+    return BuildAxisViewByAxisSubset(graph, output_axes, *outer_axes_override, outer_axis, inner_axis);
+  }
+  return BuildAxisViewByBoundary(graph, output_axes, boundary, outer_axis, inner_axis);
+}
+
 af::Status NormalizeAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &indirect_load, size_t boundary,
                                     ascir::TemplateId template_id, ascir::AxisId input_inner_axis,
                                     ascir::AxisId index_inner_axis, bool simd_index_uses_output_inner_axis,
-                                    bool solve_tile_size) {
+                                    bool solve_tile_size, const std::vector<af::AxisId> *outer_axes_override) {
   const auto output_axes = indirect_load->outputs()[0]->attr.axis;
   GE_ASSERT_TRUE(!output_axes.empty(), "IndirectLoad output axis is empty.");
   ascir::AxisId outer_axis = af::kIdNone;
   ascir::AxisId inner_axis = af::kIdNone;
-  GE_ASSERT_SUCCESS(BuildAxisViewByBoundary(graph, output_axes, boundary, outer_axis, inner_axis));
+  GE_ASSERT_SUCCESS(BuildTemplateAxisView(graph, output_axes, boundary, outer_axes_override, outer_axis, inner_axis));
   if (simd_index_uses_output_inner_axis) {
     index_inner_axis = inner_axis;
   }
@@ -303,6 +316,10 @@ af::Status NormalizeAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &i
   axes.tile_group_elements = tile_split.group_elements;
   GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetTemplateAxes(indirect_load, axes));
   if (template_id == ascir::TemplateId::kIndirectLoadSK) {
+    // SK 模板窗口复用按前缀 boundary 语义填充（FillSkWindowReuseInfo），不支持
+    // 广播投影轴剔除切分；轴子集重载仅服务 SIMT 边界化挽救路径。
+    GE_ASSERT_TRUE(outer_axes_override == nullptr,
+                   "IndirectLoad SK template does not support the broadcast window axis subset split.");
     GE_ASSERT_SUCCESS(FillSkWindowReuseInfo(graph, indirect_load, boundary, outer_axis, tile_split.outer));
   }
   return af::SUCCESS;
@@ -578,7 +595,7 @@ af::Status NormalizeSimdAxesForGroupTemplate(af::AscGraph &graph, const std::vec
 }
 
 af::Status NormalizeSimtAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &indirect_load, size_t boundary,
-                                        bool solve_tile_size) {
+                                        bool solve_tile_size, const std::vector<af::AxisId> *outer_axes_subset) {
   const auto output_axes = indirect_load->outputs()[0]->attr.axis;
   GE_ASSERT_TRUE(!output_axes.empty(), "IndirectLoad SIMT output axis is empty.");
   GE_ASSERT_TRUE(boundary <= output_axes.size(), "IndirectLoad SIMT boundary %zu is out of range [0, %zu].", boundary,
@@ -592,7 +609,7 @@ af::Status NormalizeSimtAxesForTemplate(af::AscGraph &graph, const af::AscNodePt
   // tile。 SIMT index evaluator 使用完整 output_index 重建每个 Index Load
   // 的逻辑偏移， 因而 direct index 与 Cast/Add/Where 等复合 index 共用该路径。
   GE_ASSERT_SUCCESS(NormalizeAxesForTemplate(graph, indirect_load, boundary, ascir::TemplateId::kIndirectLoadSimt,
-                                             af::kIdNone, af::kIdNone, false, solve_tile_size));
+                                             af::kIdNone, af::kIdNone, false, solve_tile_size, outer_axes_subset));
   return af::SUCCESS;
 }
 
@@ -735,6 +752,36 @@ af::Status NormalizeSimtAxesForGroupTemplate(af::AscGraph &graph, const std::vec
   return af::SUCCESS;
 }
 
+// [R5 广播投影轴留窗口切分] 前缀切分把广播维卷进 outer merge 组时，广播源的周期
+// 寻址在数学上不可折叠（merged 单轴线性等差装不下锯齿读取），调度必然拒绝（如
+// BrcToBrcInserGather 形态）。挽救式预判：广播投影轴退出 outer 组留在向量化窗口侧
+// （outer=真实维、inner=merge{广播维,连续维} 二维窗口），调度期 outer 单轴走
+// single-axis 分支、广播源走 inner 路径（merge_tensor_axis=false），调度器零改动。
+// 触发硬约束：前缀切分可折叠时不启用（已成功用例逐字节等价）。
+// [R5 列内轴预算再切分] 广播窗口把行维卷进向量化侧后，1D 列块预算建出的窗口
+// （行数 × 列块宽）会远超平台 UB（静态过滤判死全部实现）——按过滤器口径的保守
+// 包络需求对列内轴再切分收缩窗口宽，col_outer 并入 outer 子集。预算传平台 UB
+// 整池（IL 预留由需求侧模型计入）。平台信息不可得 / 现块已满足 / 无解时不切
+// （fail-safe，语义详见函数头注释）。
+// 输出：触发时 broadcast_window_subset 指向 broadcast_window_outer（caller 域存活），
+// 未触发时保持 nullptr。
+static af::Status SeedBroadcastWindowSplit(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                           const RewrittenGraphAnalysis &analysis, size_t &boundary,
+                                           const std::vector<af::AxisId> *&broadcast_window_subset,
+                                           std::vector<af::AxisId> &broadcast_window_outer) {
+  broadcast_window_subset = nullptr;
+  if (!TryExcludeBroadcastProjectionAxes(graph, indirect_load, broadcast_window_outer)) {
+    return af::SUCCESS;
+  }
+  int64_t ub_size = 0L;
+  if (TryGetIndirectLoadPlatformUbSize(ub_size)) {
+    GE_ASSERT_SUCCESS(ResplitBroadcastWindowColumnTile(
+        graph, indirect_load, analysis.output_store, analysis.index_region, ub_size, broadcast_window_outer, boundary));
+  }
+  broadcast_window_subset = &broadcast_window_outer;
+  return af::SUCCESS;
+}
+
 af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                  ascir::TemplateId template_id, const RewrittenGraphAnalysis &analysis,
                                  size_t boundary) {
@@ -811,14 +858,22 @@ af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indi
     // 输出 rank 的整空间合并轴，codegen 会误入整核调用形态（loop_size/block_dim_offset）。
     // boundary 覆写仅针对无 post-Reduce 的边界化；与 post-Reduce 并存时（归约前链含
     // 不可发射算子、或归约尾链消费 IL value）不进本分支，boundary 由上面的归约布局给出。
+    std::vector<af::AxisId> broadcast_window_outer;
+    const std::vector<af::AxisId> *broadcast_window_subset = nullptr;
     if (ascgen_utils::indirect_load::IsSimtBoundaryFusion(indirect_load) && analysis.post_reduce == nullptr) {
       const size_t output_rank = indirect_load->outputs()[0]->attr.axis.size();
       GE_ASSERT_TRUE(output_rank > 1UL, "IndirectLoad SIMT boundary fusion requires a separable row axis, node[%s].",
                      indirect_load->GetNamePtr());
       boundary = output_rank - 1UL;
       solve_tile = true;
+      // [R5 广播投影轴留窗口 + 列内轴预算再切分] 触发判定与种子逻辑详见
+      // SeedBroadcastWindowSplit：前缀可折叠不启用、平台 UB 不可得/现块满足/无解
+      // 时不切（fail-safe）。
+      GE_ASSERT_SUCCESS(SeedBroadcastWindowSplit(graph, indirect_load, analysis, boundary, broadcast_window_subset,
+                                                 broadcast_window_outer));
     }
-    GE_ASSERT_SUCCESS(NormalizeSimtAxesForTemplate(graph, indirect_load, boundary, solve_tile));
+    GE_ASSERT_SUCCESS(
+        NormalizeSimtAxesForTemplate(graph, indirect_load, boundary, solve_tile, broadcast_window_subset));
   }
   if (is_softmax_post) return af::SUCCESS;
   return SeedPostReduceInputVectorizedView(indirect_load, analysis.post_reduce);
