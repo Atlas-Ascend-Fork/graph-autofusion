@@ -16,6 +16,15 @@
 #include "codegen_kernel.h"
 #include "common_utils.h"
 
+#define private public
+#define protected public
+#include "codegen_tiling.h"
+#undef private
+#undef protected
+
+#include "platform_context.h"
+#include "../../common/att/soc_perf_test_config.h"
+
 using namespace ge;
 using namespace af::ops;
 using namespace af::ascir_op;
@@ -266,4 +275,61 @@ TEST(CodegenReduceEpilogueSt, DoubleTileMeanEmitsDimRecipAndMuls) {
   const std::string kernel_code = ss.str();
   EXPECT_NE(kernel_code.find("dimr_recip"), std::string::npos);
   EXPECT_NE(kernel_code.find("Muls("), std::string::npos);
+}
+
+namespace {
+class TilingKeyDispatchSt : public testing::Test, public codegen::TilingLib {
+ public:
+  TilingKeyDispatchSt() : codegen::TilingLib("", "") {}
+
+  void SetUp() override {
+    ge::PlatformContext::GetInstance().Reset();
+    ASSERT_EQ(
+        att::soc_perf_test::SetSocPerfTestPlatform(att::soc_perf_test::kV35NpuArch, att::soc_perf_test::kSocEmpty),
+        af::SUCCESS);
+  }
+
+  void TearDown() override {
+    ge::PlatformContext::GetInstance().Reset();
+  }
+
+  using codegen::TilingLib::GenNonCubeFusionTilingBody;
+
+  static ascir::FusedScheduledResult MakeOverLimitResult(const std::vector<af::Expression> &origin_vars) {
+    af::AscGraph graph("st_tiling_key_graph");
+    ascir::ScheduleGroup schedule_group;
+    schedule_group.impl_graphs.assign(5U, graph);
+
+    ascir::ScheduledResult scheduled_result;
+    for (int32_t i = 0; i < 4; ++i) {
+      scheduled_result.schedule_groups.push_back(schedule_group);
+    }
+
+    ascir::FusedScheduledResult fused_schedule_result;
+    fused_schedule_result.fused_graph_name = af::AscendString("st_tiling_key_graph");
+    fused_schedule_result.node_idx_to_scheduled_results.push_back({scheduled_result});
+    fused_schedule_result.origin_vars = origin_vars;
+    return fused_schedule_result;
+  }
+};
+}  // namespace
+
+TEST_F(TilingKeyDispatchSt, DynamicOverLimitUsesDefaultLaunchTilingKey) {
+  const auto fused_schedule_result = MakeOverLimitResult({af::Symbol("dyn0")});
+  ASSERT_FALSE(ascgen_utils::IsTilingKeyCountWithinLimit(fused_schedule_result));
+  ASSERT_FALSE(ascgen_utils::IsFrontendStaticSchedResult(fused_schedule_result));
+
+  const auto body = GenNonCubeFusionTilingBody(fused_schedule_result, "AutofuseTilingData", "");
+  EXPECT_EQ(body.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_NE(body.find("context->SetTilingKey(0U)"), std::string::npos);
+}
+
+TEST_F(TilingKeyDispatchSt, StaticOverLimitUsesComputedLaunchTilingKey) {
+  const auto fused_schedule_result = MakeOverLimitResult(std::vector<af::Expression>{});
+  ASSERT_FALSE(ascgen_utils::IsTilingKeyCountWithinLimit(fused_schedule_result));
+  ASSERT_TRUE(ascgen_utils::IsFrontendStaticSchedResult(fused_schedule_result));
+
+  const auto body = GenNonCubeFusionTilingBody(fused_schedule_result, "AutofuseTilingData", "");
+  EXPECT_NE(body.find("context->SetTilingKey(static_cast<uint64_t>(tiling_key))"), std::string::npos);
+  EXPECT_EQ(body.find("context->SetTilingKey(0U)"), std::string::npos);
 }
