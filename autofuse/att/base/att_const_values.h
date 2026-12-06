@@ -55,7 +55,7 @@ const uint64_t kNumSeven = 7U;
 const uint64_t kNumEight = 8U;
 const uint64_t kDmaMaxLen = 2U;
 const double kCompareInt64EqNeAdjustmentFactor = 1.276;
-const double kCompareInt64GtGeLeAdjustmentFactor = 1.18;
+const double kCompareInt64OrderingAdjustmentFactor = 1.18;
 const double kCompareNormalAdjustmentFactor = 1.245;
 
 // 数据类型字符串定义
