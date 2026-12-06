@@ -189,6 +189,98 @@ bool IsDegenerateAxis(const af::AscTensorAttr &attr, size_t index) {
          af::SymbolicUtils::StaticCheckEq(attr.strides[index], af::sym::kSymbolZero) == af::TriBool::kTrue;
 }
 
+// Arange 输入的轴/步长/广播视图是否满足归一化前提(轴数与 Broadcast 对齐、无控制边)。
+bool IsNormalizableArangeBroadcast(const af::AscNodePtr &arange, const af::AscNodePtr &broadcast,
+                                   const af::AscTensorAttr &input, const af::AscTensorAttr &output) {
+  return !input.axis.empty() && input.axis.size() == input.repeats.size() &&
+         input.axis.size() == input.strides.size() && !output.axis.empty() &&
+         output.axis.size() == output.repeats.size() && output.axis.size() == output.strides.size() &&
+         input.axis.size() <= output.axis.size() && arange->GetInControlNodesSize() == 0UL &&
+         arange->GetOutControlNodesSize() == 0UL && broadcast->GetInControlNodesSize() == 0UL &&
+         broadcast->GetOutControlNodesSize() == 0UL;
+}
+
+// Arange 输入必须恰好有一个非退化轴, 返回其下标。
+bool FindArangeVaryingIndex(const af::AscTensorAttr &input, size_t &varying_index) {
+  size_t non_degenerate_count = 0;
+  for (size_t i = 0; i < input.axis.size(); ++i) {
+    if (!IsDegenerateAxis(input, i)) {
+      ++non_degenerate_count;
+      varying_index = i;
+    }
+  }
+  return non_degenerate_count == 1UL;
+}
+
+// 校验取值轴视图: 取值轴 stride==1 且在 Broadcast 输出中存在、stride==1;
+// 其后的轴只允许退化轴(非退化尾广播轴无法用线性 Arange 表达重复取值)。
+af::Status ValidateArangeBroadcastView(const af::AscTensorAttr &input, const af::AscTensorAttr &output,
+                                       size_t varying_index) {
+  if (output.axis.back() != input.axis.back()) {
+    return af::FAILED;
+  }
+  if (af::SymbolicUtils::StaticCheckEq(input.strides[varying_index], af::sym::kSymbolOne) != af::TriBool::kTrue) {
+    return af::FAILED;
+  }
+  const auto out_iter = std::find(output.axis.begin(), output.axis.end(), input.axis[varying_index]);
+  if (out_iter == output.axis.end()) {
+    return af::FAILED;
+  }
+  const size_t out_index = static_cast<size_t>(std::distance(output.axis.begin(), out_iter));
+  // 尾轴非退化(Pattern A/B): 保持原有约束, 要求 Broadcast 输出尾 stride==1。
+  if (!IsDegenerateAxis(output, output.axis.size() - 1UL)) {
+    return (af::SymbolicUtils::StaticCheckEq(output.strides.back(), af::sym::kSymbolOne) == af::TriBool::kTrue)
+               ? af::SUCCESS
+               : af::FAILED;
+  }
+  // 尾轴退化(size==1 且 stride==0): 取值轴必须 stride==1, 且其后只允许退化轴。
+  // 如 size=[1,50,1]/strides=[0,1,0] 广播到 [128,50,1]。非退化尾广播轴在上面分支被拒绝。
+  if (af::SymbolicUtils::StaticCheckEq(output.strides[out_index], af::sym::kSymbolOne) != af::TriBool::kTrue) {
+    return af::FAILED;
+  }
+  for (size_t i = out_index + 1UL; i < output.axis.size(); ++i) {
+    if (!IsDegenerateAxis(output, i)) {
+      return af::FAILED;
+    }
+  }
+  return af::SUCCESS;
+}
+
+// 1D Arange: 按 Broadcast 输出位置补齐退化轴(size 1, stride 0), 取值轴保持自身 size/stride 1,
+// 并把 vectorized 布局重建为扁平连续布局。
+af::Status PadArangeViewToBroadcast(const af::AscTensorAttr &output, size_t varying_index, af::AscTensorAttr &input) {
+  const af::AxisId varying_axis_id = input.axis[varying_index];
+  const auto varying_size = input.repeats[varying_index];
+  std::vector<af::AxisId> padded_axis;
+  std::vector<af::Expression> padded_repeats;
+  std::vector<af::Expression> padded_strides;
+  for (size_t i = 0; i < output.axis.size(); ++i) {
+    padded_axis.push_back(output.axis[i]);
+    if (output.axis[i] == varying_axis_id) {
+      padded_repeats.push_back(varying_size);
+      padded_strides.push_back(af::sym::kSymbolOne);
+    } else {
+      padded_repeats.push_back(af::sym::kSymbolOne);
+      padded_strides.push_back(af::sym::kSymbolZero);
+    }
+  }
+  input.axis = std::move(padded_axis);
+  input.repeats = std::move(padded_repeats);
+  input.strides = std::move(padded_strides);
+  input.vectorized_axis = output.vectorized_axis;
+  input.vectorized_strides.assign(output.vectorized_axis.size(), af::sym::kSymbolOne);
+  af::Expression flat_stride = af::sym::kSymbolOne;
+  for (size_t i = output.vectorized_axis.size(); i > 0UL; --i) {
+    input.vectorized_strides[i - 1UL] = flat_stride;
+    const auto axis_iter = std::find(input.axis.begin(), input.axis.end(), output.vectorized_axis[i - 1UL]);
+    GE_ASSERT_TRUE(axis_iter != input.axis.end(), "Arange vectorized axis [%ld] not found in padded view",
+                   static_cast<int64_t>(output.vectorized_axis[i - 1UL]));
+    const auto &axis_size = input.repeats[static_cast<size_t>(std::distance(input.axis.begin(), axis_iter))];
+    flat_stride = af::sym::Mul(flat_stride, axis_size);
+  }
+  return af::SUCCESS;
+}
+
 // 前端显式退化轴 Arange -> Broadcast: 前端用多轴退化视图表达通用系数索引
 // (如 c0*p0 + c1*p1 拆成两个退化轴 Arange + Broadcast + Add)。
 // Arange 只负责物化一维等差序列: 退化轴(size 1, stride 0)对物理布局和逻辑取值
@@ -211,81 +303,16 @@ af::Status NormalizeArangeBroadcastViewsImpl(af::AscGraph &vf_graph) {
     }
     auto &input = arange->outputs[0].attr;
     const auto &output = broadcast->outputs[0].attr;
-    if (input.axis.empty() || input.axis.size() != input.repeats.size() || input.axis.size() != input.strides.size() ||
-        output.axis.empty() || output.axis.size() != output.repeats.size() ||
-        output.axis.size() != output.strides.size() || input.axis.size() > output.axis.size() ||
-        arange->GetInControlNodesSize() != 0UL || arange->GetOutControlNodesSize() != 0UL ||
-        broadcast->GetInControlNodesSize() != 0UL || broadcast->GetOutControlNodesSize() != 0UL) {
+    if (!IsNormalizableArangeBroadcast(arange, broadcast, input, output)) {
       return af::FAILED;
     }
-    // Broadcast 输出的尾轴必须与 Arange 的尾轴一致。
-    if (output.axis.back() != input.axis.back()) {
-      return af::FAILED;
-    }
-    // Broadcast 输出的尾 stride 必须为 1。
-    if (af::SymbolicUtils::StaticCheckEq(output.strides.back(), af::sym::kSymbolOne) != af::TriBool::kTrue) {
-      return af::FAILED;
-    }
-
-    // Arange 输入必须恰好有一个非退化轴(其余全部退化)。
-    size_t non_degenerate_count = 0;
     size_t varying_index = 0;
-    for (size_t i = 0; i < input.axis.size(); ++i) {
-      if (!IsDegenerateAxis(input, i)) {
-        ++non_degenerate_count;
-        varying_index = i;
-      }
-    }
-    if (non_degenerate_count != 1UL) {
+    if (!FindArangeVaryingIndex(input, varying_index) ||
+        ValidateArangeBroadcastView(input, output, varying_index) != af::SUCCESS) {
       return af::FAILED;
     }
-    // 保存变化轴 id, 避免后续 input.axis 重写后丢失引用。
-    const af::AxisId varying_axis_id = input.axis[varying_index];
-    // 非退化轴的 stride 必须为 1。
-    if (af::SymbolicUtils::StaticCheckEq(input.strides[varying_index], af::sym::kSymbolOne) != af::TriBool::kTrue) {
-      return af::FAILED;
-    }
-    // Arange 的变化轴必须存在于 Broadcast 输出中。
-    if (std::find(output.axis.begin(), output.axis.end(), varying_axis_id) == output.axis.end()) {
-      return af::FAILED;
-    }
-
-    if (input.axis.size() == output.axis.size()) {
-      // 已是同轴数退化视图: 原样透传, Broadcast 走通用扩维路径。
-      arange->attr.sched.axis = broadcast->attr.sched.axis;
-      continue;
-    }
-
-    // 1D Arange: 按 Broadcast 输出位置补齐退化轴(size 1, stride 0),
-    // 变化轴保持自身 size 和 stride 1。
-    std::vector<af::AxisId> padded_axis;
-    std::vector<af::Expression> padded_repeats;
-    std::vector<af::Expression> padded_strides;
-    const auto &varying_size = input.repeats[varying_index];
-    for (size_t i = 0; i < output.axis.size(); ++i) {
-      padded_axis.push_back(output.axis[i]);
-      if (output.axis[i] == varying_axis_id) {
-        padded_repeats.push_back(varying_size);
-        padded_strides.push_back(af::sym::kSymbolOne);
-      } else {
-        padded_repeats.push_back(af::sym::kSymbolOne);
-        padded_strides.push_back(af::sym::kSymbolZero);
-      }
-    }
-    input.axis = std::move(padded_axis);
-    input.repeats = std::move(padded_repeats);
-    input.strides = std::move(padded_strides);
-    // vectorized 布局按补齐后 repeats 重建为扁平连续布局。
-    input.vectorized_axis = output.vectorized_axis;
-    input.vectorized_strides.assign(output.vectorized_axis.size(), af::sym::kSymbolOne);
-    af::Expression flat_stride = af::sym::kSymbolOne;
-    for (size_t i = output.vectorized_axis.size(); i > 0UL; --i) {
-      input.vectorized_strides[i - 1UL] = flat_stride;
-      const auto axis_iter = std::find(input.axis.begin(), input.axis.end(), output.vectorized_axis[i - 1UL]);
-      GE_ASSERT_TRUE(axis_iter != input.axis.end(), "Arange vectorized axis [%ld] not found in padded view",
-                     static_cast<int64_t>(output.vectorized_axis[i - 1UL]));
-      const auto &axis_size = input.repeats[static_cast<size_t>(std::distance(input.axis.begin(), axis_iter))];
-      flat_stride = af::sym::Mul(flat_stride, axis_size);
+    if (input.axis.size() < output.axis.size()) {
+      GE_ASSERT_SUCCESS(PadArangeViewToBroadcast(output, varying_index, input), "Pad Arange view failed.");
     }
     arange->attr.sched.axis = broadcast->attr.sched.axis;
   }

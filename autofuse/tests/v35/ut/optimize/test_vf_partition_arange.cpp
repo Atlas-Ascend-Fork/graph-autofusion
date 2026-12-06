@@ -237,4 +237,220 @@ TEST_F(VfPartition, ArangeVectorFunctionUsesLastNonZeroStride) {
   EXPECT_FALSE(codegen_impl->IsVectorFunctionSupported(*arange_node));
 }
 
+// 前端显式 Arange 视图：lane(取值)轴在中间、尾部为退化轴(size=1/stride=0)时,
+// NormalizeArangeBroadcastViews 应正常归一化, 不得误判为非法(Optimize fail)。
+TEST_F(VfPartition, NormalizeArangeBroadcastAcceptsDegenerateTail) {
+  af::AscGraph graph("arange_normalize_degenerate_tail");
+  const auto a0_size = af::Symbol(128);
+  const auto a2_size = af::Symbol(50);
+  const auto a1_size = af::Symbol(32);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  const auto a1 = graph.CreateAxis("a1", a1_size);
+
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT64;
+  af::ascir_op::Broadcast brc("brc");
+  brc.x = arange.y;
+  brc.y.dtype = af::DT_INT64;
+
+  auto arange_node = graph.FindNode("arange");
+  auto brc_node = graph.FindNode("brc");
+  ASSERT_NE(arange_node, nullptr);
+  ASSERT_NE(brc_node, nullptr);
+  const std::vector<af::AxisId> axes = {a0.id, a2.id, a1.id};
+  arange_node->attr.sched.axis = axes;
+  arange_node->outputs[0].attr.axis = axes;
+  arange_node->outputs[0].attr.repeats = {One, a2_size, One};
+  arange_node->outputs[0].attr.strides = {Zero, One, Zero};
+  brc_node->attr.sched.axis = axes;
+  brc_node->outputs[0].attr.axis = axes;
+  brc_node->outputs[0].attr.repeats = {a0_size, a2_size, One};
+  brc_node->outputs[0].attr.strides = {a2_size, One, Zero};
+
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::SUCCESS);
+}
+
+// 取值轴之后若存在非退化广播轴(size>1/stride=0), 线性 Arange 无法表达沿该轴的重复取值,
+// 必须继续拒绝。
+TEST_F(VfPartition, NormalizeArangeBroadcastRejectsBroadcastTail) {
+  af::AscGraph graph("arange_normalize_broadcast_tail");
+  const auto a0_size = af::Symbol(128);
+  const auto a2_size = af::Symbol(50);
+  const auto a1_size = af::Symbol(32);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  const auto a1 = graph.CreateAxis("a1", a1_size);
+
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT64;
+  af::ascir_op::Broadcast brc("brc");
+  brc.x = arange.y;
+  brc.y.dtype = af::DT_INT64;
+
+  auto arange_node = graph.FindNode("arange");
+  auto brc_node = graph.FindNode("brc");
+  ASSERT_NE(arange_node, nullptr);
+  ASSERT_NE(brc_node, nullptr);
+  const std::vector<af::AxisId> axes = {a0.id, a2.id, a1.id};
+  arange_node->attr.sched.axis = axes;
+  arange_node->outputs[0].attr.axis = axes;
+  arange_node->outputs[0].attr.repeats = {One, a2_size, One};
+  arange_node->outputs[0].attr.strides = {Zero, One, Zero};
+  brc_node->attr.sched.axis = axes;
+  brc_node->outputs[0].attr.axis = axes;
+  brc_node->outputs[0].attr.repeats = {a0_size, a2_size, a1_size};
+  brc_node->outputs[0].attr.strides = {a2_size, One, Zero};
+
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::FAILED);
+}
+
+// 原有 Pattern A(取值轴为尾轴且 stride==1)必须保持通过, 防止回归。
+TEST_F(VfPartition, NormalizeArangeBroadcastAcceptsUnitTailStride) {
+  af::AscGraph graph("arange_normalize_unit_tail");
+  const auto a0_size = af::Symbol(128);
+  const auto a2_size = af::Symbol(50);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT64;
+  af::ascir_op::Broadcast brc("brc");
+  brc.x = arange.y;
+  brc.y.dtype = af::DT_INT64;
+
+  auto arange_node = graph.FindNode("arange");
+  auto brc_node = graph.FindNode("brc");
+  ASSERT_NE(arange_node, nullptr);
+  ASSERT_NE(brc_node, nullptr);
+  const std::vector<af::AxisId> axes = {a0.id, a2.id};
+  arange_node->attr.sched.axis = axes;
+  arange_node->outputs[0].attr.axis = axes;
+  arange_node->outputs[0].attr.repeats = {One, a2_size};
+  arange_node->outputs[0].attr.strides = {Zero, One};
+  brc_node->attr.sched.axis = axes;
+  brc_node->outputs[0].attr.axis = axes;
+  brc_node->outputs[0].attr.repeats = {a0_size, a2_size};
+  brc_node->outputs[0].attr.strides = {a2_size, One};
+
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::SUCCESS);
+}
+
+namespace {
+void ConfigureArangeBroadcast(af::AscGraph &graph, const std::vector<af::AxisId> &in_axes,
+                              const std::vector<af::Expression> &in_sizes,
+                              const std::vector<af::Expression> &in_strides, const std::vector<af::AxisId> &out_axes,
+                              const std::vector<af::Expression> &out_sizes,
+                              const std::vector<af::Expression> &out_strides,
+                              const std::vector<af::Expression> &out_vectorized_strides = {}) {
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT64;
+  af::ascir_op::Broadcast brc("brc");
+  brc.x = arange.y;
+  brc.y.dtype = af::DT_INT64;
+  auto arange_node = graph.FindNode("arange");
+  auto brc_node = graph.FindNode("brc");
+  arange_node->attr.sched.axis = in_axes;
+  arange_node->outputs[0].attr.axis = in_axes;
+  arange_node->outputs[0].attr.repeats = in_sizes;
+  arange_node->outputs[0].attr.strides = in_strides;
+  brc_node->attr.sched.axis = out_axes;
+  brc_node->outputs[0].attr.axis = out_axes;
+  brc_node->outputs[0].attr.repeats = out_sizes;
+  brc_node->outputs[0].attr.strides = out_strides;
+  if (!out_vectorized_strides.empty()) {
+    brc_node->outputs[0].attr.vectorized_axis = out_axes;
+    brc_node->outputs[0].attr.vectorized_strides = out_vectorized_strides;
+  }
+}
+}  // namespace
+
+// 1D Arange(轴数少于 Broadcast 输出)走补齐路径: 覆盖 PadArangeViewToBroadcast。
+TEST_F(VfPartition, NormalizeArangeBroadcastPads1DArange) {
+  af::AscGraph graph("arange_norm_pad");
+  const auto a0_size = af::Symbol(128);
+  const auto a2_size = af::Symbol(50);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  ConfigureArangeBroadcast(graph, {a2.id}, {a2_size}, {One}, {a0.id, a2.id}, {a0_size, a2_size}, {a2_size, One},
+                           {a2_size, One});
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::SUCCESS);
+}
+
+TEST_F(VfPartition, NormalizeArangeBroadcastRejectsTailMismatch) {
+  af::AscGraph graph("arange_norm_tail_mismatch");
+  const auto a0_size = af::Symbol(128);
+  const auto a1_size = af::Symbol(32);
+  const auto a2_size = af::Symbol(50);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a1 = graph.CreateAxis("a1", a1_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  ConfigureArangeBroadcast(graph, {a2.id}, {a2_size}, {One}, {a0.id, a1.id}, {a0_size, a1_size}, {a1_size, One});
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::FAILED);
+}
+
+TEST_F(VfPartition, NormalizeArangeBroadcastRejectsNonUnitVaryingStride) {
+  af::AscGraph graph("arange_norm_non_unit_varying");
+  const auto a0_size = af::Symbol(128);
+  const auto a2_size = af::Symbol(50);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  ConfigureArangeBroadcast(graph, {a0.id, a2.id}, {One, a2_size}, {Zero, af::Symbol(2)}, {a0.id, a2.id},
+                           {a0_size, a2_size}, {a2_size, One});
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::FAILED);
+}
+
+// 尾轴一致但取值轴不在 Broadcast 输出中。
+TEST_F(VfPartition, NormalizeArangeBroadcastRejectsVaryingAxisMissing) {
+  af::AscGraph graph("arange_norm_varying_missing");
+  const auto a0_size = af::Symbol(128);
+  const auto a1_size = af::Symbol(32);
+  const auto a2_size = af::Symbol(50);
+  const auto a3_size = af::Symbol(50);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a1 = graph.CreateAxis("a1", a1_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  const auto a3 = graph.CreateAxis("a3", a3_size);
+  ConfigureArangeBroadcast(graph, {a0.id, a2.id, a1.id}, {One, a2_size, One}, {Zero, One, Zero}, {a0.id, a3.id, a1.id},
+                           {a0_size, a3_size, One}, {a3_size, One, Zero});
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::FAILED);
+}
+
+// 退化尾轴场景下, 取值轴在 Broadcast 输出中 stride 非 1。
+TEST_F(VfPartition, NormalizeArangeBroadcastRejectsDegenerateTailNonUnitVarying) {
+  af::AscGraph graph("arange_norm_degenerate_non_unit");
+  const auto a0_size = af::Symbol(128);
+  const auto a2_size = af::Symbol(50);
+  const auto a1 = graph.CreateAxis("a1", af::Symbol(1));
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  ConfigureArangeBroadcast(graph, {a0.id, a2.id, a1.id}, {One, a2_size, One}, {Zero, One, Zero}, {a0.id, a2.id, a1.id},
+                           {a0_size, a2_size, One}, {af::Symbol(100), af::Symbol(2), Zero});
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::FAILED);
+}
+
+// 退化尾轴场景下, 取值轴之后仍有非退化广播轴。
+TEST_F(VfPartition, NormalizeArangeBroadcastRejectsDegenerateTailTrailingBroadcast) {
+  af::AscGraph graph("arange_norm_degenerate_trailing");
+  const auto a0_size = af::Symbol(128);
+  const auto a2_size = af::Symbol(50);
+  const auto a1_size = af::Symbol(32);
+  const auto a0 = graph.CreateAxis("a0", a0_size);
+  const auto a2 = graph.CreateAxis("a2", a2_size);
+  const auto a1 = graph.CreateAxis("a1", a1_size);
+  const auto a3 = graph.CreateAxis("a3", af::Symbol(1));
+  ConfigureArangeBroadcast(graph, {a0.id, a2.id, a1.id, a3.id}, {One, a2_size, One, One}, {Zero, One, Zero, Zero},
+                           {a0.id, a2.id, a1.id, a3.id}, {a0_size, a2_size, a1_size, One},
+                           {af::Symbol(1600), One, Zero, Zero});
+  EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::FAILED);
+}
+
 }  // namespace optimize
