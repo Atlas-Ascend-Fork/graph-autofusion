@@ -47,6 +47,9 @@ class ReducePartitionCaseGenerator : public FusionCaseGenerator {
   Status GeneratorGeneralTask(ascir::HintGraph &optimize_graph, std::vector<ScheduleTask> &tasks);
   Status GeneratorAllLoadTask(ascir::HintGraph &optimize_graph, std::vector<ScheduleTask> &tasks);
   Status GeneratorRCoreTask(ascir::HintGraph &optimize_graph, std::vector<ScheduleTask> &tasks) const;
+  static bool ShouldSkipRCoreTask(const ScheduleTask &task);
+  static Status BuildRCoreTask(ascir::HintGraph &optimize_graph, const ScheduleTask &task, ScheduleTask &new_task,
+                               bool &task_generated);
   Status GeneratorNormRecomputeTask(ascir::HintGraph &optimize_graph, std::vector<ScheduleTask> &tasks);
   Status ReducePartitionPostFusion(ascir::ImplGraph &impl_graph);
   Status GenerateBroadcastWorkspaceCase(ascir::HintGraph &graph, std::vector<ascir::ImplGraph> &graphs);
@@ -75,7 +78,7 @@ class ReducePartitionCaseGenerator : public FusionCaseGenerator {
   // kGroupTilingDataPlaceholder 引用本组 tiling data 的运行期值, 常量轴发射期折叠为字面量
   Status GenerateNormRecomputeScoreFunc(ascir::ImplGraph &impl_graph, std::string &score_func);
   static bool HasReduce(const ascir::ImplGraph &impl_graph);
-  static bool ShouldSkipRCoreTask(const ScheduleTask &task);
+  static bool HasArgReduce(const ScheduleTask &task);
   static bool HasArgReduceMultiRAxisReduce(const ascir::ImplGraph &impl_graph);
   static bool HasMultiRAxisReduce(const ascir::ImplGraph &impl_graph);
   bool ShouldForceAllLoad(ascir::HintGraph &graph);

@@ -12,6 +12,7 @@
 #define OPTIMIZE_PLATFORM_V2_PASS_RUNNER_V2_H
 
 #include "optimize/platform/common/pass_runner.h"
+#include "optimize/graph_pass/bool_select_cast_elimination_pass.h"
 #include "optimize/graph_pass/broadcast_backward_pass.h"
 #include "optimize/graph_pass/redundant_broadcast_eliminate_pass.h"
 #include "optimize/graph_pass/broadcast_const_to_store.h"
@@ -31,6 +32,7 @@ namespace optimize {
 class PassRunnerV2 final : public BasePassRunner {
  public:
   explicit PassRunnerV2() : BasePassRunner() {
+    this->RegisterPass<BoolSelectCastEliminationPass>();
     this->RegisterPass<PowEquivSubstitutionPass>();
     this->RegisterPass<BroadcastConstToStorePass>();
     this->RegisterPass<ScalarTo1DTensorPass>();

@@ -553,6 +553,7 @@ void TilingLib::GenTopnSearchTilingSetup(std::stringstream &ss, const std::strin
 void TilingLib::GenTopnCollectCandidates(std::stringstream &ss, const std::string &tiling, bool use_att_codegen) const {
   (void)tiling;
   ss << "    for (auto &raw_candidate : raw_candidates) {" << std::endl;
+  ss << "      if (raw_candidate.tiling_data.get_block_dim() == 0U) { continue; }" << std::endl;
   ss << "      CandidateSolution solution;" << std::endl;
   ss << "      solution.tiling_data = raw_candidate.tiling_data;" << std::endl;
   ss << "      solution.canonical_repr = GetTilingDataRepr(&raw_candidate.tiling_data);" << std::endl;
@@ -568,7 +569,9 @@ void TilingLib::GenTopnCollectCandidates(std::stringstream &ss, const std::strin
   GenMoveTopnSelectionSnapshots(ss, "      ", use_att_codegen, "raw_candidate.final_tiling_selections");
   ss << "    }" << std::endl;
   ss << "  }" << std::endl;
-  ss << "  if (!default_repr.empty() && !found_default_candidate) {" << std::endl;
+  ss << "  if (!default_repr.empty() && !found_default_candidate &&"
+        " default_tiling.get_block_dim() != 0U) {"
+     << std::endl;
   ss << "    CandidateSolution default_solution;" << std::endl;
   ss << "    default_solution.tiling_data = default_tiling;" << std::endl;
   ss << "    default_solution.canonical_repr = default_repr;" << std::endl;
@@ -674,6 +677,7 @@ void GenTopnCollectMeasuredCandidatesForList(std::stringstream &ss, const std::s
      << "  if (!std::isfinite(raw_candidate.best_perf) || raw_candidate.best_perf <= 0.0 || "
         "raw_candidate.best_perf >= DBL_MAX) { continue; }"
      << std::endl;
+  ss << indent << "  if (raw_candidate.tiling_data.get_block_dim() == 0U) { continue; }" << std::endl;
   ss << indent << "  CandidateSolution solution;" << std::endl;
   ss << indent << "  solution.tiling_data = raw_candidate.tiling_data;" << std::endl;
   ss << indent << "  solution.canonical_repr = GetTilingDataRepr(&raw_candidate.tiling_data);" << std::endl;
@@ -741,7 +745,8 @@ void TilingLib::GenTopnMeasuredBatchProfiling(std::stringstream &ss, bool use_at
 }
 
 void TilingLib::GenTopnAppendMeasuredDefault(std::stringstream &ss, bool use_att_codegen) const {
-  ss << "  if (!default_repr.empty() && !found_default_candidate) {" << std::endl;
+  ss << "  if (!default_repr.empty() && !found_default_candidate && default_tiling.get_block_dim() != 0U) {"
+     << std::endl;
   ss << "    if (PgoConfig::Instance().single_callback == nullptr) {" << std::endl;
   ss << "      response.error_message = \"single profiling callback is not set\";" << std::endl;
   ss << "      return -1;" << std::endl;

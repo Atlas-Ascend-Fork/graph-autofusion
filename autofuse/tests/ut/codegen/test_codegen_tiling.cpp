@@ -6307,6 +6307,94 @@ TEST_F(TestCodegenTiling, WrapperBackfillsWorkspaceAndBlockDim) {
   EXPECT_NE(tiling_impl.find("sol.tiling_data.get_block_dim()"), std::string::npos);
 }
 
+TEST_F(TestCodegenTiling, TopnFiltersZeroBlockDimCandidates) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  auto tiling_files = this->GenerateForInductor(fused_schedule_result);
+  ASSERT_TRUE(tiling_files.find(codegen::kTilingDefAndConstIdentify) != tiling_files.end());
+  const auto &tiling_impl = tiling_files.at(codegen::kTilingDefAndConstIdentify);
+  EXPECT_NE(tiling_impl.find("if (raw_candidate.tiling_data.get_block_dim() == 0U) { continue; }"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, TopnSkipsZeroBlockDimDefaultCandidate) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  auto tiling_files = this->GenerateForInductor(fused_schedule_result);
+  ASSERT_TRUE(tiling_files.find(codegen::kTilingDefAndConstIdentify) != tiling_files.end());
+  const auto &tiling_impl = tiling_files.at(codegen::kTilingDefAndConstIdentify);
+  const std::string default_guard =
+      "if (!default_repr.empty() && !found_default_candidate && default_tiling.get_block_dim() != 0U) {";
+  EXPECT_NE(tiling_impl.find(default_guard), std::string::npos);
+  // The measured (PGO runtime callback) path emits the default candidate separately and must apply the same filter.
+  std::stringstream measured_ss;
+  this->GenTopnAppendMeasuredDefault(measured_ss, false);
+  EXPECT_NE(measured_ss.str().find("if (!default_repr.empty() && !found_default_candidate && "
+                                   "default_tiling.get_block_dim() != 0U) {"),
+            std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, HostAbiRejectsZeroBlockDimExport) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  const auto inductor_code = this->GenTilingFuncForInductor(fused_schedule_result, fused_schedule_result,
+                                                            "AutofuseTiling", "AutofuseTilingData");
+  const auto direct_code = this->GenTilingFunc({}, fused_schedule_result, "AutofuseTiling", "AutofuseTilingData", "48");
+  const std::string guard =
+      "if (*blockDim == 0U) {\n    OP_LOGE(OP_NAME, \"AutofuseTiling selected zero block_dim.\");\n"
+      "    return -1;\n  }";
+  EXPECT_NE(inductor_code.find(guard), std::string::npos);
+  EXPECT_NE(direct_code.find(guard), std::string::npos);
+  EXPECT_LT(inductor_code.find("*blockDim = tiling->get_block_dim();"), inductor_code.find(guard));
+  EXPECT_LT(direct_code.find("*blockDim = tiling->get_block_dim();"), direct_code.find(guard));
+}
+
+TEST_F(TestCodegenTiling, HostAbiExecutesZeroBlockDimFailFast) {
+  auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
+  const auto inductor_code = this->GenTilingFuncForInductor(fused_schedule_result, fused_schedule_result,
+                                                            "AutofuseTiling", "AutofuseTilingData");
+  const auto begin = inductor_code.find("extern \"C\" int64_t AutofuseTiling(");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = inductor_code.find("\n}\n", begin);
+  ASSERT_NE(end, std::string::npos);
+  const auto tiling_func = inductor_code.substr(begin, end + 3U - begin);
+
+  const std::string stubs = R"(
+#include <cstdint>
+#define OP_LOGE(name, fmt, ...) ((void)0)
+#define OP_NAME "Autofuse"
+struct AutofuseTilingData {
+  uint32_t block_dim = 0U;
+  uint32_t ub_size = 0U;
+  uint32_t get_block_dim() const { return block_dim; }
+  void set_block_dim(uint32_t value) { block_dim = value; }
+  void set_ub_size(uint32_t value) { ub_size = value; }
+};
+struct ResLimit { uint32_t valid_num; uint32_t aiv_num; uint32_t aic_num; uint32_t ub_size; uint32_t resv[10]; };
+inline ResLimit GetResLimit(const ResLimit *) { return ResLimit{1U, 48U, 0U, 256U * 1024U, {}}; }
+namespace optiling {
+uint32_t g_tiling_block_dim = 0U;
+bool GetTiling(AutofuseTilingData &tiling, int32_t, double *) {
+  tiling.set_block_dim(g_tiling_block_dim);
+  return true;
+}
+}
+bool GetWorkspaceSize(const AutofuseTilingData &, uint64_t &size) { size = 0U; return true; }
+)";
+  const std::string main = R"(
+int main() {
+  AutofuseTilingData tiling{};
+  uint64_t workspace = 0U;
+  uint32_t block_dim = 0U;
+  if (AutofuseTiling(0, 0, &tiling, &workspace, &block_dim, nullptr) != -1 || block_dim != 0U) {
+    return 1;
+  }
+  optiling::g_tiling_block_dim = 2U;
+  if (AutofuseTiling(0, 0, &tiling, &workspace, &block_dim, nullptr) != 0 || block_dim != 2U) {
+    return 2;
+  }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(stubs + tiling_func + main));
+}
+
 TEST_F(TestCodegenTiling, TopnWrapperPrintsCompleteFinalTilingDataInChunks) {
   auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
   auto tiling_files = this->GenerateForInductor(fused_schedule_result);

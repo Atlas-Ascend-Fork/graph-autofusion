@@ -10,6 +10,8 @@ add_executable(optimize_st
         ${CODE_ROOT_DIR}/tests/framework/easy_asc_graph/asc_graph_builder.cpp
         # Schedule 校验契约由 UT 维护，ST 复用同一组用例以保证 ST 增量覆盖率覆盖失败分支。
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_schedule_graph_validator.cpp
+        # Bool Select Cast 消除契约由 UT 维护，ST 复用同一组用例以保证 ST 增量覆盖率覆盖图改写分支。
+        ${CODE_ROOT_DIR}/tests/ut/optimize/test_bool_select_cast_elimination_pass.cpp
         # Gather padded 尾轴 codegen 用例由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖 codegen host 路径。
         ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_load_gather_api_call.cpp
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_base_template_generator.cpp

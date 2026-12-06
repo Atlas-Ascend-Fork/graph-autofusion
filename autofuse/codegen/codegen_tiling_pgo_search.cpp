@@ -9,6 +9,7 @@
  */
 
 #include "codegen_tiling.h"
+#include "codegen_tiling_utils.h"
 
 #include "autofuse_config/auto_fuse_config.h"
 #include "common_utils.h"
@@ -191,6 +192,7 @@ void TilingLib::GenPgoAutofuseTilingSelection(const ascir::FusedScheduledResult 
   }
   GenPgoAutofuseTilingPgoSelection(fused_schedule_result, ss, track_config);
   ss << "  *blockDim = tiling->get_block_dim();" << std::endl;
+  AppendTilingBlockDimExportGuard(ss);
   ss << "  using namespace optiling;" << std::endl;
 }
 
