@@ -16,7 +16,7 @@ namespace ascir {
 constexpr uint32_t BLOCK_BUFFER_SIZE = 0;
 
 std::vector<std::unique_ptr<TmpBufDesc>> CalcVoidTmpSizeV2(const AscNode &node) {
-  GELOGD("Node %s[%s] temp buffer size: %u", node.GetTypePtr(), node.GetNamePtr(), BLOCK_BUFFER_SIZE);
+  GELOGD("Node %s[%s] temp buffer size: %u bytes", node.GetTypePtr(), node.GetNamePtr(), BLOCK_BUFFER_SIZE);
   TmpBufDesc desc = {Symbol(BLOCK_BUFFER_SIZE), -1};
   std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_descs;
   tmp_buf_descs.emplace_back(std::make_unique<TmpBufDesc>(desc));

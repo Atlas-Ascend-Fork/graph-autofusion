@@ -71,8 +71,9 @@ def main() -> int:
         # 目录缺失时必须失败。本脚本按 pre-commit 约定从仓库根运行；
         # 错误工作目录不应让检查静默跳过，类似 files 被 exclude 过滤为空的情况。
         print(
-            f"[td-reachable] 找不到方言目录 {DIALECT_DIR}。本脚本必须从仓库根目录运行，"
-            f"当前工作目录是 {Path.cwd()}。",
+            f"[td-reachable] dialect directory {DIALECT_DIR} not found. "
+            f"This script must be run from the repository root; "
+            f"current working directory is {Path.cwd()}.",
             file=sys.stderr,
         )
         return 1
@@ -108,7 +109,7 @@ def main() -> int:
         )
 
     if failures:
-        print("[td-reachable] 门禁不通过：\n", file=sys.stderr)
+        print("[td-reachable] gate check failed:\n", file=sys.stderr)
         for failure in failures:
             print(f"  {failure}\n", file=sys.stderr)
         return 1

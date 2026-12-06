@@ -223,9 +223,9 @@ bool CaptureHostBufferArguments(const aclmdlRIKernelTaskParams &params, KernelSp
   if (buffer == nullptr || count > bufferSize) {
     SK_DLOGE(
         "aclmdlRISpecOptimize invalid host argument buffer: kernel=%s streamId=%d "
-        "taskId=%" PRId64 " reason=%s",
+        "taskId=%" PRId64 " reason=%s count=%zu bufferSize=%zu",
         request.kernelEntry.c_str(), request.streamId, request.taskId,
-        buffer == nullptr ? "null buffer" : "buffer too small");
+        buffer == nullptr ? "null buffer" : "buffer too small", count, bufferSize);
     return false;
   }
   std::vector<size_t> offsets(count);
@@ -438,7 +438,7 @@ aclError AclSpecOptimizer::SetTaskAdmission(std::vector<TaskIdentity> &identitie
     }
     record.allowSpecialization = record.kind == ScopeTaskKind::KERNEL && !activeBegins.empty();
     if (record.allowSpecialization) {
-      SK_DLOGI("Kernel Specialization: [IN_SCOPE] streamId=%d, taskId=%" PRId64 ", type=KERNEL, kernel=%s",
+      SK_DLOGD("Kernel Specialization: [IN_SCOPE] streamId=%d, taskId=%" PRId64 ", type=KERNEL, kernel=%s",
                record.streamId, record.taskId, identity.kernelEntry.c_str());
     }
   }
@@ -779,7 +779,8 @@ aclError ModelSpecResourceManager::TryTakeOwnership(aclmdlRI model,
     // This model was optimized before, so only grow the list it already has.
     auto &binaries = entry->second;
     if (requests.size() > binaries.max_size() - binaries.size()) {
-      SK_DLOGE("aclmdlRISpecOptimize binary storage exhausted");
+      SK_DLOGE("aclmdlRISpecOptimize binary storage exhausted: requests=%zu binaries=%zu max=%zu", requests.size(),
+               binaries.size(), binaries.max_size());
       return ACL_ERROR_BAD_ALLOC;
     }
     binaries.reserve(binaries.size() + requests.size());

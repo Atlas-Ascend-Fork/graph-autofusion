@@ -115,7 +115,8 @@ LogicalResult verifyPowerSafety(const ExpressionNode &node, SymbolicEvalOp op, b
     return op.emitOpError("contains an unsupported negative or symbolic power");
   }
   if (*exponent > kMaxSymbolicPowExponent) {
-    return op.emitOpError("integer power exponent exceeds the lowering limit of ") << kMaxSymbolicPowExponent;
+    return op.emitOpError("integer power exponent ")
+           << *exponent << " exceeds the lowering limit of " << kMaxSymbolicPowExponent;
   }
   if (*exponent > 1 && !op.getOverflowCheckedAttr()) {
     return op.emitOpError("integer power requires an explicit overflow_checked proof");

@@ -155,10 +155,10 @@ Status ValidateInputTensorLoopAxis(const AscNode &node, size_t input_id, size_t 
   }
 
   GELOGE(af::FAILED,
-         "Node %s[%s]: input tensor %zu loop axis %zu repeat %s and output tensor 0 loop axis %zu repeat "
+         "Node %s[%s]: input tensor %zu loop axis %zu repeat %s and output tensor %zu loop axis %zu repeat "
          "%s are not equal or broadcastable",
          node.GetTypePtr(), node.GetNamePtr(), input_id, input_axis_id, input_attr.repeats[input_axis_id].Str().get(),
-         output_axis_id, output_attr.repeats[output_axis_id].Str().get());
+         output_id, output_axis_id, output_attr.repeats[output_axis_id].Str().get());
   return af::FAILED;
 }
 
@@ -182,10 +182,10 @@ Status ValidateInputTensorVectorizedAxis(const AscNode &node, size_t input_id, s
   } else if (SymbolicUtils::StaticCheckEq(output_attr.repeats[output_axis_id], input_attr.repeats[input_axis_id]) ==
              TriBool::kUnknown) {
     GELOGW(
-        "Node %s[%s]: input tensor %zu vectorized_axis %zu repeat: %s and output tensor 0 vectorized_axis %zu "
+        "Node %s[%s]: input tensor %zu vectorized_axis %zu repeat: %s and output tensor %zu vectorized_axis %zu "
         "repeat: %s may not be equal or broadcastable(relation cannot be determined)",
         node.GetTypePtr(), node.GetNamePtr(), input_id, input_axis_id, input_attr.repeats[input_axis_id].Str().get(),
-        output_axis_id, output_attr.repeats[output_axis_id].Str().get());
+        output_id, output_axis_id, output_attr.repeats[output_axis_id].Str().get());
     return af::SUCCESS;
   }
 

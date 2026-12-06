@@ -68,7 +68,7 @@ void CgContext::PopBackLoopAxis(const Axis &axis) {
   }
   auto last_id = *(loop_axis_ids_cache_.rbegin());
   if (last_id != axis.id) {
-    GELOGE(FAILED, "Pop axis order mismatch");
+    GELOGE(FAILED, "Pop axis order mismatch, expect id[%ld] but got id[%ld].", last_id, axis.id);
     return;
   }
   loop_axis_ids_cache_.pop_back();

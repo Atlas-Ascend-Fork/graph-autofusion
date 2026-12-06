@@ -53,7 +53,7 @@ func.func private @sched_negative_axis_rejected(%arg: tensor<8xf16>) -> tensor<8
   afir.function_role = #afir.function_role<kernel_body>
 } {
   %r = afir.load %arg {
-    // expected-error @+1 {{InvalidDescriptor: sched axis entries must be non-negative}}
+    // expected-error @+1 {{InvalidDescriptor: sched axis entry must be non-negative, got -2}}
     afir.sched = #afir.sched<axis = [0, -2]>,
     afir.operand_descs = [#afir.tensor_desc<role = #afir.role<input>>],
     afir.result_descs = [#afir.tensor_desc<role = #afir.role<compute>>]

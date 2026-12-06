@@ -236,7 +236,7 @@ const SubAxis *ArgListReorder::FindReduceTileAxis(const std::set<std::string> &r
       continue;
     }
     if (reduce_axis != nullptr) {
-      GELOGI("[ATT][ReduceTailBalance] Multiple Reduce tile axes found, keep the original order.");
+      GELOGI("[AutoTiling][ReduceTailBalance] Multiple Reduce tile axes found, keep the original order.");
       return nullptr;
     }
     reduce_axis = axis.get();
@@ -266,11 +266,11 @@ bool ArgListReorder::CollectReduceTailAxis(const TensorPtr &tensor, const SubAxi
       continue;
     }
     if ((tail_axis != nullptr) && !IsSameOrRelatedAxis(tail_axis, dim)) {
-      GELOGI("[ATT][ReduceTailBalance] Multiple tail tile axes found, keep the original order.");
+      GELOGI("[AutoTiling][ReduceTailBalance] Multiple tail tile axes found, keep the original order.");
       return false;
     }
     if ((data_type_size != 0U) && (data_type_size != tensor->data_type_size)) {
-      GELOGI("[ATT][ReduceTailBalance] Inconsistent input dtype sizes found, keep the original order.");
+      GELOGI("[AutoTiling][ReduceTailBalance] Inconsistent input dtype sizes found, keep the original order.");
       return false;
     }
     tail_axis = dim;
@@ -431,18 +431,18 @@ void ArgListReorder::RecordReduceTileTemplateSelection(const NodeInfo &node,
     if (policy == ReduceTailTilePolicy::kEqual) {
       equal_order_reduce_tail_axes_.insert(tile_info.reduce_axis_name);
       equal_order_reduce_tail_axes_.insert(tile_info.tail_axis_name);
-      GELOGI("[ATT][ReduceTailBalance] Set Reduce axis [%s] and tail axis [%s] to equal order.",
+      GELOGI("[AutoTiling][ReduceTailBalance] Set Reduce axis [%s] and tail axis [%s] to equal order.",
              tile_info.reduce_axis_name.c_str(), tile_info.tail_axis_name.c_str());
       return;
     }
     if (policy == ReduceTailTilePolicy::kPreferTail) {
       prefer_reduce_tile_ = true;
-      GELOGI("[ATT][ReduceTailBalance] Prefer tail axis [%s] before Reduce axis [%s].",
+      GELOGI("[AutoTiling][ReduceTailBalance] Prefer tail axis [%s] before Reduce axis [%s].",
              tile_info.tail_axis_name.c_str(), tile_info.reduce_axis_name.c_str());
       return;
     }
     if (policy == ReduceTailTilePolicy::kKeepDefault) {
-      GELOGI("[ATT][ReduceTailBalance] Keep existing Reduce-first order for axis [%s] and tail axis [%s].",
+      GELOGI("[AutoTiling][ReduceTailBalance] Keep existing Reduce-first order for axis [%s] and tail axis [%s].",
              tile_info.reduce_axis_name.c_str(), tile_info.tail_axis_name.c_str());
       return;
     }
@@ -451,20 +451,20 @@ void ArgListReorder::RecordReduceTileTemplateSelection(const NodeInfo &node,
   RuntimeReorderRule runtime_rule;
   if (!HasSmallTailLargeReduceTile(node, reduce_axis_ori_axes_set, runtime_rule)) {
     GELOGI(
-        "[ATT][ReduceTileReorder] Static reduce tile selects fallback single template: keep reduce axis before tail "
+        "[AutoTiling][ReduceTileReorder] Static reduce tile picks fallback template: keep reduce axis before tail "
         "axis, prefer splitting tail axis.");
     return;
   }
   const bool is_static = IsConstExpr(runtime_rule.condition_axis) && IsConstExpr(runtime_rule.compare_axis);
   if (is_static) {
     GELOGI(
-        "[ATT][ReduceTileReorder] Static reduce tile selects preferred single template: keep tail axis before reduce "
+        "[AutoTiling][ReduceTileReorder] Static reduce tile picks preferred template: keep tail axis before reduce "
         "axis, prefer splitting reduce axis.");
     prefer_reduce_tile_ = true;
     return;
   }
   GELOGI(
-      "[ATT][ReduceTileReorder] Dynamic reduce tile selects runtime single template: condition axis %s < %u and "
+      "[AutoTiling][ReduceTileReorder] Dynamic reduce tile selects runtime single template: condition axis %s < %u and "
       "compare axis %s > %u chooses preferred order at runtime.",
       Str(runtime_rule.condition_axis).c_str(), runtime_rule.condition_threshold,
       Str(runtime_rule.compare_axis).c_str(), runtime_rule.compare_threshold);
@@ -716,7 +716,7 @@ void ArgListReorder::SetAxesSameOrder(const std::vector<AttAxisPtr> &arg_list,
   std::vector<AttAxisPtr> args_to_make_same_order;
   for (const auto &arg : arg_list) {
     const bool is_target = axis_names.find(arg->name) != axis_names.end();
-    GELOGD("[DFX]arg name %s, axis_pos %d, order %d, bind_multicore %d, is_equal_order_target %d", arg->name.c_str(),
+    GELOGD("[DFX]arg name %s, axis_pos %d, order %zu, bind_multicore %d, is_equal_order_target %d", arg->name.c_str(),
            arg->axis_pos, arg->order, arg->bind_multicore, is_target);
     if (is_target && !arg->bind_multicore && (arg->axis_pos == AxisPosition::INNER)) {
       args_to_make_same_order.emplace_back(arg);
@@ -744,7 +744,7 @@ void ArgListReorder::MakeSureLoadStoreInnerestSameOrder(const std::vector<AttAxi
     }
   }
   if (reduce_tail_axis_count != kReduceTailAxisCount) {
-    GELOGI("[ATT][ReduceTailBalance] Reduce/tail tile axes are incomplete, keep the original order.");
+    GELOGI("[AutoTiling][ReduceTailBalance] Reduce/tail tile axes are incomplete, keep the original order.");
     SetAxesSameOrder(arg_list, load_store_inner_most_dims_);
     return;
   }
@@ -758,7 +758,8 @@ void ArgListReorder::MakeSureLoadStoreInnerestSameOrder(const std::vector<AttAxi
     combined_axes.insert(equal_order_reduce_tail_axes_.begin(), equal_order_reduce_tail_axes_.end());
     if (combined_axes.size() > kReduceTailAxisCount) {
       GELOGI(
-          "[ATT][ReduceTailBalance] Combined equal-order group has more than two axes, keep Transpose equal-order "
+          "[AutoTiling][ReduceTailBalance] Combined equal-order group has more than two axes, keep Transpose "
+          "equal-order "
           "tiling and skip Reduce R/tail balance.");
       SetAxesSameOrder(arg_list, load_store_inner_most_dims_);
       return;
@@ -876,7 +877,7 @@ af::Status ArgListReorder::SortArgList(vector<AttAxisPtr> &arg_list, vector<AttA
         SetRuntimePreferredOrder(new_arg_list, arg_list, graph_->TopologicalSort(), runtime_rule)) {
       runtime_reorder_rules->emplace_back(std::move(runtime_rule));
     } else {
-      GELOGW("[ATT][ReduceTileReorder] Invalid preferred order, keep canonical order.");
+      GELOGW("[AutoTiling][ReduceTileReorder] Invalid preferred order, keep canonical order.");
     }
   }
 

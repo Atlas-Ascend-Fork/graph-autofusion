@@ -2326,7 +2326,8 @@ af::Status ApiCall::RegisterBasicDumpParam(const std::string &api_name,
     api_param->cal_count = cal_count;
   }
 
-  GE_CHK_STATUS_RET(CodegenApiParam::Register(this->node, api_param));
+  GE_CHK_STATUS_RET(CodegenApiParam::Register(this->node, api_param), "Codegen register api param for node[%s] failed",
+                    this->node == nullptr ? "nullptr" : this->node->GetNamePtr());
   return af::SUCCESS;
 }
 

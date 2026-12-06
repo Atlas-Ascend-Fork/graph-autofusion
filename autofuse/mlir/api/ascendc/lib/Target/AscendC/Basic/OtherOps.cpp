@@ -20,7 +20,7 @@ struct AippMemberInfo {
     const std::vector<const char*> subMemberNames;
 };
 
-const AippMemberInfo* getAippMemberInfo(size_t index)
+const std::vector<AippMemberInfo>& getAippMemberInfos()
 {
     static const std::vector<AippMemberInfo> memberInfos = {
         {"paddingParams", {"paddingMode", "paddingValueCh0", "paddingValueCh1", "paddingValueCh2", "paddingValueCh3"}},
@@ -34,7 +34,12 @@ const AippMemberInfo* getAippMemberInfo(size_t index)
          {"isEnableCsc", "cscMatrixR0C0", "cscMatrixR0C1", "cscMatrixR0C2", "cscMatrixR1C0", "cscMatrixR1C1",
           "cscMatrixR1C2", "cscMatrixR2C0", "cscMatrixR2C1", "cscMatrixR2C2", "cscBiasIn0", "cscBiasIn1", "cscBiasIn2",
           "cscBiasOut0", "cscBiasOut1", "cscBiasOut2"}}};
+    return memberInfos;
+}
 
+const AippMemberInfo* getAippMemberInfo(size_t index)
+{
+    const auto& memberInfos = getAippMemberInfos();
     if (index >= memberInfos.size()) {
         return nullptr;
     }
@@ -49,8 +54,8 @@ LogicalResult printAippMemberAssignment(CodeEmitter& emitter, ascendc::Construct
     const AippMemberInfo* memberInfoPtr = getAippMemberInfo(memberIndex);
 
     if (!memberInfoPtr) {
-        return op.emitError("Internal Error: Index out of bounds when accessing AippMemberInfo for member index ")
-               << memberIndex;
+        return op.emitError("Internal Error: Index out of bounds when accessing AippMemberInfo, member index ")
+               << memberIndex << ", expected [0, " << getAippMemberInfos().size() << ")";
     }
 
     auto subStructOp = dyn_cast_or_null<ascendc::ConstructOp>(op->getOperand(memberIndex).getDefiningOp());
@@ -60,7 +65,8 @@ LogicalResult printAippMemberAssignment(CodeEmitter& emitter, ascendc::Construct
 
     if (subStructOp->getNumOperands() != memberInfoPtr->subMemberNames.size()) {
         return op.emitError("Internal Error: Mismatch in operand count for AIPP member ")
-               << memberInfoPtr->aippMemberName;
+               << memberInfoPtr->aippMemberName << ", got " << subStructOp->getNumOperands() << ", expected "
+               << memberInfoPtr->subMemberNames.size();
     }
 
     for (size_t i = 0; i < subStructOp->getNumOperands(); ++i) {
@@ -151,7 +157,8 @@ LogicalResult mlir::ascendc::printOperation(CodeEmitter& emitter, ascendc::Const
     SmallVector<Type> types;
     if (auto typesAttr = op.getTypesAttr()) {
         if (typesAttr.size() != op->getNumOperands()) {
-            return emitError(op.getLoc(), "Expect the size of typesAttr equals to numbers of operands");
+            return emitError(op.getLoc(), "Expect the size of typesAttr to equal the number of operands")
+                   << ", typesAttr size: " << typesAttr.size() << ", operand count: " << op->getNumOperands();
         }
         llvm::transform(typesAttr, std::back_inserter(types), [](Attribute a) { return cast<TypeAttr>(a).getValue(); });
     } else {

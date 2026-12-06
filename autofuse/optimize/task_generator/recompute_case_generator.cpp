@@ -569,7 +569,7 @@ Status BroadcastWorkspaceScoreFunctionGenerator::GenerateForDynamic(std::vector<
   ss_ << "  return non_first_axis_product > " << kNonFirstAxisProductThreshold << " ? "
       << kBroadcastWorkspaceSelectedScore << " : " << kBroadcastWorkspaceFallbackScore << ";" << std::endl;
   ss_ << "}" << std::endl;
-  GELOGI("Broadcast workspace score code generated: %s", ss_.str().c_str());
+  GELOGI("Broadcast workspace score code generated, length=%zu", ss_.str().size());
   return af::SUCCESS;
 }
 

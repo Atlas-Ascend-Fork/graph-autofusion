@@ -696,7 +696,7 @@ af::Expression GetTensorSize(const af::AscTensor &tensor) {
   }
   af::Expression tensor_size = af::Symbol(1);  // 当stride全为0时，返回tensorSize为1
   GE_ASSERT_TRUE(tensor.attr.repeats.size() == tensor.attr.strides.size(),
-                 "Check size failed, repeats size is %u, strides size is %u.", tensor.attr.repeats.size(),
+                 "Check size failed, repeats size is %zu, strides size is %zu.", tensor.attr.repeats.size(),
                  tensor.attr.strides.size());
   for (size_t i = 0; i < tensor.attr.repeats.size(); i++) {
     if (tensor.attr.strides[i] != 0) {
@@ -1347,8 +1347,8 @@ bool IsTilingKeyCountWithinLimit(const ascir::FusedScheduledResult &fused_schedu
   }
   uint64_t tiling_key_count = 0U;
   if (!TryCalcTilingKeyCount(fused_schedule_result, kMaxRegTilingKeyCount, tiling_key_count)) {
-    GELOGW("Tiling key count exceeds limit %llu, fallback to parse-tiling-data dispatch.",
-           static_cast<unsigned long long>(kMaxRegTilingKeyCount));
+    GELOGW("Tiling key count %llu exceeds limit %llu, fallback to parse-tiling-data dispatch.",
+           static_cast<unsigned long long>(tiling_key_count), static_cast<unsigned long long>(kMaxRegTilingKeyCount));
     return false;
   }
   return true;
@@ -1691,7 +1691,7 @@ void UpdateCvFusionGraphAxes(af::AscGraph &graph, bool allow_fragment_padding) {
         ax->allow_oversize_axis = false;
         continue;
       }
-      GELOGI("Add tile inner axis(%s) symbol align for graph(%s)", ax->name.c_str(), graph.GetName().c_str());
+      GELOGD("Add tile inner axis(%s) symbol align for graph(%s)", ax->name.c_str(), graph.GetName().c_str());
       // 运行时占位符（由生成 tiling 代码中 set/get_g_basen_basem_align 维护），
       // 名字必须为合法标识符：轴属性会经 AscGraph 序列化克隆（FusedGraphUnfolder::CloneAscGraphs），
       // 带 "()" 的名字无法被表达式 scanner/parser 解析，导致克隆图 align 丢失

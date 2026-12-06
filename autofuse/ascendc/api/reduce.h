@@ -73,7 +73,10 @@ inline __aicore__ void ReduceLast(const LocalTensor<T> &dst, const LocalTensor<T
       BinaryFunc(dst, dst, tmp_tensor, m);
     }
   } else {
-    ASSERT(false && "Reduce k size is not supported.");
+    ASCENDC_ASSERT((false), {
+      KERNEL_LOG(KERNEL_ERROR, "Reduce k size is not supported, k is %d, m is %d, stride is %d, k limit is %u", k, m,
+                 stride, static_cast<uint32_t>(k_repeat_size));
+    });
   }
 }
 
@@ -220,7 +223,9 @@ __aicore__ inline void ReduceSumOrdered64(const LocalTensor<T> &dst, const Local
   const uint32_t last = src_shape[1];
   constexpr uint32_t align_size = ONE_BLK_SIZE / sizeof(T);
   const uint32_t src_stride = src_inner_pad ? (last + align_size - 1U) / align_size * align_size : last;
-  ASSERT(last > 0 && "ReduceSumOrdered64 requires a non-empty reduce axis.");
+  ASCENDC_ASSERT((last > 0), {
+    KERNEL_LOG(KERNEL_ERROR, "ReduceSumOrdered64 requires a non-empty reduce axis, last is %u", last);
+  });
   const uint32_t aligned_last = last / kOrderedLanes * kOrderedLanes;
   const uint32_t tail = last - aligned_last;
   const uint32_t whole_reduce_size = last < kOrderedLanes ? last : kOrderedLanes;

@@ -34,7 +34,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcAxpyTmpSize(const AscNode &node) {
     const auto data_type_size = static_cast<uint32_t>(GetSizeByDataType(node_inputs[0].attr.dtype));
     const Expression input_size = GetInputSize(node_inputs);
     Expression TmpSize = sym::Align(input_size * Symbol(data_type_size), 32);
-    GELOGD("Axpy non-half tmp: element size is: %u, input_size is: %s, tmp size is: %s", data_type_size,
+    GELOGD("Axpy non-half tmp: element size is: %u bytes, input_size is: %s, tmp size is: %s bytes", data_type_size,
            input_size.Str().get(), TmpSize.Str().get());
     TmpBufDesc desc = {TmpSize, -1};
     tmpBufDescs.emplace_back(std::make_unique<TmpBufDesc>(desc));

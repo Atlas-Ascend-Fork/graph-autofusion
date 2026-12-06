@@ -280,13 +280,13 @@ std::string ExprStr(const ge::Expression &e) {
 mlir::LogicalResult ValidateScheduleBinding(const ScheduleBindingDTO &binding, mlir::Location loc) {
   auto checkOptionalId = [&](int64_t value, llvm::StringRef name) -> mlir::LogicalResult {
     if (value < -1) {
-      mlir::emitError(loc) << "InvalidBinding: " << name << " must be -1 or non-negative";
+      mlir::emitError(loc) << "InvalidBinding: " << name << " must be -1 or non-negative, got " << value;
       return mlir::failure();
     }
     return mlir::success();
   };
   if (binding.tensorId < 0) {
-    mlir::emitError(loc) << "InvalidBinding: tensor_id must be non-negative";
+    mlir::emitError(loc) << "InvalidBinding: tensor_id must be non-negative, got " << binding.tensorId;
     return mlir::failure();
   }
   if (mlir::failed(checkOptionalId(binding.queueId, "queue_id")) ||
@@ -305,7 +305,9 @@ mlir::LogicalResult ValidateScheduleBinding(const ScheduleBindingDTO &binding, m
       return mlir::failure();
     }
     if (binding.queueDepth < 1 || binding.queueBufferCount < 1) {
-      mlir::emitError(loc) << "InvalidBinding: queue_id requires queue_depth and queue_buffer_count >= 1";
+      mlir::emitError(loc) << "InvalidBinding: queue_id requires queue_depth and queue_buffer_count >= 1, got "
+                           << "queue_depth=" << binding.queueDepth
+                           << ", queue_buffer_count=" << binding.queueBufferCount;
       return mlir::failure();
     }
   } else {
@@ -320,24 +322,31 @@ mlir::LogicalResult ValidateScheduleBinding(const ScheduleBindingDTO &binding, m
 mlir::LogicalResult ValidateTensorFacts(const TensorValueDTO &value, mlir::Location loc) {
   const auto &tensor = value.tensor;
   if (tensor.shape.size() != tensor.repeats.size() || tensor.shape.size() != tensor.shape_exprs.size()) {
-    mlir::emitError(loc) << "InvalidDescriptor: shape, repeats and shape_exprs must have the same length";
+    mlir::emitError(loc) << "InvalidDescriptor: shape, repeats and shape_exprs must have the same length, got shape="
+                         << tensor.shape.size() << ", repeats=" << tensor.repeats.size()
+                         << ", shape_exprs=" << tensor.shape_exprs.size();
     return mlir::failure();
   }
   if (!tensor.strides.empty() && tensor.strides.size() != tensor.shape.size()) {
-    mlir::emitError(loc) << "InvalidDescriptor: strides must match tensor rank";
+    mlir::emitError(loc) << "InvalidDescriptor: strides must match tensor rank, got strides=" << tensor.strides.size()
+                         << ", rank=" << tensor.shape.size();
     return mlir::failure();
   }
   if (tensor.vectorized_axis.size() != tensor.vectorized_strides.size()) {
-    mlir::emitError(loc) << "InvalidDescriptor: vectorized_axis and vectorized_strides must have the same length";
+    mlir::emitError(loc)
+        << "InvalidDescriptor: vectorized_axis and vectorized_strides must have the same length, got vectorized_axis="
+        << tensor.vectorized_axis.size() << ", vectorized_strides=" << tensor.vectorized_strides.size();
     return mlir::failure();
   }
   for (size_t index = 0; index < tensor.shape.size(); ++index) {
     if (tensor.shape[index] < 0 && tensor.shape[index] != mlir::ShapedType::kDynamic) {
-      mlir::emitError(loc) << "InvalidDescriptor: shape dimension " << index << " is negative";
+      mlir::emitError(loc) << "InvalidDescriptor: shape dimension " << index << " is negative, value "
+                           << tensor.shape[index] << ", expected non-negative or dynamic sentinel";
       return mlir::failure();
     }
     if (tensor.shape[index] == 0) {
-      mlir::emitError(loc) << "InvalidDescriptor: shape dimension " << index << " must be positive";
+      mlir::emitError(loc) << "InvalidDescriptor: shape dimension " << index << " must be positive, value "
+                           << tensor.shape[index] << ", expected > 0 or dynamic sentinel";
       return mlir::failure();
     }
     if (tensor.shape_exprs[index].empty() || tensor.shape_exprs[index] == "<invalid>") {
@@ -602,7 +611,8 @@ mlir::LogicalResult AppendTensorFacts(const af::AscTensorAttr &attr, TensorValue
   // `buffer_id` 派生（`afir::makeCanonicalResourceSizeName`），这里想指错也无处可写。
   if (value.schedule.domain == BindingDomain::Queue) {
     if (value.buffer.bufferId < 0) {
-      mlir::emitError(loc) << "InvalidDescriptor: queue resource requires a non-negative queue id";
+      mlir::emitError(loc) << "InvalidDescriptor: queue resource requires a non-negative queue id, got "
+                           << value.buffer.bufferId;
       return mlir::failure();
     }
     value.buffer.sizeFromResource = true;
@@ -1008,13 +1018,16 @@ mlir::FailureOr<std::map<int64_t, int64_t>> CollectTmpBufferLifetimes(const Grap
       if (!normalized) {
         mlir::emitError(loc) << "InvalidLifetime: scheduler tmp_buffer must have a non-negative id and a lifetime of "
                                 "-1 or non-negative; "
-                                "reduce scratch additionally requires a supported legacy role tag";
+                                "reduce scratch additionally requires a supported legacy role tag; got "
+                             << "node_type=" << scheduledNode->GetType() << ", tmp_buffer_id=" << tmpBuffer.id
+                             << ", life_time_axis_id=" << tmpBuffer.buf_desc.life_time_axis_id;
         return mlir::failure();
       }
       auto [it, inserted] = tmpBufferLifetimes.emplace(normalized->id, normalized->life_time_axis_id);
       if (!inserted && it->second != normalized->life_time_axis_id) {
         mlir::emitError(loc) << "InvalidLifetime: tmp_buffer " << tmpBuffer.id
-                             << " has conflicting life_time_axis_id values";
+                             << " has conflicting life_time_axis_id values: existing=" << it->second
+                             << ", current=" << normalized->life_time_axis_id;
         return mlir::failure();
       }
     }
@@ -1139,6 +1152,30 @@ mlir::LogicalResult AppendNodeOutputs(const af::AscNodePtr &node, NodeInfo &node
   return mlir::success();
 }
 
+static const char *IoTensorMismatchField(const IoTensor &existing, const IoTensor &tensor) {
+  const auto &first = existing.info.tensor;
+  const auto &second = tensor.info.tensor;
+  if (existing.by_value != tensor.by_value) {
+    return "by_value";
+  }
+  if (first.dtype != second.dtype) {
+    return "dtype";
+  }
+  if (first.shape != second.shape) {
+    return "shape";
+  }
+  if (first.shape_exprs != second.shape_exprs) {
+    return "shape_exprs";
+  }
+  if (first.strides != second.strides) {
+    return "strides";
+  }
+  if (existing.info.buffer.space != tensor.info.buffer.space) {
+    return "buffer space";
+  }
+  return "unknown";
+}
+
 mlir::LogicalResult AppendNodeIo(const af::AscNodePtr &node, NodeInfo &nodeInfo, TemplateInfo &info,
                                  const TemplateNodeContext &ctx) {
   // `ScalarData` 与 `Data` 一样是 kernel 输入，序号空间也是同一个（legacy 的 `ParseGraph`
@@ -1167,8 +1204,8 @@ mlir::LogicalResult AppendNodeIo(const af::AscNodePtr &node, NodeInfo &nodeInfo,
       if (existing->by_value != tensor.by_value || first.dtype != second.dtype || first.shape != second.shape ||
           first.shape_exprs != second.shape_exprs || first.strides != second.strides ||
           existing->info.buffer.space != tensor.info.buffer.space) {
-        return mlir::emitError(ctx.loc) << "BindingConflict: incompatible external input index " << tensor.index
-                                        << " between '" << existing->name << "' and '" << tensor.name << "'";
+        return mlir::emitError(ctx.loc) << "BindingConflict: input " << tensor.index << " '" << existing->name
+                                        << "' vs '" << tensor.name << "': " << IoTensorMismatchField(*existing, tensor);
       }
       existing->aliases.push_back(tensor.name);
     }
@@ -1361,7 +1398,7 @@ mlir::LogicalResult AppendVectorFuncBoundaryLoad(const af::AscNodePtr &subNode, 
   if (loadOutputs.size() != 1U) {
     return mlir::afir::emitCapabilityShortfall(loc)
            << "UnsupportedOperation: VectorFunc boundary load '" << loadNode->GetName() << "' has "
-           << loadOutputs.size() << " outputs";
+           << loadOutputs.size() << " outputs, expected exactly 1";
   }
   // 这个名字就是 region 的块参数：下游算子按它引用这段数据，所以边界表记它，并且注册进
   // 子图自己的 producer 表，让下游的 `input_names` 解析得到。
@@ -1422,8 +1459,8 @@ mlir::LogicalResult ForwardVectorFuncBoundaryStore(const af::AscNodePtr &subNode
   const std::string subName = subNode->GetName();
   auto inputs = subNode->inputs();
   if (inputs.size() != 1U) {
-    return mlir::afir::emitCapabilityShortfall(loc)
-           << "UnsupportedOperation: VectorFunc boundary store '" << subName << "' has " << inputs.size() << " inputs";
+    return mlir::afir::emitCapabilityShortfall(loc) << "UnsupportedOperation: VectorFunc boundary store '" << subName
+                                                    << "' has " << inputs.size() << " inputs, expected exactly 1";
   }
   const int64_t sourceTensor = (*inputs.begin())->attr.mem.tensor_id;
   auto producer = bodyCtx.producerByTensor.find(sourceTensor);
@@ -1458,7 +1495,7 @@ mlir::LogicalResult AppendVectorFuncBoundaryOutput(const af::AscNodePtr &subNode
   auto inputs = subNode->inputs();
   if (inputs.size() != 1U) {
     return mlir::emitError(loc) << "InvalidDescriptor: VectorFunc subgraph output '" << subName << "' has "
-                                << inputs.size() << " inputs";
+                                << inputs.size() << " inputs, expected exactly 1";
   }
   auto producer = bodyCtx.producerByTensor.find((*inputs.begin())->attr.mem.tensor_id);
   if (producer == bodyCtx.producerByTensor.end()) {
@@ -1670,7 +1707,7 @@ mlir::LogicalResult AppendTemplateNode(const af::AscNodePtr &node, TemplateInfo 
   for (const auto &tmpBuffer : node->attr.tmp_buffers) {
     auto normalized = translateSchedulerTmpBuffer(nodeInfo.type, tmpBuffer.id, tmpBuffer.buf_desc.life_time_axis_id);
     if (!normalized) {
-      return mlir::emitError(loc) << "InvalidBinding: unsupported tmp buffer metadata on node " << nodeInfo.name;
+      return mlir::emitError(loc) << "InvalidBinding: tmpbuf meta, node=" << nodeInfo.name << ", id=" << tmpBuffer.id;
     }
     nodeInfo.tmp_buffers.push_back(*normalized);
   }
@@ -1816,7 +1853,10 @@ mlir::OwningOpRef<mlir::ModuleOp> PlanToAfir(mlir::MLIRContext &context, const a
                                              const ascir::ScheduledResult &scheduledResult, size_t subgraphId,
                                              size_t planId, llvm::ArrayRef<std::vector<size_t>> selectedTemplates) {
   if (!selectedTemplates.empty() && selectedTemplates.size() != scheduledResult.schedule_groups.size()) {
-    mlir::emitError(mlir::UnknownLoc::get(&context)) << "Plan selection does not cover its stages";
+    mlir::emitError(mlir::UnknownLoc::get(&context))
+        << "Plan selection does not cover its stages: subgraphId=" << subgraphId << ", planId=" << planId
+        << ", selectedTemplates stages=" << selectedTemplates.size()
+        << ", schedule_groups=" << scheduledResult.schedule_groups.size();
     return nullptr;
   }
   if (scheduledResult.schedule_groups.empty()) {

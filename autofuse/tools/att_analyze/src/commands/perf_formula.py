@@ -224,7 +224,7 @@ def build_full_svg(sections: List[Tuple[str, int]]) -> str:
 
 def run(args):
     if not os.path.isdir(args.source_dir):
-        print(f"[perf-formula] 源目录不存在: {args.source_dir}")
+        print(f"[perf-formula] Source directory does not exist: {args.source_dir}")
         return 2
     log_files = find_log_files(args.log_path)
     full_content = ""
@@ -262,7 +262,7 @@ def run(args):
             perf_cases = filtered or perf_cases
 
         if not perf_cases:
-            print(f"[perf-formula] {op}: 未找到 [PERF] 日志行，跳过")
+            print(f"[perf-formula] {op}: no [PERF] log lines found, skipping")
             continue
 
         selected_case = None
@@ -276,5 +276,5 @@ def run(args):
     out_path = os.path.join(out_dir, "perf_formula.svg")
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(build_full_svg(sections))
-    print(f"[perf-formula] 输出: {out_path}")
+    print(f"[perf-formula] Output: {out_path}")
     return 0 if sections else 1

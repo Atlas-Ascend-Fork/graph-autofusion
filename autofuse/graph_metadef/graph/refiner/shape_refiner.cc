@@ -73,9 +73,12 @@ graphStatus UpdateOutputForMultiBatch(const ConstNodePtr &node,
       int64_t size = 1;
       for (const auto dim : shape.GetDims()) {
         if ((dim != 0) && ((std::numeric_limits<int64_t>::max() / dim) < size)) {
-          REPORT_INNER_ERR_MSG("E18888", "The shape:%s size overflow, node:%s", shape.ToString().c_str(),
-                               node->GetName().c_str());
-          GELOGE(PARAM_INVALID, "[Check][Overflow] The shape size overflow");
+          REPORT_INNER_ERR_MSG(
+              "E18888",
+              "The shape:%s size overflow at dim:%" PRId64 ", current size:%" PRId64 ", limit:%" PRId64 ", node:%s",
+              shape.ToString().c_str(), dim, size, std::numeric_limits<int64_t>::max(), node->GetName().c_str());
+          GELOGE(PARAM_INVALID, "[Check][Overflow] The shape size overflow, dim:%" PRId64 ", current size:%" PRId64,
+                 dim, size);
           return PARAM_INVALID;
         }
         size *= dim;
@@ -153,21 +156,28 @@ void SetShapeRangeForWhile(GeShape &data_shape, const GeShape &out_shape, bool &
   }
 }
 
+namespace {
+graphStatus ReportWhileOutputTensorCount(const ConstNodePtr &node, size_t index, size_t count) {
+  REPORT_INNER_ERR_MSG("E18888", "while out[%zu] of %s has %zu, expected 1", index, node->GetName().c_str(), count);
+  GELOGE(GRAPH_FAILED, "[Check] while out[%zu] of %s has %zu, expected 1", index, node->GetName().c_str(), count);
+  return GRAPH_FAILED;
+}
+}  // namespace
+
 graphStatus UpdateParentNodeForWhile(const ConstNodePtr &node, std::vector<std::vector<GeTensorDesc>> &ref_data_tensors,
                                      std::vector<std::vector<GeTensorDesc>> &ref_out_tensors) {
   GELOGD("Enter update parent node shape for class while op process");
   if (ref_data_tensors.size() != ref_out_tensors.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "op:%s(%s) input number[%zu] and output number[%zu] is not same!",
+    REPORT_INNER_ERR_MSG("E18888", "op:%s(%s) input number[%zu] and output number[%zu] are not the same!",
                          node->GetName().c_str(), node->GetType().c_str(), ref_data_tensors.size(),
                          ref_out_tensors.size());
-    GELOGE(GRAPH_FAILED, "[Check][Param] while op [%s] input number[%zu] and output number[%zu] is not same!",
+    GELOGE(GRAPH_FAILED, "[Check][Param] while op [%s] input number[%zu] and output number[%zu] are not the same!",
            node->GetName().c_str(), ref_data_tensors.size(), ref_out_tensors.size());
     return GRAPH_FAILED;
   }
   for (size_t i = 0U; i < ref_data_tensors.size(); i++) {
     if (ref_out_tensors[i].size() != 1U) {
-      REPORT_INNER_ERR_MSG("E18888", "while op, every output should only find one output tensor in all graph!");
-      GELOGE(GRAPH_FAILED, "[Check][Param] while op, every output should only find one output tensor in all graph!");
+      return ReportWhileOutputTensorCount(node, i, ref_out_tensors[i].size());
       return GRAPH_FAILED;
     }
   }
@@ -250,12 +260,12 @@ graphStatus UpdateSubGraphDataNodes(const ConstNodePtr &node) {
       if (input_desc == nullptr) {
         REPORT_INNER_ERR_MSG("E18888",
                              "The ref index(%d) on the data %s on the sub graph %s "
-                             "parent node %s are incompatible, inputs num %u",
+                             "parent node %s is incompatible, expected in range [0, inputs num %u)",
                              ref_i, node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str(),
                              node->GetAllInDataAnchorsSize());
         GE_LOGE(
             "[Call][MutableInputDesc] The ref index(%d) on the data %s on the sub graph %s "
-            "parent node %s are incompatible, inputs num %u",
+            "parent node %s is incompatible, expected in range [0, inputs num %u)",
             ref_i, node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str(), node->GetAllInDataAnchorsSize());
         return GRAPH_FAILED;
       }
@@ -381,14 +391,14 @@ graphStatus UpdateParentNodeOutTensor(const ConstNodePtr &node) {
                 name.c_str(), node->GetName().c_str(), edge_anchor->GetIdx());
         return GRAPH_FAILED;
       }
-      GELOGI("Netoutput in anchor index is %d, input tensor dim is %zu", edge_anchor->GetIdx(),
+      GELOGD("Netoutput in anchor index is %d, input tensor dim is %zu", edge_anchor->GetIdx(),
              edge_desc->GetShape().GetDimNum());
       int32_t ref_i;
       if (!AttrUtils::GetInt(edge_desc, ATTR_NAME_PARENT_NODE_INDEX, ref_i)) {
         // if there is no ref index on the TensorDesc, it means the output data will be ignored outer.
         continue;
       }
-      GELOGI("Parent node index of edge desc is %d", ref_i);
+      GELOGD("Parent node index of edge desc is %d", ref_i);
       if ((ref_i < 0) || (static_cast<uint32_t>(ref_i) >= node->GetAllOutDataAnchorsSize())) {
         return GRAPH_FAILED;
       }
@@ -710,7 +720,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus ShapeRefiner::CreateI
         const auto output_idx = node_idx.second;
         const auto output_shape_and_type = src_context->GetOutputHandleShapesAndTypes();
         if (output_idx < static_cast<int32_t>(output_shape_and_type.size())) {
-          GELOGI("Add shape and type from %s:%d to %s:%d", in_node->GetName().c_str(), output_idx,
+          GELOGD("Add shape and type from %s:%d to %s:%d", in_node->GetName().c_str(), output_idx,
                  node->GetName().c_str(), input_idx);
           input_shapes_and_types[static_cast<size_t>(input_idx)] =
               output_shape_and_type[static_cast<size_t>(output_idx)];
@@ -873,7 +883,7 @@ ShapeRefiner::InferShapeAndTypeForRunning(const NodePtr &node, Operator &op, con
     PrintInOutTensorShape(node, "after_infershape when running");
     return GRAPH_SUCCESS;
   } else {
-    REPORT_INNER_ERR_MSG("EZ8888", "%s(%s) call infer function failed.", node->GetName().c_str(),
+    REPORT_INNER_ERR_MSG("E18888", "%s(%s) call infer function failed.", node->GetName().c_str(),
                          node->GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Call][InferFunction] failed, node:%s(%s).", node->GetName().c_str(),
            node->GetType().c_str());
@@ -965,7 +975,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus ShapeRefiner::InferSh
   }
 
   if (NodeUtilsEx::Verify(node) != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("EZ8888", "Verifying %s(%s) failed.", node->GetName().c_str(), node->GetType().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "Verifying %s(%s) failed.", node->GetName().c_str(), node->GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Call][Verify] Verifying %s(%s) failed.", node->GetName().c_str(), node->GetType().c_str());
     return GRAPH_FAILED;
   }
@@ -989,7 +999,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus ShapeRefiner::InferSh
   const graphStatus status = InferShapeAndType(node, op, before_subgraph);
   const bool check_status_valid = (status == GRAPH_PARAM_INVALID) || (status == GRAPH_SUCCESS);
   if (!check_status_valid) {
-    REPORT_INNER_ERR_MSG("EZ8888", "%s(%s) call infer function failed.", node->GetName().c_str(),
+    REPORT_INNER_ERR_MSG("E18888", "%s(%s) call infer function failed.", node->GetName().c_str(),
                          node->GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Call][InferFunction] failed, node:%s(%s).", node->GetName().c_str(),
            node->GetType().c_str());

@@ -43,7 +43,7 @@ std::vector<std::unique_ptr<af::TmpBufDesc>> CalcBucketizeTmpSizeV2(const af::As
         sym::Mul(sym::Add(sym::Align(cal_count, BUCKETIZE_VEC_LEN), sym::Align(bound_count, BUCKETIZE_VEC_LEN)),
                  af::Symbol(BUCKETIZE_B8_PROMO_SIZE))
             .Simplify();
-    GELOGD("Node %s[%s] temp buffer size: %s", node.GetTypePtr(), node.GetNamePtr(), total_size.Str().get());
+    GELOGD("Node %s[%s] temp buffer size: %s bytes", node.GetTypePtr(), node.GetNamePtr(), total_size.Str().get());
     af::TmpBufDesc desc = {total_size, -1};
     std::vector<std::unique_ptr<af::TmpBufDesc>> bucketize_tmp_buf_descs;
     bucketize_tmp_buf_descs.emplace_back(std::make_unique<af::TmpBufDesc>(desc));

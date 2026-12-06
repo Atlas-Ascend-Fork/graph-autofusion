@@ -586,6 +586,17 @@ class TransposeMemCapabilityProvider final : public ascend::instruction::Capabil
   std::shared_ptr<const TransposeMapping> mapping_;
 };
 
+static std::string FormatTransposeAxes(ArrayRef<TransposeAxis> axes) {
+  std::string ids;
+  for (const TransposeAxis &axis : axes) {
+    if (!ids.empty()) {
+      ids += ",";
+    }
+    ids += std::to_string(axis.axisId);
+  }
+  return ids;
+}
+
 class TransposeMemConversionPattern final : public OpConversionPattern<TransposeOp> {
  public:
   TransposeMemConversionPattern(TypeConverter &typeConverter, MLIRContext *context, ImplementationKey key,
@@ -606,7 +617,7 @@ class TransposeMemConversionPattern final : public OpConversionPattern<Transpose
     }
     std::optional<ascendc::AutoFuseTransposeType> type = foldMemPermutation(*axes, op);
     if (!type) {
-      return rewriter.notifyMatchFailure(op, "permutation is outside the mem-based transpose table");
+      return rewriter.notifyMatchFailure(op, "permutation outside table, axes=" + FormatTransposeAxes(*axes));
     }
     std::optional<llvm::StringRef> field = op.getApiTilingField();
     if (!field) {

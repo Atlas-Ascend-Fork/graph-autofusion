@@ -92,7 +92,7 @@ bool CollectInputDtypes(const af::AscNodePtr &node, std::vector<af::DataType> &i
     return CollectInputDtypesForOutput(node, input_dtypes);
   }
   const auto op_desc = node->GetOpDesc();
-  PY_ASSERT_NOTNULL(op_desc, "Internal error!");
+  PY_ASSERT_NOTNULL(op_desc, "op_desc is null when collecting input dtypes");
 
   const auto &ir_inputs = op_desc->GetIrInputs();
   std::map<size_t, std::pair<size_t, size_t>> ir_input_2_range;
@@ -195,8 +195,8 @@ bool DoDynamicOutputInference(const af::AscNodePtr &node, InferDtypeFunc infer_f
   }
 
   PY_ASSERT_SUCCESS(infer_func(input_dtypes, output_dtyps, npu_arch),
-                    "Infer dtype failed for %s %s; input_dtypes: %s is not supported now", node->GetNamePtr(),
-                    node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
+                    "Infer dtype failed for %s %s; input_dtypes: %s, output_dtypes: %s is not supported now",
+                    node->GetNamePtr(), node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
                     DataTypesToString(output_dtyps).c_str());
 
   PY_ASSERT_EQ(output_dtyps.size(), ir_outputs.size());
@@ -245,8 +245,8 @@ bool DoInference(const af::AscNodePtr &node, InferDtypeFunc infer_func, const st
     return true;
   }
   PY_ASSERT_SUCCESS(infer_func(input_dtypes, output_dtyps, npu_arch),
-                    "Infer dtype failed for %s %s; input_dtypes: %s is not supported now", node->GetNamePtr(),
-                    node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
+                    "Infer dtype failed for %s %s; input_dtypes: %s, output_dtypes: %s is not supported now",
+                    node->GetNamePtr(), node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
                     DataTypesToString(output_dtyps).c_str());
 
   PY_ASSERT_EQ(output_dtyps.size(), op_desc->GetOutputsSize());

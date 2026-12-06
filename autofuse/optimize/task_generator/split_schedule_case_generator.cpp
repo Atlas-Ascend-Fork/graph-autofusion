@@ -208,7 +208,7 @@ Status SplitFusionCaseGenerator::ReplaceWithLoad(::ascir::ImplGraph &owner_graph
   GE_ASSERT_NOTNULL(ir_attr);
   GE_CHK_STATUS_RET(ir_attr->SetOffset(offsets_[out_index]), "Failed to set offset");
   for (auto peer_in_anchor : split_out_anchor->GetPeerInDataAnchors()) {
-    GELOGI("Store node: %s added, peer_node = %s:%d, offset = %s", load_node->GetName().c_str(),
+    GELOGD("Store node: %s added, peer_node = %s:%d, offset = %s", load_node->GetName().c_str(),
            peer_in_anchor->GetOwnerNode()->GetName().c_str(), peer_in_anchor->GetIdx(),
            offsets_[out_index].Str().get());
     GE_CHK_STATUS_RET(af::GraphUtils::RemoveEdge(split_out_anchor, peer_in_anchor), "Failed to RemoveEdge");

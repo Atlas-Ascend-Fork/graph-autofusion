@@ -669,7 +669,8 @@ af::Status CollectCacheExecution(const CacheExecutionContext &context, const af:
   execution.stage = context.stage;
   for (const auto id : loop_axes) {
     const auto axis = context.axes.find(id);
-    GE_ASSERT_TRUE(axis != context.axes.end());
+    GE_ASSERT_TRUE(axis != context.axes.end(), "Schedule axis[%ld] not found in axis map, node[%s].", id,
+                   node->GetNamePtr());
     if (axis->second->type != ascir::Axis::kAxisTypeBlockOuter) {
       execution.loops.push_back({id, ge::Symbol(axis->second->name.c_str()), axis->second->size});
     }

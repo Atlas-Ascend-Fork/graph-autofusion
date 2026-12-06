@@ -490,7 +490,7 @@ af::Status UnAlignmentStrategy::SetAlignInfoForTailBrcNodes(AlignmentType aligne
       align_info.conflict_with_output = true;
       continue;
     }
-    GELOGD("Node [%s]'s align type need to be changed.", node->GetNamePtr());
+    GELOGD("Node [%s]'s align type needs to be changed.", node->GetNamePtr());
     align_info.align_type = aligned_type;
 
     for (const auto &peer_in : output->anchor.GetPeerInDataAnchorsPtr()) {

@@ -211,7 +211,8 @@ LogicalResult CanonicalFunctionMemoryAllocator::collectMaterializationGroup(
   const bool tmpBuffer = !queue && isTmpBufferOperand(info.value);
   if (tmpBuffer && info.view.offset != 0) {
     return emitError(info.value.getLoc())
-           << afir::kInvalidBindingDiagnostic << ": tmp buffer occupies its whole resource and must start at offset 0";
+           << afir::kInvalidBindingDiagnostic << ": tmp buffer occupies its whole resource and must start at offset 0"
+           << ", got offset " << info.view.offset;
   }
   CanonicalGroupKey groupKey{resourceKey, info.buffer.getReuseId(), info.buffer.getLifeTimeAxisId(),
                              tmpBuffer ? info.ordinal : -1};
@@ -339,7 +340,8 @@ FailureOr<int64_t> CanonicalFunctionMemoryAllocator::queueMemberElementBytes(con
   int64_t elementBits = elementType.getIntOrFloatBitWidth();
   if (elementBits <= 0 || elementBits % 8 != 0) {
     emitError(loc) << afir::kInvalidBindingDiagnostic
-                   << ": queue member element type must have a positive byte-aligned width";
+                   << ": queue member element type must have a positive byte-aligned width, got " << elementBits
+                   << " bits";
     return failure();
   }
   return elementBits / 8;
@@ -359,7 +361,8 @@ FailureOr<Value> CanonicalFunctionMemoryAllocator::materializeVectorizedAxisSpan
       return Value();
     }
     if (strideLiteral < 0) {
-      emitError(loc) << afir::kInvalidDescriptorDiagnostic << ": queue member vectorized stride must be non-negative";
+      emitError(loc) << afir::kInvalidDescriptorDiagnostic
+                     << ": queue member vectorized stride must be non-negative, got " << strideLiteral;
       return failure();
     }
   }
@@ -437,7 +440,10 @@ FailureOr<Value> CanonicalFunctionMemoryAllocator::materializeLocalMemberSize(co
       vectorizedAxis.size() != member.tensor.getVectorizedStrides().size()) {
     emitError(loc) << afir::kDescriptorCountMismatchDiagnostic
                    << ": queue member vectorized size requires axis/repeats and vectorized_axis/vectorized_strides "
-                      "to be aligned";
+                      "to be aligned, got axis length "
+                   << member.tensor.getAxis().size() << ", repeats length " << member.tensor.getRepeats().size()
+                   << ", vectorized_axis length " << vectorizedAxis.size() << ", vectorized_strides length "
+                   << member.tensor.getVectorizedStrides().size();
     return failure();
   }
 

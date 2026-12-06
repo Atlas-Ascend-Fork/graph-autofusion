@@ -16,9 +16,9 @@ namespace optimize::autoschedule {
 af::Status TemplateGeneratorHandler::GenerateTemplates(const af::AscGraph &origin_graph,
                                                        std::vector<AutoScheduleOutput> &tiling_cases) {
   const auto &platform = PlatformFactory::GetInstance().GetPlatform();
-  GE_CHECK_NOTNULL(platform, "Platform is not found.");
+  GE_CHECK_NOTNULL(platform, " Platform is not found.");
   const auto &generator = platform->GetTemplateGenerator();
-  GE_CHECK_NOTNULL(generator, "Get template generator by platform failed.");
+  GE_CHECK_NOTNULL(generator, " Get template generator by platform failed.");
   return generator->GenerateTemplates(origin_graph, tiling_cases);
 }
 }  // namespace optimize::autoschedule

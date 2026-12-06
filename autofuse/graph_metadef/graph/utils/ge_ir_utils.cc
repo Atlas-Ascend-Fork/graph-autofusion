@@ -114,7 +114,7 @@ void OnnxUtils::AddAttrProtoFromAttribute(const std::pair<const std::string, ge:
   }
   const auto attr = node_proto->add_attribute();
   if (attr == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "add attr to node proto return nullptr.");
+    REPORT_INNER_ERR_MSG("E18888", "add attr to node proto returns nullptr.");
     GELOGE(GRAPH_FAILED, "[Check][Param] attr is nullptr.");
     return;
   }
@@ -186,7 +186,7 @@ void OnnxUtils::AddAttrProto(onnx::NodeProto *const node_proto, const onnx::Attr
   }
   const auto attr = node_proto->add_attribute();
   if (attr == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "add attr to node proto return nullptr.");
+    REPORT_INNER_ERR_MSG("E18888", "add attr to node proto returns nullptr.");
     GELOGE(GRAPH_FAILED, "[Check][Param] attr is nullptr.");
     return;
   }
@@ -245,7 +245,7 @@ void OnnxUtils::AddAttrProto(onnx::NodeProto *const node_proto, const onnx::Attr
   if (!data.empty()) {
     const auto attr = node_proto->add_attribute();
     if (attr == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto return nullptr.");
+      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto returns nullptr.");
       GELOGE(GRAPH_FAILED, "[Check][Param] attr is nullptr.");
       return;
     }
@@ -267,7 +267,7 @@ void OnnxUtils::AddAttrProto(onnx::NodeProto *const node_proto, const onnx::Attr
   if (!data.empty()) {
     const auto attr = node_proto->add_attribute();
     if (attr == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto return nullptr.");
+      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto returns nullptr.");
       GELOGE(GRAPH_FAILED, "[Check][Param] attr is nullptr.");
       return;
     }
@@ -289,7 +289,7 @@ void OnnxUtils::AddAttrProto(onnx::NodeProto *const node_proto, const onnx::Attr
   if (!data.empty()) {
     const auto attr = node_proto->add_attribute();
     if (attr == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto return nullptr.");
+      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto returns nullptr.");
       GELOGE(GRAPH_FAILED, "[Check][Param] attr is nullptr.");
       return;
     }
@@ -311,7 +311,7 @@ void OnnxUtils::AddAttrProto(onnx::NodeProto *const node_proto, const onnx::Attr
   if (!data.empty()) {
     const auto attr = node_proto->add_attribute();
     if (attr == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto return nullptr.");
+      REPORT_INNER_ERR_MSG("E18888", "add attr to node proto returns nullptr.");
       GELOGE(GRAPH_FAILED, "[Check][Param] attr is nullptr.");
       return;
     }
@@ -621,8 +621,11 @@ void OnnxUtils::AddCommonAttrIntoProto(onnx::NodeProto *const node_proto, const 
 
 void OnnxUtils::AddAttrProtoFromNodeMembers(const NodePtr &node, onnx::NodeProto *const node_proto) {
   if ((node == nullptr) || (node->impl_ == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr.");
-    GELOGE(GRAPH_FAILED, "[Check][Param] node is nullptr");
+    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr: %d, node impl is nullptr: %d",
+                         static_cast<int32_t>(node == nullptr),
+                         static_cast<int32_t>(node != nullptr && node->impl_ == nullptr));
+    GELOGE(GRAPH_FAILED, "[Check][Param] node is nullptr: %d, node impl is nullptr: %d",
+           static_cast<int32_t>(node == nullptr), static_cast<int32_t>(node != nullptr && node->impl_ == nullptr));
     return;
   }
   // 1.Attributes added from node's methods
@@ -661,8 +664,16 @@ void OnnxUtils::AddAttrProtoFromNodeMembers(const NodePtr &node, onnx::NodeProto
 
 bool OnnxUtils::EncodeNodeDesc(const NodePtr &node, onnx::NodeProto *const node_proto) {
   if ((node == nullptr) || (node->impl_ == nullptr) || (node_proto == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param node or node_proto is nullptr, check invalid");
-    GELOGE(GRAPH_FAILED, "[Check][Param] EncodeOpDesc: Input Para Node Invalid");
+    REPORT_INNER_ERR_MSG(
+        "E18888",
+        "EncodeOpDesc: invalid input, node is nullptr: %d, node impl is nullptr: %d, node_proto is nullptr: %d",
+        static_cast<int32_t>(node == nullptr), static_cast<int32_t>(node != nullptr && node->impl_ == nullptr),
+        static_cast<int32_t>(node_proto == nullptr));
+    GELOGE(GRAPH_FAILED,
+           "[Check][Param] EncodeOpDesc: invalid input, node is nullptr: %d, node impl is nullptr: %d, "
+           "node_proto is nullptr: %d",
+           static_cast<int32_t>(node == nullptr), static_cast<int32_t>(node != nullptr && node->impl_ == nullptr),
+           static_cast<int32_t>(node_proto == nullptr));
     return false;
   }
   // Encode ge::Node members to AttributeProto
@@ -882,7 +893,8 @@ bool OnnxUtils::DecodeNodeLinkImp(const NodeLinkInfo &item, const NodePtr &node_
     }
     if (src_anchor->LinkTo(dst_anchor) != GRAPH_SUCCESS) {
       REPORT_INNER_ERR_MSG("E18888", "src anchor link to dst anchor failed.");
-      GELOGE(GRAPH_FAILED, "[Invoke][LinkTo] Data Anchor: src anchor link to dst anchor failed");
+      GELOGE(GRAPH_FAILED, "[Invoke][LinkTo] Data Anchor: src anchor link to dst anchor failed, %s:%d -> %s:%d",
+             item.GetSrcNodeName().c_str(), item.GetSrcOutIndex(), item.GetDstNodeName().c_str(), item.GetDstInIndex());
       return false;
     }
     // Control edge
@@ -1226,7 +1238,7 @@ bool OnnxUtils::DecodeGraph(const int32_t recursion_depth, const onnx::GraphProt
   if (recursion_depth > kMaxRecursiveDepth) {
     REPORT_INNER_ERR_MSG("E18888", "param recursion_depth:%d is bigger than kMaxRecursiveDepth:%d", recursion_depth,
                          kMaxRecursiveDepth);
-    GELOGE(GRAPH_FAILED, "[Check][Param] DecodeGraph: recursion depth is too large, abort");
+    GELOGE(GRAPH_FAILED, "[Check][Param] DecodeGraph: depth %d exceeds max %d", recursion_depth, kMaxRecursiveDepth);
     return false;
   }
 
@@ -1289,13 +1301,13 @@ bool OnnxUtils::ConvertGeModelToModelProto(const Model &model, onnx::ModelProto 
   model_proto.set_producer_name(model.GetName());
   const auto compute_graph = model.graph_;
   if (compute_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "GetComputeGraph for model return nullptr.");
+    REPORT_INNER_ERR_MSG("E18888", "GetComputeGraph for model returns nullptr.");
     GELOGE(GRAPH_FAILED, "[Invoke][GetComputeGraph] return nullptr");
     return false;
   }
   const auto graph_proto = model_proto.mutable_graph();
   if (graph_proto == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "mutable_graph return nullptr, graph:%s", compute_graph->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "mutable_graph returns nullptr, graph:%s", compute_graph->GetName().c_str());
     GELOGE(GRAPH_FAILED, "[Invoke][MutableGraph] return nullptr, graph:%s", compute_graph->GetName().c_str());
     return false;
   }

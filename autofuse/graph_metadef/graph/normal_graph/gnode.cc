@@ -612,7 +612,7 @@ graphStatus GNode::GetInputDesc(const int32_t index, TensorDesc &tensor_desc) co
   }
   if (static_cast<size_t>(index) >= op_desc->GetAllInputsSize()) {
     REPORT_INNER_ERR_MSG("E18888", "Get tensor desc of node[%s] failed.", node_ptr->GetName().c_str());
-    GELOGE(GRAPH_FAILED, "[Get][TensorDesc] of node[%s] failed, invalid index is %d and valid range should be [0, %d)",
+    GELOGE(GRAPH_FAILED, "[Get][TensorDesc] of node[%s] failed, invalid index is %d and valid range should be [0, %zu)",
            node_ptr->GetName().c_str(), index, op_desc->GetAllInputsSize());
     return GRAPH_FAILED;
   }
@@ -1101,8 +1101,9 @@ graphStatus SetAttrValue(const std::shared_ptr<Node> &node_ptr, const AscendStri
                          const AttrValue &attr_value, bool is_input) {
   auto tensor_desc =
       is_input ? node_ptr->GetOpDesc()->MutableInputDesc(index) : node_ptr->GetOpDesc()->MutableOutputDesc(index);
-  GE_ASSERT_NOTNULL(tensor_desc, "index: %u is invalid for node: %s %s", index, node_ptr->GetNamePtr(),
-                    node_ptr->GetTypePtr());
+  GE_ASSERT_NOTNULL(tensor_desc, "index: %u is invalid for node: %s %s, valid range is [0, %zu)", index,
+                    node_ptr->GetNamePtr(), node_ptr->GetTypePtr(),
+                    is_input ? node_ptr->GetOpDesc()->GetAllInputsSize() : node_ptr->GetOpDesc()->GetOutputsSize());
   return tensor_desc->SetAttr(name.GetString(), attr_value.impl->MutableAnyValue());
 }
 }  // namespace

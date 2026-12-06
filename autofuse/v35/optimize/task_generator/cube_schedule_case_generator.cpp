@@ -1200,7 +1200,7 @@ Status CubeFusionCaseGenerator::GeneratorUbTask(const std::vector<::ascir::ImplG
           continue;
         }
         if (ret != af::GRAPH_SUCCESS) {
-          GELOGE(ret, "Swap cast and brc, generator nddma node failed.");
+          GELOGE(ret, "Swap cast and brc, generating nddma node failed.");
           return ret;
         }
       }

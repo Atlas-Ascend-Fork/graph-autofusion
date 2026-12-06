@@ -431,7 +431,7 @@ graphStatus InheritUserSteamLabelFromOriginNodes(const std::vector<NodePtr> &ori
                                                  const std::vector<OpDescPtr> &fusion_ops) {
   const std::unordered_set<std::string> origin_stream_labels = GetUserStreamLabels(ori_nodes);
   GE_WARN_ASSERT(origin_stream_labels.size() < 2U,
-                 "Inherit user stream label failed, because origin nodes have multiple user stream label.");
+                 "Inherit user stream label failed because origin nodes have multiple user stream labels.");
   if (origin_stream_labels.empty()) {
     return GRAPH_SUCCESS;
   }
@@ -1163,6 +1163,12 @@ graphStatus ComputeGraphImpl::RemoveSubGraph(const std::shared_ptr<ComputeGraph>
   return GRAPH_SUCCESS;
 }
 
+namespace {
+std::string GraphNameOrNull(const ComputeGraphPtr &graph) {
+  return graph == nullptr ? "nullptr" : graph->GetName();
+}
+}  // namespace
+
 graphStatus ComputeGraphImpl::AddSubgraph(const std::string &name, const std::shared_ptr<ComputeGraph> &subgraph) {
   if (subgraph == nullptr) {
     REPORT_INNER_ERR_MSG("E18888", "Try to add a null subgraph, name %s", name.c_str());
@@ -1183,13 +1189,13 @@ graphStatus ComputeGraphImpl::AddSubgraph(const std::string &name, const std::sh
   }
   if (parent_node->GetOwnerComputeGraph() != parent_graph) {
     REPORT_INNER_ERR_MSG("E18888",
-                         "Try to add a subgraph which parent node's graph is not equal to "
-                         "the subgraph's parent graph, subgraph name %s, parent node name %s",
-                         subgraph->GetName().c_str(), parent_graph->GetName().c_str());
-    GE_LOGE(
-        "[Check][Param] Try to add a subgraph which parent node's graph is not equal to "
-        "the subgraph's parent graph, subgraph name %s, parent node name %s",
-        subgraph->GetName().c_str(), parent_graph->GetName().c_str());
+                         "Add subgraph: parent node graph != subgraph parent graph, subgraph %s, node %s, owner %s, "
+                         "parent %s",
+                         subgraph->GetName().c_str(), parent_node->GetName().c_str(),
+                         GraphNameOrNull(parent_node->GetOwnerComputeGraph()).c_str(), parent_graph->GetName().c_str());
+    GE_LOGE("[Check][Param] Add subgraph: parent node graph != parent graph, subgraph %s, node %s, owner %s, parent %s",
+            subgraph->GetName().c_str(), parent_node->GetName().c_str(),
+            GraphNameOrNull(parent_node->GetOwnerComputeGraph()).c_str(), parent_graph->GetName().c_str());
     return GRAPH_PARAM_INVALID;
   }
   if (!this->parent_graph_.expired()) {
@@ -1888,13 +1894,13 @@ graphStatus ComputeGraphImpl::AddNetOutputNodeToGraph(const ComputeGraphPtr &com
 
   // If user does not set out nodes and targets and no retval node, also add netoutput node
   if ((output_nodes_info_.empty()) && (target_nodes_info_.empty()) && !is_include_special_node_) {
-    GELOGI("Both output, target and special nodes are empty! add net output node");
+    GELOGI("All output, target and special nodes are empty! Add net output node");
     output_node = AddNode(net_output_desc, compute_graph);
     GE_CHECK_NOTNULL(output_node);
     GE_ASSERT_TRUE(af::AttrUtils::SetInt(output_node->GetOpDesc(), ATTR_NAME_TRUE_BRANCH_STREAM, 0),
                    "Set Attr:%s to op:%s(%s) failed", ATTR_NAME_TRUE_BRANCH_STREAM.c_str(),
                    output_node->GetName().c_str(), output_node->GetType().c_str());
-    GELOGI("Add net output node succeed");
+    GELOGI("Add net output node success.");
     return SUCCESS;
   }
 

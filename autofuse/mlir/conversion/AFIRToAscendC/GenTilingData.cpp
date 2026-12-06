@@ -181,7 +181,9 @@ LogicalResult addApiTilingFields(ArrayRef<func::FuncOp> functions, func::FuncOp 
       if (existing != fields.names.end()) {
         auto existingType = cast<TypeAttr>(fields.types[existing - fields.names.begin()]).getValue();
         if (existingType != apiType) {
-          return reportOn.emitError("GenTilingData: conflicting API tiling schema for field ") << fieldName.getValue();
+          return reportOn.emitError("GenTilingData: conflicting API tiling schema for field ")
+                 << fieldName.getValue() << ", existing schema " << existingType << ", new schema "
+                 << apiType.getType();
         }
         continue;
       }

@@ -173,7 +173,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AddEdge(c
   if ((src != nullptr) && (src->LinkTo(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "addedge failed because param src is nullptr or run LinkTo failed.");
+  REPORT_INNER_ERR_MSG("E18888", "addedge failed because param src is nullptr or LinkTo failed.");
   GELOGE(af::GRAPH_FAILED, "[Add][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -196,7 +196,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AddEdge(c
   if ((src_control != nullptr) && (dst_data != nullptr) && (src_control->LinkTo(dst_data) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "AddEdge failed because src or dst is nullptr or run LinkTo failed.");
+  REPORT_INNER_ERR_MSG("E18888", "AddEdge failed because src or dst is nullptr or LinkTo failed.");
   GELOGE(af::GRAPH_FAILED, "[Add][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -206,7 +206,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AddEdge(c
   if ((src != nullptr) && (src->LinkTo(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "AddEdge failed because src is nullptr or run LinkTo failed.");
+  REPORT_INNER_ERR_MSG("E18888", "AddEdge failed because src is nullptr or LinkTo failed.");
   GELOGE(af::GRAPH_FAILED, "[Add][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -531,7 +531,7 @@ void GraphUtils::RecordOriginalNames(const std::vector<af::NodePtr> original_nod
     auto ret = af::AttrUtils::GetListStr(opdesc_tmp, ATTR_NAME_DATA_DUMP_ORIGIN_OP_NAMES, names_tmp);
     af::AttrUtils::GetListStr(opdesc_tmp, ATTR_NAME_DATA_DUMP_ORIGIN_OP_TYPES, types_tmp);
     if (!ret) {
-      GELOGW("[Get][Attr] Get attr _datadump_original_op_names failed");
+      GELOGD("[Get][Attr] Get attr _datadump_original_op_names failed");
       continue;
     }
     if (names_tmp.size() != 0UL) {
@@ -1188,7 +1188,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::WriteReadableDum
                                                   static_cast<uint32_t>(O_TRUNC)),
                              FILE_AUTHORITY);
   if (fd < 0) {
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, errormessage:%s", real_path, strerror(errno));
+    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, error message:%s", real_path, strerror(errno));
     GELOGE(af::GRAPH_FAILED, "[Open][File] failed for %s, reason:%s", real_path, strerror(errno));
     return;
   }
@@ -1196,7 +1196,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::WriteReadableDum
   // Write data to file
   const mmSsize_t mmpa_ret = mmWrite(fd, const_cast<char_t *>(readable_ss.str().c_str()), len);
   if ((mmpa_ret == EN_ERROR) || (mmpa_ret == EN_INVALID_PARAM)) {
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, errormessage:%s", real_path, strerror(errno));
+    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, error message:%s", real_path, strerror(errno));
     GELOGE(af::GRAPH_FAILED, "[Write][File] failed for %s, reason:%s", real_path, strerror(errno));
     return;
   }
@@ -3033,7 +3033,7 @@ graphStatus GraphUtils::HandleOutAnchorMapping(const NodePtr &node, SymbolToAnch
     if (reuse_input_flag && (node->GetInDataAnchor(reuse_in_index) != nullptr)) {
       const NodeIndexIO exist_node_info(node, reuse_in_index, kIn);
       if (UpdateRefMapping(cur_node_info, exist_node_info, symbol_to_anchors, anchor_to_symbol) != af::GRAPH_SUCCESS) {
-        GE_LOGE("[Update][SymbolMapping] failed.");
+        GE_LOGE("[Update][SymbolMapping] failed, cur:%s.", cur_node_info.ToString().c_str());
         return af::GRAPH_FAILED;
       }
     } else {
@@ -3075,7 +3075,7 @@ graphStatus GraphUtils::HandleSubgraphInput(const NodePtr &node, SymbolToAnchors
     const NodeIndexIO cur_node_info(node, 0, kIn);
     const NodeIndexIO exist_node_info(peer_out_anchor->GetOwnerNode(), peer_out_anchor->GetIdx(), kOut);
     if (UpdateRefMapping(cur_node_info, exist_node_info, symbol_to_anchors, anchor_to_symbol) != af::GRAPH_SUCCESS) {
-      GE_LOGE("[Update][SymbolMapping] failed.");
+      GE_LOGE("[Update][SymbolMapping] failed, cur:%s.", cur_node_info.ToString().c_str());
       return af::GRAPH_FAILED;
     }
   }

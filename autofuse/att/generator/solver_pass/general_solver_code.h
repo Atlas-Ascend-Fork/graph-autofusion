@@ -612,7 +612,7 @@ inline std::string GenAddVarVal() {
   general_solver += "{\n";
   general_solver += "    uint64_t rec_num = solution_num_;\n";
   general_solver += "    if (rec_num > MAX_SOLUTION) {\n";
-  general_solver += "        OP_LOGW(OP_NAME, \"Too many solutions.\");\n";
+  general_solver += "        OP_LOGW(OP_NAME, \"Too many solutions: %zu\", rec_num);\n";
   general_solver += "        return false;\n";
   general_solver += "    }\n";
   general_solver += "    uint32_t cnt_num = 0;\n";
@@ -1312,7 +1312,7 @@ inline std::string GenLocateRegion() {
   general_solver += "    if (best_locality == Locality::REJECT || !GetBestChoice())\n";
   general_solver += "    {\n";
   general_solver +=
-      "        OP_LOGW(OP_NAME, \"There is no nonredundant variables that can approximate the feasible region.\");\n";
+      "        OP_LOGW(OP_NAME, \"There are no nonredundant variables that can approximate the feasible region.\");\n";
   general_solver += "        return false;\n";
   general_solver += "    }\n";
   general_solver += "    UpdateBestVar();\n";

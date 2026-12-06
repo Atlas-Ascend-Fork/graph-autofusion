@@ -35,7 +35,7 @@ bool OpsProtoManager::Initialize(const std::map<std::string, std::string> &optio
 
   const std::map<std::string, std::string>::const_iterator iter = options.find("ge.opsProtoLibPath");
   if (iter == options.end()) {
-    GELOGW("[Initialize][CheckOption] Option \"ge.opsProtoLibPath\" not set");
+    GELOGE(GRAPH_FAILED, "[Initialize][CheckOption] Option \"ge.opsProtoLibPath\" not set");
     return false;
   }
 

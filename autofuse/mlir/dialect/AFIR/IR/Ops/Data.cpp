@@ -357,7 +357,8 @@ LogicalResult verifyTransferElementCount(Operation *op, MemRefType sourceType, M
   std::optional<uint64_t> destinationElementCount = getStaticElementCount(destinationType);
   if (sourceType.hasStaticShape() && destinationType.hasStaticShape() &&
       (!sourceElementCount || !destinationElementCount)) {
-    return op->emitOpError("transfer static element count exceeds the supported range");
+    return op->emitOpError("transfer static element count exceeds the supported range [0, UINT64_MAX], source type: ")
+           << sourceType << ", destination type: " << destinationType;
   }
   // Inductor 的 `AscBackend` 外层图可能只在 Load descriptor 上携带 GM→UB 的 tile 映射，
   // scheduler-tiled transfer 的每趟可以只搬一个 tile，再由外层调度循环覆盖整图。

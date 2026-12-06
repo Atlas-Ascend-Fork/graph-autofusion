@@ -368,6 +368,7 @@ void AddFallbackHeader(std::map<std::string, std::string> &headers, const std::s
                        autofuse::GeneratedCode code) {
   std::string output;
   if (autofuse::RenderGeneratedHeader(code, guard, output) != af::SUCCESS) {
+    GELOGE(af::FAILED, "Render generated header failed, key:%s, guard:%s", key.c_str(), guard.c_str());
     return;
   }
   headers.emplace(key, std::move(output));
@@ -1284,7 +1285,7 @@ std::string TilingLib::GenImplGraphWorkspaceSize(const ascir::ImplGraph &graph, 
 
   GenWorkspaceDenominatorGuards(ss, replaced_ws_size, "      ");
   ss << "      if (!CheckedWorkspaceAdd(ws_size, " << ws_size_str << ", ws_size)) {" << std::endl;
-  ss << "        OP_LOGE(OP_NAME, \"Workspace size add overflow.\");" << std::endl;
+  ss << "        OP_LOGE(OP_NAME, \"Workspace size overflow: %zu\", static_cast<size_t>(ws_size));" << std::endl;
   ss << "        return false;" << std::endl;
   ss << "      }" << std::endl;
   ss << "    }" << std::endl;
@@ -1333,7 +1334,7 @@ std::string TilingLib::GenGetWorkspaceSizeFunc(const std::string &tiling,
 
   ss << std::endl;
   ss << "  if (!CheckedWorkspaceAlign(ws_size, 512U, ws_size)) {" << std::endl;
-  ss << "    OP_LOGE(OP_NAME, \"Workspace size align overflow.\");" << std::endl;
+  ss << "    OP_LOGE(OP_NAME, \"Workspace align overflow %zu\", static_cast<size_t>(ws_size));" << std::endl;
   ss << "    return false;" << std::endl;
   ss << "  }" << std::endl;
   ss << "  workspace_size = ws_size;" << std::endl;

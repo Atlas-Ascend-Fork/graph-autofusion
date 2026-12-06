@@ -719,8 +719,8 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool AttrUtils::SetGraph(AttrUtil
   }
   const ModelSerializeImp imp;
   if (!imp.SerializeGraph(value, graph_def)) {
-    REPORT_INNER_ERR_MSG("E18888", "SerializeGraph failed when add ComputeGraph to attr %s", name.c_str());
-    GELOGE(ge::GRAPH_FAILED, "[Serialize][Graph] Failed when add ComputeGraph to attr %s", name.c_str());
+    REPORT_INNER_ERR_MSG("E18888", "SerializeGraph failed when adding a ComputeGraph to attribute %s", name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Serialize][Graph] Failed when adding a ComputeGraph to attribute %s", name.c_str());
     (void)obj->MutableAttrMap().Delete(name);
     return false;
   }
@@ -743,8 +743,8 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool AttrUtils::SetListGraph(Attr
   for (size_t i = 0UL; i < value.size(); ++i) {
     const ModelSerializeImp imp;
     if (!imp.SerializeGraph(value[i], &attr_graphs->at(i))) {
-      REPORT_INNER_ERR_MSG("E18888", "SerializeGraph failed when add ComputeGraph to attr %s", name.c_str());
-      GELOGE(ge::GRAPH_FAILED, "[Serialize][Graph] Failed when add ComputeGraph to attr %s", name.c_str());
+      REPORT_INNER_ERR_MSG("E18888", "SerializeGraph failed when adding a ComputeGraph to attribute %s", name.c_str());
+      GELOGE(ge::GRAPH_FAILED, "[Serialize][Graph] Failed when adding a ComputeGraph to attribute %s", name.c_str());
       (void)obj->MutableAttrMap().Delete(name);
       return false;
     }
@@ -773,8 +773,10 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool AttrUtils::GetGraph(AttrUtil
   ModelSerializeImp imp;
   imp.SetProtobufOwner(graph_def);
   if (!imp.UnserializeGraph(value, *graph_def)) {
-    REPORT_INNER_ERR_MSG("E18888", "UnserializeGraph failed when get attr ComputeGraph by name %s", name.c_str());
-    GELOGE(ge::GRAPH_FAILED, "[Unserialize][Graph] Failed when get attr ComputeGraph by name %s", name.c_str());
+    REPORT_INNER_ERR_MSG("E18888", "UnserializeGraph failed when getting ComputeGraph attribute by name %s",
+                         name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Unserialize][Graph] Failed when getting ComputeGraph attribute by name %s",
+           name.c_str());
     return false;
   }
 

@@ -1069,7 +1069,7 @@ Status Optimizer::OptimizeFusedAscBackend(const af::ComputeGraphPtr &fused_graph
   GE_CHK_STATUS_RET(ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(fused_scheduled_result));
   GE_CHK_STATUS_RET(allocator.CollectFusedIoNodes(fused_scheduled_result));
   GE_CHK_STATUS_RET(optimize::L2CacheHintManager::ParseGraph(*fused_graph, fused_scheduled_result));
-  GELOGI("AllocBufQue end");
+  GELOGI("AllocBufQue end, graph:[%s].", fused_graph->GetName().c_str());
   TryEnableGroupParallel(fused_scheduled_result);
   for (auto &scheduled_results : fused_scheduled_result.node_idx_to_scheduled_results) {
     for (auto &result : scheduled_results) {
@@ -1540,7 +1540,7 @@ Status Optimizer::Optimize(af::AscGraph &hint_graph, FusedScheduledResult &fused
   GE_ASSERT_NOTNULL(compute_graph);
   GE_CHK_STATUS_RET(optimize::L2CacheHintManager::ParseGraph(*compute_graph, fused_scheduled_result),
                     "Parse L2 cache hint failed, graph:[%s].", hint_graph.GetName().c_str());
-  GELOGI("AllocBufQue end");
+  GELOGI("AllocBufQue end, graph:[%s].", hint_graph.GetName().c_str());
   TryEnableGroupParallel(fused_scheduled_result);
   ExecSeqAdvancedOfLoad(fused_scheduled_result);
   ascir::utils::DumpScheduleResult(fused_scheduled_result, "AutoFuseAfterOptimize");

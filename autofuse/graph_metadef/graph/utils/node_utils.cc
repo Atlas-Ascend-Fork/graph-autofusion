@@ -192,7 +192,7 @@ graphStatus NodeUtils::MoveOutputEdges(const NodePtr &origin_node, const NodePtr
   GE_CHECK_NOTNULL(new_out_control_anchor);
   for (const auto &peer_anchor : origin_out_control_anchor->GetPeerInControlAnchors()) {
     GE_CHK_BOOL_EXEC(new_out_control_anchor->LinkTo(peer_anchor) == GRAPH_SUCCESS,
-                     REPORT_INNER_ERR_MSG("E18888", "linkto peer_anchor from %s to %s failed.",
+                     REPORT_INNER_ERR_MSG("E18888", "link to peer_anchor from %s to %s failed.",
                                           new_out_control_anchor->GetOwnerNode()->GetName().c_str(),
                                           peer_anchor->GetOwnerNode()->GetName().c_str());
                      continue, "[LinkTo][PeerAnchor] from %s to %s failed",
@@ -201,7 +201,7 @@ graphStatus NodeUtils::MoveOutputEdges(const NodePtr &origin_node, const NodePtr
   }
   for (const auto &peer_anchor : origin_out_control_anchor->GetPeerInDataAnchors()) {
     GE_CHK_BOOL_EXEC(new_out_control_anchor->LinkTo(peer_anchor) == GRAPH_SUCCESS,
-                     REPORT_INNER_ERR_MSG("E18888", "linkto peer_anchor from %s to %s failed.",
+                     REPORT_INNER_ERR_MSG("E18888", "link to peer_anchor from %s to %s failed.",
                                           new_out_control_anchor->GetOwnerNode()->GetName().c_str(),
                                           peer_anchor->GetOwnerNode()->GetName().c_str());
                      continue, "[LinkTo][PeerAnchor] from %s to %s failed",
@@ -1216,9 +1216,9 @@ graphStatus NodeUtils::SetNodeParallelGroup(Node &node, const char_t *const grou
   if (current_group != nullptr) {
     if (new_group != *current_group) {
       GE_LOGE("[Compare][Attr]Failed to set parallel group name %s on node %s, group conflict with existing %s",
-              new_group.c_str(), node.GetName().c_str(), group_name);
+              new_group.c_str(), node.GetName().c_str(), current_group->c_str());
       REPORT_INNER_ERR_MSG("E18888", "Failed to set parallel group name %s on node %s, group conflict with existing %s",
-                           new_group.c_str(), node.GetName().c_str(), group_name);
+                           new_group.c_str(), node.GetName().c_str(), current_group->c_str());
       return GRAPH_FAILED;
     }
     return GRAPH_SUCCESS;
@@ -1329,8 +1329,8 @@ bool NodeUtils::IsIdentityUsefulForRWControl(const NodePtr &node_ptr) {
         if ((OpTypeUtils::IsVarLikeNode(in_node_ptr->GetType())) &&
             (OpTypeUtils::IsAssignLikeNode(out_control_node->GetType()))) {
           GELOGD(
-              "Node[%s %s] is useful for control relation, keep this node to ensure out data node[%s %s] read "
-              "in_data_node [%s %s] firstly, then out control node [%s %s] write in_data_node",
+              "Node[%s %s] is useful for control relation, keep this node to ensure out data node[%s %s] reads "
+              "in_data_node [%s %s] first, then out control node [%s %s] writes in_data_node",
               node.GetName().c_str(), node.GetType().c_str(), out_data_node->GetName().c_str(),
               out_data_node->GetType().c_str(), in_node_ptr->GetName().c_str(), in_node_ptr->GetType().c_str(),
               out_control_node->GetName().c_str(), out_control_node->GetType().c_str());
@@ -1428,7 +1428,7 @@ graphStatus NodeUtils::TryGetWeightByPlaceHolderNode(const NodePtr &node_ptr, Co
   NodePtr parent_node = nullptr;
   parent_node = op_desc->TryGetExtAttr("parentNode", parent_node);
   if (parent_node == nullptr) {
-    GELOGI("op [%s %s] get not any ext node attr", op_desc->GetType().c_str(), op_desc->GetName().c_str());
+    GELOGI("op [%s %s] has no ext node attr", op_desc->GetType().c_str(), op_desc->GetName().c_str());
     return GRAPH_SUCCESS;
   }
   const auto &parent_op_desc = parent_node->GetOpDesc();
@@ -1443,7 +1443,7 @@ graphStatus NodeUtils::TryGetWeightByPlaceHolderNode(const NodePtr &node_ptr, Co
   if (parent_op_desc->GetType() == DATA) {
     return TryGetWeightByDataNode(parent_node, ge_tensor);
   }
-  GELOGI("op [%s %s] get not any weight attr", op_desc->GetType().c_str(), op_desc->GetName().c_str());
+  GELOGI("op [%s %s] has no weight attr", op_desc->GetType().c_str(), op_desc->GetName().c_str());
   return GRAPH_SUCCESS;
 }
 
@@ -1481,7 +1481,7 @@ graphStatus NodeUtils::TryGetWeightByDataNode(const NodePtr &node_ptr, ConstGeTe
       }
     }
   }
-  GELOGI("op [%s %s] get not any weight attr", op_desc->GetType().c_str(), op_desc->GetName().c_str());
+  GELOGI("op [%s %s] has no weight attr", op_desc->GetType().c_str(), op_desc->GetName().c_str());
   return GRAPH_SUCCESS;
 }
 bool NodeUtils::IsNameEqual(const NodePtr &node, const ge::char_t *const name) {

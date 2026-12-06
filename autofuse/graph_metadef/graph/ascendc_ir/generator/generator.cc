@@ -1282,7 +1282,7 @@ class InferDtypeWithNoCheckCodeGenerator {
       ss << "    // 输入输出存在关联, 无法进行推导" << std::endl;
       ss << "    (void)input_dtypes;" << std::endl;
       ss << "    (void)expect_output_dtypes;" << std::endl;
-      ss << "    GELOGW(\"Node type %s is not supported to infernocheck for dtype.\", Type);" << std::endl;
+      ss << "    GELOGW(\"Node type %s is not supported to infer nocheck for dtype.\", Type);" << std::endl;
       ss << "    return af::FAILED;" << std::endl;
       ss << "  };" << std::endl << std::endl;
       return SUCCESS;

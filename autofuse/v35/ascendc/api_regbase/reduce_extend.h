@@ -92,7 +92,10 @@ __aicore__ inline void ReduceMeanExtend(const LocalTensor<T> &dst, const LocalTe
                                  bool srcInnerPad) {                                                               \
     LocalTensor<uint8_t> sharedTmpBuffer;                                                                          \
     bool ans = PopStackBuffer<uint8_t, TPosition::LCM>(sharedTmpBuffer);                                           \
-    ASCENDC_ASSERT((ans), { KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer Error!"); });                                 \
+    ASCENDC_ASSERT((ans), {                                                                                        \
+      KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer failed to allocate tmpBuffer for %s, ret=%d", #apiName,             \
+                 static_cast<int32_t>(ans));                                                                       \
+    });                                                                                                            \
     apiName<T, pattern, isReuseSource>(dst, src, sharedTmpBuffer, srcShape, srcInnerPad);                          \
   }
 
@@ -117,7 +120,10 @@ template <typename T, typename accType = T, bool isReuseSource = false, bool isB
 __aicore__ inline void MeanExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src, const MeanParams &meanParams) {
   LocalTensor<uint8_t> sharedTmpBuffer;
   bool ans = PopStackBuffer<uint8_t, TPosition::LCM>(sharedTmpBuffer);
-  ASCENDC_ASSERT((ans), { KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer Error!"); });
+  ASCENDC_ASSERT((ans), {
+    KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer failed to allocate tmpBuffer for MeanExtend, ret=%d",
+               static_cast<int32_t>(ans));
+  });
   MeanExtend<T, accType, isReuseSource, isBasicBlock, reduceDim>(dst, src, sharedTmpBuffer, meanParams);
 }
 
@@ -131,7 +137,10 @@ template <typename T, int32_t reduceDim = -1, bool isReuseSource = false, bool i
 __aicore__ inline void SumExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src, const SumParams &sumParams) {
   LocalTensor<uint8_t> sharedTmpBuffer;
   bool ans = PopStackBuffer<uint8_t, TPosition::LCM>(sharedTmpBuffer);
-  ASCENDC_ASSERT((ans), { KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer Error!"); });
+  ASCENDC_ASSERT((ans), {
+    KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer failed to allocate tmpBuffer for SumExtend, ret=%d",
+               static_cast<int32_t>(ans));
+  });
   SumExtend<T, reduceDim, isReuseSource, isBasicBlock>(dst, src, sharedTmpBuffer, sumParams);
 }
 
@@ -147,7 +156,10 @@ __aicore__ inline void ReduceXorSumExtend(const LocalTensor<T> &dst, const Local
                                           const LocalTensor<T> &src1, uint32_t calCount) {
   LocalTensor<uint8_t> sharedTmpBuffer;
   bool ans = PopStackBuffer<uint8_t, TPosition::LCM>(sharedTmpBuffer);
-  ASCENDC_ASSERT((ans), { KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer Error!"); });
+  ASCENDC_ASSERT((ans), {
+    KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer failed to allocate tmpBuffer for ReduceXorSumExtend, ret=%d",
+               static_cast<int32_t>(ans));
+  });
   ReduceXorSumExtend<T, isReuseSource>(dst, src0, src1, sharedTmpBuffer, calCount);
 }
 }  // namespace AscendC

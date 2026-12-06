@@ -447,7 +447,9 @@ inline __aicore__ void CompareScalarExtend(const LocalTensor<T> &dst, const Loca
   }
   const int32_t tail_size = cal_cnt - cnt;
   if (tail_size > 0) {
-    ASSERT(false && "CompareScalarExtend size is not supported.");
+    ASCENDC_ASSERT(false, {
+      KERNEL_LOG(KERNEL_ERROR, "CompareScalarExtend size is not supported, tail_size=%d must be <= 0.", tail_size);
+    });
   }
 }
 
@@ -666,7 +668,10 @@ inline __aicore__ void CompareExtend(const LocalTensor<OutT> &dst, const LocalTe
   if constexpr (AscendC::IsSameType<InT, int32_t>::value && AscendC::IsSameType<OutT, uint8_t>::value) {
     if (mode != CMPMODE::GT && mode != CMPMODE::GE && mode != CMPMODE::LE && mode != CMPMODE::LT &&
         mode != CMPMODE::NE && mode != CMPMODE::EQ) {
-      ASSERT(false && "CompareExtend mode only supports EQ/GT/GE/LE/LT/NE when DataType is int32.");
+      ASCENDC_ASSERT(false, {
+        KERNEL_LOG(KERNEL_ERROR, "CompareExtend mode(=%d) only supports EQ/GT/GE/LE/LT/NE when DataType is int32.",
+                   static_cast<int32_t>(mode));
+      });
     }
     if (mode == CMPMODE::GT || mode == CMPMODE::GE || mode == CMPMODE::LE || mode == CMPMODE::LT ||
         mode == CMPMODE::NE) {
@@ -748,7 +753,7 @@ inline __aicore__ void CompareExtend(const LocalTensor<T> &dst, const LocalTenso
   }
   const int32_t tail_size = cal_cnt - cnt;
   if (tail_size > 0) {
-    ASSERT(false && "CompareExtend size is not supported.");
+    ASCENDC_ASSERT(false, { KERNEL_LOG(KERNEL_ERROR, "CompareExtend tail_size=%d must be 0.", tail_size); });
   }
 }
 

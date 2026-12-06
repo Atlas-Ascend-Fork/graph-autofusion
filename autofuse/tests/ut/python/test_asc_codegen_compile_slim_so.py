@@ -58,7 +58,7 @@ def test_strip_slim_so_logs_pre_strip_and_post_strip_sizes(
     assert log_capture.warnings == []
     assert len(log_capture.infos) == 1
     message, args = log_capture.infos[0]
-    assert message == "[SOSIZE] strip %s: %d -> %d"
+    assert message == "[SOSIZE] strip %s: %d bytes -> %d bytes"
     assert args == (str(so_path), STRIP_BEFORE_SIZE, STRIP_AFTER_SIZE)
 
 

@@ -1102,7 +1102,7 @@ def compile_aiv_device_obj(args: argparse.Namespace, temp_dir):
     static_mix_mode = get_static_mix_mode(temp_dir)
     if static_mix_mode is not None and static_mix_mode != 2:
         logger.info(
-            "[DeviceAiv] static mix_mode=%d (!=2), skip AIV compile unit (single bin)",
+            "[DeviceAiv] static mix_mode=%d (not the single-bin mode), skip AIV compile unit",
             static_mix_mode,
         )
         return None

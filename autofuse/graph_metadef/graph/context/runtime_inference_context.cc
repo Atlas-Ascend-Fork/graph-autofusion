@@ -37,15 +37,15 @@ graphStatus RuntimeInferenceContext::SetTensor(int64_t node_id, int32_t output_i
 
 graphStatus RuntimeInferenceContext::GetTensor(const int64_t node_id, int32_t output_id, GeTensorPtr &tensor) const {
   if (output_id < 0) {
-    REPORT_INNER_ERR_MSG("E18888", "Invalid output index: %d", output_id);
-    GELOGE(GRAPH_PARAM_INVALID, "[Check][Param] Invalid output index: %d", output_id);
+    REPORT_INNER_ERR_MSG("E18888", "Invalid output index: %d, expected a non-negative value.", output_id);
+    GELOGE(GRAPH_PARAM_INVALID, "[Check][Param] Invalid output index: %d, expected a non-negative value.", output_id);
     return GRAPH_PARAM_INVALID;
   }
 
   const std::lock_guard<std::mutex> lk(mu_);
   const auto iter = ge_tensors_.find(node_id);
   if (iter == ge_tensors_.end()) {
-    GELOGW("Node not register. Id = %" PRId64, node_id);
+    GELOGW("Node is not registered. Id = %" PRId64, node_id);
     return INTERNAL_ERROR;
   }
 

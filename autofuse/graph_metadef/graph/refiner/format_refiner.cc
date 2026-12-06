@@ -349,7 +349,7 @@ graphStatus FormatRefiner::BackInferProcess(std::deque<NodePtr> &nodes, const No
         ge_tensor_desc->SetFormat(to_be_set_format);
 
         // Call operator infer format api (forward) to get out format
-        GELOGD("call infer format func[Back]!Node is [%s] ", (peer_out_data_node->GetName()).c_str());
+        GELOGD("call infer format func[Back]! Node is [%s]", (peer_out_data_node->GetName()).c_str());
         status = NodeUtilsEx::InferOriginFormat(peer_out_data_node);
         GE_IF_BOOL_EXEC(status != GRAPH_SUCCESS, GELOGE(GRAPH_FAILED, "[Infer][Format] failed, Node:%s",
                                                         (peer_out_data_node->GetName()).c_str());
@@ -461,7 +461,7 @@ graphStatus FormatRefiner::DataNodeFormatProcess(const ComputeGraphPtr &graph,
     if (node == nullptr) {
       continue;
     }
-    GELOGD("data node [%s] start infer format process", node->GetName().c_str());
+    GELOGD("data node [%s] starts infer format process", node->GetName().c_str());
     const auto status = AnchorProcess(node);
     if (status != GRAPH_SUCCESS) {
       GELOGE(GRAPH_FAILED, "[Call][AnchorProcess] failed, status:%d, node:%s", status, node->GetName().c_str());

@@ -1127,7 +1127,7 @@ PyObject *OpsOperatorMethod::InferDtype(PyObject *self_pyobject, PyObject *args)
   ge::AscendString op_name;
   (void)self->op->GetName(op_name);
   auto node = af::NodeUtilsEx::GetNodeFromOperator(*self->op);
-  PY_ASSERT_NOTNULL(node, "node %s %s need set input before call infer dtype", op_name.GetString(),
+  PY_ASSERT_NOTNULL(node, "node %s %s needs to set input before calling infer dtype", op_name.GetString(),
                     op_type.GetString());
   GE_ASSERT(
       HintGraph::ProcessSingleNode(std::dynamic_pointer_cast<af::AscNode>(std::const_pointer_cast<af::Node>(node))));

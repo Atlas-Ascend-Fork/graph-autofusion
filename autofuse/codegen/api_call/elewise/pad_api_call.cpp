@@ -87,7 +87,7 @@ Status PadApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisId>
 
 Status PadApiCall::ParseAttr(const ascir::NodeView &node) {
   GE_ASSERT_SUCCESS(GetApiTilingFieldName(node, this->api_tiling_data_field));
-  GELOGD("Get Pad api tiling field name success, field_name: %s\n", this->api_tiling_data_field.c_str());
+  GELOGD("Get Pad api tiling field name success, field_name: %s", this->api_tiling_data_field.c_str());
   return af::SUCCESS;
 }
 

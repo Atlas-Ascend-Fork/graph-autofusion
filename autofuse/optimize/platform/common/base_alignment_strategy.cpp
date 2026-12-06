@@ -663,7 +663,7 @@ bool BaseAlignmentStrategy::SetAlignInfoForNodeOutputs(AlignmentType aligned_typ
       }
       if (ScheduleUtils::IsReduce(asc_node)) {
         // Reduce changes the tensor layout, so input alignment must not propagate to its output.
-        GELOGI("Stop alignment propagation from node [%s] to Reduce node [%s].", node->GetNamePtr(),
+        GELOGD("Stop alignment propagation from node [%s] to Reduce node [%s].", node->GetNamePtr(),
                asc_node->GetNamePtr());
         continue;
       }

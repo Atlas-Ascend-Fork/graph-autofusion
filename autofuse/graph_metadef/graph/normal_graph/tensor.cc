@@ -157,7 +157,7 @@ class TensorImpl {
       const size_t total_size = data.size() + sizeof(StringHead) + 1U;
       const std::unique_ptr<char_t[]> buff = ComGraphMakeUnique<char_t[]>(total_size);
       if (buff == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "allocate string raw data buff failed, size:%zu", total_size);
+        REPORT_INNER_ERR_MSG("E18888", "allocate string raw data buff failed, size:%zu bytes", total_size);
         GELOGE(ge::GRAPH_FAILED, "[New][Buffer] allocate string raw data buff failed");
         return ge::GRAPH_FAILED;
       }
@@ -169,7 +169,7 @@ class TensorImpl {
       string_head->len = static_cast<int64_t>(data.size());
       const int32_t memcpy_ret = memcpy_s(raw_data, total_size - sizeof(StringHead), data.c_str(), data.size() + 1U);
       if (memcpy_ret != EOK) {
-        REPORT_INNER_ERR_MSG("E18888", "memcpy data failed, ret:%d, size:%zu.", memcpy_ret, data.size() + 1U);
+        REPORT_INNER_ERR_MSG("E18888", "memcpy data failed, ret:%d, size:%zu bytes.", memcpy_ret, data.size() + 1U);
         GELOGE(ge::GRAPH_FAILED, "[Copy][Data] failed, ret:%d", memcpy_ret);
         return ge::GRAPH_FAILED;
       }
@@ -195,7 +195,7 @@ class TensorImpl {
 
     const std::unique_ptr<char_t[]> buff = ComGraphMakeUnique<char_t[]>(total_size);
     if (buff == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "allocate string raw data buff failed, size:%zu", total_size);
+      REPORT_INNER_ERR_MSG("E18888", "allocate string raw data buff failed, size:%zu bytes", total_size);
       GELOGE(ge::GRAPH_FAILED, "[New][Buffer] allocate string raw data buff failed");
       return ge::GRAPH_FAILED;
     }
@@ -311,8 +311,12 @@ int64_t Shape::GetShapeSize() const {
       }
 
       if (!Int64MulNotOverflow(size, i)) {
-        REPORT_INNER_ERR_MSG("E18888", "mul overflow: %" PRId64 ", %" PRId64, size, i);
-        GELOGE(ge::GRAPH_FAILED, "[Check][Overflow] mul overflow: %" PRId64 ", %" PRId64, size, i);
+        REPORT_INNER_ERR_MSG("E18888",
+                             "mul overflow: size=%" PRId64 " * i=%" PRId64 " exceeds max int64 value %" PRId64, size, i,
+                             INT64_MAX);
+        GELOGE(ge::GRAPH_FAILED,
+               "[Check][Overflow] mul overflow: size=%" PRId64 " * i=%" PRId64 " exceeds max int64 value %" PRId64,
+               size, i, INT64_MAX);
         size = 0;
         return size;
       }
@@ -929,7 +933,7 @@ graphStatus Tensor::GetExpandDimsRule(AscendString &expand_dims_rule) const {
 graphStatus Tensor::ResetData(uint8_t *data, size_t size, const Tensor::DeleteFunc &deleter_func) {
   if (impl != nullptr) {
     if (impl->ge_tensor.ResetData(data, size, deleter_func) != GRAPH_SUCCESS) {
-      GELOGE(ge::GRAPH_FAILED, "[Call][SetData] Tensor set data with deleter function failed");
+      GELOGE(ge::GRAPH_FAILED, "[Call][ResetData] Tensor reset data with deleter function failed");
       return ge::GRAPH_FAILED;
     }
     return GRAPH_SUCCESS;

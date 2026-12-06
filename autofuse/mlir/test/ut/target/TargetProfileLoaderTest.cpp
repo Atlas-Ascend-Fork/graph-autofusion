@@ -344,7 +344,7 @@ TEST(TargetProfileLoaderTest, RejectsOversizedBuffer) {
 
   std::string diagnostic;
   EXPECT_TRUE(failed(LoadProfile(oversizedProfile, diagnostic)));
-  EXPECT_NE(diagnostic.find("target profile exceeds maximum size of 262144 bytes"), std::string::npos);
+  EXPECT_NE(diagnostic.find("bytes exceeds maximum size of 262144 bytes"), std::string::npos);
 }
 
 TEST(TargetProfileLoaderTest, RejectsOversizedExternalFile) {
@@ -371,7 +371,7 @@ TEST(TargetProfileLoaderTest, RejectsOverlongLine) {
 
   std::string diagnostic;
   EXPECT_TRUE(failed(LoadProfile(overlongLine, diagnostic)));
-  EXPECT_NE(diagnostic.find("line 2: exceeds maximum length of 4096 bytes"), std::string::npos);
+  EXPECT_NE(diagnostic.find("bytes exceeds maximum length of 4096 bytes"), std::string::npos);
 }
 
 TEST(TargetProfileLoaderTest, RejectsTooManyFields) {

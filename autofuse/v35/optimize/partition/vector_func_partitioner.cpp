@@ -1785,7 +1785,7 @@ af::Status VectorFuncPartitioner::AddRemovePadForBrcInline(af::AscGraph &graph) 
     }
   }
   if (brc_inline_nodes.empty()) {
-    GELOGD("Sub graph[%s] not contains brc inline node.", graph.GetName().c_str());
+    GELOGD("Sub graph[%s] does not contain brc inline node.", graph.GetName().c_str());
     return af::SUCCESS;
   }
 

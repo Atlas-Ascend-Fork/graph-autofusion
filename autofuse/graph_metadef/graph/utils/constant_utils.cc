@@ -117,7 +117,8 @@ bool ConstantUtils::GetPotentialWeight(const OpDescPtr &op_desc, std::vector<uin
     return false;
   }
   if (weight_indices.size() != weights.size()) {
-    GELOGW("Weight indices do not match with weight size on potential const %s.", op_desc->GetName().c_str());
+    GELOGW("Weight indices size %zu does not match weight size %zu on potential const %s.", weight_indices.size(),
+           weights.size(), op_desc->GetName().c_str());
     return false;
   }
   return true;
@@ -135,7 +136,8 @@ bool ConstantUtils::MutablePotentialWeight(const OpDescPtr &op_desc, std::vector
     return false;
   }
   if (weight_indices.size() != weights.size()) {
-    GELOGW("Weight indices do not match with weight size on potential const %s.", op_desc->GetName().c_str());
+    GELOGW("Weight indices size %zu does not match weight size %zu on potential const %s.", weight_indices.size(),
+           weights.size(), op_desc->GetName().c_str());
     return false;
   }
   return true;

@@ -904,8 +904,8 @@ ExecuteGraph *ExecuteGraph::GetParentGraphBarePtr(void) {
 
 graphStatus ExecuteGraph::RecycleQuickEdge(const FastEdge *const fast_edge) {
   if (fast_edge == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
-    GE_LOGE("[Check][Param] The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E18888", "The edge is nullptr.");
+    GE_LOGE("[Check][Param] The edge is nullptr.");
     return GRAPH_FAILED;
   }
   return graph_shared_->RecycleQuickEdge(FastGraphUtils::GetListElementAddr(fast_edge));

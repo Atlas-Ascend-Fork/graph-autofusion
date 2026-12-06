@@ -420,7 +420,7 @@ Status BufQueAllocator::AllocateForIoNodes(const af::AscGraph &impl_graph) {
         }
         SetGlobalMemInfo(node->outputs[0], tensor_id);
       }
-      GELOGI("node: %s[%s] set tensor_id = %ld", node->GetName().c_str(), node->GetType().c_str(), tensor_id);
+      GELOGD("node: %s[%s] set tensor_id = %ld", node->GetName().c_str(), node->GetType().c_str(), tensor_id);
       continue;
     }
     // workspace 根据name来确定是否是同一块内存提前分配好id
@@ -438,7 +438,7 @@ Status BufQueAllocator::AllocateForIoNodes(const af::AscGraph &impl_graph) {
         SetGlobalMemInfo(node->inputs[0], tensor_id);
       }
       SetGlobalMemInfo(node->outputs[0], tensor_id);
-      GELOGI("node: %s[%s] set tensor_id = %ld", node->GetName().c_str(), node->GetType().c_str(), tensor_id);
+      GELOGD("node: %s[%s] set tensor_id = %ld", node->GetName().c_str(), node->GetType().c_str(), tensor_id);
     }
   }
   return ge::GRAPH_SUCCESS;

@@ -1743,7 +1743,8 @@ af::Status ValidateSimtOutputPlan(const SimtLoweringMetadata &metadata) {
   const size_t local_target_count =
       static_cast<size_t>(std::count_if(metadata.output_chains.begin(), metadata.output_chains.end(),
                                         [](const SimtOutputChainMetadata &chain) { return chain.local_target; }));
-  GE_ASSERT_TRUE(local_target_count <= 1UL, "IndirectLoad SIMT supports at most one local output target.");
+  GE_ASSERT_TRUE(local_target_count <= 1UL, "IndirectLoad SIMT supports at most one local output target, but got %zu.",
+                 local_target_count);
   // 单 gather：post Reduce 与 local target 必须成对出现；多 gather 组员：value 直接写 UB 局部
   // 目标（归并/输出链为普通向量代码），允许 local target 不伴随 post Reduce。
   GE_ASSERT_TRUE(!metadata.has_post_reduce || local_target_count == 1UL,
@@ -1975,7 +1976,7 @@ af::Status BuildSimtLoweringMetadata(const af::AscNodePtr &indirect_load, Indire
   const af::AscNodePtr post_reduce = is_local_target_only ? nullptr : GetPostReduceConsumer(indirect_load);
   simt.has_post_reduce = post_reduce != nullptr;
   const auto inputs = indirect_load->inputs();
-  GE_ASSERT_TRUE(inputs.size() == 2UL, "Invalid IndirectLoad SIMT input number:%zu.", inputs.size());
+  GE_ASSERT_TRUE(inputs.size() == 2UL, "Invalid IndirectLoad SIMT input number:%zu, expect 2.", inputs.size());
   simt.index_result_tensor_id = inputs[kIndexTensorIndex]->attr.mem.tensor_id;
   simt.index_dtype = inputs[kIndexTensorIndex]->attr.dtype;
   simt.value_tensor_id = indirect_load->outputs()[0]->attr.mem.tensor_id;

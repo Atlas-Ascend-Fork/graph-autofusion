@@ -312,7 +312,8 @@ struct AFIRKernelBodySignaturePass : public PassWrapper<AFIRKernelBodySignatureP
   static LogicalResult replaceOutputBoundary(func::FuncOp func, func::ReturnOp returnOp,
                                              ArrayRef<BlockArgument> outputArguments) {
     if (returnOp.getNumOperands() != outputArguments.size()) {
-      return returnOp.emitError("return operand count does not match function result count");
+      return returnOp.emitError("return operand count ")
+             << returnOp.getNumOperands() << " does not match function result count " << outputArguments.size();
     }
 
     OpBuilder builder(returnOp);
@@ -347,7 +348,8 @@ struct AFIRKernelBodySignaturePass : public PassWrapper<AFIRKernelBodySignatureP
 
     // Validate the complete original boundary before changing argument types.
     if (returnOp.getNumOperands() != func.getNumResults()) {
-      return returnOp.emitError("return operand count does not match function result count");
+      return returnOp.emitError("return operand count ")
+             << returnOp.getNumOperands() << " does not match function result count " << func.getNumResults();
     }
     FailureOr<Type> tilingDataType = getCanonicalTilingDataType(func);
     if (failed(tilingDataType)) {

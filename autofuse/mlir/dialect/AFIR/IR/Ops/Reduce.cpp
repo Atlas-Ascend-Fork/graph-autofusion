@@ -87,7 +87,8 @@ LogicalResult verifyReduceOp(Operation *op) {
   SmallVector<int64_t> inferredShape;
   auto axis = op->getAttrOfType<IntegerAttr>("axis");
   if (!axis || failed(inferReduceShape(inputType, axis.getInt(), inferredShape))) {
-    return op->emitOpError("axis must be in the range [0, input rank)");
+    return op->emitOpError("axis ") << (axis ? axis.getInt() : -1) << " must be in the range [0, "
+                                    << inputType.getRank() << ")";
   }
   if (types->result.hasRank() && failed(verifyCompatibleShape(inferredShape, types->result.getShape()))) {
     return op->emitOpError("result shape must match the inferred reduce shape");

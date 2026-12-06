@@ -131,12 +131,14 @@ Status AllocateQues(TPipe &tpipe, const QueCollection &collection) {
       continue;
     }
     std::string position;
-    GE_CHK_STATUS_RET(PositionValue(iter.second, position), "Codegen get position value failed");
+    GE_CHK_STATUS_RET(PositionValue(iter.second, position),
+                      "Codegen get position value failed, que_id=%ld, position=%d", iter.first,
+                      static_cast<int32_t>(iter.second));
     const bool need_que_bind = collection.need_bind_que_id.count(iter.first) > 0UL;
     if (need_que_bind) {
       std::string dst_position;
       GE_CHK_STATUS_RET(PositionValue(af::Position::kPositionVecOut, dst_position),
-                        "Codegen get position value failed");
+                        "Codegen get position value failed for target position kPositionVecOut");
       const auto new_que = tpipe.ques.emplace(iter.first, TQue{iter.first, iter.second, position, dst_position});
       GE_CHK_BOOL_RET_STATUS(new_que.second, af::FAILED, "Codegen emplace que [%ld] failed", iter.first);
     } else {
@@ -2510,7 +2512,8 @@ Status TPipe::BlkTensorAllocAndInit(std::string &result) const {
   const auto canonical = this->ScalarBlkTensorCanonicalMap();
   for (auto &id : this->need_gen_blk_tensors) {
     auto tensor_ptr = this->GetTensor(id);
-    GE_CHK_BOOL_RET_STATUS(tensor_ptr != nullptr, af::FAILED, "BlkTensorAllocAndInit need_gen_blk_tensors failed");
+    GE_CHK_BOOL_RET_STATUS(tensor_ptr != nullptr, af::FAILED,
+                           "BlkTensorAllocAndInit failed: tensor id[%ld] in need_gen_blk_tensors not found", id);
     std::string scalar_t_buf_name = tensor_ptr->name + "_tbuf";
     std::string scalar_local_blk_tensor_name = "local_blk_tensor_of_" + tensor_ptr->name;
     const auto canonical_id = canonical.find(id);
@@ -3411,8 +3414,8 @@ Status Kernel::ParseWorkspaceTensor(const ascir::TensorAttr *tensor,
     const auto &out_node = fused_schedule_result.output_nodes[output_tensorid_to_index.at(tensor->attr.mem.tensor_id)];
     GE_CHK_GRAPH_STATUS_RET(out_node->attr.ir_attr->GetAttrValue("index", index),
                             "Failed to get Workspace reuse Output index, node = %s", out_node->GetNamePtr());
-    GE_ASSERT_TRUE(index >= 0, "invalid Workspace reuse Output index, node = %s, index = %ld", out_node->GetNamePtr(),
-                   index);
+    GE_ASSERT_TRUE(index >= 0, "invalid Workspace reuse Output index, node = %s, index = %ld, expected index >= 0",
+                   out_node->GetNamePtr(), index);
     GE_ASSERT_TRUE(output_index_to_name.find(index) != output_index_to_name.cend(),
                    "Get workspace reuse output name failed.");
     const auto &output_name = output_index_to_name.at(index);
@@ -3505,7 +3508,7 @@ Status Kernel::ParseGraph(const ascir::ImplGraph &graph, const ascir::FusedSched
       int64_t index;
       GE_CHK_GRAPH_STATUS_RET(node->attr.ir_attr->GetAttrValue("index", index), "Failed to get Data index, node = %s",
                               node->GetNamePtr());
-      GE_ASSERT_TRUE(index >= 0, "invalid Data index, node = %s, index = %ld", node->GetNamePtr(), index);
+      GE_ASSERT_TRUE(index >= 0, "invalid Data index, node=%s, index=%ld, expected>=0", node->GetNamePtr(), index);
       const auto &input_name = input_index_to_name[index];
       GE_ASSERT_TRUE(!input_name.empty(), "Failed to get arg name, input_node = %s, index = %ld", node->GetNamePtr(),
                      index);
@@ -3526,7 +3529,7 @@ Status Kernel::ParseGraph(const ascir::ImplGraph &graph, const ascir::FusedSched
       int64_t index;
       GE_CHK_GRAPH_STATUS_RET(node->attr.ir_attr->GetAttrValue("index", index), "Failed to get Data index, node = %s",
                               node->GetNamePtr());
-      GE_ASSERT_TRUE(index >= 0, "invalid Data index, node = %s, index = %ld", node->GetNamePtr(), index);
+      GE_ASSERT_TRUE(index >= 0, "invalid Data index, node=%s, index=%ld, expected>=0", node->GetNamePtr(), index);
       const auto &output_name = output_index_to_name[index];
       GE_ASSERT_TRUE(!output_name.empty(), "Failed to get arg name, output_node = %s, index = %ld", node->GetNamePtr(),
                      index);
@@ -3690,7 +3693,7 @@ Status Kernel::ParseGraph(const ascir::ImplGraph &graph, const ascir::FusedSched
   uint32_t total_blk_num = 0U;
   GetApiExtractDupSet(graph, kernel.pre_api_extract_dup, total_blk_num);
   kernel.SetEnableParallelCompile((!has_gather));
-  GE_CHK_STATUS_RET(kernel.InitL2CacheHintInfo(fused_schedule_result, graph));
+  GE_CHK_STATUS_RET(kernel.InitL2CacheHintInfo(fused_schedule_result, graph), "Init L2 cache hint failed");
   if (IsCVFusionUBGraph(graph, kernel.tpipe.cv_fusion_type)) {
     GE_CHK_STATUS_RET(kernel.tpipe.GetCVFusionCubeOutputUBTensorIdAndQueId(graph), "get cube output tensor id failed");
     kernel.tpipe.cv_n_batch = (kernel.tpipe.is_inductor || IsFrontendStaticSchedResult(fused_schedule_result) ||
@@ -4267,7 +4270,8 @@ Status Kernel::GenSingleGroupKernelWithRegTilingKey(const ascir::FusedScheduledR
     kernel.tpipe.is_inductor = config.is_inductor;
     GE_CHK_STATUS_RET(Kernel::ParseGraph(schedule_graphs[i], fused_schedule_result, kernel),
                       "Codegen parse graph failed");
-    GE_CHK_STATUS_RET(kernel.GenerateKernelByNode(schedule_graphs[i], ss, kernel_file_ptr, false));
+    GE_CHK_STATUS_RET(kernel.GenerateKernelByNode(schedule_graphs[i], ss, kernel_file_ptr, false),
+                      "Codegen generate kernel by node failed, graph[%s]", schedule_graphs[i].GetName().c_str());
     std::string tmp;
     GE_CHK_STATUS_RET(kernel.Generate(schedule_graphs[i].GetName(), tiling_data_type, tmp, schedule_graphs[i]),
                       "Codegen generate kernel for %s failed", schedule_graphs[i].GetName().c_str());
@@ -4372,9 +4376,9 @@ Status Kernel::GenMulGroupKernelWithRegTilingKey(const ascir::FusedScheduledResu
           kernel.tiler.EnableGroupParallel(enable_group_parallel);
           kernel.tpipe.cv_fusion_type = cv_fusion_type;
           kernel.tpipe.is_inductor = config.is_inductor;
-          GE_CHK_STATUS_RET(Kernel::ParseGraph(schedule_graphs[k], fused_schedule_result, kernel),
-                            "Codegen parse graph failed");
-          GE_CHK_STATUS_RET(kernel.GenerateKernelByNode(schedule_graphs[k], ss, kernel_file_ptr, false));
+          GE_CHK_STATUS_RET(Kernel::ParseGraph(schedule_graphs[k], fused_schedule_result, kernel), "Parse graph error");
+          GE_CHK_STATUS_RET(kernel.GenerateKernelByNode(schedule_graphs[k], ss, kernel_file_ptr, false),
+                            "Generate kernel by node failed");
           if (IsCVFusionUBGraph(schedule_graphs[k], cv_fusion_type)) {
             GE_CHK_STATUS_RET(
                 kernel.GenerateVecFuncOfCVFusion(ss, vector_no_db_flag, IsConv2DFusedScheduled(fused_schedule_result)),
@@ -4436,7 +4440,8 @@ Status Kernel::GenSingleGroupKernelWithParseTilingData(const ascir::FusedSchedul
     kernel.tpipe.is_inductor = config.is_inductor;
     GE_CHK_STATUS_RET(Kernel::ParseGraph(schedule_graphs[i], fused_schedule_result, kernel),
                       "Codegen parse graph failed");
-    GE_CHK_STATUS_RET(kernel.GenerateKernelByNode(schedule_graphs[i], ss, kernel_file_ptr, false));
+    GE_CHK_STATUS_RET(kernel.GenerateKernelByNode(schedule_graphs[i], ss, kernel_file_ptr, false),
+                      "Codegen generate kernel by node failed, graph[%s]", schedule_graphs[i].GetName().c_str());
     std::string tmp;
     GE_CHK_STATUS_RET(kernel.Generate(schedule_graphs[i].GetName(), "AutofuseTilingData", tmp, schedule_graphs[i]),
                       "Codegen generate kernel for %s failed", schedule_graphs[i].GetName().c_str());
@@ -5459,7 +5464,7 @@ CubeTilingOptions GetCubeTilingOptions(const ascir::ImplGraph &impl_graph) {
         const auto load = anchor->GetPeerOutAnchor()->GetOwnerNode();
         GE_ASSERT_NOTNULL(load);
         const auto sources = load->GetInDataNodes();
-        GE_ASSERT_TRUE(sources.size() == 1U, "Cube operand must have one GM source");
+        GE_ASSERT_TRUE(sources.size() == 1U, "Cube operand must have one GM source, but got [%zu]", sources.size());
         const auto source = std::dynamic_pointer_cast<af::AscNode>(*sources.begin());
         GE_ASSERT_NOTNULL(source);
         options.input_tensor_ids.push_back(source->outputs[0].attr.mem.tensor_id);
@@ -5982,7 +5987,7 @@ Status Kernel::GlobalTensorDefine(std::string &result) const {
                    this->ub_scalar_tensors[i]);
 
     std::string def_ub_scalar;
-    GE_CHK_STATUS_RET(tensor->second.DefineUbScalar(def_ub_scalar));
+    GE_CHK_STATUS_RET(tensor->second.DefineUbScalar(def_ub_scalar), "Define ub_scalar failed");
     ss << "    " << def_ub_scalar;
     GELOGD("Define ub_scalar var: %s", def_ub_scalar.c_str());
   }
@@ -6232,7 +6237,8 @@ Status TPipe::BlkTensorDefine(std::string &result) const {
   const auto canonical = this->ScalarBlkTensorCanonicalMap();
   for (auto &id : this->need_gen_blk_tensors) {
     auto tensor_ptr = this->GetTensor(id);
-    GE_CHK_BOOL_RET_STATUS(tensor_ptr != nullptr, af::FAILED, "BlkTensorAllocAndInit need_gen_blk_tensors failed");
+    GE_CHK_BOOL_RET_STATUS(tensor_ptr != nullptr, af::FAILED,
+                           "BlkTensorAllocAndInit failed: tensor id[%ld] in need_gen_blk_tensors not found", id);
     std::string scalar_t_buf_name = tensor_ptr->name + "_tbuf";
     std::string scalar_local_blk_tensor_name = "local_blk_tensor_of_" + tensor_ptr->name;
     const auto canonical_id = canonical.find(id);
@@ -6253,7 +6259,8 @@ Status TPipe::BlkTensorAssign(std::string &result) const {
   const auto canonical = this->ScalarBlkTensorCanonicalMap();
   for (auto &id : this->need_gen_blk_tensors) {
     auto tensor_ptr = this->GetTensor(id);
-    GE_CHK_BOOL_RET_STATUS(tensor_ptr != nullptr, af::FAILED, "BlkTensorAllocAndInit need_gen_blk_tensors failed");
+    GE_CHK_BOOL_RET_STATUS(tensor_ptr != nullptr, af::FAILED,
+                           "BlkTensorAllocAndInit failed: tensor id[%ld] in need_gen_blk_tensors not found", id);
     std::string scalar_t_buf_name = tensor_ptr->name + "_tbuf";
     std::string scalar_local_blk_tensor_name = "local_blk_tensor_of_" + tensor_ptr->name;
     const auto canonical_id = canonical.find(id);

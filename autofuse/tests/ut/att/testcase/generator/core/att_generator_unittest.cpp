@@ -2091,23 +2091,23 @@ TEST(GeneratorUT, GetResultSummaryFailureUsesWarningLogForPGOPath) {
 
   EXPECT_EQ(genImpl.GenGetResultSummary(0), af::SUCCESS);
   std::string tiling_func_output = genImpl.tiling_func_.GetOutputStr();
-  EXPECT_NE(tiling_func_output.find("OP_LOGE(OP_NAME, \"GetTiling Failed.\");"), std::string::npos);
-  EXPECT_EQ(tiling_func_output.find("OP_LOGW(OP_NAME, \"GetTiling Failed.\");"), std::string::npos);
+  EXPECT_NE(tiling_func_output.find("OP_LOGE(OP_NAME, \"GetTiling failed for graph[0]"), std::string::npos);
+  EXPECT_EQ(tiling_func_output.find("OP_LOGW(OP_NAME, \"GetTiling failed for graph[0]"), std::string::npos);
 
   genImpl.config_.enable_autofuse_pgo = true;
   genImpl.tiling_func_.Reset();
   EXPECT_EQ(genImpl.GenGetResultSummary(0), af::SUCCESS);
   tiling_func_output = genImpl.tiling_func_.GetOutputStr();
-  EXPECT_NE(tiling_func_output.find("OP_LOGW(OP_NAME, \"GetTiling Failed.\");"), std::string::npos);
-  EXPECT_EQ(tiling_func_output.find("OP_LOGE(OP_NAME, \"GetTiling Failed.\");"), std::string::npos);
+  EXPECT_NE(tiling_func_output.find("OP_LOGW(OP_NAME, \"GetTiling failed for graph[0]"), std::string::npos);
+  EXPECT_EQ(tiling_func_output.find("OP_LOGE(OP_NAME, \"GetTiling failed for graph[0]"), std::string::npos);
 
   genImpl.config_.enable_autofuse_pgo = false;
   genImpl.config_.is_inductor_scene = true;
   genImpl.tiling_func_.Reset();
   EXPECT_EQ(genImpl.GenGetResultSummary(0), af::SUCCESS);
   tiling_func_output = genImpl.tiling_func_.GetOutputStr();
-  EXPECT_NE(tiling_func_output.find("OP_LOGW(OP_NAME, \"GetTiling Failed.\");"), std::string::npos);
-  EXPECT_EQ(tiling_func_output.find("OP_LOGE(OP_NAME, \"GetTiling Failed.\");"), std::string::npos);
+  EXPECT_NE(tiling_func_output.find("OP_LOGW(OP_NAME, \"GetTiling failed for graph[0]"), std::string::npos);
+  EXPECT_EQ(tiling_func_output.find("OP_LOGE(OP_NAME, \"GetTiling failed for graph[0]"), std::string::npos);
 }
 
 TEST(GeneratorUT, SegmentCacheChecksNegativeScheduleResultScoreBeforeSolving) {

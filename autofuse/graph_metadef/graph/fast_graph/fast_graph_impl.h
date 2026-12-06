@@ -397,8 +397,8 @@ class FastGraphImpl {
 
   graphStatus RecycleQuickEdge(ListElement<Edge<NodeT>> *const list_edge) {
     if (list_edge == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr should not be null.");
-      GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E18888", "The edge ptr should not be null.");
+      GELOGE(GRAPH_FAILED, "[Check][Param] The edge ptr should not be null.");
       return GRAPH_FAILED;
     }
 

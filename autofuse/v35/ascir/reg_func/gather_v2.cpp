@@ -99,7 +99,8 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcGatherTmpSizeV2(const AscNode &node
       (gather_axis_value != static_cast<int32_t>(node_inputs[0].attr.repeats.size() - 1) &&
        SymbolicUtils::StaticCheckLe(param_size, Symbol(PARAM_UPPER_LIMIT_MIDDLE_AXIS)) == TriBool::kTrue &&
        SymbolicUtils::StaticCheckGe(indices_size, Symbol(INDEX_UPPER_LIMIT_MIDDLE_AXIS)) == TriBool::kTrue);
-  GE_CHK_BOOL_RET_SPECIAL_STATUS(node_inputs.Size() < TWO, tmpBufDescs, "node.inputs.Size less than TWO");
+  GE_CHK_BOOL_RET_SPECIAL_STATUS(node_inputs.Size() < TWO, tmpBufDescs,
+                                 "node.inputs.Size %u is less than expected minimum 2", node_inputs.Size());
   if (is_dynamic == false) {
     if (node_inputs[0].attr.repeats.size() == 1 &&
         SymbolicUtils::StaticCheckLe(param_size, Symbol(PARAM_UPPER_LIMIT_ONE_AXIS)) == TriBool::kTrue) {

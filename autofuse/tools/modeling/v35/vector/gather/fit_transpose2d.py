@@ -69,7 +69,7 @@ def main():
     print(
         json.dumps(
             dict(
-                startup=89,
+                startup_cycles=89,
                 movement_cycles=slope,
                 max_holdout_error=max(held),
                 points=points,

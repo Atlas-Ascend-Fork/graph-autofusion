@@ -198,7 +198,11 @@ def main():
         entry = groups[combo]
         samples = entry["valid"]
         if len(samples) < 2:
-            print("skip {}: only {} valid sample(s)".format(combo, len(samples)))
+            print(
+                "skip {}: only {} valid sample(s), need at least 2".format(
+                    combo, len(samples)
+                )
+            )
             continue
         try:
             a, b, r2, rows = fit_linear(samples)

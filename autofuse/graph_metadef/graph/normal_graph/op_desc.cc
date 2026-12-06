@@ -949,9 +949,8 @@ bool OpDescImpl::UpdateInputName(std::map<std::string, uint32_t> input_name_idx)
   }
 
   if (last_dyn + 1UL < ir_inputs.size()) {
-    GELOGW(
-        "[Update][InputName] Dynamic input in middle is unsupported to update from factory, last_dyn=%zu ir_size=%zu.",
-        last_dyn, ir_inputs.size());
+    GELOGW("[Update][InputName] Dynamic input in the middle cannot be updated from factory, last_dyn=%zu ir_size=%zu.",
+           last_dyn, ir_inputs.size());
     return false;
   }
 
@@ -970,7 +969,8 @@ bool OpDescImpl::UpdateInputName(std::map<std::string, uint32_t> input_name_idx)
       }
     }
     if (input_name_idx.size() == input_map_size) {
-      GELOGI("UpdateInputName");
+      GELOGI("UpdateInputName, op:%s, org_input_name_num=%zu, factory_input_name_num=%zu", this->GetName().c_str(),
+             input_map_size, input_name_idx.size());
       input_name_idx_ = input_name_idx;
     } else {
       GELOGW("[Update][InputName] After update, org_input_name_num=%zu, factory_input_name_num=%zu", input_map_size,
@@ -1005,7 +1005,8 @@ bool OpDescImpl::UpdateOutputName(std::map<std::string, uint32_t> output_name_id
       }
     }
     if (output_name_idx.size() == output_map_size) {
-      GELOGI("UpdateOutputName");
+      GELOGI("UpdateOutputName, op:%s, org_output_name_num=%zu, factory_output_name_num=%zu", this->GetName().c_str(),
+             output_map_size, output_name_idx.size());
       output_name_idx_ = output_name_idx;
 
       TRACE_GEN_RECORD(TraceManager::GetTraceHeader(), "modify", TraceManager::GetOutGraphName(), this->GetName(),
