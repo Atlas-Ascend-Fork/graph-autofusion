@@ -102,6 +102,49 @@ bool BroadcastReadsFullRows(const af::AscNodePtr &node, const TPipe &tpipe, cons
          param.ub_strides.front() == row_width && param.repeats.back() == row_width;
 }
 
+// Elementwise consumers (VectorFunc and the elementwise Reg API calls) address every operand with the
+// full-tile UB stride. A compact NDDMA whose stride shrinks with a tail block is misaddressed by them,
+// so it has to keep the full-tile stride as well, like the DataCopyPad tail guard.
+bool HasOnlyElementwiseConsumers(const af::AscNodePtr &node) {
+  if (node == nullptr || node->GetOutDataNodesSize() == 0U) {
+    return false;
+  }
+  for (const auto &out_node : node->GetOutDataNodes()) {
+    const auto consumer = std::dynamic_pointer_cast<af::AscNode>(out_node);
+    if (consumer == nullptr || consumer->attr.api.compute_type != af::ComputeType::kComputeElewise) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CompactStrideShrinksInTail(const TPipe &tpipe, const DataCopyParams &param) {
+  for (const auto &stride : param.ub_strides) {
+    if (tpipe.tiler.ActualSize(stride) != tpipe.tiler.Size(stride)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Resolves the padding mode once for both emission paths: the single call (<= 5 dims) and the looped one.
+// PaddingMode::Normal only widens the UB stride to the full tile size; the moved element count keeps using
+// the actual size of a tail block. Consumers other than the two checked above keep the padding mode that
+// GetPaddingMode selects for them.
+std::string GetNddmaPaddingMode(const af::AscNodePtr &node, const TPipe &tpipe, const Tensor &ub,
+                                const DataCopyParams &param) {
+  if (BroadcastReadsFullRows(node, tpipe, ub, param)) {
+    return "AscendC::PaddingMode::Normal";
+  }
+  const auto padding_mode = GetPaddingMode(ub, param, false);
+  if (padding_mode == "AscendC::PaddingMode::Compact" && HasOnlyElementwiseConsumers(node) &&
+      !tpipe.cv_output_broadcast && !tpipe.common_m_row_broadcast.AppliesTo(ub.id) &&
+      CompactStrideShrinksInTail(tpipe, param)) {
+    return "AscendC::PaddingMode::Normal";
+  }
+  return padding_mode;
+}
+
 Status GenerateDefaultNddma(const af::AscNodePtr &node, const TPipe &tpipe,
                             const std::vector<ascir::AxisId> &current_axis, const std::string &api_name,
                             const Tensor &gm, const Tensor &ub, const af::Expression &offset, std::stringstream &ss) {
@@ -109,16 +152,15 @@ Status GenerateDefaultNddma(const af::AscNodePtr &node, const TPipe &tpipe,
   GE_ASSERT_TRUE(CalculateDmaParams(tpipe, ub, ub, param, true), "CalculateDmaParams failed");
   const std::string gm_offset =
       ub.is_ub_scalar ? "0" : tpipe.tiler.Offset(current_axis, ub.axis, ub.axis_strides);  // 每次从gm搬到ub的偏移量
+  const auto padding_mode = GetNddmaPaddingMode(node, tpipe, ub, param);
   if (param.repeats.size() <= kNddmaMaxLen) {
     NddmaParams nddma_param;
-    const auto padding_mode = BroadcastReadsFullRows(node, tpipe, ub, param) ? "AscendC::PaddingMode::Normal"
-                                                                             : GetPaddingMode(ub, param, false);
     SetNddmaParams(tpipe, param, nddma_param, ub.id, padding_mode, ss);
     ss << api_name << "(" << ub << ", " << gm << "[" << gm_offset << " + " << tpipe.tiler.Size(offset) << "], "
        << "output_dims_" << ub.id << ", " << "output_stride_" << ub.id << ", " << "input_stride_" << ub.id << ");"
        << std::endl;
   } else {
-    CreateNddmaCall(tpipe, gm, ub, gm_offset, param, offset, ss);
+    CreateNddmaCall(tpipe, gm, ub, gm_offset, param, offset, padding_mode, ss);
   }
   return af::SUCCESS;
 }

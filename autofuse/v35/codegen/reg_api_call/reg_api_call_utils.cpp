@@ -261,7 +261,8 @@ void SetNddmaParams(const TPipe &tpipe, const DataCopyParams &data_copy_param, N
 }
 
 void CreateNddmaCall(const TPipe &tpipe, const Tensor &input, const Tensor &output, const string &gm_offset,
-                     const DataCopyParams &data_copy_param, const ascir::SizeExpr &offset, std::stringstream &ss) {
+                     const DataCopyParams &data_copy_param, const ascir::SizeExpr &offset,
+                     const std::string &padding_mode, std::stringstream &ss) {
   const std::vector<ascir::SizeExpr> gm_stride(data_copy_param.gm_strides.begin(),
                                                data_copy_param.gm_strides.end() - kFiveAxisNum);
   const std::vector<ascir::SizeExpr> ub_stride(data_copy_param.ub_strides.begin(),
@@ -272,7 +273,6 @@ void CreateNddmaCall(const TPipe &tpipe, const Tensor &input, const Tensor &outp
   const std::string ub_inner_offset = CalcInnerOffset(tpipe, ub_stride);
   std::stringstream ss1;
   NddmaParams nddma_param;
-  std::string padding_mode = GetPaddingMode(output, data_copy_param, false);
   SetNddmaParams(tpipe, data_copy_param, nddma_param, output.id, padding_mode, ss);
   ss1 << "DataCopyNddma(" << output << "[" << ub_inner_offset << "], " << input << "[" << gm_offset << " + "
       << tpipe.tiler.Size(offset) << " + " << gm_inner_offset << "], "
