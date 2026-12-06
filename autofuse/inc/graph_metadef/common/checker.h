@@ -27,6 +27,9 @@ struct ErrorResult {
   operator af::graphStatus() const {
     return af::PARAM_INVALID;
   }
+  operator int() const {
+    return -1;
+  }
   template <typename T>
   operator std::unique_ptr<T>() const {
     return nullptr;

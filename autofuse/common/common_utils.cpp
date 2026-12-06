@@ -1188,6 +1188,9 @@ bool IsNodeContainsBrcInline(const af::AscNodePtr &node) {
   }
   const std::vector<af::Expression> &vec_strides1 = node->inputs[0].attr.vectorized_strides;
   const std::vector<af::Expression> &vec_strides2 = node->inputs[1].attr.vectorized_strides;
+  if (vec_strides1.size() != vec_strides2.size()) {
+    return false;
+  }
 
   const auto is_scalar = [](const std::vector<af::Expression> &strides) {
     return std::all_of(strides.begin(), strides.end(),

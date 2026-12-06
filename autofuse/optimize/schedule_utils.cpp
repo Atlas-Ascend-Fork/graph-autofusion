@@ -1111,8 +1111,13 @@ bool ScheduleUtils::IsLastAxisReduce(const ascir::ImplGraph &impl_graph) {
         return true;
       }
       std::vector<ascir::SizeExpr> src_strides;
-      ScheduleUtils::GetReduceInputStrides(*node, src_strides);
+      if (ScheduleUtils::GetReduceInputStrides(*node, src_strides) != af::SUCCESS) {
+        return false;
+      }
       const std::vector<ascir::SizeExpr> &dst_strides = node->outputs[0].attr.strides;
+      if (src_strides.empty() || src_strides.size() != dst_strides.size()) {
+        return false;
+      }
       auto last_index = src_strides.size() - 1;
       return (af::SymbolicUtils::StaticCheckEq(src_strides[last_index], dst_strides[last_index]) !=
               af::TriBool::kTrue) &&
