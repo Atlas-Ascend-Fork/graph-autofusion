@@ -67,16 +67,52 @@ Status GenerateCvUbFuseNddma(const std::string &api_name, const Tensor &gm, cons
   return af::SUCCESS;
 }
 
-Status GenerateDefaultNddma(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
-                            const std::string &api_name, const Tensor &gm, const Tensor &ub,
-                            const af::Expression &offset, std::stringstream &ss) {
+// Only the standard single-tail BroadcastExtend path addresses an interior TileInner axis with Size. Keep the
+// original padding mode for other broadcast layouts, where a full-tile NDDMA row pitch is not guaranteed to match.
+bool BroadcastReadsFullRows(const af::AscNodePtr &node, const TPipe &tpipe, const Tensor &ub,
+                            const DataCopyParams &param) {
+  if (node == nullptr || node->GetOutDataNodesSize() != 1U || param.repeats.size() != 2U ||
+      ub.vectorized_axis.size() < 3U) {
+    return false;
+  }
+  const auto consumer = std::dynamic_pointer_cast<af::AscNode>(*node->GetOutDataNodes().begin());
+  if (consumer == nullptr || consumer->GetType() != "Broadcast") {
+    return false;
+  }
+  const auto *dst = tpipe.GetTensor(consumer->outputs[0].attr.mem.tensor_id);
+  if (dst == nullptr || dst->vectorized_axis != ub.vectorized_axis || tpipe.cv_output_broadcast ||
+      tpipe.common_m_row_broadcast.AppliesTo(dst->id)) {
+    return false;
+  }
+  for (size_t pos = 0UL; pos + 1U < ub.vectorized_axis.size(); ++pos) {
+    const auto &src_size = ub.axis_size[ub.vectorized_axis_pos[pos]];
+    const auto &dst_size = dst->axis_size[dst->vectorized_axis_pos[pos]];
+    if (af::SymbolicUtils::StaticCheckEq(src_size, dst_size) != af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  const auto row_axis = ub.vectorized_axis.size() - 2U;
+  const auto &row_width = ub.axis_size[ub.vectorized_axis_pos[row_axis]];
+  const auto &src_tail = ub.axis_size[ub.vectorized_axis_pos.back()];
+  const auto &dst_tail = dst->axis_size[dst->vectorized_axis_pos.back()];
+  return af::SymbolicUtils::StaticCheckEq(src_tail, One) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(dst_tail, One) == af::TriBool::kFalse &&
+         af::SymbolicUtils::StaticCheckEq(ub.vectorized_strides.back(), Zero) == af::TriBool::kTrue &&
+         tpipe.tiler.GetAxis(ub.vectorized_axis[row_axis]).type == ascir::Axis::Type::kAxisTypeTileInner &&
+         param.ub_strides.front() == row_width && param.repeats.back() == row_width;
+}
+
+Status GenerateDefaultNddma(const af::AscNodePtr &node, const TPipe &tpipe,
+                            const std::vector<ascir::AxisId> &current_axis, const std::string &api_name,
+                            const Tensor &gm, const Tensor &ub, const af::Expression &offset, std::stringstream &ss) {
   DataCopyParams param;
   GE_ASSERT_TRUE(CalculateDmaParams(tpipe, ub, ub, param, true), "CalculateDmaParams failed");
   const std::string gm_offset =
       ub.is_ub_scalar ? "0" : tpipe.tiler.Offset(current_axis, ub.axis, ub.axis_strides);  // 每次从gm搬到ub的偏移量
   if (param.repeats.size() <= kNddmaMaxLen) {
     NddmaParams nddma_param;
-    std::string padding_mode = GetPaddingMode(ub, param, false);
+    const auto padding_mode = BroadcastReadsFullRows(node, tpipe, ub, param) ? "AscendC::PaddingMode::Normal"
+                                                                             : GetPaddingMode(ub, param, false);
     SetNddmaParams(tpipe, param, nddma_param, ub.id, padding_mode, ss);
     ss << api_name << "(" << ub << ", " << gm << "[" << gm_offset << " + " << tpipe.tiler.Size(offset) << "], "
        << "output_dims_" << ub.id << ", " << "output_stride_" << ub.id << ", " << "input_stride_" << ub.id << ");"
@@ -104,7 +140,7 @@ Status NddmaApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisI
   if (tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse) {
     GE_ASSERT_SUCCESS(GenerateCvUbFuseNddma(api_name_, gm, ub, ss));
   } else {
-    GE_ASSERT_SUCCESS(GenerateDefaultNddma(tpipe, current_axis, api_name_, gm, ub, offset_, ss));
+    GE_ASSERT_SUCCESS(GenerateDefaultNddma(node, tpipe, current_axis, api_name_, gm, ub, offset_, ss));
   }
   result = ss.str();
   return af::SUCCESS;
