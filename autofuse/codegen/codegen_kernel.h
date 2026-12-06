@@ -492,6 +492,9 @@ struct TilingFuncCall {
 
 struct CubeTilingOptions {
   std::vector<ascir::TensorId> input_tensor_ids;
+  // 与 input_tensor_ids 一一对应的 operand load 节点 ir_attr offset（字节，常量）；
+  // 当前仅 bias 槽位（has_bias && 第 3 个 anchor）消费该偏移，其余 operand 维持基址绑定。
+  std::vector<int64_t> input_load_offsets;
   bool has_b_view{false};
   bool is_batch{false};
   bool is_cv_fuse{false};
