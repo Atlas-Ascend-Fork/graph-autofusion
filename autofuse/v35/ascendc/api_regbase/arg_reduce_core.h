@@ -314,16 +314,96 @@ __simd_vf__ inline void ArgReduceRaFullImpl(__ubuf__ int32_t *indexDst, __ubuf__
   }
 }
 
+// Load one block of packed rows: contiguous when complete, else gather the valid lanes.
+__simd_callee__ inline void ArgReducePackedLoadBlock(Reg::RegTensor<int64_t, Reg::RegTraitNumTwo> &dst,
+                                                     Reg::RegTensor<int32_t> &lane, __ubuf__ int64_t *base,
+                                                     uint32_t validRows, uint32_t rowsPerVector,
+                                                     Reg::MaskReg &gatherMask) {
+  if (validRows >= rowsPerVector) {
+    Reg::UnalignRegForLoad source;
+    Reg::LoadUnAlignPre(source, base);
+    Reg::LoadUnAlign(dst, source, base);
+  } else {
+    Reg::Gather(dst, base, (Reg::RegTensor<uint32_t> &)lane, gatherMask);
+  }
+}
+
+// Collapse each packed column to its extreme value and earliest global index, then emit.
 template <bool withValue, bool isMax>
-__simd_vf__ inline void ArgReduceRaNarrowI64(__ubuf__ int32_t *indexDst, __ubuf__ int64_t *src, uint32_t dimA,
-                                             uint32_t dimR, uint32_t indexBase, uint32_t validR,
-                                             __ubuf__ int64_t *valueDst = nullptr, uint32_t validA = 0U) {
+__simd_callee__ inline void ArgReducePackedEmit(__ubuf__ int32_t *indexDst, __ubuf__ int64_t *valueDst,
+                                                Reg::RegTensor<int64_t, Reg::RegTraitNumTwo> &bestValue,
+                                                Reg::RegTensor<int32_t> &bestIndex, Reg::RegTensor<int32_t> &column,
+                                                Reg::MaskReg &firstMask, Reg::MaskReg &fullMask, uint32_t dimA) {
+  Reg::RegTensor<int64_t, Reg::RegTraitNumTwo> extreme, broadcast;
+  Reg::RegTensor<int32_t> winner;
+  for (uint16_t a = 0U; a < static_cast<uint16_t>(dimA); ++a) {
+    Reg::MaskReg columnMask, equal;
+    Reg::CompareScalar<int32_t, CMPMODE::EQ>(columnMask, column, static_cast<int32_t>(a), firstMask);
+    Reg::Reduce<ArgReducePolicy<int64_t, isMax>::valueReduction>(extreme, bestValue, columnMask);
+    Reg::Duplicate(broadcast, extreme, fullMask);
+    Reg::Compare<int64_t, CMPMODE::EQ>(equal, bestValue, broadcast, columnMask);
+    Reg::Reduce<Reg::ReduceType::MIN>(winner, bestIndex, equal);
+    if constexpr (withValue) {
+      Reg::Store(valueDst + a, extreme, 1U);
+      Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_STORE>();
+    }
+    Reg::Store(indexDst + a, winner, 1U);
+  }
+}
+
+// Power-of-two narrow RA: a vector holds several complete R rows. Contiguous
+// loads avoid the bank conflicts of gathering one column at a time.
+template <bool withValue, bool isMax>
+__simd_vf__ inline void ArgReduceRaPackedI64(__ubuf__ int32_t *indexDst, __ubuf__ int64_t *src, uint32_t dimA,
+                                             uint32_t indexBase, uint32_t validR, __ubuf__ int64_t *valueDst) {
+  using Reg64 = Reg::RegTensor<int64_t, Reg::RegTraitNumTwo>;
+  constexpr uint32_t lanes = 2U * GetVecLen() / sizeof(int64_t);
+  const uint32_t rowsPerVector = lanes / dimA;
+  const uint32_t blocks = (validR + rowsPerVector - 1U) / rowsPerVector;
+  int16_t shift = 0;
+  for (uint32_t size = dimA; size > 1U; size >>= 1U) {
+    ++shift;
+  }
+  Reg::MaskReg fullMask = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+  uint32_t count = validR < rowsPerVector ? validR * dimA : lanes;
+  Reg::MaskReg firstMask = Reg::UpdateMask<uint32_t>(count);
+  Reg::RegTensor<int32_t> lane, row, column, rounded, bestIndex, currentIndex;
+  Reg::Arange(lane, 0);
+  Reg::ShiftRights(row, lane, shift, fullMask);
+  Reg::Muls(rounded, row, static_cast<int32_t>(dimA), fullMask);
+  Reg::Sub(column, lane, rounded, fullMask);
+  Reg::Adds(bestIndex, row, static_cast<int32_t>(indexBase), fullMask);
+  Reg64 bestValue, currentValue;
+  ArgReducePackedLoadBlock(bestValue, lane, src, validR, rowsPerVector, firstMask);
+  for (uint32_t first = 1U; first < blocks;) {
+    const uint32_t remaining = blocks - first;
+    const uint16_t loopCount = static_cast<uint16_t>(remaining < UINT16_MAX ? remaining : UINT16_MAX);
+    for (uint16_t block = 0U; block < loopCount; ++block) {
+      const uint32_t r = (first + static_cast<uint32_t>(block)) * rowsPerVector;
+      uint32_t validCount = validR - r < rowsPerVector ? (validR - r) * dimA : lanes;
+      Reg::MaskReg activeMask = Reg::UpdateMask<uint32_t>(validCount);
+      ArgReducePackedLoadBlock(currentValue, lane, src + r * dimA, validR - r, rowsPerVector, activeMask);
+      Reg::Adds(currentIndex, row, static_cast<int32_t>(indexBase + r), fullMask);
+      Reg::MaskReg better;
+      Reg::Compare<int64_t, ArgReducePolicy<int64_t, isMax>::betterComparison>(better, currentValue, bestValue,
+                                                                               activeMask);
+      Reg::Select(bestValue, currentValue, bestValue, better);
+      Reg::Select(bestIndex, currentIndex, bestIndex, better);
+    }
+    first += loopCount;
+  }
+  ArgReducePackedEmit<withValue, isMax>(indexDst, valueDst, bestValue, bestIndex, column, firstMask, fullMask, dimA);
+}
+
+template <bool withValue, bool isMax>
+__simd_vf__ inline void ArgReduceRaNarrowColumnsI64(__ubuf__ int32_t *indexDst, __ubuf__ int64_t *src, uint32_t dimA,
+                                                    uint32_t dimR, uint32_t indexBase, uint32_t validR,
+                                                    __ubuf__ int64_t *valueDst = nullptr, uint32_t validA = 0U) {
   if (validR == 0U) {
     return;
   }
   using Reg64 = Reg::RegTensor<int64_t, Reg::RegTraitNumTwo>;
   const uint32_t actualA = (validA == 0U || validA > dimA) ? dimA : validA;
-  const uint32_t rowStride = dimA;
   uint32_t maskCount = actualA;
   Reg::MaskReg mask = Reg::UpdateMask<uint32_t>(maskCount);
   Reg::MaskReg fullMask = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
@@ -335,25 +415,35 @@ __simd_vf__ inline void ArgReduceRaNarrowI64(__ubuf__ int32_t *indexDst, __ubuf_
   Reg::LoadUnAlign(bestV, uSrc, src);
   for (uint32_t r = 1U; r < validR; ++r) {
     Reg::UnalignRegForLoad tSrc;
-    __ubuf__ int64_t *rowPtr = src + r * rowStride;
+    __ubuf__ int64_t *rowPtr = src + r * dimA;
     Reg::LoadUnAlignPre(tSrc, rowPtr);
     Reg::LoadUnAlign(curV, tSrc, rowPtr);
     Reg::Duplicate(curI, static_cast<int64_t>(r + indexBase), fullMask);
     Reg::MaskReg cmpMask;
-    if constexpr (isMax) {
-      Reg::Compare<int64_t, CMPMODE::GE>(cmpMask, bestV, curV, mask);
-    } else {
-      Reg::Compare<int64_t, CMPMODE::LE>(cmpMask, bestV, curV, mask);
-    }
+    Reg::Compare<int64_t, ArgReducePolicy<int64_t, isMax>::keepComparison>(cmpMask, bestV, curV, mask);
     Reg::Select(bestV, bestV, curV, cmpMask);
     Reg::Select(bestI, bestI, curI, cmpMask);
   }
-
   if constexpr (withValue) {
     Reg::Store(valueDst, bestV, actualA);
   }
-  // 索引取 SoA 低 32 位（索引 <= R <= 65536，fit int32），直接存 int32。
   Reg::Store(indexDst, (Reg::RegTensor<int32_t> &)(bestI.reg[0]), actualA);
+}
+
+template <bool withValue, bool isMax>
+__aicore__ inline void ArgReduceRaNarrowI64(__ubuf__ int32_t *indexDst, __ubuf__ int64_t *src, uint32_t dimA,
+                                            uint32_t dimR, uint32_t indexBase, uint32_t validR,
+                                            __ubuf__ int64_t *valueDst = nullptr, uint32_t validA = 0U) {
+  const uint32_t actualA = (validA == 0U || validA > dimA) ? dimA : validA;
+  if (validR == 0U || actualA == 0U) {
+    return;
+  }
+  if (actualA == dimA && (dimA & (dimA - 1U)) == 0U) {
+    asc_vf_call<ArgReduceRaPackedI64<withValue, isMax>>(indexDst, src, dimA, indexBase, validR, valueDst);
+  } else {
+    asc_vf_call<ArgReduceRaNarrowColumnsI64<withValue, isMax>>(indexDst, src, dimA, dimR, indexBase, validR, valueDst,
+                                                               validA);
+  }
 }
 
 }  // namespace AscendC

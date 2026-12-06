@@ -153,6 +153,16 @@ void RunMinE2E(bool special) {
     ASSERT_NO_FATAL_FAILURE(data.Verify());
   }
 }
+#if defined(ARGMIN_I64) && defined(ARGMIN_RA)
+TEST(BackendArgminKernel, NarrowLongRaGatherBlocksAndTail) {
+  for (const auto &shape : {std::pair<uint32_t, uint32_t>{1040, 8}, {1041, 7}}) {
+    MinE2ECase data(shape.first, shape.second);
+    ASSERT_NO_FATAL_FAILURE(data.Prepare(true));
+    data.Execute();
+    ASSERT_NO_FATAL_FAILURE(data.Verify());
+  }
+}
+#endif
 TEST(BackendArgminKernel, FiniteTiesAndIntegerMinimum) {
   RunMinE2E(false);
 }

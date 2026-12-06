@@ -1046,6 +1046,16 @@ TEST(TestApiArgmax, NarrowRaInt64IndexOnly) {
   }
 }
 
+TEST(TestApiArgmax, PackedNarrowInt64RaPreservesValuesIndicesAndValidR) {
+  for (const uint32_t columns : {1U, 2U, 4U, 8U, 16U}) {
+    for (const uint32_t rows : {7U, 8U, 9U, 65U, 1040U}) {
+      RunArgmax<int64_t, true>(rows + 1U, false, rows, columns);
+      RunArgmaxWithValue<int64_t, true>(rows + 1U, false, rows, columns, 65536U);
+      RunArgmaxWithValue<int64_t, true>(rows + 1U, false, rows, columns, 65536U, true);
+    }
+  }
+}
+
 TEST(TestApiArgmax, WithValueARValidRBoundaries) {
   // A larger physical stride must not admit padding into full-block loads or the tail.
   for (uint32_t validR : {1U, 63U, 64U, 65U, 191U, 192U, 193U, 256U}) {

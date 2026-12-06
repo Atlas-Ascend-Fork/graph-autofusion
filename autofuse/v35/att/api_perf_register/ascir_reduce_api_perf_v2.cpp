@@ -24,6 +24,7 @@ namespace {
 constexpr int64_t kPerfFactorTwo = 2;
 constexpr int64_t kPerfFactorThree = 3;
 constexpr int64_t kBlockBytes = 32;
+constexpr int64_t kPackedI64Lanes = 64;
 constexpr size_t kReduceDimPairCount = 2U;
 constexpr size_t kPhase2ShapeRank = 3U;
 constexpr size_t kPhase2ColumnsDimIndex = 2U;
@@ -599,6 +600,72 @@ af::Status ArgReduceColumnCost(const ascir_param::ArgReduceNodeParams &params, c
   result.Simplify();
   return af::SUCCESS;
 }
+// Non-power-of-two narrow RA retains the existing serial column update.
+af::Status ArgReduceNarrowI64Cost(const ascir_param::ArgReduceNodeParams &params, const Expr &r, Expr &result,
+                                  bool is_min) {
+  const Expr one = CreateExpr(1);
+  const Expr updates = af::sym::Max(r - one, CreateExpr(0));
+  Expr latency = CreateExpr(0);
+  Expr cost = CreateExpr(0);
+  // CreateMask<uint32_t, ALL> once per VF; no exact table entry.
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kPlaceholder, kUInt32, latency, cost, one));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kUpdateMask, kUInt32, latency, cost, one));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kLoad, kInt64, latency, cost, r));
+  // LoadUnAlignPre once per source row; no exact table entry.
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kPlaceholder, kInt64, latency, cost, r));
+  GE_ASSERT_SUCCESS(
+      VfPerfUtils::AddVfInstructPerf(kDuplicate, kInt64, latency, cost, CreateExpr(kPerfFactorTwo) + updates));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(is_min ? kLe : kGe, kInt64, latency, cost, updates));
+  GE_ASSERT_SUCCESS(
+      VfPerfUtils::AddVfInstructPerf(kSelect, kInt64, latency, cost, CreateExpr(kPerfFactorTwo) * updates));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kStore, kInt32, latency, cost, one));
+  if (params.with_value) {
+    GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kStore, kInt64, latency, cost, one));
+  }
+  result = VfPerfUtils::GetVFHeadCost() + latency + cost;
+  result.Simplify();
+  return af::SUCCESS;
+}
+
+af::Status ArgReducePackedI64Cost(const ascir_param::ArgReduceNodeParams &params, const Expr &a, const Expr &r,
+                                  Expr &result, bool is_min) {
+  const Expr one = CreateExpr(1);
+  const Expr blocks = af::sym::Ceiling(a * r / CreateExpr(kPackedI64Lanes));
+  const Expr updates = af::sym::Max(blocks - one, CreateExpr(0));
+  Expr latency = CreateExpr(0);
+  Expr cost = CreateExpr(0);
+  // CreateMask<uint32_t, ALL>; no exact table entry.
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kPlaceholder, kUInt32, latency, cost, one));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kUpdateMask, kUInt32, latency, cost, one + updates));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kArange, kInt32, latency, cost, one));
+  // ShiftRights with a scalar shift; no exact table entry.
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kPlaceholder, kInt32, latency, cost, one));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kMuls, kInt32, latency, cost, one));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kSub, kInt32, latency, cost, one));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kAdds, kInt32, latency, cost, one + updates));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kLoad, kInt64, latency, cost, blocks));
+  // LoadUnAlignPre for complete contiguous blocks; no exact table entry.
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kPlaceholder, kInt64, latency, cost,
+                                                   af::sym::Floor(a * r / CreateExpr(kPackedI64Lanes))));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(is_min ? kLt : kGt, kInt64, latency, cost, updates));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kSelect, kInt64, latency, cost, updates));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kSelect, kInt32, latency, cost, updates));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kCompareScalarEQ, kInt32, latency, cost, a));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(is_min ? kReduceMin : kReduceMax, kInt64, latency, cost, a));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kDuplicate, kInt64, latency, cost, a));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kEq, kInt64, latency, cost, a));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kReduceMin, kInt32, latency, cost, a));
+  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kStore, kInt32, latency, cost, a));
+  if (params.with_value) {
+    GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kStore, kInt64, latency, cost, a));
+    // LocalMemBar<VEC_STORE, VEC_STORE>; no exact table entry.
+    GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kPlaceholder, kInt64, latency, cost, a));
+  }
+  result = VfPerfUtils::GetVFHeadCost() + latency + cost;
+  result.Simplify();
+  return af::SUCCESS;
+}
+
 af::Status ArgReduceRaCost(const ascir_param::ArgReduceNodeParams &params, const std::string &dtype, const Expr &a,
                            const Expr &valid, const Expr &physical_a, PerfOutputInfo &perf_res, Expr &result,
                            bool is_min) {
@@ -621,8 +688,19 @@ af::Status ArgReduceRaCost(const ascir_param::ArgReduceNodeParams &params, const
                                               partial_cost, gather_cost, perf_res, CondType::K_LE);
   const Expr short_r =
       SelectArgReduceCost("arg_reduce_ra_short_r", valid, vl, short_wide, gather_cost, perf_res, CondType::K_LE);
-  const Expr nonfull =
+  Expr nonfull =
       SelectArgReduceCost("arg_reduce_ra_partial_columns", vl, a, partial_cost, short_r, perf_res, CondType::K_LE);
+  if (dtype == kInt64) {
+    Expr narrow_cost;
+    Expr packed_cost;
+    GE_ASSERT_SUCCESS(ArgReduceNarrowI64Cost(params, valid, narrow_cost, is_min));
+    GE_ASSERT_SUCCESS(ArgReducePackedI64Cost(params, a, valid, packed_cost, is_min));
+    // For 0 < A < VL=32, divisors of the 64-lane vector are exactly powers of two.
+    narrow_cost = SelectArgReduceCost("arg_reduce_ra_packed_i64", af::sym::Mod(CreateExpr(kPackedI64Lanes), a), zero,
+                                      packed_cost, narrow_cost, perf_res);
+    nonfull =
+        SelectArgReduceCost("arg_reduce_ra_narrow_i64", vl, a, partial_cost, narrow_cost, perf_res, CondType::K_LE);
+  }
   result = SelectArgReduceCost("arg_reduce_ra_full_columns", af::sym::Mod(a, vl), zero, vector_cost, nonfull, perf_res);
   if (params.valid_a != zero) {
     // Gather strides use physical_a; output and instruction counts use logical a.

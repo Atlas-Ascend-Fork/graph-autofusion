@@ -267,5 +267,36 @@ TEST(TestApiArgmin, NarrowRaLongReductionReusesGatherOffsetsAcrossColumnsAndBloc
     }
   }
 }
+
+TEST(TestApiArgmin, PackedInt64RaKeepsEarliestGlobalIndexAcrossRowsAndTail) {
+  for (const uint32_t rows : {7U, 8U, 9U, 63U, 64U, 65U, 129U, 1040U}) {
+    MinSingleCase<int64_t> data(8U, rows + 1U, rows, 0U, 65536U);
+    ASSERT_NO_FATAL_FAILURE((data.Fill<true>(MinPattern::kAllMax)));
+    for (uint32_t column = 0U; column < data.a; ++column) {
+      const uint32_t first = column == 0U ? 0U : (rows > 64U ? 63U : rows - 1U);
+      const int64_t value =
+          column % 2U == 0U ? std::numeric_limits<int64_t>::lowest() : std::numeric_limits<int64_t>::max() - 1;
+      data.input.get()[data.Offset<true>(column, first)] = value;
+      data.input.get()[data.Offset<true>(column, rows - 1U)] = value;
+      // Poison the physical R padding: validR must exclude it.
+      data.input.get()[data.Offset<true>(column, rows)] = std::numeric_limits<int64_t>::lowest();
+    }
+    data.Execute<true, true>(rows, 0U);
+    ASSERT_NO_FATAL_FAILURE((data.Verify<true, true>()));
+  }
+}
+
+TEST(TestApiArgmin, PackedInt64RaColumnWidthsPreserveExactValuesAndGuardedIndexOnlyOutputs) {
+  for (const uint32_t columns : {1U, 2U, 4U, 8U, 16U}) {
+    for (const uint32_t rows : {1U, 7U, 8U, 9U, 65U, 1040U}) {
+      MinSingleCase<int64_t> data(columns, rows + 1U, rows, 0U, 0U);
+      ASSERT_NO_FATAL_FAILURE((data.Fill<true>(MinPattern::kLimits)));
+      data.Execute<true, false>(rows, 0U);
+      ASSERT_NO_FATAL_FAILURE((data.Verify<true, false>()));
+      data.Execute<true, true>(rows, 0U);
+      ASSERT_NO_FATAL_FAILURE((data.Verify<true, true>()));
+    }
+  }
+}
 }  // namespace
 }  // namespace af
