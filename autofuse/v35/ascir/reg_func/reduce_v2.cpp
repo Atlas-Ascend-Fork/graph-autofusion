@@ -153,7 +153,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSizeV2(const AscNode &node
   } else {
     // 高阶api部分 先按照最大的申请
     if (!is_reuse_source) {
-      Expression api_size = GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp));
+      Expression api_size = GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), node_inputs[0].attr.dtype);
       TmpBufDesc desc1 = {api_size, -1};
       tmp_buf_desc.emplace_back(std::make_unique<TmpBufDesc>(desc1));
     }
