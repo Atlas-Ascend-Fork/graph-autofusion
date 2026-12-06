@@ -41,7 +41,8 @@ int64_t GetSimtGroupSize(const af::AscGraph &graph, const af::AscNodePtr &indire
 af::Status NormalizeAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &indirect_load, size_t boundary,
                                     ascir::TemplateId template_id, ascir::AxisId input_inner_axis,
                                     ascir::AxisId index_inner_axis, bool simd_index_uses_output_inner_axis = false,
-                                    bool solve_tile_size = false);
+                                    bool solve_tile_size = false,
+                                    const std::vector<af::AxisId> *outer_axes_override = nullptr);
 
 af::Status SeedPostReduceInputVectorizedView(const af::AscNodePtr &indirect_load, const af::AscNodePtr &reduce);
 
@@ -61,7 +62,8 @@ af::Status SeedPostReduceInputVectorizedView(const af::AscNodePtr &indirect_load
 af::Status SeedGroupMemberValueVectorizedViews(const std::vector<af::AscNodePtr> &members, bool &is_candidate_legal);
 
 af::Status NormalizeSimtAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &indirect_load, size_t boundary,
-                                        bool solve_tile_size);
+                                        bool solve_tile_size,
+                                        const std::vector<af::AxisId> *outer_axes_subset = nullptr);
 af::Status RestoreSkTemplateAxes(std::vector<ascir::ImplGraph> &grouped_graphs);
 
 af::Status ReplaceAxisPrefix(std::vector<af::AxisId> &target_axes, const std::vector<af::AxisId> &output_axes,
@@ -87,7 +89,7 @@ af::Status NormalizeSimdAxesForGroupTemplate(af::AscGraph &graph, const std::vec
                                              const std::vector<RewrittenGraphAnalysis> &analyses);
 
 af::Status NormalizeSimtAxesForTemplate(af::AscGraph &graph, const af::AscNodePtr &indirect_load, size_t boundary,
-                                        bool solve_tile_size);
+                                        bool solve_tile_size, const std::vector<af::AxisId> *outer_axes_subset);
 
 // [跨成员 index 链共享节点豁免集] 收集全组成员的 backward region 并集 + 全部 IL 节点。
 // 共享 index Load 的跨成员消费者不视为"外部"——由另一成员的 evaluator 逐元素消费

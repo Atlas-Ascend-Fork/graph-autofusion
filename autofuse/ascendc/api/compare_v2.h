@@ -167,8 +167,8 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
           for (uint8_t r = 0; r < repeat_times; r++) {
             // Step 1: Compare(src0, src0, EQ) → nan_buf (NaN=0, 非NaN=1)
             AscendC::PipeBarrier<PIPE_V>();
-            Compare(nan_buf, src0[outer_for * elem_in_one_repeat + r * elem_in_one_repeat],
-                    src0[outer_for * elem_in_one_repeat + r * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
+            Compare(nan_buf, src0[r * input_last_dim_stride + outer_for * elem_in_one_repeat],
+                    src0[r * input_last_dim_stride + outer_for * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
                     {1, 1, 1, 8, src_repeat_stride, src_repeat_stride});
             // Step 2: Not → is_nan0
             AscendC::PipeBarrier<PIPE_V>();
@@ -179,8 +179,8 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
             if (src1_is_one_block) {
               Compare(compare_out, src1[0], src1[0], CMPMODE::EQ, mask, 1, src1_repeat_params);
             } else {
-              Compare(compare_out, src1[outer_for * elem_in_one_repeat + r * elem_in_one_repeat],
-                      src1[outer_for * elem_in_one_repeat + r * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
+              Compare(compare_out, src1[r * input_last_dim_stride + outer_for * elem_in_one_repeat],
+                      src1[r * input_last_dim_stride + outer_for * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
                       src1_repeat_params);
             }
             // Step 4: Not → is_nan1
@@ -194,11 +194,11 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
             // Step 6: Compare(src0, src1, NE) → nan_buf
             AscendC::PipeBarrier<PIPE_V>();
             if (src1_is_one_block) {
-              Compare(nan_buf, src0[outer_for * elem_in_one_repeat + r * elem_in_one_repeat], src1[0], mode, mask, 1,
+              Compare(nan_buf, src0[r * input_last_dim_stride + outer_for * elem_in_one_repeat], src1[0], mode, mask, 1,
                       src1_repeat_params);
             } else {
-              Compare(nan_buf, src0[outer_for * elem_in_one_repeat + r * elem_in_one_repeat],
-                      src1[outer_for * elem_in_one_repeat + r * elem_in_one_repeat], mode, mask, 1,
+              Compare(nan_buf, src0[r * input_last_dim_stride + outer_for * elem_in_one_repeat],
+                      src1[r * input_last_dim_stride + outer_for * elem_in_one_repeat], mode, mask, 1,
                       {1, 1, 1, 8, src_repeat_stride, src_repeat_stride});
             }
 
@@ -257,8 +257,8 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
           for (uint8_t r = 0; r < repeat_times; r++) {
             // Step 1: Compare(src0, src0, EQ) → nan_buf
             AscendC::PipeBarrier<PIPE_V>();
-            Compare(nan_buf, src0[element_extent * elem_in_one_repeat + r * elem_in_one_repeat],
-                    src0[element_extent * elem_in_one_repeat + r * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
+            Compare(nan_buf, src0[r * input_last_dim_stride + element_extent * elem_in_one_repeat],
+                    src0[r * input_last_dim_stride + element_extent * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
                     {1, 1, 1, 8, src_repeat_stride, src_repeat_stride});
             // Step 2: Not → is_nan0
             AscendC::PipeBarrier<PIPE_V>();
@@ -269,8 +269,8 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
             if (src1_is_one_block) {
               Compare(compare_out, src1[0], src1[0], CMPMODE::EQ, mask, 1, src1_repeat_params);
             } else {
-              Compare(compare_out, src1[element_extent * elem_in_one_repeat + r * elem_in_one_repeat],
-                      src1[element_extent * elem_in_one_repeat + r * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
+              Compare(compare_out, src1[r * input_last_dim_stride + element_extent * elem_in_one_repeat],
+                      src1[r * input_last_dim_stride + element_extent * elem_in_one_repeat], CMPMODE::EQ, mask, 1,
                       src1_repeat_params);
             }
             // Step 4: Not → is_nan1
@@ -284,11 +284,11 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
             // Step 6: Compare(src0, src1, NE) → nan_buf
             AscendC::PipeBarrier<PIPE_V>();
             if (src1_is_one_block) {
-              Compare(nan_buf, src0[element_extent * elem_in_one_repeat + r * elem_in_one_repeat], src1[0], mode, mask,
-                      1, src1_repeat_params);
+              Compare(nan_buf, src0[r * input_last_dim_stride + element_extent * elem_in_one_repeat], src1[0], mode,
+                      mask, 1, src1_repeat_params);
             } else {
-              Compare(nan_buf, src0[element_extent * elem_in_one_repeat + r * elem_in_one_repeat],
-                      src1[element_extent * elem_in_one_repeat + r * elem_in_one_repeat], mode, mask, 1,
+              Compare(nan_buf, src0[r * input_last_dim_stride + element_extent * elem_in_one_repeat],
+                      src1[r * input_last_dim_stride + element_extent * elem_in_one_repeat], mode, mask, 1,
                       {1, 1, 1, 8, src_repeat_stride, src_repeat_stride});
             }
 

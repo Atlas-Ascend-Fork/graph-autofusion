@@ -5384,10 +5384,17 @@ Status AppendMatMulInputArgs(std::stringstream &ss, const Kernel &kernel, const 
     GE_ASSERT_TRUE(iter != kernel.input_tensors.end(), "Cube operand is not a kernel input");
     const auto index = static_cast<size_t>(std::distance(kernel.input_tensors.begin(), iter));
     GE_ASSERT_TRUE(index < kernel.inputs.size());
+    std::string operand = kernel.inputs[index].Str();
+    const bool is_bias_slot = options.has_bias && i == 2U;
+    const int64_t load_offset =
+        is_bias_slot && i < options.input_load_offsets.size() ? options.input_load_offsets[i] : 0;
+    if (load_offset > 0) {
+      operand = "(GM_ADDR)(" + operand + " + " + std::to_string(load_offset) + ")";
+    }
     if (options.has_b_view && i == 1U) {
-      ss << "\n#ifdef CV_BMM_INPUT_VIEW\ncv_bmm_input,\n#else\n" << kernel.inputs[index].Str() << ",\n#endif\n";
+      ss << "\n#ifdef CV_BMM_INPUT_VIEW\ncv_bmm_input,\n#else\n" << operand << ",\n#endif\n";
     } else {
-      ss << kernel.inputs[index].Str() << ", ";
+      ss << operand << ", ";
     }
   }
   if (!options.has_bias) {
@@ -5414,6 +5421,27 @@ void AppendCubeOutputArgs(std::stringstream &ss, const std::vector<GM_ADDR> &out
   }
 }
 
+// Cube operand load 的 GM 字节偏移：常量 offset×dtype 字节数；非常量（符号）偏移仅告警并保持基址绑定
+static int64_t GetCubeOperandLoadOffsetBytes(const af::AscNodePtr &load_asc) {
+  if (load_asc == nullptr || load_asc->attr.ir_attr == nullptr) {
+    return 0;
+  }
+  af::Expression load_offset = af::ops::Zero;
+  if (load_asc->attr.ir_attr->GetAttrValue("offset", load_offset) != af::GRAPH_SUCCESS ||
+      load_offset == af::ops::Zero) {
+    return 0;
+  }
+  int64_t offset_elements = 0;
+  if (load_offset.IsConstExpr() && load_offset.GetConstValue(offset_elements) && offset_elements > 0) {
+    const auto dtype_bytes = af::GetSizeByDataType(load_asc->outputs[0].attr.dtype);
+    return offset_elements * static_cast<int64_t>(dtype_bytes);
+  }
+  if (!load_offset.IsConstExpr()) {
+    GELOGW("Cube operand load[%s] has non-const offset, GM operand keeps base address binding", load_asc->GetNamePtr());
+  }
+  return 0;
+}
+
 CubeTilingOptions GetCubeTilingOptions(const ascir::ImplGraph &impl_graph) {
   CubeTilingOptions options;
   options.is_conv2d = IsConv2DGraphType(impl_graph);
@@ -5435,6 +5463,8 @@ CubeTilingOptions GetCubeTilingOptions(const ascir::ImplGraph &impl_graph) {
         const auto source = std::dynamic_pointer_cast<af::AscNode>(*sources.begin());
         GE_ASSERT_NOTNULL(source);
         options.input_tensor_ids.push_back(source->outputs[0].attr.mem.tensor_id);
+        options.input_load_offsets.push_back(
+            GetCubeOperandLoadOffsetBytes(std::dynamic_pointer_cast<af::AscNode>(load)));
       }
       break;
     }

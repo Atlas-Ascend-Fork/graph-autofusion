@@ -127,7 +127,7 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_po
 
   af::ascir_op::Data indices("indices", *graph);
   indices.ir_attr.SetIndex(2);
-  indices.y.dtype = ge::DT_INT32;
+  indices.y.dtype = ge::DT_INT64;
   indices.attr.sched.axis = axes;
   *indices.y.axis = axes;
   *indices.y.repeats = output;
@@ -136,7 +136,7 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_po
   af::ascir_op::Load index_load("index_load");
   graph->AddNode(index_load);
   index_load.x = indices.y;
-  index_load.y.dtype = ge::DT_INT32;
+  index_load.y.dtype = ge::DT_INT64;
   index_load.attr.sched.axis = axes;
   *index_load.y.axis = axes;
   *index_load.y.repeats = output;
@@ -324,6 +324,134 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_po
   return graph;
 }
 
+// [seq-V2 UB 中转] N 路共享 index 动态 gather（rank-2、成员全 kStrided 动态视图）：
+// 成员 0 与成员 1..N-1 顺序 Add 挂接。6 路 kStrided（R=2）按值 FusedCtx 估算
+// ≈ 6×176 + ctx 附加 ≈ 1112B > 1094B 阈值（1152B×95%），触发 UB 中转发射；2 路既有
+// 用例（≈ 560B）维持按值形态，构成阈值两侧的行为回归。
+// mixed_input_strides：成员 3.. 改用异 input strides（4×行距，非轴维差异）——同
+// output/index 视图、异 input 视图的 mixed 几何组（层1/2 共享、层3/全组拆分）。
+// mixed_axis_stride：成员 3.. 轴步长改 2（常量表达式 → case 标签静态携带
+// InputAxisStride=2 vs 基础 1，标签不同但坐标可共享——键收窄回归场景）。
+std::shared_ptr<af::AscGraph> BuildSharedIndexMultiGatherGraph(const size_t member_count,
+                                                               const bool mixed_input_strides = false,
+                                                               const bool mixed_axis_stride = false) {
+  auto graph = std::make_shared<af::AscGraph>("fused_group_ub_ut_graph");
+  const af::Expression rows = graph->CreateSizeVar(8L);
+  const af::Expression width = graph->CreateSizeVar(16L);
+  // [case 构造] 超大 input_width（2^33）强制偏移体 u64；table 行距取 2×input_width
+  // （非稠密视图）驱动策略选 kStrided——两者共同使按值 FusedCtx 估算逐成员
+  // 8B 指针 + 3R×8 params + (7R+1)×8 policy（R=2 u64 共 176B），6 路必超 1094B 阈值。
+  const af::Expression input_width = graph->CreateSizeVar(1LL << 33);
+  const auto z0 = graph->CreateAxis("z0", rows);
+  const auto z1 = graph->CreateAxis("z1", width);
+  const std::vector<af::AxisId> axes = {z0.id, z1.id};
+  const std::vector<af::Expression> output = {rows, width};
+  const std::vector<af::Expression> output_strides = {width, af::ops::One};
+  const std::vector<af::Expression> table_repeats = {rows, input_width};
+  const std::vector<af::Expression> table_strides = {af::sym::Mul(input_width, af::Symbol(2)), af::ops::One};
+  // [mixed 变体] 异 input 视图：仅差非轴维行距（2× → 4×，轴步长恒 1）。差异必须落在
+  // stride[0]：case 标签静态携带 InputAxisStride（= stride[Axis]），轴步长不同会使标签
+  // 不同 → 层1 键分裂（坐标分解本可共享）；非轴维行距不进标签静态量 → 标签相同，
+  // 层1/层2 键相等仍共享，仅层3/全组按 input strides 切片拆分。
+  const std::vector<af::Expression> table_strides_alt = {af::sym::Mul(input_width, af::Symbol(4)), af::ops::One};
+  // [轴步长 mixed 变体] 轴步长 Symbol(2) 为常量表达式 → 标签 InputAxisStride=2（基础
+  // 形态 One → 1）。层1 键收窄（rank+axis+dims，不含标签静态量）后坐标仍共享——
+  // 本变体即"标签不同但层1 共享"的回归场景（收窄前会分裂出 coords1）。
+  const std::vector<af::Expression> table_strides_axis_alt = {af::sym::Mul(input_width, af::Symbol(2)), af::Symbol(2)};
+
+  af::ascir_op::Data indices("indices", *graph);
+  indices.ir_attr.SetIndex(static_cast<int32_t>(member_count));
+  // [C3 修正] int64 索引 → 确定性 uint64 偏移体（避免 int32→u32 使估算减半、
+  // 超阈值前提不成立）
+  indices.y.dtype = ge::DT_INT64;
+  indices.attr.sched.axis = axes;
+  *indices.y.axis = axes;
+  *indices.y.repeats = output;
+  *indices.y.strides = output_strides;
+
+  af::ascir_op::Load index_load("index_load");
+  graph->AddNode(index_load);
+  index_load.x = indices.y;
+  index_load.y.dtype = ge::DT_INT64;
+  index_load.attr.sched.axis = axes;
+  *index_load.y.axis = axes;
+  *index_load.y.repeats = output;
+  *index_load.y.strides = output_strides;
+
+  for (size_t k = 0UL; k < member_count; ++k) {
+    const std::string input_name = "input" + std::to_string(k);
+    const std::string load_name = "input" + std::to_string(k) + "_load";
+    const std::string il_name = "indirect_load" + std::to_string(k);
+    // [mixed 变体] 成员 3.. 用异 input strides（同 output/index 视图）；轴步长变体优先
+    const std::vector<af::Expression> &member_table_strides = (mixed_axis_stride && k >= 3UL) ? table_strides_axis_alt
+                                                              : (mixed_input_strides && k >= 3UL) ? table_strides_alt
+                                                                                                  : table_strides;
+    af::ascir_op::Data input(input_name.c_str(), *graph);
+    input.ir_attr.SetIndex(static_cast<int32_t>(k));
+    input.y.dtype = ge::DT_FLOAT16;
+    input.attr.sched.axis = axes;
+    *input.y.axis = axes;
+    *input.y.repeats = table_repeats;
+    *input.y.strides = member_table_strides;
+
+    af::ascir_op::Load input_load(load_name.c_str());
+    graph->AddNode(input_load);
+    input_load.x = input.y;
+    input_load.y.dtype = ge::DT_FLOAT16;
+    input_load.attr.sched.axis = axes;
+    *input_load.y.axis = axes;
+    *input_load.y.repeats = table_repeats;
+    *input_load.y.strides = member_table_strides;
+
+    af::ascir_op::IndirectLoad indirect_load(il_name.c_str());
+    graph->AddNode(indirect_load);
+    indirect_load.x1 = input_load.y;
+    indirect_load.x2 = index_load.y;
+    indirect_load.ir_attr.SetAxis(1);
+    indirect_load.ir_attr.SetNegative_index_support(true);
+    indirect_load.ir_attr.SetNeed_check_bound(true);
+    indirect_load.ir_attr.SetMax(input_width);
+    indirect_load.y.dtype = ge::DT_FLOAT16;
+    indirect_load.attr.sched.axis = axes;
+    *indirect_load.y.axis = axes;
+    *indirect_load.y.repeats = output;
+    *indirect_load.y.strides = output_strides;
+  }
+
+  af::Operator acc = af::OpDescUtils::CreateOperatorFromNode(graph->FindNode("indirect_load0"));
+  for (size_t k = 1UL; k < member_count; ++k) {
+    const std::string add_name = "add" + std::to_string(k);
+    af::ascir_op::Add add(add_name.c_str());
+    graph->AddNode(add);
+    add.x1 = af::AscOpOutput(&acc, 0U);
+    af::Operator member_op =
+        af::OpDescUtils::CreateOperatorFromNode(graph->FindNode(("indirect_load" + std::to_string(k)).c_str()));
+    add.x2 = af::AscOpOutput(&member_op, 0U);
+    add.y.dtype = ge::DT_FLOAT16;
+    add.attr.sched.axis = axes;
+    *add.y.axis = axes;
+    *add.y.repeats = output;
+    *add.y.strides = output_strides;
+    acc = af::OpDescUtils::CreateOperatorFromNode(graph->FindNode(add_name.c_str()));
+  }
+
+  af::ascir_op::Store store("store");
+  graph->AddNode(store);
+  store.x = af::AscOpOutput(&acc, 0U);
+  store.y.dtype = ge::DT_FLOAT16;
+  store.attr.sched.axis = axes;
+  *store.y.axis = axes;
+  *store.y.repeats = output;
+  *store.y.strides = output_strides;
+
+  af::ascir_op::Output output_node("output");
+  graph->AddNode(output_node);
+  output_node.ir_attr.SetIndex(0);
+  output_node.x = store.y;
+  output_node.y.dtype = ge::DT_FLOAT16;
+  return graph;
+}
+
 TEST(IndirectLoadCodegenFusedGroupTest, GeneratesFusedSimtGroupKernel) {
   // fused 组 SIMT 的 codegen 级端到端（生产同款管线）：Optimizer::Optimize（候选
   // 生成 → 调度 → 内存计划/张量 id 分配 → IO 收集）→ Codegen::Generate。该链路此前
@@ -336,7 +464,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, GeneratesFusedSimtGroupKernel) {
   platform_info.aiv_num = 48;
   ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
 
-  AscBackendGraph backend("fused_group_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32},
+  AscBackendGraph backend("fused_group_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64},
                           {ge::DT_FLOAT16});
   const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph());
   ASSERT_NE(graph, nullptr);
@@ -364,6 +492,17 @@ TEST(IndirectLoadCodegenFusedGroupTest, GeneratesFusedSimtGroupKernel) {
   codegen::CodegenResult result;
   ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
   EXPECT_NE(result.kernel.find("// IndirectLoad SIMT Fused"), std::string::npos);
+  // [seq-V2 阈值低侧回归] 2 路 kStrided（R=2，估算 ≈560B < 1094B）必须维持按值形态：
+  // 成员版 GetAddress 调用 + 值字段读，且不得出现 UB 中转发射特征——与 10 路高侧用例
+  // （OverBudgetStridedGroupEmitsUbTransit）共同把估算模型从两侧钉死。注意判"无中转"
+  // 必须用发射特有形态（fused_pol_ub / 调用点形态）：中转函数定义随公共头内嵌进每个
+  // 生成内核（StorePolicyUb/GetAddressUb 字样恒存在），用函数名判 absence 必然误报。
+  EXPECT_NE(result.kernel.find("context.policy0.GetAddress(output_index)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("context.policy0.input_axis_stride"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("fused_pol_ub"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("GetAddressUb(context.policy"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("kMaxThreadTier = 256U"), std::string::npos)
+      << "by-value group must keep the schedule-side tier (no transit cap).";
 }
 
 // [负索引支持] fused 组成员开关独立：两成员开关不同时，仅开启成员发射 FusedCtx 回绕尺寸
@@ -381,7 +520,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, MixedNegativeSupportEmitsPerMemberSizeFi
 
   const auto generate = [](const bool mixed, std::string &kernel) -> bool {
     AscBackendGraph backend(mixed ? "fused_group_negative_mixed_ut_host" : "fused_group_negative_both_ut_host",
-                            {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32}, {ge::DT_FLOAT16});
+                            {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64}, {ge::DT_FLOAT16});
     const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph(false, false, false, false, mixed));
     if (graph == nullptr) {
       return false;
@@ -429,7 +568,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, PostReduceFusedSimtGroupUsesPerTileInvoc
   platform_info.aiv_num = 48;
   ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
 
-  AscBackendGraph backend("fused_group_post_reduce_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32},
+  AscBackendGraph backend("fused_group_post_reduce_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64},
                           {ge::DT_FLOAT16});
   const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph(true));
   ASSERT_NE(graph, nullptr);
@@ -470,7 +609,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, PostReduceSingleChainNodeStaysRolelessTh
   platform_info.aiv_num = 48;
   ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
 
-  AscBackendGraph backend("fused_group_single_chain_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32},
+  AscBackendGraph backend("fused_group_single_chain_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64},
                           {ge::DT_FLOAT16});
   const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph(true, true));
   ASSERT_NE(graph, nullptr);
@@ -525,7 +664,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, FusedThreadTierComesFromSingleSourcePlan
   platform_info.aiv_num = 48;
   ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
 
-  AscBackendGraph backend("fused_group_tier_source_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32},
+  AscBackendGraph backend("fused_group_tier_source_codegen_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64},
                           {ge::DT_FLOAT16});
   const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph());
   ASSERT_NE(graph, nullptr);
@@ -582,7 +721,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, Form1LongBroadcastChainFoldsToRegisterMe
   ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
 
   AscBackendGraph backend("fused_group_form1_full_pipeline_codegen_ut_host",
-                          {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32}, {ge::DT_FLOAT16});
+                          {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64}, {ge::DT_FLOAT16});
   const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph(false, false, true));
   ASSERT_NE(graph, nullptr);
   optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
@@ -636,7 +775,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, HoistPrefersFusedPrimaryWhenMemberPreced
   platform_info.aiv_num = 48;
   ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
 
-  AscBackendGraph backend("fused_group_member_first_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT32},
+  AscBackendGraph backend("fused_group_member_first_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64},
                           {ge::DT_FLOAT16});
   const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph(false, false, false, true));
   ASSERT_NE(graph, nullptr);
@@ -652,4 +791,210 @@ TEST(IndirectLoadCodegenFusedGroupTest, HoistPrefersFusedPrimaryWhenMemberPreced
   EXPECT_NE(result.kernel.find("register merge"), std::string::npos);
   const auto call_pos = result.kernel.find("AscendC::IndirectLoadSimtFused<FusedBody>(ftgt, fctx");
   ASSERT_NE(call_pos, std::string::npos);
+}
+
+TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetStridedGroupEmitsUbTransit) {
+  // [seq-V2] 按值 FusedCtx 栈预算治理：6 路 kStrided（R=2）动态共享 index 组，按值
+  // 上下文估算超 1094B 阈值（默认每线程 SIMT 通用栈 1152B 的 95%），发射切 UB 中转
+  // ——policy 走 TBuf（fused_pol_tbuf，逐 TBuf 恒 sizeof(Policy)；tiling 侧以内联
+  // 常量预留预算、不落 tiling data 字段）+ GetPhyAddr 转
+  // __ubuf__ 指针、ctx 携带 __ubuf__ 指针字段（params 不进 ctx，MakePolicy 用临时聚合
+  // 初始化）、FusedEval 走分层三件套（层1 坐标分解/层2 index_offset/层3 input_base，
+  // 按视图依赖分层去重）+ 裸字段读（->input_axis_stride，__ubuf__ 指针上成员调用被
+  // 编译器禁止）。2 路既有用例（估算 ≈ 560B）维持按值形态，构成阈值两侧的行为回归；
+  // 8 路动态板级形态的帧 1272B > 1152B 栈击穿（errcode 354）由共享解码从构造上规避
+  // ——分层共享使解码驻留集从 ~19x成员数 塌缩为 ~19x组数 个 u64（板级实测帧 8B），
+  // 且天然覆盖 mixed 几何组（共 index 异表：层1/2 共享，liveness 48 上界）。
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  const size_t member_count = 6UL;
+  std::vector<af::DataType> input_dtypes(member_count, ge::DT_FLOAT16);
+  // [C3 修正] int64 索引 → u64 偏移体 → 6 路 kStrided R2 u64 估算 ≈1112B > 1094B
+  // （2^33 跨度 + 2x 行距强制非稠密驱动 kStrided；历史小宽度 case 估算不过阈值）
+  input_dtypes.push_back(ge::DT_INT64);
+  AscBackendGraph backend("fused_group_ub_ut_host", input_dtypes, {ge::DT_FLOAT16});
+  const auto graph = backend.Finalize(BuildSharedIndexMultiGatherGraph(member_count));
+  ASSERT_NE(graph, nullptr);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  ASSERT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+
+  bool has_simt = false;
+  for (const auto &candidates : scheduled_result.node_idx_to_scheduled_results) {
+    for (const auto &candidate : candidates) {
+      for (const auto &group : candidate.schedule_groups) {
+        for (const auto &impl_graph : group.impl_graphs) {
+          const auto indirect_load = ascgen_utils::indirect_load::FindIndirectLoadNode(impl_graph);
+          if (indirect_load != nullptr &&
+              ascir::GetTemplateIdOrDefault(*indirect_load) == ascir::TemplateId::kIndirectLoadSimt) {
+            has_simt = true;
+          }
+        }
+      }
+    }
+  }
+  ASSERT_TRUE(has_simt) << "Multi gather with shared index should keep the SIMT group candidate";
+
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+  // UB 中转发射特征：__ubuf__ 指针字段、policy 数组 + 整体落 UB、分层三件套（层1
+  // 坐标分解 / 层2 index_offset / 层3 input_base）、裸字段读、公式漂移兜底断言。
+  EXPECT_NE(result.kernel.find("__ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase0>::Policy "
+                               "*policy0;"),
+            std::string::npos);
+  // [TBuf 形态] policy 落 TBuf（VECCALC），经 GetPhyAddr 转 __ubuf__ 指针——函数内
+  // 裸 __ubuf__ 数组已废弃（EE1017 拒绝发射）。
+  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtStorePolicyUb"), std::string::npos);
+  // [params 剥离] transit 时 FusedCtx 不含 params 字段，MakePolicy 用临时聚合初始化
+  // （fctx.paramsK 引用不应出现）。
+  EXPECT_EQ(result.kernel.find("fctx0.params"), std::string::npos);
+  EXPECT_NE(result.kernel.find("::MakePolicy({"), std::string::npos);
+  // [分层共享] kStrided 全员中转组走三级分解（层1/层2 变量函数域声明、层3 块内）：
+  // 层1 DecomposeCoordsUb（FastDiv 链只走一次）、层2 IndexOffsetFromCoordsUb、
+  // 层3 InputBaseFromCoordsUb——整链 GetAddressUb 不再出现在分层形态。
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy0, coords0)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy0, coords0)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("context.policy0->input_axis_stride"), std::string::npos);
+  EXPECT_NE(result.kernel.find("policy size drifted from the seq-V2 estimate model"), std::string::npos);
+  // [transit 档位] 档位纯 schedule 侧单一真值源（PlanSimtEmission 的 demand 模型
+  // 决定），codegen 不做任何封顶改写：6 路合成组 demand 56 ≤ 64 → 512 档。
+  EXPECT_NE(result.kernel.find("kMaxThreadTier = 512U"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("kMaxThreadTier = 256U"), std::string::npos)
+      << "transit group tier must come from the schedule-side plan (single source of truth).";
+  // [共享解码] 6 路视图几何相同（同 shape/strides + 共享 index 张量）→ 单组：一份
+  // TBuf（无 tbuf1）、一次分层三件套（coords/index_offset/input_base 均仅 policy0）、
+  // 一次 stride 读（成员 1..5 拷贝组首值）、同 index 张量成员仅按各自 in 基址复用
+  // 组首 input_offset。分层键 = 视图几何（层1 tag+输出 dims；层2 +index strides；
+  // 层3/全组 +input strides+负索引），天然覆盖 mixed 几何组（共 index 异表：层1/2
+  // 共享、层3 逐组——liveness 12+4+8x4=48，不再回退 152 整链驻留）。
+  // SASS 消融：逐成员独立解码 8 路 = 152 个提升字段驻留（帧 1264B）；共享后 19 个
+  // + floor（mini 实测帧 128B）。
+  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("fused_pol_tbuf1;"), std::string::npos)
+      << "members with identical policy params must share one policy TBuf.";
+  EXPECT_EQ(result.kernel.find("coords1"), std::string::npos)
+      << "identical output views must share one layer-1 coordinate decomposition.";
+  EXPECT_EQ(result.kernel.find("index_offset1"), std::string::npos)
+      << "identical index views must share one layer-2 index_offset.";
+  EXPECT_EQ(result.kernel.find("GetAddressUb(context.policy"), std::string::npos)
+      << "staged (kStrided) transit must not emit whole-chain GetAddressUb calls.";
+  EXPECT_NE(result.kernel.find("h.input_axis_stride1 = h.input_axis_stride0;"), std::string::npos)
+      << "followers must copy the leader's hoisted stride instead of re-reading UB.";
+  EXPECT_NE(result.kernel.find("value1 = context.in1[input_offset0];"), std::string::npos)
+      << "followers must reuse the leader's input_offset (identical geometry).";
+  EXPECT_NE(result.kernel.find("value5 = context.in5[input_offset0];"), std::string::npos);
+  // 调用入口不变：仍走 IndirectLoadSimtFused（ctx 已缩小到指针/标量级，按值安全）。
+  EXPECT_NE(result.kernel.find("AscendC::IndirectLoadSimtFused<FusedBody"), std::string::npos);
+}
+
+TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetMixedInputStridesKeepsLayer12Sharing) {
+  // [分层共享·mixed 几何组] 6 路：成员 0-2 基础 input 视图（2× 行距），成员 3-5 异
+  // input 视图（4× 行距 + 轴步长 2）——同 output/index 视图、异 input 视图。预期：
+  // 层1（坐标分解）单份（coords 仅 0）、层2（index_offset）单份（仅 index_offset0）、
+  // 层3/全组拆两组（tbuf0/tbuf1 各一、input_base0/input_base3 各一、组内 follower
+  // 复用各自组首 input_offset/hoisted stride）。TBuf 预算契约：实分配 = 2×
+  // sizeof(Policy) ≤ tiling 预留（Σ member_count×232）。liveness 期望 12+4+2×4=24
+  // 个提升字段（全共享 20、整链 152）——mixed 组从"拆单成员组回 152"降为 24。
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  const size_t member_count = 6UL;
+  std::vector<af::DataType> input_dtypes(member_count, ge::DT_FLOAT16);
+  input_dtypes.push_back(ge::DT_INT64);
+  AscBackendGraph backend("fused_group_mixed_ut_host", input_dtypes, {ge::DT_FLOAT16});
+  const auto graph = backend.Finalize(BuildSharedIndexMultiGatherGraph(member_count, true));
+  ASSERT_NE(graph, nullptr);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  ASSERT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+  // 分层三件套与组结构。
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy0, coords0)"), std::string::npos);
+  // 层1/层2 仍单份（同 output/index 视图）：无 coords1 / index_offset1。
+  EXPECT_EQ(result.kernel.find("coords1"), std::string::npos)
+      << "mixed group must still share one layer-1 coordinate decomposition.";
+  EXPECT_EQ(result.kernel.find("index_offset1"), std::string::npos)
+      << "mixed group must still share one layer-2 index_offset.";
+  // 层3/全组拆两组：恰两个 TBuf（tbuf0/tbuf1，无 tbuf2），input_base 逐组首。
+  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
+  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf1;"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("fused_pol_tbuf2;"), std::string::npos)
+      << "two distinct input views must produce exactly two full groups.";
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy0, coords0)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy3, coords0)"), std::string::npos)
+      << "the second full group must emit its own layer-3 input_base (leader = member 3).";
+  // 组内 follower 复用各自组首：组 0（成员 1/2），组 1（成员 4/5）。
+  EXPECT_NE(result.kernel.find("value1 = context.in1[input_offset0];"), std::string::npos);
+  EXPECT_NE(result.kernel.find("value4 = context.in4[input_offset3];"), std::string::npos)
+      << "followers of the second group must reuse their own leader's input_offset.";
+  EXPECT_NE(result.kernel.find("h.input_axis_stride1 = h.input_axis_stride0;"), std::string::npos);
+  EXPECT_NE(result.kernel.find("h.input_axis_stride4 = h.input_axis_stride3;"), std::string::npos);
+  // TBuf 预算契约：逐 TBuf 恒 sizeof(Policy)（不放大到组总量）。
+  EXPECT_EQ(result.kernel.find("fused_pol_sz"), std::string::npos)
+      << "per-TBuf size must be the exact sizeof(Policy), not the whole-group total.";
+}
+
+TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetAxisStrideDiffStillSharesLayer12) {
+  // [层1 键收窄回归] 轴步长静态 1 vs 2（常量表达式 → case 标签 InputAxisStride
+  // 1ULL/2ULL 不同、全组键必然拆分），但坐标分解只用输出 dims——键收窄后层1/层2
+  // 仍共享（coords/index_offset 各单份），层3/全组按 input 拆两组。收窄前该形态
+  // 层1 会随标签分裂出 coords1（本用例第一版失败现场）。
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  const size_t member_count = 6UL;
+  std::vector<af::DataType> input_dtypes(member_count, ge::DT_FLOAT16);
+  input_dtypes.push_back(ge::DT_INT64);
+  AscBackendGraph backend("fused_group_axisstride_ut_host", input_dtypes, {ge::DT_FLOAT16});
+  const auto graph = backend.Finalize(BuildSharedIndexMultiGatherGraph(member_count, false, true));
+  ASSERT_NE(graph, nullptr);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  ASSERT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+  // 层1/层2 仍共享：无 coords1 / index_offset1（标签 InputAxisStride 1 vs 2 不再
+  // 参与层1 键）。
+  EXPECT_EQ(result.kernel.find("coords1"), std::string::npos)
+      << "axis-stride difference (static tag field) must not split layer-1 coords sharing.";
+  EXPECT_EQ(result.kernel.find("index_offset1"), std::string::npos)
+      << "axis-stride difference must not split layer-2 index_offset sharing.";
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy0, coords0)"), std::string::npos);
+  // 层3/全组按 input 拆两组：tbuf0/tbuf1 各一、无 tbuf2，input_base 逐组首。
+  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
+  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf1;"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("fused_pol_tbuf2;"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy0, coords0)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy3, coords0)"), std::string::npos);
+  // 组内 follower 复用各自组首的 input_offset 与 hoisted stride。
+  EXPECT_NE(result.kernel.find("value1 = context.in1[input_offset0];"), std::string::npos);
+  EXPECT_NE(result.kernel.find("value4 = context.in4[input_offset3];"), std::string::npos);
+  EXPECT_NE(result.kernel.find("h.input_axis_stride1 = h.input_axis_stride0;"), std::string::npos);
+  EXPECT_NE(result.kernel.find("h.input_axis_stride4 = h.input_axis_stride3;"), std::string::npos);
 }

@@ -500,22 +500,21 @@ enum class ReduceTemplateType {
 
 #### 3. Template Selection Logic
 
+`GeneratorTask` generates several template candidates for every graph that contains a reduce, and the final template is chosen by the UB filter and the runtime scoring:
+
 ```cpp
 Status ReducePartitionCaseGenerator::GeneratorTask(...) {
-  bool is_norm_like_reduce = optimize::NormLikeReduceChecker::IsNormLikeReduceGraph(optimize_graph);
-
-  if (is_norm_like_reduce) {
-    // Norm-like scenario: generate only AllLoad template
-    GELOGI("Graph satisfies norm-like reduce, only generate AllLoad tasks");
-    GE_CHK_STATUS_RET(GeneratorAllLoadTask(optimize_graph, tasks));
-  } else {
-    // Non-Norm-like scenario: generate all template types
-    GE_CHK_STATUS_RET(GeneratorGeneralTask(optimize_graph, tasks));    // Common
-    GE_CHK_STATUS_RET(GeneratorRCoreTask(optimize_graph, tasks));      // RCore
-    GE_CHK_STATUS_RET(GeneratorAllLoadTask(optimize_graph, tasks));    // AllLoad
-  }
+  GE_CHK_STATUS_RET(GeneratorGeneralTask(optimize_graph, tasks));    // Common
+  GE_CHK_STATUS_RET(GeneratorRCoreTask(optimize_graph, tasks));      // RCore (skipped for force AllLoad or ArgReduce with multiple R axes)
+  GE_CHK_STATUS_RET(GeneratorNormRecomputeTask(optimize_graph, tasks));  // NormRecompute (norm recompute scenarios only)
+  GE_CHK_STATUS_RET(GeneratorAllLoadTask(optimize_graph, tasks));    // AllLoad
 }
 ```
+
+**Ordered reduce of native LayerNorm**: the native LayerNorm lowered by GE marks its reduce `Sum` with `native_layernorm_reduce`. The ordered accumulation of this reduce (`ReduceSumOrdered64`) only holds in the AllLoad template, so AllLoad must be preferred in the final selection. AllLoad, however, requires the whole row to fit in UB and is dropped by `StaticUbTemplateFilter` when the row is too large. To avoid ending up without any template, such graphs still generate all candidates, and `ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm` runs after the UB filter:
+
+- An AllLoad candidate survives: only AllLoad candidates are kept, so the performance scoring cannot change the aligned numerics.
+- AllLoad candidates are dropped: the remaining candidates are kept as the fallback, the reduce falls back to the generic multi-round accumulation, and the result is no longer bit-aligned with the standalone operator.
 
 #### 4. Three Templates in Detail
 

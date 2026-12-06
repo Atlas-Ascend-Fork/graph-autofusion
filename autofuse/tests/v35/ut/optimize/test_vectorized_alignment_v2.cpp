@@ -959,4 +959,77 @@ TEST_F(VectorizedAlignmentUTV2, non_simt_indirect_load_keeps_compact_strides) {
     EXPECT_EQ(node->outputs[0].attr.vectorized_strides, compact);
   }
 }
+
+namespace {
+af::AscGraph BuildSplitAlignmentBarrierGraph() {
+  af::AscGraph graph("split_compact_alignment_barrier");
+  const af::Expression rows = af::Symbol(8);
+  const af::Expression split_outer = af::Symbol(64);
+  const af::Expression split_piece = af::Symbol(32);
+  const af::Expression tail = af::Symbol(19);
+  auto z0 = graph.CreateAxis("z0", rows);
+  auto z1 = graph.CreateAxis("z1", split_outer);
+  auto z2 = graph.CreateAxis("z2", tail);
+  const std::vector<af::AxisId> axes = {z0.id, z1.id, z2.id};
+
+  af::ascir_op::Data data("data", graph);
+  data.y.dtype = af::DT_FLOAT;
+  data.attr.api.type = af::ApiType::kAPITypeBuffer;
+
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  load.attr.sched.axis = axes;
+  load.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load.y.dtype = af::DT_FLOAT;
+  *load.y.axis = axes;
+  *load.y.repeats = {rows, split_outer, tail};
+  *load.y.strides = {split_outer * tail, tail, One};
+  *load.y.vectorized_axis = axes;
+
+  af::ascir_op::Split split("split");
+  split.InstanceOutputy(2U);
+  split.x = load.y;
+  split.attr.sched.axis = axes;
+  split.attr.api.compute_type = af::ComputeType::kComputeSplit;
+  for (uint32_t i = 0U; i < 2U; ++i) {
+    split.y[i].dtype = af::DT_FLOAT;
+    *split.y[i].axis = axes;
+    *split.y[i].repeats = {rows, split_piece, tail};
+    *split.y[i].strides = {split_piece * tail, tail, One};
+    *split.y[i].vectorized_axis = axes;
+  }
+
+  af::ascir_op::Store store("store");
+  store.x = split.y[0];
+  store.attr.sched.axis = axes;
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+  store.y.dtype = af::DT_FLOAT;
+  *store.y.axis = axes;
+  *store.y.repeats = {rows, split_piece, tail};
+  // 尾轴 stride != 1，触发 Store 离散写对齐推导，向下游发起反向对齐。
+  *store.y.strides = {split_piece * tail, tail, af::Symbol(2)};
+  *store.y.vectorized_axis = axes;
+  return graph;
+}
+}  // namespace
+
+TEST_F(VectorizedAlignmentUTV2, split_keeps_compact_layout_when_downstream_pulls_alignment) {
+  af::AscGraph graph = BuildSplitAlignmentBarrierGraph();
+  ASSERT_EQ(AlignmentHandler::AlignVectorizedStrides(graph), af::SUCCESS);
+
+  // Split 输入必须保持紧凑，不能被下游对齐反向传播垫整。
+  const std::vector<af::Expression> compact_input = {af::Symbol(64) * af::Symbol(19), af::Symbol(19), One};
+  EXPECT_EQ(graph.FindNode("load")->outputs[0].attr.vectorized_strides, compact_input);
+  // Split 输出同样保持紧凑。
+  const std::vector<af::Expression> compact_output = {af::Symbol(32) * af::Symbol(19), af::Symbol(19), One};
+  for (uint32_t i = 0U; i < 2U; ++i) {
+    EXPECT_EQ(graph.FindNode("split")->outputs[i].attr.vectorized_strides, compact_output);
+  }
+  // 下游 aligned 需求由 Split 输出边上的 Pad 满足。
+  auto store_node = graph.FindNode("store");
+  ASSERT_NE(store_node, nullptr);
+  auto pad_node = store_node->inputs[0].anchor.GetOwnerNode();
+  ASSERT_NE(pad_node, nullptr);
+  EXPECT_EQ(pad_node->GetType(), af::ascir_op::Pad::Type);
+}
 }  // namespace optimize

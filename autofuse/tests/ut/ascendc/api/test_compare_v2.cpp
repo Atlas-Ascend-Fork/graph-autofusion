@@ -150,6 +150,59 @@ class TestApiCompareV2UT : public testing::Test {
     return diff_count;
   }
 
+  // float/half 的 NE 多行比较：行宽超过一个 repeat 时，NaN 修正分支逐 repeat 读取源操作数，
+  // 行间偏移必须按 input_last_dim_stride 前进
+  template <typename I>
+  static void TensorCompareV2NeMultiRepeatRowTest(uint32_t row_size) {
+    constexpr uint32_t rows = 4;
+    const uint32_t size = rows * row_size;
+    TensorCompareV2InputParam<uint8_t, I> param{};
+    param.size = size;
+    param.y = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * size));
+    param.exp = static_cast<bool *>(AscendC::GmAlloc(sizeof(bool) * size));
+    param.src0 = static_cast<I *>(AscendC::GmAlloc(sizeof(I) * size));
+    param.src1 = static_cast<I *>(AscendC::GmAlloc(sizeof(I) * size));
+    for (uint32_t i = 0; i < size; i++) {
+      param.src0[i] = static_cast<I>(i % 7);
+      param.src1[i] = (i % 5 == 0) ? param.src0[i] : static_cast<I>(i % 7 + 1);
+      param.exp[i] = param.src0[i] != param.src1[i];
+    }
+
+    auto kernel = [&param, row_size, rows] {
+      const uint32_t input_stride = AlignUp(row_size, ONE_BLK_SIZE / sizeof(I));
+      const uint32_t output_stride = AlignUp(row_size, ONE_BLK_SIZE / sizeof(uint8_t));
+      TPipe tpipe;
+      TBuf<TPosition::VECCALC> x1buf, x2buf, ybuf, tmp;
+      tpipe.InitBuffer(x1buf, sizeof(I) * rows * input_stride);
+      tpipe.InitBuffer(x2buf, sizeof(I) * rows * input_stride);
+      tpipe.InitBuffer(ybuf, rows * output_stride);
+      tpipe.InitBuffer(tmp, TMP_UB_SIZE);
+      auto lhs = x1buf.Get<I>();
+      auto rhs = x2buf.Get<I>();
+      auto output = ybuf.Get<uint8_t>();
+      auto scratch = tmp.Get<uint8_t>();
+      for (uint32_t row = 0; row < rows; ++row) {
+        auto lhs_row = lhs[row * input_stride];
+        auto rhs_row = rhs[row * input_stride];
+        GmToUb(lhs_row, param.src0 + row * row_size, row_size);
+        GmToUb(rhs_row, param.src1 + row * row_size, row_size);
+      }
+      CompareExtend<I, CMPMODE::NE>(output, lhs, rhs, rows, row_size, input_stride, output_stride, scratch);
+      for (uint32_t row = 0; row < rows; ++row) {
+        auto output_row = output[row * output_stride];
+        UbToGm(param.y + row * row_size, output_row, row_size);
+      }
+    };
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+
+    EXPECT_EQ(Valid(param.y, param.exp, param.size), 0);
+    AscendC::GmFree(param.y);
+    AscendC::GmFree(param.exp);
+    AscendC::GmFree(param.src0);
+    AscendC::GmFree(param.src1);
+  }
+
   template <CMPMODE mode, typename O, typename I>
   static void TensorCompareV2Test(uint32_t size, float def_src1 = 4.5) {
     TensorCompareV2InputParam<O, I> param{};
@@ -512,6 +565,18 @@ TEST_F(TestApiCompareV2UT, CompareV2_Ne_input_tensor_int32_output_uint8) {
                                                      sizeof(int32_t));
   TensorCompareV2Test<CMPMODE::NE, uint8_t, int32_t>((ONE_REPEAT_BYTE_SIZE + ONE_BLK_SIZE + sizeof(int32_t)) /
                                                      sizeof(int32_t));
+}
+
+// 场景2.1：NE-float 多行，行宽为 2 个整 repeat，以及 1 个整 repeat 加余数
+TEST_F(TestApiCompareV2UT, CompareV2_Ne_input_tensor_float_multi_repeat_row_output_uint8) {
+  TensorCompareV2NeMultiRepeatRowTest<float>(2 * ONE_REPEAT_BYTE_SIZE / sizeof(float));
+  TensorCompareV2NeMultiRepeatRowTest<float>(ONE_REPEAT_BYTE_SIZE / sizeof(float) + ONE_BLK_SIZE / sizeof(float));
+}
+
+// 场景2.2：NE-half 多行，行宽为 2 个整 repeat，以及 1 个整 repeat 加余数
+TEST_F(TestApiCompareV2UT, CompareV2_Ne_input_tensor_half_multi_repeat_row_output_uint8) {
+  TensorCompareV2NeMultiRepeatRowTest<half>(2 * ONE_REPEAT_BYTE_SIZE / sizeof(half));
+  TensorCompareV2NeMultiRepeatRowTest<half>(ONE_REPEAT_BYTE_SIZE / sizeof(half) + ONE_BLK_SIZE / sizeof(half));
 }
 
 // 场景3：LE-int32

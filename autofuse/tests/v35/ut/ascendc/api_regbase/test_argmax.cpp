@@ -1033,6 +1033,19 @@ TEST(TestApiArgmax, RAVectorWithValueInt64) {
   }
 }
 
+// int64 index-only RA：A（输出列数）< 32 时走 ArgReduceRaNarrowI64 精确快路径，索引仍以 int32 输出。
+TEST(TestApiArgmax, NarrowRaInt64IndexOnly) {
+  for (uint32_t rows : {1U, 2U, 7U, 16U, 31U}) {
+    for (uint32_t columns : {1U, 2U, 33U, 65U}) {
+      RunArgmax<int64_t, true>(columns, false, 0, rows);
+    }
+  }
+  // validR 尾块：物理 R 大于有效 R 时，padding 不得进入窄路径比较。
+  for (uint32_t rows : {1U, 7U, 31U}) {
+    RunArgmax<int64_t, true>(32U, false, 9U, rows);
+  }
+}
+
 TEST(TestApiArgmax, WithValueARValidRBoundaries) {
   // A larger physical stride must not admit padding into full-block loads or the tail.
   for (uint32_t validR : {1U, 63U, 64U, 65U, 191U, 192U, 193U, 256U}) {

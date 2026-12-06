@@ -978,6 +978,47 @@ TEST_F(TestApiWhereUT, Where_float_normal) {
   WhereNormalTest<float>(71, (ONE_BLK_SIZE - sizeof(float)) / sizeof(float));
   WhereNormalTest<float>(71, (ONE_REPEAT_BYTE_SIZE - ONE_BLK_SIZE) / sizeof(float));
 }
+
+// 非 WhereExtend 路径（stride 字节数达到 MAX_VALID_STRIDE_BYTES=8192B）：
+// 用逐行变化的数据校验跨行 input stride 生效，覆盖 input0_stride/input1_stride
+// 仅在 WhereExtend 分支赋值、导致非 extend 路径恒为 0 的回归。
+TEST_F(TestApiWhereUT, Where_float_normal_large_stride) {
+  using T = float;
+  constexpr uint32_t kM = 2;
+  constexpr uint32_t kN = 2048;  // kN * sizeof(float) = 8192B，触发非 WhereExtend 路径
+  constexpr uint32_t kStride = kN;
+  WhereInputParam<T> param{};
+  param.m = kM;
+  param.size = kN;
+  param.x2_size = kN;
+  param.x3_size = kN;
+  param.y_stride = param.x1_stride = param.x2_stride = param.x3_stride = kStride;
+  param.y = (T *)AscendC::GmAlloc(sizeof(T) * kStride * kM);
+  param.x1 = (uint8_t *)AscendC::GmAlloc(sizeof(uint8_t) * kStride * kM);
+  param.x2 = (T *)AscendC::GmAlloc(sizeof(T) * kStride * kM);
+  param.x3 = (T *)AscendC::GmAlloc(sizeof(T) * kStride * kM);
+  param.exp = (T *)AscendC::GmAlloc(sizeof(T) * kStride * kM);
+  for (uint32_t k = 0; k < kM; k++) {
+    for (uint32_t i = 0; i < kN; i++) {
+      param.x1[k * kStride + i] = static_cast<uint8_t>(i % 2);
+      param.x2[k * kStride + i] = static_cast<T>(1000 * k + i);
+      param.x3[k * kStride + i] = static_cast<T>(-(1000 * k + i) - 1);
+      param.exp[k * kStride + i] =
+          param.x1[k * kStride + i] == 1 ? param.x2[k * kStride + i] : param.x3[k * kStride + i];
+    }
+  }
+
+  auto kernel = [&param]() { InvokeNormalKernel<T>(param); };
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1);
+
+  EXPECT_EQ(NormalValid(param), 0);
+  AscendC::GmFree(param.y);
+  AscendC::GmFree(param.x1);
+  AscendC::GmFree(param.x2);
+  AscendC::GmFree(param.x3);
+  AscendC::GmFree(param.exp);
+}
 TEST_F(TestApiWhereUT, Where_half_normal) {
   WhereNormalTest<half>(1, ONE_BLK_SIZE / sizeof(half));
   WhereNormalTest<half>(1, ONE_REPEAT_BYTE_SIZE / sizeof(half));

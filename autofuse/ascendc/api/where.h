@@ -936,12 +936,12 @@ inline __aicore__ void Where(const AscendC::LocalTensor<T> &dst, const AscendC::
       params.rpt_params.src1RepStride = input1_last_axis_stride * sizeof(T2) / ONE_BLK_SIZE;
     }
   }
+  params.input0_stride = input0_last_axis_stride;
+  params.input1_stride = input1_last_axis_stride;
   if (useWhereExtend) {
     params.rpt_params.dstRepStride = output_last_axis_stride * sizeof(T) / ONE_BLK_SIZE;
     params.output_stride = output_last_axis_stride;
     params.mask_stride = mask_last_axis_stride;
-    params.input0_stride = input0_last_axis_stride;
-    params.input1_stride = input1_last_axis_stride;
     WhereExtend(dst, mask, src0, src1, first_axis, last_axis, params);
   } else {
     for (uint32_t i = 0; i < first_axis; i++) {

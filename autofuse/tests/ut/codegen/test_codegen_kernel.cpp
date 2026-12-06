@@ -3950,6 +3950,164 @@ TEST(CodegenKernel, CompareApiCallNotThrowingForWithX2IsUbScalar) {
   EXPECT_EQ(kernel.ParseOptimizeInfo(load2, load->outputs[0]), af::FAILED);
 }
 
+static void AddInt64OrderingCompareNodes(af::AscGraph &graph, std::vector<af::Expression> &sizes,
+                                         std::vector<af::Axis> &axes) {
+  auto s0 = graph.CreateSizeVar("s0");
+  auto s1 = graph.CreateSizeVar("s1");
+  auto s2 = graph.CreateSizeVar("s2");
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  sizes = {s0, s1, s2};
+  axes = {z0, z1, z2};
+
+  Data x_op("x", graph);
+  Data x_op2("x2", graph);
+  Load load_op("load");
+  Load load_op2("load2");
+  af::ascir_op::Le le_op("le");
+  graph.AddNode(load_op);
+  graph.AddNode(load_op2);
+  graph.AddNode(le_op);
+
+  load_op.x = x_op.y;
+  load_op.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.repeats = {s0, s1, s2};
+  *load_op.y.strides = {s1 * s2, s2, One};
+
+  load_op2.x = x_op2.y;
+  load_op2.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op2.y.axis = {z0.id, z1.id, z2.id};
+  *load_op2.y.repeats = {s0, s1, s2};
+  *load_op2.y.strides = {s1 * s2, s2, One};
+
+  le_op.x1 = load_op.y;
+  le_op.x2 = load_op2.y;
+  *le_op.y.axis = {z0.id, z1.id, z2.id};
+  *le_op.y.repeats = {s0, s1, s2};
+  *le_op.y.strides = {s1 * s2, s2, One};
+}
+
+static void SetInt64OrderingCompareNodeAttrs(af::AscGraph &graph, const std::vector<af::Expression> &sizes,
+                                             const std::vector<af::Axis> &axes) {
+  auto load = graph.FindNode("load");
+  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load->attr.api.type = af::ApiType::kAPITypeCompute;
+  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load->attr.sched.loop_axis = axes[0].id;
+
+  auto load2 = graph.FindNode("load2");
+  load2->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load2->attr.api.type = af::ApiType::kAPITypeCompute;
+  load2->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load2->attr.sched.loop_axis = axes[0].id;
+
+  load->outputs[0].attr.vectorized_axis = {axes[1].id, axes[2].id};
+  load->outputs[0].attr.vectorized_strides = {sizes[2], One};
+  load->outputs[0].attr.dtype = ge::DT_INT64;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.tensor_id = 0;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load->outputs[0].attr.que.id = 1;
+  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  load2->outputs[0].attr.vectorized_axis = {axes[1].id, axes[2].id};
+  load2->outputs[0].attr.vectorized_strides = {sizes[2], One};
+  load2->outputs[0].attr.dtype = ge::DT_INT64;
+  load2->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load2->outputs[0].attr.mem.tensor_id = 1;
+  load2->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load2->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load2->outputs[0].attr.que.id = 1;
+  load2->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  auto le = graph.FindNode("le");
+  le->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  le->attr.api.type = af::ApiType::kAPITypeCompute;
+  le->attr.api.unit = af::ComputeUnit::kUnitVector;
+  le->attr.sched.loop_axis = axes[0].id;
+  le->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+  le->outputs[0].attr.vectorized_axis = {axes[1].id, axes[2].id};
+  le->outputs[0].attr.vectorized_strides = {sizes[2], One};
+  le->outputs[0].attr.dtype = ge::DT_INT64;
+  le->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  le->outputs[0].attr.mem.tensor_id = 3;
+  le->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  le->outputs[0].attr.que.id = 2;
+  le->outputs[0].attr.opt.merge_scope = af::kIdNone;
+}
+
+static void InitInt64OrderingCompareTpipe(af::AscGraph &graph, codegen::Tiler &tiler, codegen::TPipe &tpipe,
+                                          const std::vector<af::Expression> &sizes, const std::vector<af::Axis> &axes) {
+  auto load = graph.FindNode("load");
+  auto load2 = graph.FindNode("load2");
+  auto le = graph.FindNode("le");
+  tpipe.CollectQues(graph);
+  tpipe.AddTensor(load->outputs[0]);
+  std::string dtype_name;
+  codegen::Tensor::DtypeName(load2->outputs[0].attr.dtype, dtype_name);
+  codegen::Tensor t(load2->outputs[0], dtype_name, "t");
+  EXPECT_EQ(t.Init(), 0);
+  t.need_gen_get_value_of_ub_scalar = true;
+  t.is_ub_scalar = true;
+  EXPECT_EQ(tpipe.AddTensor(t), 0);
+  tpipe.AddTensor(le->outputs[0]);
+
+  tiler.AddAxis(axes[0]);
+  tiler.AddAxis(axes[1]);
+  tiler.AddAxis(axes[2]);
+  tiler.AddSizeVar(af::SizeVar(sizes[0]));
+  tiler.AddSizeVar(af::SizeVar(sizes[1]));
+  tiler.AddSizeVar(af::SizeVar(sizes[2]));
+}
+
+TEST(CodegenKernel, CompareApiCallInt64OrderingWithX2IsUbScalarNotThrowingFor) {
+  af::AscGraph graph("test_graph");
+  std::vector<af::Expression> sizes;
+  std::vector<af::Axis> axes;
+  AddInt64OrderingCompareNodes(graph, sizes, axes);
+  SetInt64OrderingCompareNodeAttrs(graph, sizes, axes);
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  InitInt64OrderingCompareTpipe(graph, tiler, tpipe, sizes, axes);
+
+  auto load = graph.FindNode("load");
+  auto load2 = graph.FindNode("load2");
+  auto le = graph.FindNode("le");
+  std::vector<af::AxisId> current_axis;
+  current_axis.push_back(axes[0].id);
+
+  codegen::ApiTensor x1;
+  codegen::ApiTensor x2;
+  x1.id = load->outputs[0].attr.mem.tensor_id;
+  x2.id = load2->outputs[0].attr.mem.tensor_id;
+
+  for (const std::string &mode : {"LE", "GT", "GE"}) {
+    codegen::CompareApiCall call(mode);
+    EXPECT_EQ(call.Init(le), 0);
+    call.inputs.push_back(&x1);
+    call.inputs.push_back(&x2);
+
+    std::string result;
+    call.Generate(tpipe, current_axis, result);
+    EXPECT_EQ(result, "CompareExtend<int64_t, CMPMODE::" + mode +
+                          ">(local_3[0], local_0[0], local_1[0], 1, local_0_actual_size, 0, 0, tmp_buf_0, "
+                          "ONE_BLK_SIZE);\n");
+  }
+
+  codegen::CompareApiCall eq_call("EQ");
+  EXPECT_EQ(eq_call.Init(le), 0);
+  eq_call.inputs.push_back(&x1);
+  eq_call.inputs.push_back(&x2);
+
+  std::string eq_result;
+  eq_call.Generate(tpipe, current_axis, eq_result);
+  EXPECT_EQ(eq_result, std::string{"CompareScalarExtend(local_3[0], local_0[0], (int64_t)local_1_ub_scalar, "
+                                   "CMPMODE::EQ, local_0_actual_size, tmp_buf_0);\n"});
+}
+
 // 测试isnan api不外抛for循环的场景
 TEST(CodegenKernel, IsnanExtendNotThrowingFor) {
   af::AscGraph graph("test_graph");

@@ -58,6 +58,13 @@ __aicore__ inline void ArgReduceInput(const LocalTensor<int32_t> &indexDst, cons
                                                                        true);
       return;
     }
+    if constexpr (sizeof(U) == sizeof(int64_t)) {
+      if (dimA < vlSize) {
+        asc_vf_call<ArgReduceRaNarrowI64<withValue, isMax>>((__ubuf__ int32_t *)indexDst.GetPhyAddr(), input, dimA,
+                                                            dimR, indexBase, actualR, valueDst, actualA);
+        return;
+      }
+    }
     if (dimA >= vlSize || (actualR <= vlSize && actualR <= 2U * dimA)) {
       asc_vf_call<ArgReduceRaImpl<U, withValue, isMax>>(dst, input, dimA, actualR, indexBase, valueDst);
       return;

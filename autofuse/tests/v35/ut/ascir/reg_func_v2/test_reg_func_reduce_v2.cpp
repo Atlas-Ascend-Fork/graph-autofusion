@@ -325,8 +325,10 @@ TEST_F(CalcReduceTmpSizeV2Test, CalcReduceTmpSize_test_1) {
   ASSERT_EQ(result.size(), 2);
 }
 
-TEST_F(CalcReduceTmpSizeV2Test, ArgmaxInt64ValueBuffersUseEightBytes) {
-  for (const std::string type : {"ArgmaxWithValue", "ArgMaxMultiRPhase1"}) {
+// int64 value 的 index tmp 需要同时容纳 int32 输出与归约内部的 int64 暂存，
+// value tmp 仍按每个元素 8B 计；index-only 与 WithValue/Phase1 都要覆盖。
+TEST_F(CalcReduceTmpSizeV2Test, ArgmaxInt64TmpBuffersIncludeIndexScratch) {
+  for (const std::string type : {"Argmax", "ArgmaxWithValue", "ArgMaxMultiRPhase1"}) {
     af::AscGraph graph("argmax_int64_tmp");
     Expression s1;
     Expression s2;
@@ -347,7 +349,9 @@ TEST_F(CalcReduceTmpSizeV2Test, ArgmaxInt64ValueBuffersUseEightBytes) {
     }
     ASSERT_NE(index_tmp, nullptr);
     ASSERT_NE(value_tmp, nullptr);
-    EXPECT_EQ(value_tmp->size, index_tmp->size * af::Symbol(2));
+    const auto aligned_a = sym::Align(s1, 8);
+    EXPECT_TRUE(sym::AssertSymbolEq(value_tmp->size, aligned_a * af::Symbol(8), __FILE__, __LINE__));
+    EXPECT_TRUE(sym::AssertSymbolEq(index_tmp->size, aligned_a * af::Symbol(12), __FILE__, __LINE__));
   }
 }
 

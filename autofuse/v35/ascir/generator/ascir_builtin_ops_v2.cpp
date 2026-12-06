@@ -1100,7 +1100,7 @@ REG_ASC_IR(MaskedFill)
 REG_ASC_IR(Ub2ub).Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::Ub2ubAscIrAttImplV2>(),
                                          af::ascir::AscIrImplCreator<af::ascir::Ub2ubAscIrCodegenImplV2>(),
                                          {{"T", TensorType{DT_INT8, DT_UINT8, DT_INT16, DT_UINT16, DT_INT32, DT_UINT32,
-                                                           DT_INT64, DT_UINT64, DT_FLOAT16, DT_FLOAT}}}});
+                                                           DT_INT64, DT_UINT64, DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
 REG_ASC_IR(LeakyRelu).Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::LeakyReluAscIrAttImplV2>(),
                                              af::ascir::AscIrImplCreator<af::ascir::LeakyReluAscIrCodegenImplV2>(),

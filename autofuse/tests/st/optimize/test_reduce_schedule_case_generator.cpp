@@ -14,6 +14,7 @@
 #include "ascir_ops.h"
 #include "asc_graph_builder.h"
 #include "common_utils.h"
+#include "schedule_result.h"
 #include "task_generator/reduce_schedule_case_generator.h"
 
 using namespace af::ascir_op;
@@ -127,6 +128,28 @@ af::AscGraph ConstructSoftmaxUnchangedTailRepeatFourAxis(const std::string &name
   output_op.ir_attr.SetIndex(0);
   return graph;
 }
+
+ascir::ScheduledResult MakeReduceTemplateResult(const af::AscGraph &graph, bool is_all_load) {
+  ascir::ScheduledResult result;
+  result.is_reduce_mem_reuse = is_all_load;
+  ascir::ScheduleGroup group;
+  group.impl_graphs.emplace_back(graph.GetName().c_str());
+  EXPECT_TRUE(group.impl_graphs.back().CopyFrom(graph));
+  result.schedule_groups.emplace_back(std::move(group));
+  return result;
+}
+
+void AppendReduceTemplates(ascir::FusedScheduledResult &fused, const af::AscGraph &graph, size_t common_count,
+                           size_t all_load_count) {
+  std::vector<ascir::ScheduledResult> results;
+  for (size_t i = 0U; i < common_count; ++i) {
+    results.emplace_back(MakeReduceTemplateResult(graph, false));
+  }
+  for (size_t i = 0U; i < all_load_count; ++i) {
+    results.emplace_back(MakeReduceTemplateResult(graph, true));
+  }
+  fused.node_idx_to_scheduled_results.emplace_back(std::move(results));
+}
 }  // namespace
 
 TEST(ReduceScheduleCaseGeneratorSt, TestReduce_AllLoadTailReduceFourAxis) {
@@ -138,14 +161,14 @@ TEST(ReduceScheduleCaseGeneratorSt, TestReduce_AllLoadTailReduceFourAxis) {
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
 }
 
-TEST(ReduceScheduleCaseGeneratorSt, TestReduce_NativeLayerNormFullTailAllLoadOnly) {
+TEST(ReduceScheduleCaseGeneratorSt, TestReduce_NativeLayerNormFullTailKeepsCommonFallback) {
   auto graph = ConstructReduceTailFullLoadFourAxis("REDUCE_NATIVE_LAYERNORM_FULL_TAIL", 1);
   std::vector<ScheduleTask> tasks;
   ReducePartitionCaseGenerator generator;
   OptimizerOptions options;
   ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
-  ASSERT_EQ(tasks.size(), 1U);
-  EXPECT_EQ(tasks[0].reduce_type, ReduceTemplateType::kAllLoad);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
 }
 
 TEST(ReduceScheduleCaseGeneratorSt, TestReduce_AllLoadSoftmaxUnchangedTailRepeat) {
@@ -189,5 +212,38 @@ TEST(ReduceScheduleCaseGeneratorSt, TestReduce_NormRecomputeNestedForkResidualLo
   EXPECT_FALSE(HasTemplateSemanticName(tasks, ascgen_utils::template_semantic::kReduceNormRecompute));
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
+}
+
+TEST(ReduceScheduleCaseGeneratorSt, TestPreferAllLoadForOrderedLayerNorm_DropsOtherTemplatesWhenAllLoadSurvives) {
+  auto graph = ConstructReduceTailFullLoadFourAxis("NATIVE_LAYERNORM_PREFER_ALL_LOAD", 1);
+  ascir::FusedScheduledResult fused;
+  AppendReduceTemplates(fused, graph, 2U, 1U);
+  ASSERT_EQ(ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(fused), af::SUCCESS);
+  const auto &kept = fused.node_idx_to_scheduled_results[0];
+  ASSERT_EQ(kept.size(), 1U);
+  EXPECT_TRUE(kept[0].is_reduce_mem_reuse);
+}
+
+TEST(ReduceScheduleCaseGeneratorSt, TestPreferAllLoadForOrderedLayerNorm_KeepsFallbackWithoutAllLoad) {
+  auto graph = ConstructReduceTailFullLoadFourAxis("NATIVE_LAYERNORM_WITHOUT_ALL_LOAD", 1);
+  ascir::FusedScheduledResult fused;
+  AppendReduceTemplates(fused, graph, 2U, 0U);
+  ASSERT_EQ(ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(fused), af::SUCCESS);
+  const auto &kept = fused.node_idx_to_scheduled_results[0];
+  ASSERT_EQ(kept.size(), 2U);
+  EXPECT_FALSE(kept[0].is_reduce_mem_reuse);
+  EXPECT_FALSE(kept[1].is_reduce_mem_reuse);
+}
+
+TEST(ReduceScheduleCaseGeneratorSt, TestPreferAllLoadForOrderedLayerNorm_IgnoresGraphsWithoutNativeLayerNorm) {
+  auto plain_graph = ConstructReduceTailFullLoadFourAxis("PLAIN_REDUCE_PREFER_ALL_LOAD");
+  auto graph = ConstructReduceTailFullLoadFourAxis("NATIVE_LAYERNORM_PREFER_ALL_LOAD_SECOND_NODE", 1);
+  ascir::FusedScheduledResult fused;
+  AppendReduceTemplates(fused, plain_graph, 1U, 1U);
+  AppendReduceTemplates(fused, graph, 1U, 1U);
+  ASSERT_EQ(ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(fused), af::SUCCESS);
+  EXPECT_EQ(fused.node_idx_to_scheduled_results[0].size(), 2U);
+  ASSERT_EQ(fused.node_idx_to_scheduled_results[1].size(), 1U);
+  EXPECT_TRUE(fused.node_idx_to_scheduled_results[1][0].is_reduce_mem_reuse);
 }
 }  // namespace optimize

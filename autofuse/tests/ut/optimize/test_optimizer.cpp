@@ -428,6 +428,81 @@ TEST_F(TestOptimizer, OffsetStoreCopyGroupsRespectParallelCoreBudget) {
   EXPECT_FALSE(result.enable_group_parallel);
 }
 
+static af::AscGraph CreateNativeLayerNormReduceGraph(const std::string &name, int64_t tail_size) {
+  af::AscGraph graph(name.c_str());
+  auto s0 = graph.CreateSizeVar("s0");
+  const af::Expression tail = af::Symbol(tail_size);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", tail);
+
+  Data x_op("x", graph);
+  x_op.y.dtype = ge::DT_FLOAT;
+  x_op.ir_attr.SetIndex(0);
+
+  Load load_op("load");
+  load_op.x = x_op.y;
+  load_op.attr.sched.axis = {z0.id, z1.id};
+  *load_op.y.axis = {z0.id, z1.id};
+  *load_op.y.repeats = {s0, tail};
+  *load_op.y.strides = {tail, af::ops::One};
+  load_op.y.dtype = ge::DT_FLOAT;
+
+  Sum sum_op("sum");
+  sum_op.ir_attr.SetNative_layernorm_reduce(true);
+  sum_op.x = load_op.y;
+  sum_op.attr.sched.axis = {z0.id, z1.id};
+  *sum_op.y.axis = {z0.id, z1.id};
+  *sum_op.y.repeats = {s0, af::ops::One};
+  *sum_op.y.strides = {af::ops::One, af::ops::Zero};
+  sum_op.y.dtype = ge::DT_FLOAT;
+
+  Store store_op("store");
+  store_op.x = sum_op.y;
+  store_op.attr.sched.axis = {z0.id, z1.id};
+  *store_op.y.axis = {z0.id, z1.id};
+  *store_op.y.repeats = {s0, af::ops::One};
+  *store_op.y.strides = {af::ops::One, af::ops::Zero};
+  store_op.y.dtype = ge::DT_FLOAT;
+
+  Output y_op("y");
+  y_op.x = store_op.y;
+  y_op.y.dtype = ge::DT_FLOAT;
+  y_op.ir_attr.SetIndex(0);
+  return graph;
+}
+
+static void SetVectorPlatformUb(int64_t ub_size) {
+  ge::PlatformInfo platform;
+  platform.soc_ver = "3510";
+  platform.aiv_num = 8;
+  platform.ub_size = ub_size;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform);
+}
+
+TEST_F(TestOptimizer, NativeLayerNormReduceKeepsAllLoadOnlyWhenUbFits) {
+  SetVectorPlatformUb(196608L);
+  auto graph = CreateNativeLayerNormReduceGraph("native_layernorm_reduce_fits_ub", 1024L);
+  ::ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  ASSERT_EQ(fused.node_idx_to_scheduled_results.size(), 1UL);
+  const auto &results = fused.node_idx_to_scheduled_results[0];
+  ASSERT_EQ(results.size(), 1UL);
+  EXPECT_TRUE(results[0].is_reduce_mem_reuse);
+}
+
+TEST_F(TestOptimizer, NativeLayerNormReduceFallsBackWhenAllLoadExceedsUb) {
+  SetVectorPlatformUb(65536L);
+  auto graph = CreateNativeLayerNormReduceGraph("native_layernorm_reduce_exceeds_ub", 16384L);
+  ::ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  ASSERT_EQ(fused.node_idx_to_scheduled_results.size(), 1UL);
+  const auto &results = fused.node_idx_to_scheduled_results[0];
+  ASSERT_FALSE(results.empty());
+  for (const auto &result : results) {
+    EXPECT_FALSE(result.is_reduce_mem_reuse);
+  }
+}
+
 TEST_F(TestOptimizer, TwoWorkspace) {
   af::AscGraph graph("test_graph");
 

@@ -71,6 +71,20 @@ af::Status CreateFixedTileSplit(af::AscGraph &graph, af::AxisId axis_id, af::Axi
 af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::AxisId> &axes, size_t boundary,
                                    af::AxisId &outer_axis, af::AxisId &inner_axis);
 
+// [R5 广播投影轴留窗口切分] 前缀切分（boundary=rank-1）必然被调度拒绝时的挽救式
+// 切分预判：输出链闭包内存在"前缀组上不连续且有校验消费者"的节点（如广播源）时，
+// 从前缀组剔除广播投影轴（IL 输出稠密 + 源视图 repeat==1/stride==0），返回 true 并
+// 输出剔除后的 outer 轴子集（按原轴序）；否则返回 false 保持既有前缀切分（触发
+// 硬约束：前缀可折叠/无广播轴可剔/剔除后 outer 空时一律不启用）。
+bool TryExcludeBroadcastProjectionAxes(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                       std::vector<af::AxisId> &outer_subset);
+
+// [R5] 按显式 outer 轴子集构造模板轴视图（inner 取补集）：BuildAxisViewByBoundary 的
+// 兄弟函数，仅服务广播投影轴剔除切分（SIMT 边界化挽救路径）。
+af::Status BuildAxisViewByAxisSubset(af::AscGraph &graph, const std::vector<af::AxisId> &axes,
+                                     const std::vector<af::AxisId> &outer_subset, af::AxisId &outer_axis,
+                                     af::AxisId &inner_axis);
+
 // IndirectLoad 输出视图沿全部轴行主序连续（stride[i] == repeats[i+1] * strides[i+1]，与调度期
 // 张量合轴的连续性判定同口径）：只有连续视图才能合并到模板 outer 轴上。
 bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load);
@@ -120,16 +134,32 @@ void IncludeVectorizedSideTenants(const NodeSet &chain, const NodeSet &gm_direct
 int64_t ShrinkTileByUbBudget(const NodeSet &chain, NodeSet &ub_resident, const af::AscNodePtr &indirect_load,
                              int64_t col_size, int64_t col_tile);
 
-// [多分支 UB 预算求解] 在 usable 预算内求最大 8 对齐整除列块（需求 = 驻留集合逐份 ×
-// dtype_bytes + 每块 tmp 占 max(固定值, w×4B)）；8 对齐死路时 step-1 降级；无解
+// [多分支 UB 预算求解] 在 usable 预算内求最大 8 对齐整除列块（需求 = 驻留集合的窗口
+// 行乘子总和 × w × dtype_bytes + 每块 tmp 占 max(固定值, w×4B)；1D 列块窗口行乘子
+// 恒 1，总和 = 驻留张量数，多 Store 收缩路径行为不变；R5 广播窗口按视图物化面行数
+// 求和传入）；8 对齐死路时 step-1 降级；无解
 // （预算容不下任何 ≥8 的整除因子）返回 0，由 caller 放弃列分块走回退。
-int64_t SolveUbBudgetColumnTile(int64_t col_size, int64_t col_tile, int64_t usable, int64_t ub_tensors,
+int64_t SolveUbBudgetColumnTile(int64_t col_size, int64_t col_tile, int64_t usable, int64_t window_row_total,
                                 int64_t dtype_bytes, const std::vector<int64_t> &tmp_orig_bytes);
 
 // [列分块应用] 按生效块宽建轴并应用到链上全部节点（拆列轴 / tmp 扩容 / 输入角色与
-// tile 内跨度标记）。
+// tile 内跨度标记）；col_outer_id 非空时回写新建的列外块轴 id（R5 列内轴预算再切分
+// 并入 outer 子集用，缺省不回写）。
 af::Status ApplyBoundaryFusionColumnTile(af::AscGraph &graph, const NodeSet &chain, const af::AscNodePtr &indirect_load,
-                                         const ascir::AxisId col_axis_id, int64_t applied_col_tile);
+                                         const ascir::AxisId col_axis_id, int64_t applied_col_tile,
+                                         ascir::AxisId *col_outer_id = nullptr);
+
+// [R5 列内轴预算再切分] 广播投影轴留窗口后窗口物化面 = 行数 × 列块宽（二维），
+// 1D 列块预算建出的块宽不被收缩会被静态 UB 过滤判死全部实现——按过滤器口径的
+// 保守包络需求（行乘子 ×2 双缓冲 × 32B 对齐 + IL 预留 + tmp）对列内轴（输出轴
+// 尾轴）再做一次固定切分：col_outer 并入 outer 子集、窗口宽收缩为 col_inner、
+// boundary 覆写为切分后输出 rank-1。usable_ub_bytes 由 caller 注入（平台 UB 整
+// 池，预留由需求侧模型计入）；预算不可用/现块已满足/行乘子或列宽非常量/无解时
+// 不切（保持 R5 原布局，fail-safe，语义详见实现处注释）。
+af::Status ResplitBroadcastWindowColumnTile(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                            const af::AscNodePtr &output_store,
+                                            const std::vector<af::AscNodePtr> &index_region, int64_t usable_ub_bytes,
+                                            std::vector<af::AxisId> &outer_subset, size_t &boundary);
 
 }  // namespace indirect_load_detail
 }  // namespace optimize

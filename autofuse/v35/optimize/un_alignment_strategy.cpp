@@ -576,13 +576,128 @@ Status GenLoadToGenNddmaNode(const af::AscNodePtr &node_load) {
   return af::SUCCESS;
 }
 
-Status PadNddmaOutputVectorizedStrides(const af::AscGraph &graph) {
+namespace {
+bool IsSplitNode(const af::AscNodePtr &node) {
+  return af::ops::IsOps<af::ascir_op::Split>(node);
+}
+
+bool IsNddmaPaddingSkippedNode(const af::AscNodePtr &node) {
+  return (node == nullptr) || node->outputs().empty() || af::ops::IsOps<af::ascir_op::Data>(node) ||
+         af::ops::IsOps<af::ascir_op::Scalar>(node) || af::ops::IsOps<af::ascir_op::ScalarData>(node) ||
+         af::ops::IsOps<af::ascir_op::Output>(node) || af::ops::IsOps<af::ascir_op::Workspace>(node);
+}
+
+bool WillPadCompactRowStrides(const af::AscNodePtr &node) {
+  if (IsNddmaPaddingSkippedNode(node)) {
+    return false;
+  }
+  int64_t dtype_size = 0;
+  af::Expression tail_stride;
+  size_t row_axis = 0UL;
+  return IsCompactUnalignedRowStride(node->outputs[0].attr, dtype_size, tail_stride, row_axis);
+}
+
+// Split 是布局边界：codegen 只支持紧凑行读写，输入/输出都必须保持紧凑。
+// 这里收集必须保持紧凑的节点：Split 自身 + 它的直接输入生产者。
+std::set<af::Node *> CollectSplitCompactBoundary(const af::AscGraph &graph) {
+  std::set<af::Node *> compact_nodes;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (IsSplitNode(node)) {
+      compact_nodes.insert(node.get());
+    }
+  }
+  if (compact_nodes.empty()) {
+    return compact_nodes;
+  }
+  for (const auto &node : graph.GetAllNodes()) {
+    for (const auto &out_node : node->GetOutDataNodes()) {
+      auto asc_out = std::dynamic_pointer_cast<af::AscNode>(out_node);
+      if ((asc_out != nullptr) && IsSplitNode(asc_out)) {
+        compact_nodes.insert(node.get());
+        break;
+      }
+    }
+  }
+  return compact_nodes;
+}
+
+std::string GenUniquePadNodeName(const af::AscGraph &graph, const std::string &base_name) {
+  if (graph.FindNode(base_name.c_str()) == nullptr) {
+    return base_name;
+  }
+  for (uint32_t suffix = 1U;; ++suffix) {
+    const std::string candidate = base_name + "_" + std::to_string(suffix);
+    if (graph.FindNode(candidate.c_str()) == nullptr) {
+      return candidate;
+    }
+  }
+}
+
+// 参考 AddPadForCompactReduce：compact 生产者保持不变，只在需要 padded 的消费边上按边插 Pad，
+// 且只重接该条消费边，其它消费者不受影响。
+af::Status InsertPadForCompactBoundaryToPaddedConsumers(af::AscGraph &graph,
+                                                        const std::set<af::Node *> &compact_nodes) {
+  std::vector<std::pair<af::OutDataAnchorPtr, af::InDataAnchorPtr>> pending_edges;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (compact_nodes.count(node.get()) == 0UL) {
+      continue;
+    }
+    for (size_t output_index = 0UL; output_index < node->GetAllOutDataAnchorsSize(); ++output_index) {
+      auto out_anchor = node->GetOutDataAnchor(static_cast<int32_t>(output_index));
+      if (out_anchor == nullptr) {
+        continue;
+      }
+      for (const auto &in_anchor : out_anchor->GetPeerInDataAnchors()) {
+        auto consumer = std::dynamic_pointer_cast<af::AscNode>(in_anchor->GetOwnerNode());
+        if ((consumer == nullptr) || (compact_nodes.count(consumer.get()) != 0UL)) {
+          continue;
+        }
+        if (!WillPadCompactRowStrides(consumer)) {
+          continue;
+        }
+        pending_edges.emplace_back(out_anchor, in_anchor);
+      }
+    }
+  }
+  for (const auto &edge : pending_edges) {
+    const auto &out_anchor = edge.first;
+    const auto &in_anchor = edge.second;
+    auto producer = std::dynamic_pointer_cast<af::AscNode>(out_anchor->GetOwnerNode());
+    GE_CHECK_NOTNULL(producer);
+    af::AscTensorAttr padded_attr = producer->outputs[static_cast<uint32_t>(out_anchor->GetIdx())].attr;
+    if (!PadCompactVectorizedRowStrides(padded_attr)) {
+      GELOGW("Skip inserting Pad for compact boundary [%s] output [%d]: padded layout not applicable.",
+             producer->GetNamePtr(), out_anchor->GetIdx());
+      continue;
+    }
+    const std::string base_name = producer->GetName() + "_" + std::to_string(out_anchor->GetIdx()) + "_pad_to_" +
+                                  std::to_string(in_anchor->GetIdx());
+    af::ascir_op::Pad pad_op(GenUniquePadNodeName(graph, base_name).c_str());
+    auto pad_node = graph.AddNode(pad_op);
+    GE_ASSERT_NOTNULL(pad_node);
+    pad_node->attr = producer->attr;
+    pad_node->outputs[0].attr = padded_attr;
+    pad_node->attr.api.compute_type = af::ComputeType::kComputeElewise;
+    pad_node->attr.api.type = af::ApiType::kAPITypeCompute;
+    pad_node->attr.api.unit = af::ComputeUnit::kUnitVector;
+    GE_ASSERT_SUCCESS(af::AscGraphUtils::InsertNodeAfter(out_anchor, {in_anchor}, pad_node));
+    GELOGD("Insert Pad [%s] on compact boundary edge of [%s] output [%d].", pad_node->GetNamePtr(),
+           producer->GetNamePtr(), out_anchor->GetIdx());
+  }
+  return af::SUCCESS;
+}
+}  // namespace
+
+Status PadNddmaOutputVectorizedStrides(af::AscGraph &graph) {
+  const auto compact_nodes = CollectSplitCompactBoundary(graph);
+  GE_ASSERT_SUCCESS(InsertPadForCompactBoundaryToPaddedConsumers(graph, compact_nodes));
   for (const auto &node : graph.GetAllNodes()) {
     GE_CHECK_NOTNULL(node);
-    // 垫整仅作用于 UB 侧视图，GM 侧边界节点保持原样
-    if (af::ops::IsOps<af::ascir_op::Data>(node) || af::ops::IsOps<af::ascir_op::Scalar>(node) ||
-        af::ops::IsOps<af::ascir_op::ScalarData>(node) || af::ops::IsOps<af::ascir_op::Output>(node) ||
-        af::ops::IsOps<af::ascir_op::Workspace>(node) || node->outputs().empty()) {
+    if (IsNddmaPaddingSkippedNode(node)) {
+      continue;
+    }
+    if (compact_nodes.count(node.get()) != 0UL) {
+      GELOGD("Skip NDDMA row-stride padding for Split compact boundary node [%s].", node->GetNamePtr());
       continue;
     }
     (void)PadCompactVectorizedRowStrides(node->outputs[0].attr);
