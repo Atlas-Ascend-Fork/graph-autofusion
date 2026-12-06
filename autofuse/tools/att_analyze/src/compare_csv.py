@@ -117,9 +117,9 @@ class CSVComparator:
             only_in_file2 = sorted(set(file2_cols) - set(file1_cols))
 
             if only_in_file1:
-                differences.append(f"列仅在文件1中: {', '.join(only_in_file1)}")
+                differences.append(f"Columns only in file1: {', '.join(only_in_file1)}")
             if only_in_file2:
-                differences.append(f"列仅在文件2中: {', '.join(only_in_file2)}")
+                differences.append(f"Columns only in file2: {', '.join(only_in_file2)}")
 
         return differences
 
@@ -286,34 +286,34 @@ class ComparisonReporter:
 
     def _print_header(self):
         print("=" * 80)
-        print("CSV文件对比分析报告")
+        print("CSV Comparison Analysis Report")
         print("=" * 80)
         print()
 
     def _print_file_info(self):
         print("文件信息：")
-        print(f"  文件1: {self.result.file1_path} ({self.result.file1_rows} 个算子)")
-        print(f"  文件2: {self.result.file2_path} ({self.result.file2_rows} 个算子)")
+        print(f"  File1: {self.result.file1_path} ({self.result.file1_rows} operators)")
+        print(f"  File2: {self.result.file2_path} ({self.result.file2_rows} operators)")
         print()
 
     def _print_structure_comparison(self):
         print("结构对比：")
         print(
-            f"  列数: {len(self.result.file1_cols)} vs {len(self.result.file2_cols)}",
+            f"  Columns: {len(self.result.file1_cols)} vs {len(self.result.file2_cols)}",
             end="",
         )
         col_diff = len(self.result.file2_cols) - len(self.result.file1_cols)
         if col_diff != 0:
-            print(f" (差异: {col_diff:+d})")
+            print(f" (difference: {col_diff:+d})")
         else:
-            print(" (相同)")
+            print(" (same)")
 
-        print(f"  行数: {self.result.file1_rows} vs {self.result.file2_rows}", end="")
+        print(f"  Rows: {self.result.file1_rows} vs {self.result.file2_rows}", end="")
         row_diff = self.result.file2_rows - self.result.file1_rows
         if row_diff != 0:
-            print(f" (差异: {row_diff:+d})")
+            print(f" (difference: {row_diff:+d})")
         else:
-            print(" (相同)")
+            print(" (same)")
 
         if self.result.structure_differences:
             print("\n  结构差异：")
@@ -324,28 +324,28 @@ class ComparisonReporter:
 
     def _print_operator_comparison(self):
         print("算子对比：")
-        print(f"  共同算子: {len(self.result.common_operators)} 个")
+        print(f"  Common operators: {len(self.result.common_operators)}")
         if self.result.common_operators:
             print(f"    {', '.join(self.result.common_operators)}")
 
         if self.result.only_in_file1:
-            print(f"  仅在文件1中: {len(self.result.only_in_file1)} 个")
+            print(f"  Only in file1: {len(self.result.only_in_file1)}")
             print(f"    {', '.join(self.result.only_in_file1)}")
 
         if self.result.only_in_file2:
-            print(f"  仅在文件2中: {len(self.result.only_in_file2)} 个")
+            print(f"  Only in file2: {len(self.result.only_in_file2)}")
             print(f"    {', '.join(self.result.only_in_file2)}")
 
         print()
 
     def _print_detailed_differences(self):
         if not self.result.operator_differences:
-            print("详细差异分析：")
-            print("  无差异")
+            print("Detailed difference analysis: ")
+            print("  No differences")
             print()
             return
 
-        print("详细差异分析：")
+        print("Detailed difference analysis: ")
         for operator, diffs in self.result.operator_differences.items():
             print(f"  [{operator}]")
             for diff in diffs:
@@ -370,9 +370,9 @@ class ComparisonReporter:
         if not self.result.performance_differences:
             return
 
-        print("性能指标对比：")
+        print("Performance metric comparison: ")
         for perf_diff in self.result.performance_differences:
-            status = "✓ 改善" if perf_diff.improvement else "✗ 下降"
+            status = "✓ improved" if perf_diff.improvement else "✗ degraded"
             print(f"  [{perf_diff.operator}] {perf_diff.metric}")
             print(f"    {perf_diff.value1:.6f} → {perf_diff.value2:.6f}", end="")
             print(
@@ -386,8 +386,10 @@ class ComparisonReporter:
         total_differences = sum(
             len(diffs) for diffs in self.result.operator_differences.values()
         )
-        print(f"  - 总计 {total_differences} 个字段差异")
-        print(f"  - {len(self.result.performance_differences)} 个性能指标变化")
+        print(f"  - Total {total_differences} field differences")
+        print(
+            f"  - {len(self.result.performance_differences)} performance metric changes"
+        )
 
         if self.result.only_in_file1 or self.result.only_in_file2:
             print(
@@ -402,9 +404,9 @@ class ComparisonReporter:
         )
 
         if not has_differences:
-            print("  ✓ 两个文件完全相同")
+            print("  ✓ The two files are identical")
         else:
-            print("  ✓ 两个文件存在差异")
+            print("  ✓ The two files differ")
 
         print("=" * 80)
 
@@ -413,7 +415,7 @@ class ComparisonReporter:
             with redirect_stdout(f):
                 self.print_console_report()
 
-        print(f"对比报告已保存到: {output_file}")
+        print(f"Comparison report saved to: {output_file}")
 
     def save_excel_report(self, output_file: str):
         if not HAS_OPENPYXL:
@@ -437,7 +439,7 @@ class ComparisonReporter:
             self._write_performance_sheet(ws_performance)
 
         wb.save(output_file)
-        print(f"对比报告已保存到: {output_file}")
+        print(f"Comparison report saved to: {output_file}")
 
     def _write_summary_sheet(self, ws):
         headers = ["项目", "文件1", "文件2", "差异"]

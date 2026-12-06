@@ -60,7 +60,9 @@ LogicalResult CanonicalFunctionMemoryAllocator::validateResourceProperties(const
   if (queue) {
     if (info.buffer.getSlotCount() < 1 || info.buffer.getQueueDepth() < 1) {
       return emitError(info.value.getLoc())
-             << afir::kInvalidBindingDiagnostic << ": queue descriptor requires slot_count and queue_depth >= 1";
+             << afir::kInvalidBindingDiagnostic
+             << ": queue descriptor requires slot_count and queue_depth >= 1, got slot_count="
+             << info.buffer.getSlotCount() << ", queue_depth=" << info.buffer.getQueueDepth();
     }
     return success();
   }
@@ -159,7 +161,9 @@ LogicalResult CanonicalFunctionMemoryAllocator::validateCanonicalBindings() {
              << afir::kInvalidBindingDiagnostic << ": dynamic StorageView offset requires an explicit view binding";
     }
     if (view.sizes.size() != view.strides.size()) {
-      return emitError(entry.first.getLoc()) << afir::kInvalidBindingDiagnostic << ": StorageView rank/stride mismatch";
+      return emitError(entry.first.getLoc())
+             << afir::kInvalidBindingDiagnostic << ": StorageView rank/stride mismatch, sizes=" << view.sizes.size()
+             << ", strides=" << view.strides.size();
     }
     if (llvm::any_of(view.strides, [](int64_t stride) { return stride < 0 && stride != ShapedType::kDynamic; })) {
       return emitError(entry.first.getLoc())
@@ -273,7 +277,7 @@ FailureOr<Value> CanonicalFunctionMemoryAllocator::materializeExpression(afir::E
   if (!expression.getValue().getValue().getAsInteger(10, literal)) {
     if (literal <= 0) {
       emitError(loc) << afir::kInvalidBindingDiagnostic
-                     << ": canonical size expression must evaluate to a positive value";
+                     << ": canonical size expression must evaluate to a positive value, got " << literal;
       return failure();
     }
     return resourceBuilder->create<arith::ConstantIndexOp>(loc, literal).getResult();
@@ -336,7 +340,8 @@ FailureOr<Value> CanonicalFunctionMemoryAllocator::alignResourceSize(Value size,
     return size;
   }
   if (alignment < 1) {
-    return emitError(loc) << afir::kInvalidBindingDiagnostic << ": alignment_bytes must be positive or -1";
+    return emitError(loc) << afir::kInvalidBindingDiagnostic << ": alignment_bytes must be positive or -1, got "
+                          << alignment;
   }
   Value alignmentValue = resourceBuilder->create<arith::ConstantIndexOp>(loc, alignment);
   Value blocks = resourceBuilder->create<arith::CeilDivSIOp>(loc, size, alignmentValue);

@@ -442,24 +442,24 @@ graphStatus TuningUtils::AddAttrToDataNodeForMergeGraph(const NodePtr &pld, cons
   // a.  set `end's input node type` as attr
   const std::string *parent_op_type = AttrUtils::GetStr(pld_desc, "parentOpType");
   if (parent_op_type == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "pld %s get parentOpType failed", pld_desc->GetName().c_str());
-    GELOGE(FAILED, "[Invoke][GetStr] pld %s get parentOpType failed", pld_desc->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "placeholder node %s get parentOpType failed", pld_desc->GetName().c_str());
+    GELOGE(FAILED, "[Invoke][GetStr] placeholder node %s get parentOpType failed", pld_desc->GetName().c_str());
     return FAILED;
   }
   (void)AttrUtils::SetStr(op_desc, "parentOpType", *parent_op_type);
   // b. set `end's input node name` as attr
   const std::string *parent_op_name = AttrUtils::GetStr(pld_desc, parent_node_name_attr);
   if (parent_op_name == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "pld %s get _parentNodeName failed", pld_desc->GetName().c_str());
-    GELOGE(FAILED, "[Invoke][GetStr] pld %s get _parentNodeName failed", pld_desc->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "placeholder node %s get parent node name failed", pld_desc->GetName().c_str());
+    GELOGE(FAILED, "[Invoke][GetStr] placeholder node %s get parent node name failed", pld_desc->GetName().c_str());
     return FAILED;
   }
   (void)AttrUtils::SetStr(op_desc, parent_node_name_attr, *parent_op_name);
   // c. set `end's input node's out anchor index` as attr
   int32_t parent_node_anchor_index;
   if (!AttrUtils::GetInt(pld_desc, "anchorIndex", parent_node_anchor_index)) {
-    REPORT_INNER_ERR_MSG("E18888", "pld %s get anchorIndex failed", pld_desc->GetName().c_str());
-    GELOGE(FAILED, "[Invoke][GetStr] pld %s get anchorIndex failed", pld_desc->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "placeholder node %s get anchorIndex failed", pld_desc->GetName().c_str());
+    GELOGE(FAILED, "[Invoke][GetStr] placeholder node %s get anchorIndex failed", pld_desc->GetName().c_str());
     return FAILED;
   }
   (void)AttrUtils::SetInt(op_desc, parent_node_anchor_index_attr, parent_node_anchor_index);
@@ -468,8 +468,8 @@ graphStatus TuningUtils::AddAttrToDataNodeForMergeGraph(const NodePtr &pld, cons
   // d. set `end node name` as attr
   const std::string *peer_end_name = AttrUtils::GetStr(pld_desc, peer_node_name_attr);
   if (peer_end_name == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "pld %s get _peerNodeName failed", pld_desc->GetName().c_str());
-    GELOGE(FAILED, "[Invoke][GetStr] pld %s get _peerNodeName failed", pld_desc->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "placeholder node %s get peer node name failed", pld_desc->GetName().c_str());
+    GELOGE(FAILED, "[Invoke][GetStr] placeholder node %s get peer node name failed", pld_desc->GetName().c_str());
     return FAILED;
   }
   (void)AttrUtils::SetStr(op_desc, peer_node_name_attr, *peer_end_name);
@@ -692,10 +692,15 @@ graphStatus TuningUtils::ChangeEnd2NetOutput(NodePtr &end_node, NodePtr &out_nod
   const auto type_end = end_node->GetType();
   const auto type_out = out_node->GetType();
   if ((type_end != END) || (type_out != NETOUTPUT)) {
-    REPORT_INNER_ERR_MSG("E18888", "Failed to change end_node %s from type %s to type %s", end_node->GetName().c_str(),
-                         type_end.c_str(), type_out.c_str());
-    GELOGE(FAILED, "[Check][Param] Failed to change end_node %s from type %s to type %s", end_node->GetName().c_str(),
-           type_end.c_str(), type_out.c_str());
+    REPORT_INNER_ERR_MSG(
+        "E18888",
+        "[Check][Param] end_node %s type is %s, out_node %s type is %s, expect end_node type END and out_node type "
+        "NETOUTPUT",
+        end_node->GetName().c_str(), type_end.c_str(), out_node->GetName().c_str(), type_out.c_str());
+    GELOGE(FAILED,
+           "[Check][Param] end_node %s type is %s, out_node %s type is %s, expect end_node type END and out_node type "
+           "NETOUTPUT",
+           end_node->GetName().c_str(), type_end.c_str(), out_node->GetName().c_str(), type_out.c_str());
     return FAILED;
   }
   // link all `end nodes's in node` to this out_node
@@ -816,7 +821,8 @@ graphStatus TuningUtils::MergeGraph(const std::vector<ComputeGraphPtr> &subgraph
 
   // merge graph
   if (MergeAllSubGraph(subgraphs, output_merged_compute_graph) != GRAPH_SUCCESS) {
-    GELOGE(GRAPH_FAILED, "[Merge][Graph] failed");
+    GELOGE(GRAPH_FAILED, "[Merge][Graph] failed, graph name:%s, sub graph count:%zu",
+           output_merged_compute_graph->GetName().c_str(), subgraphs.size());
     return GRAPH_FAILED;
   }
   return GRAPH_SUCCESS;

@@ -458,7 +458,7 @@ graphStatus RefRelations::Impl::BuildRefRelations(af::ComputeGraph &graph) {
 RefRelations::RefRelations() {
   impl_ = MakeShared<Impl>();
   if (impl_ == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "new impl failed.");
+    REPORT_INNER_ERR_MSG("E18888", "Failed to create RefRelations implementation via MakeShared.");
     GELOGE(GRAPH_FAILED, "[New][Impl] MakeShared failed!");
     return;
   }

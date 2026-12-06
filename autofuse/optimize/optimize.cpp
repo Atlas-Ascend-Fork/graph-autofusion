@@ -234,6 +234,10 @@ bool IsAxisContinuous(const af::AscGraph &graph, const int64_t pre_id_idx, const
     if (ScheduleUtils::IsBuffer(node)) {
       continue;
     }
+    if ((pre_id_idx < 0) || (post_id_idx < 0) || (static_cast<size_t>(pre_id_idx) >= node->attr.sched.axis.size()) ||
+        (static_cast<size_t>(post_id_idx) >= node->attr.sched.axis.size())) {
+      return false;
+    }
     auto pre_id = node->attr.sched.axis[pre_id_idx];
     auto post_id = node->attr.sched.axis[post_id_idx];
     for (auto &out_tensor : node->outputs()) {
@@ -244,6 +248,11 @@ bool IsAxisContinuous(const af::AscGraph &graph, const int64_t pre_id_idx, const
       }
       auto pre_idx = std::distance(out_tensor->attr.axis.begin(), pre_iter);
       auto post_idx = std::distance(out_tensor->attr.axis.begin(), post_iter);
+      if ((pre_idx < 0) || (post_idx < 0) || (static_cast<size_t>(pre_idx) >= out_tensor->attr.strides.size()) ||
+          (static_cast<size_t>(post_idx) >= out_tensor->attr.strides.size()) ||
+          (static_cast<size_t>(post_idx) >= out_tensor->attr.repeats.size())) {
+        return false;
+      }
       auto post_stride = out_tensor->attr.strides[post_idx] * out_tensor->attr.repeats[post_idx];
       if ((pre_idx + 1 != post_idx) ||
           (af::SymbolicUtils::StaticCheckEq(out_tensor->attr.strides[pre_idx], post_stride) != af::TriBool::kTrue)) {
@@ -353,6 +362,9 @@ af::Status GetPotentialAxisPairs(ascir::ImplGraph &impl_graph,
   for (const auto &node : impl_graph.GetAllNodes()) {
     if (!ScheduleUtils::IsBuffer(node)) {
       auto axis_ids = node->attr.sched.axis;
+      if (axis_ids.empty()) {
+        break;
+      }
       potential_axis_idx.reserve(axis_ids.size() - 1);
       for (size_t i = 0UL; i < axis_ids.size() - 1; ++i) {
         potential_axis_idx.emplace_back(i, i + 1);
@@ -390,6 +402,8 @@ af::Status ApplyMergedAxisGroups(ascir::ImplGraph &impl_graph,
     for (const auto &from_idx : merged_axis_indexes) {
       std::vector<af::AxisId> from_ids;
       for (const int64_t index : from_idx) {
+        GE_ASSERT_TRUE(index >= 0 && static_cast<size_t>(index) < node->attr.sched.axis.size(),
+                       "merged axis index %ld is out of range for node [%s].", index, node->GetNamePtr());
         from_ids.emplace_back(node->attr.sched.axis[index]);
       }
       auto iter = from_id_to_merged_id.find(from_ids);
@@ -454,7 +468,7 @@ std::unordered_set<size_t> IdentifyZeroStrideAxisIndices(const ascir::ImplGraph 
         }
       }
 
-      if (has_non_zero_stride) {
+      if (has_non_zero_stride && loop_idx < is_zero_stride_axis.size()) {
         is_zero_stride_axis[loop_idx] = false;
       }
     }
@@ -1055,7 +1069,7 @@ Status Optimizer::OptimizeFusedAscBackend(const af::ComputeGraphPtr &fused_graph
   GE_CHK_STATUS_RET(ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(fused_scheduled_result));
   GE_CHK_STATUS_RET(allocator.CollectFusedIoNodes(fused_scheduled_result));
   GE_CHK_STATUS_RET(optimize::L2CacheHintManager::ParseGraph(*fused_graph, fused_scheduled_result));
-  GELOGI("AllocBufQue end");
+  GELOGI("AllocBufQue end, graph:[%s].", fused_graph->GetName().c_str());
   TryEnableGroupParallel(fused_scheduled_result);
   for (auto &scheduled_results : fused_scheduled_result.node_idx_to_scheduled_results) {
     for (auto &result : scheduled_results) {
@@ -1526,7 +1540,7 @@ Status Optimizer::Optimize(af::AscGraph &hint_graph, FusedScheduledResult &fused
   GE_ASSERT_NOTNULL(compute_graph);
   GE_CHK_STATUS_RET(optimize::L2CacheHintManager::ParseGraph(*compute_graph, fused_scheduled_result),
                     "Parse L2 cache hint failed, graph:[%s].", hint_graph.GetName().c_str());
-  GELOGI("AllocBufQue end");
+  GELOGI("AllocBufQue end, graph:[%s].", hint_graph.GetName().c_str());
   TryEnableGroupParallel(fused_scheduled_result);
   ExecSeqAdvancedOfLoad(fused_scheduled_result);
   ascir::utils::DumpScheduleResult(fused_scheduled_result, "AutoFuseAfterOptimize");
@@ -1625,6 +1639,7 @@ Status Optimizer::ScheduleGroupedGraphs(ScheduleTask &schedule_task,
     GELOGI("AutoScheduler start: %s", grouped_graph.GetName().c_str());
     if (ScheduleUtils::HasComputeType(grouped_graph, af::ComputeType::kComputeCube)) {
       GE_ASSERT_SUCCESS(ProcessCubeSchedules(scheduled_results_cur, grouped_graph));
+      index++;
       continue;
     }
     bool is_reduce_first_stage = IsReduceFirstStage(index, schedule_task);

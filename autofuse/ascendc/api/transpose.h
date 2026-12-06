@@ -1333,7 +1333,7 @@ __aicore__ inline void ConfusionTranspose(const LocalTensor<T> &dstTensor, const
                                           AutoFuseTransposeType transposeType, ConfusionTransposeTiling &tiling) {
   LocalTensor<uint8_t> tmpBuffer;
   bool res = PopStackBuffer<uint8_t, TPosition::LCM>(tmpBuffer);
-  ASCENDC_ASSERT(res, { KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer Error!"); });
+  ASCENDC_ASSERT(res, { KERNEL_LOG(KERNEL_ERROR, "PopStackBuffer failed, res=%d", static_cast<int32_t>(res)); });
 
   ConfusionTransposeImpl<T>(dstTensor, srcTensor, tmpBuffer, transposeType, tiling);
 }

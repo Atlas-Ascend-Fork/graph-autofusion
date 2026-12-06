@@ -174,47 +174,49 @@ def collect_ops(records: dict) -> list[OpRecord]:
 
 def report_summary(ops: list[OpRecord]) -> None:
     """打印各档位的文档覆盖率，使重构过程中的文档进展可见。"""
-    OUTPUT_LOGGER.info("AFIR ODS 文档覆盖率（按稳定性档位）：")
+    OUTPUT_LOGGER.info("AFIR ODS documentation coverage (by stability tier):")
     for tier in KNOWN_TIERS:
         tier_ops = [op for op in ops if op.stability == tier]
         if not tier_ops:
             continue
         documented = sum(1 for op in tier_ops if op.documented)
-        mandatory = "强制" if tier in PUBLIC_TIERS else "不强制"
+        mandatory = "mandatory" if tier in PUBLIC_TIERS else "optional"
         OUTPUT_LOGGER.info(
-            f"  {tier:<12} {documented:>3}/{len(tier_ops):<3} 已补齐 summary+description（{mandatory}）"
+            f"  {tier:<12} {documented:>3}/{len(tier_ops):<3} documented summary+description ({mandatory})"
         )
     OUTPUT_LOGGER.info(
-        f"  {'合计':<10} {sum(1 for op in ops if op.documented):>3}/{len(ops):<3}"
+        f"  {'Total':<10} {sum(1 for op in ops if op.documented):>3}/{len(ops):<3}"
     )
 
 
 def report_violations(violations: list[OpRecord]) -> None:
     ERROR_LOGGER.error(
-        f"AFIR ODS 文档门禁失败：{len(violations)} 个对外公开档位的 Op 缺少文档。"
+        f"AFIR ODS documentation gate failed: {len(violations)} public-tier Op(s) are missing docs."
     )
     for op in violations:
         ERROR_LOGGER.error(
-            f"  {op.mnemonic} ({op.record}) 缺少：{', '.join(op.missing)}"
+            f"  {op.mnemonic} ({op.record}) missing: {', '.join(op.missing)}"
         )
     ERROR_LOGGER.error("")
     ERROR_LOGGER.error(
-        "stable 与 experimental 档都对外公开，其 summary / description 会进入生成的对外文档。"
+        "The stable and experimental tiers are both public; their summary / description will be included in the "
+        "generated public documentation."
     )
     ERROR_LOGGER.error(
-        "请补齐文档，或在该 Op 上改回 `let afirStability = AFIR_Internal;`（分档判据见设计文档 2.5）。"
+        "Please complete the docs, or change this Op back to `let afirStability = AFIR_Internal;` "
+        "(see section 2.5 of the design doc for tier criteria)."
     )
 
 
 def report_unknown_tiers(unknown: list[OpRecord]) -> None:
     ERROR_LOGGER.error(
-        f"AFIR ODS 文档门禁失败：{len(unknown)} 个 Op 的稳定性档位取值非法。"
+        f"AFIR ODS documentation gate failed: {len(unknown)} Op(s) have an invalid stability tier value."
     )
     for op in unknown:
         ERROR_LOGGER.error(
-            f"  {op.mnemonic} ({op.record}) 的 {STABILITY_FIELD} = {op.stability!r}"
+            f"  {op.mnemonic} ({op.record}) has {STABILITY_FIELD} = {op.stability!r}"
         )
-    ERROR_LOGGER.error(f"合法取值：{', '.join(KNOWN_TIERS)}（见 AFIROpBase.td）。")
+    ERROR_LOGGER.error(f"Valid values: {', '.join(KNOWN_TIERS)} (see AFIROpBase.td).")
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -241,9 +243,12 @@ def main(argv: list[str] | None = None) -> int:
 
     tblgen = find_tblgen(args.tblgen)
     if tblgen is None:
-        message = "未找到 llvm-tblgen，跳过 AFIR ODS 文档检查（设置 LLVM_BUILD_DIR 或用 --tblgen 指定）。"
+        message = (
+            "llvm-tblgen not found, skipping the AFIR ODS documentation check "
+            "(set LLVM_BUILD_DIR or specify with --tblgen)."
+        )
         if args.require_tblgen:
-            ERROR_LOGGER.error(message.replace("跳过", "无法执行"))
+            ERROR_LOGGER.error(message.replace("skipping", "cannot run"))
             return 1
         ERROR_LOGGER.warning(message)
         return 0
@@ -251,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     include_dir = find_include_dir(tblgen)
     if include_dir is None:
         ERROR_LOGGER.error(
-            f"在 {tblgen.parent.parent} 下未找到 MLIR 的 .td 头目录（mlir/IR/OpBase.td）。"
+            f"Could not find the MLIR .td include directory (mlir/IR/OpBase.td) under {tblgen.parent.parent}."
         )
         return 1
 
@@ -264,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     ops = collect_ops(records)
     if not ops:
         ERROR_LOGGER.error(
-            f"未从 {AFIR_OPS_TD} 解析到任何 Op 记录，检查 tblgen 的 include 路径。"
+            f"No Op records parsed from {AFIR_OPS_TD}, check the tblgen include path."
         )
         return 1
 
@@ -285,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
 
     public_count = sum(1 for op in ops if op.stability in PUBLIC_TIERS)
     OUTPUT_LOGGER.info(
-        f"AFIR ODS 文档门禁通过：{len(ops)} 个 Op，其中对外公开 {public_count} 个，文档齐全。"
+        f"AFIR ODS documentation gate passed: {len(ops)} Op(s), {public_count} public, all documented."
     )
     return 0
 

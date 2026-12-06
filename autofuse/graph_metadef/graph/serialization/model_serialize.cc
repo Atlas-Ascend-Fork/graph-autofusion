@@ -397,7 +397,7 @@ bool ModelSerializeImp::SerializeModel(const Model &model, const bool is_dump_gr
     return false;
   }
   if (!SerializeGraph(compute_graph, is_dump_graph, model_proto->add_graph(), not_dump_all)) {
-    GELOGE(GRAPH_FAILED, "[Serialize][Graph] failed");
+    GELOGE(GRAPH_FAILED, "[Serialize][Graph] failed, graph_name: %s", compute_graph->GetName().c_str());
     return false;
   }
 
@@ -410,13 +410,13 @@ bool ModelSerializeImp::SerializeModel(const Model &model, const bool is_dump_gr
     GELOGD("[Serialize][Subgraph] compute_graph[%s] is not root graph[%s], get all subgraphs recursively",
            compute_graph->GetName().c_str(), root_graph->GetName().c_str());
     if (af::GraphUtils::GetSubgraphsRecursively(compute_graph, subgraphs) != SUCCESS) {
-      GELOGE(GRAPH_FAILED, "[Serialize][Subgraph] failed");
+      GELOGE(GRAPH_FAILED, "[Serialize][Subgraph] failed, graph_name: %s", compute_graph->GetName().c_str());
       return false;
     }
   }
   for (const auto &subgraph : subgraphs) {
     if (!SerializeGraph(subgraph, is_dump_graph, model_proto->add_graph(), not_dump_all)) {
-      GELOGE(GRAPH_FAILED, "[Serialize][Subgraph] failed");
+      GELOGE(GRAPH_FAILED, "[Serialize][Subgraph] failed, subgraph_name: %s", subgraph->GetName().c_str());
       return false;
     }
   }
@@ -630,7 +630,7 @@ bool ModelSerializeImp::UnserializeNode(ComputeGraphPtr &graph, proto::OpDef &op
   GE_RT_FALSE_CHECK_NOTNULL(graph);
   OpDescPtr op_desc = nullptr;
   if (!UnserializeOpDesc(op_desc, op_def_proto)) {
-    GELOGE(af::INTERNAL_ERROR, "[Unserialize][OpDesc] error.");
+    GELOGE(af::INTERNAL_ERROR, "[Unserialize][OpDesc] failed, op_name: %s", op_def_proto.name().c_str());
     return false;
   }
 
@@ -864,7 +864,7 @@ bool ModelSerializeImp::UnserializeGraphWithoutEdge(ComputeGraphPtr &graph, prot
     }
     // 反序列化算子
     if (!UnserializeNode(graph, op_def_proto)) {
-      GELOGE(GRAPH_FAILED, "[Unserialize][Node] failed");
+      GELOGE(GRAPH_FAILED, "[Unserialize][Node] failed, node_name: %s", op_def_proto.name().c_str());
       return false;
     }
   }
@@ -1082,12 +1082,12 @@ bool ModelSerializeImp::LoadWeightFromFile(const std::string &file_path, const i
   // Issue #275: upper bound check to prevent OOM from malformed model files
   constexpr int64_t kMaxWeightLength = 2LL * 1024LL * 1024LL * 1024LL;
   if (length > kMaxWeightLength) {
-    GELOGE(GRAPH_FAILED, "Value length %ld exceeds maximum allowed size %ld.", length, kMaxWeightLength);
+    GELOGE(GRAPH_FAILED, "Value length %ld bytes exceeds maximum allowed size %ld bytes.", length, kMaxWeightLength);
     return false;
   }
   auto bin_data = std::unique_ptr<char_t[]>(new (std::nothrow) char_t[length]);
   if (bin_data == nullptr) {
-    GELOGE(FAILED, "[Allocate][Mem] Allocate mem failed, size:%ld", length);
+    GELOGE(FAILED, "[Allocate][Mem] Allocate mem failed, size:%ld bytes", length);
     return false;
   }
   std::string air_directory;

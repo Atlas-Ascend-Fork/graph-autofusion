@@ -937,7 +937,7 @@ graphStatus Operator::InferShapeAndType() {
                    REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr, check invalid");
                    return ge::GRAPH_FAILED, "[Check][Param] operator impl is nullptr.");
   GE_CHK_BOOL_EXEC(operator_impl_->GetOpDescImpl() != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as return nullptr.");
+                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as it returned nullptr.");
                    return ge::GRAPH_FAILED, "[Get][OpDescImpl] is nullptr.");
 
   return OpDescUtilsEx::CallInferFunc(operator_impl_->GetOpDescImpl(), *this);
@@ -1220,7 +1220,7 @@ void Operator::DynamicInputRegisterByIndex(const char_t *name, const uint32_t nu
                    REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr, check invalid");
                    return, "[Check][Param] operator impl is nullptr.");
   GE_CHK_BOOL_EXEC(operator_impl_->GetOpDescImpl() != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as return nullptr.");
+                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as it returned nullptr.");
                    return, "[Get][OpDescImpl] is nullptr.");
   (void)(operator_impl_->GetOpDescImpl()->AddDynamicInputDescByIndex(name, num, index));
 }
@@ -1236,7 +1236,7 @@ int32_t Operator::GetDynamicInputNum(const char_t *name) const {
                    REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr, check invalid");
                    return 0, "[Check][Param] operator impl is nullptr.");
   GE_CHK_BOOL_EXEC(operator_impl_->GetOpDescImpl() != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as return nullptr.");
+                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as it returned nullptr.");
                    return 0, "[Get][OpDescImpl] is nullptr.");
   const std::string op_name = name;
   int32_t num = 0;
@@ -1261,7 +1261,7 @@ void Operator::DynamicOutputRegister(const char_t *name, const uint32_t num, boo
                    REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr, check invalid");
                    return, "[Check][Param] operator impl is nullptr.");
   GE_CHK_BOOL_EXEC(operator_impl_->GetOpDescImpl() != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as return nullptr.");
+                   REPORT_INNER_ERR_MSG("E18888", "GetOpDescImpl failed, as it returned nullptr.");
                    return, "[Get][OpDescImpl] is nullptr.");
   GE_CHK_BOOL_EXEC(AttrUtils::SetInt(operator_impl_->GetOpDescImpl(), DYNAMIC_OUTPUT_TD_NUM(std::string(name)),
                                      static_cast<int64_t>(num)),
@@ -1318,8 +1318,8 @@ void Operator::RequiredAttrRegister(const char_t *name) {
 
 void Operator::RequiredAttrWithTypeRegister(const char_t *name, const char_t *type) {
   if ((name == nullptr) || (operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] param is nullptr.");
+    REPORT_INNER_ERR_MSG("E18888", "name or operator impl or op desc is nullptr, check invalid");
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] name, operator impl or op desc is nullptr.");
     return;
   }
   std::string ir_attr_type;
@@ -1567,13 +1567,13 @@ void Operator::AttrRegister(const std::string &name, const vector<NamedAttrs> &a
 
 void Operator::AttrRegister(const std::string &name, const AscendString &attr_value) {
   if (attr_value.GetString() == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Attr %s register param is invalid.", name.c_str());
+    REPORT_INNER_ERR_MSG("E18888", "Attr %s register param value is nullptr, check invalid", name.c_str());
     GELOGE(ge::GRAPH_FAILED, "[Check][Param] Attr %s register param is invalid.", name.c_str());
     return;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name.c_str());
     return;
   }
   const std::string str_attr_value = attr_value.GetString();
@@ -1590,13 +1590,13 @@ void Operator::AttrRegister(const char_t *name, const AscendString &attr_value) 
   }
   const std::string op_name = name;
   if (attr_value.GetString() == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Attr %s register param is invalid.", name);
+    REPORT_INNER_ERR_MSG("E18888", "Attr %s register param value is nullptr, check invalid", name);
     GELOGE(ge::GRAPH_FAILED, "[Check][Param] Attr %s register param is invalid.", name);
     return;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl is nullptr, name %s.", op_name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", op_name.c_str());
     return;
   }
   const std::string str_attr_value = attr_value.GetString();
@@ -1619,7 +1619,7 @@ void Operator::AttrRegister(const char_t *name, const std::vector<AscendString> 
   std::vector<std::string> str_attr_values;
   for (auto &val : attr_value) {
     if (val.GetString() == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Attr %s register value is invalid.", name);
+      REPORT_INNER_ERR_MSG("E18888", "Attr %s register value is nullptr, check invalid", name);
       GELOGE(ge::GRAPH_FAILED, "Attr %s register value is invalid.", name);
       return;
     }
@@ -1627,7 +1627,7 @@ void Operator::AttrRegister(const char_t *name, const std::vector<AscendString> 
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name);
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name);
     return;
   }
   if (!AttrUtils::SetListStr(operator_impl_->GetOpDescImpl(), name, str_attr_values)) {
@@ -1644,7 +1644,7 @@ void Operator::AttrRegister(const char_t *name, const AttrValue &attr_value) {
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name);
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name);
     return;
   }
   (void)SetAttr(name, attr_value);
@@ -1654,7 +1654,7 @@ void Operator::AttrRegister(const char_t *name, const AttrValue &attr_value) {
 Operator &Operator::SetAttr(const std::string &name, const std::string &attr_value) {
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name.c_str());
     return *this;
   }
   if (!AttrUtils::SetStr(operator_impl_->GetOpDescImpl(), name, attr_value)) {
@@ -1666,7 +1666,7 @@ Operator &Operator::SetAttr(const std::string &name, const std::string &attr_val
 graphStatus Operator::GetAttr(const std::string &name, std::string &attr_value) const {
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name.c_str());
     return ge::GRAPH_FAILED;
   }
   if (!AttrUtils::GetStr(operator_impl_->GetOpDescImpl(), name, attr_value)) {
@@ -1679,7 +1679,7 @@ graphStatus Operator::GetAttr(const std::string &name, std::string &attr_value) 
 Operator &Operator::SetAttr(const std::string &name, const std::vector<std::string> &attr_value) {
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name.c_str());
     return *this;
   }
   if (!AttrUtils::SetListStr(operator_impl_->GetOpDescImpl(), name, attr_value)) {
@@ -1691,11 +1691,11 @@ Operator &Operator::SetAttr(const std::string &name, const std::vector<std::stri
 graphStatus Operator::GetAttr(const std::string &name, std::vector<std::string> &attr_value) const {
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name.c_str());
     return ge::GRAPH_FAILED;
   }
   if (!AttrUtils::GetListStr(operator_impl_->GetOpDescImpl(), name, attr_value)) {
-    GELOGW("[Get][Attr] Get attr name %s unsuccessful", name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Get][Attr] Get attr name %s unsuccessful", name.c_str());
     return ge::GRAPH_FAILED;
   }
   return GRAPH_SUCCESS;
@@ -1704,13 +1704,13 @@ graphStatus Operator::GetAttr(const std::string &name, std::vector<std::string> 
 Operator &Operator::SetAttr(const char_t *name, const char_t *attr_value) {
   if ((name == nullptr) || (attr_value == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "param name is nullptr or attr_value is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator input parameters are nullptr.");
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator name or attr value is nullptr.");
     return *this;
   }
 
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name);
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name);
     return *this;
   }
   const std::string op_name = name;
@@ -1724,12 +1724,12 @@ Operator &Operator::SetAttr(const char_t *name, const char_t *attr_value) {
 Operator &Operator::SetInputAttr(const int32_t index, const char_t *name, const char_t *attr_value) {
   if ((name == nullptr) || (attr_value == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "Operator parameters are nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator input parameters are nullptr.");
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator name or attr value is nullptr.");
     return *this;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name);
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name);
     return *this;
   }
   const std::string op_name = name;
@@ -1749,12 +1749,12 @@ Operator &Operator::SetInputAttr(const int32_t index, const char_t *name, const 
 Operator &Operator::SetInputAttr(const char_t *dst_name, const char_t *name, const char_t *attr_value) {
   if ((dst_name == nullptr) || (name == nullptr) || (attr_value == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "Operator parameters are nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator input parameters are nullptr.");
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator dst_name, name or attr value is nullptr.");
     return *this;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name);
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name);
     return *this;
   }
   const std::string op_name = name;
@@ -1762,7 +1762,7 @@ Operator &Operator::SetInputAttr(const char_t *dst_name, const char_t *name, con
   auto tensor = operator_impl_->MutableInputDesc(dst_name);
   if (tensor == nullptr) {
     REPORT_INNER_ERR_MSG("E18888", "Get input[%s] of op[%s] failed, check invalid", dst_name, op_name.c_str());
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Get index[%s] of op[%s] failed, check invalid", dst_name, op_name.c_str());
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Get input[%s] of op[%s] failed, check invalid", dst_name, op_name.c_str());
     return *this;
   }
   if (!AttrUtils::SetStr(tensor, op_name, op_attr_value)) {
@@ -1774,12 +1774,12 @@ Operator &Operator::SetInputAttr(const char_t *dst_name, const char_t *name, con
 Operator &Operator::SetOutputAttr(const int32_t index, const char_t *name, const char_t *attr_value) {
   if ((name == nullptr) || (attr_value == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "Operator parameters are nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator parameters are nullptr.");
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator name or attr value is nullptr.");
     return *this;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator impl is nullptr, name %s.", name);
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] operator impl or op desc is nullptr, name %s.", name);
     return *this;
   }
   const std::string op_name = name;
@@ -2113,8 +2113,8 @@ graphStatus Operator::GetInputAttr(const int32_t index, const char_t *name, Asce
 
 graphStatus Operator::GetOutputAttr(const int32_t index, const char_t *name, AscendString &attr_value) const {
   if (name == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Operator parameters are nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator output parameters are nullptr.");
+    REPORT_INNER_ERR_MSG("E18888", "Operator output attr name is nullptr, check invalid");
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator output attr name is nullptr.");
     return ge::GRAPH_FAILED;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
@@ -2140,8 +2140,8 @@ graphStatus Operator::GetOutputAttr(const int32_t index, const char_t *name, Asc
 
 Operator &Operator::SetAttr(const char_t *name, const AscendString &attr_value) {
   if ((name == nullptr) || (attr_value.GetString() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "Operator input parameters are nullptr, check invalid");
-    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator input parameters are nullptr.");
+    REPORT_INNER_ERR_MSG("E18888", "Operator name or attr value is nullptr, check invalid");
+    GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator name or attr value is nullptr.");
     return *this;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
@@ -2185,13 +2185,17 @@ Operator &Operator::SetAttr(const char_t *name, const std::vector<AscendString> 
     return *this;
   }
   std::vector<std::string> op_attr_values;
+  size_t value_index = 0U;
   for (auto &attr_value : attr_values) {
     if (attr_value.GetString() == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Operator ascend std::string name is nullptr, check invalid");
-      GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator ascend std::string name is nullptr.");
+      REPORT_INNER_ERR_MSG("E18888", "Operator attribute value[%zu] for name %s is nullptr, check invalid", value_index,
+                           name);
+      GELOGE(ge::GRAPH_FAILED, "[Check][Param] Operator attribute value[%zu] for name %s is nullptr.", value_index,
+             name);
       return *this;
     }
     op_attr_values.emplace_back(attr_value.GetString());
+    ++value_index;
   }
   if ((operator_impl_ == nullptr) || (operator_impl_->GetOpDescImpl() == nullptr)) {
     REPORT_INNER_ERR_MSG("E18888", "operator_impl_ is nullptr or opdesc is nullptr, check invalid");
@@ -2485,7 +2489,7 @@ Operator &Operator::SetAttr(const char_t *name, const af::AttrValue &attr_value)
                    return *this, "[Check][Param] Operator impl is nullptr.");
   const std::string op_name = name;
   if (attr_value.impl->geAttrValue_.IsEmpty()) {
-    GELOGI("Param value is empty with key of the attr:%s, skip set it.", name);
+    GELOGI("Param value is empty with key of the attr:%s, skip setting it.", name);
     return *this;
   }
   (void)operator_impl_->SetAttr(op_name, attr_value.impl->geAttrValue_);
@@ -2933,10 +2937,10 @@ class GraphBuilderImpl {
     }
     GE_CHK_BOOL_EXEC(!vec_inputs.empty(),
                      REPORT_INNER_ERR_MSG("E18888",
-                                          "User Input do not include operator such as "
+                                          "User Input does not include operators such as "
                                           "Data, Variable operator or operator that has output but no input.");
                      return nullptr,
-                            "[Check][Param] User Input do not include operator such as "
+                            "[Check][Param] User Input does not include operators such as "
                             "Data, Variable operator or operator that has output but no input.");
     auto ret = WalkAllOperators(vec_inputs);
     GE_CHK_BOOL_EXEC(ret == GRAPH_SUCCESS, return nullptr, "[Call][WalkAllOperators] failed, ret:%d.", ret);
@@ -3073,7 +3077,8 @@ class GraphBuilderImpl {
     if (recursion_depth > kMaxDepth) {
       REPORT_INNER_ERR_MSG("E18888", "param recursion_depth:%d is bigger than kMaxRecursiveDepth:%d", recursion_depth,
                            kMaxDepth);
-      GELOGE(ge::GRAPH_FAILED, "[Check][Param] DecodeGraph: recursion depth is too large, abort");
+      GELOGE(ge::GRAPH_FAILED, "[Check][Param] DecodeGraph: recursion depth %d exceeds the max allowed depth %d, abort",
+             recursion_depth, kMaxDepth);
       return ge::GRAPH_FAILED;
     }
     const ComputeGraphPtr &root_graph = GraphUtils::FindRootGraph(graph);
@@ -3258,7 +3263,7 @@ ComputeGraphPtr GraphUtilsEx::CreateGraphFromOperator(const std::string &name, c
                    return compute_graph, "[Build][Graph] Compute graph is nullptr");
   compute_graph->SetAllNodesInfo(graph_builder_impl.GetAllNodesInfo());
   if (HasSameNameNode(compute_graph)) {
-    GELOGW("[CreateGraph][Check] Nodes with same name exist in one compute graph is not allowed, graph_name: %s",
+    GELOGW("[CreateGraph][Check] Having nodes with the same name in one compute graph is not allowed, graph_name: %s",
            name.c_str());
     compute_graph = nullptr;
   }
@@ -3272,9 +3277,10 @@ ComputeGraphPtr GraphUtilsEx::CreateComputeGraphFromOperatorWithStableTopo(const
   ComputeGraphPtr compute_graph = graph_builder_impl.BuildGraphWithStableSort(ops);
   GE_ASSERT_NOTNULL(compute_graph);
   compute_graph->SetAllNodesInfo(graph_builder_impl.GetAllNodesInfo());
-  GE_ASSERT_TRUE(!HasSameNameNode(compute_graph),
-                 "[CreateGraph][Check] Nodes with same name exist in one compute graph is not allowed, graph_name: %s",
-                 name.c_str());
+  GE_ASSERT_TRUE(
+      !HasSameNameNode(compute_graph),
+      "[CreateGraph][Check] Having nodes with the same name in one compute graph is not allowed, graph_name: %s",
+      name.c_str());
   return compute_graph;
 }
 

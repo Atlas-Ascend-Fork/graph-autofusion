@@ -51,7 +51,8 @@ Status GatherRegApiCall::GetGatherCase(const Tensor &x1, std::string &result) co
     result = mid_axis;
     return af::SUCCESS;
   }
-  GELOGE(af::FAILED, "gather axis(%d) is larger than x1 axis size(%d) or below 0", this->axis, x1_axis_size);
+  GELOGE(af::FAILED, "gather axis(%" PRId64 ") is larger than x1 axis size(%" PRId64 ") or below 0", this->axis,
+         x1_axis_size);
   return af::FAILED;
 }
 
@@ -119,7 +120,7 @@ Status GatherRegApiCall::GenerateComputeTypeGather(const TPipe &tpipe, const std
   x2_offset.erase(0, x2_offset.find_first_not_of(" "));
   const int64_t x1_axis_size = static_cast<int64_t>(x1.axis.size());
   if (this->axis + 1 > x1_axis_size) {
-    GELOGE(af::FAILED, "gather axis(%d) is larger than x1 axis size(%d)", this->axis, x1_axis_size);
+    GELOGE(af::FAILED, "gather axis(%" PRId64 ") is larger than x1 axis size(%" PRId64 ")", this->axis, x1_axis_size);
     return af::FAILED;
   }
   if (this->axis + 1 != x1_axis_size) {

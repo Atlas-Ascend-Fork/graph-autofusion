@@ -895,7 +895,7 @@ af::Status AscendGraphParser::CalculateReservedUbSize(const af::AscGraph &graph)
     }
   }
   for (const auto &reserve_ub : tuning_space_->reserve_ub) {
-    GELOGD("Got calculated reserved UB size [%s:%u].", reserve_ub.first.c_str(), reserve_ub.second);
+    GELOGD("Got calculated reserved UB size [%s:%u bytes].", reserve_ub.first.c_str(), reserve_ub.second);
   }
   return af::SUCCESS;
 }

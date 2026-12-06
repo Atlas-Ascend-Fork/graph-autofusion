@@ -189,7 +189,7 @@ TEST_F(AFIRSymbolicTest, RejectsIntegerPowerNodeAboveLoweringLimit) {
   const std::string diagnostic = CaptureDiagnostic(context, [&] {
     (void)detail::verifySymbolicIndexSafety(MakeIntegerPower(detail::kMaxSymbolicPowExponent + 1), op);
   });
-  EXPECT_NE(diagnostic.find("integer power exponent exceeds the lowering limit of 8"), std::string::npos) << diagnostic;
+  EXPECT_NE(diagnostic.find("exceeds the lowering limit of 8"), std::string::npos) << diagnostic;
 }
 
 // 打标下沉的第二个生产点：ComputeExtent 的 descriptor extent/stride 物化也要打非负声明。

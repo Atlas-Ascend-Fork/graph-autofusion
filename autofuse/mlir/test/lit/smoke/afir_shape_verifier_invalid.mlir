@@ -32,7 +32,7 @@ func.func @wrong_reduce_result(%input: tensor<2x3x4xf32>) -> tensor<2x4xf32> {
 // -----
 
 func.func @invalid_reduce_axis(%input: tensor<2x3xf32>) -> tensor<2xf32> {
-  // expected-error @+1 {{axis must be in the range [0, input rank)}}
+  // expected-error @+1 {{axis 2 must be in the range}}
   %0 = afir.sum %input {axis = 2 : i32} : tensor<2x3xf32> -> tensor<2xf32>
   return %0 : tensor<2xf32>
 }

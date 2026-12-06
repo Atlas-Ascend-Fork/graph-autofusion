@@ -176,11 +176,11 @@ bool GenTilingImplAutoFuseV3(const std::string &op_name, const ascir::FusedSched
   TRACING_PERF_SCOPE(ge::TracingModule::kModelCompile, "GenTilingImpl", op_name);
   GE_ASSERT_TRUE(!fused_schedule_result.node_idx_to_scheduled_results.empty(), "fused schedule results of %s empty.",
                  op_name.c_str());
+  GELOGI("Gen tiling for total [%zu] schedules for op [%s].",
+         fused_schedule_result.node_idx_to_scheduled_results.size(), op_name.c_str());
   size_t id = 0UL;
   for (const auto &schedule_result : fused_schedule_result.node_idx_to_scheduled_results) {
     GE_ASSERT_TRUE(!schedule_result.empty(), "schedule results of %s in asc graph[%zu] empty.", op_name.c_str(), id);
-    GELOGI("Gen tiling for total [%zu] schedules for op [%s].",
-           fused_schedule_result.node_idx_to_scheduled_results.size(), op_name.c_str());
     id++;
   }
   const auto duration_level = GetDurationLevel(options);

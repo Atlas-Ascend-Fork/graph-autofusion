@@ -2409,7 +2409,7 @@ TEST(ScheduleToAfirTest, RejectsSharedExternalInputWithIncompatibleDtype) {
     diagnostic.print(output);
   });
   EXPECT_FALSE(mlir::afir::bridge::PlanToAfir(context, fused, scheduled, 0, 0));
-  EXPECT_NE(message.find("incompatible external input index 0"), std::string::npos) << message;
+  EXPECT_NE(message.find("BindingConflict: input 0"), std::string::npos) << message;
 }
 
 // 两个 Output 节点共用同一个 io index 必须被拦下，否则 ABI 排序的键不唯一，

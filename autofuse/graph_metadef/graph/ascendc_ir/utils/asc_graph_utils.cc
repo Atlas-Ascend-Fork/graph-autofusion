@@ -348,7 +348,7 @@ graphStatus AscGraphUtils::InsertNodeAfter(const OutDataAnchorPtr &src, const st
 
   for (auto &dst : dsts) {
     const auto dst_node = dst->GetOwnerNodeBarePtr();
-    GELOGI("Insert node(after) %s between %s->%s.", insert_node->GetName().c_str(), src_node->GetName().c_str(),
+    GELOGD("Insert node(after) %s between %s->%s.", insert_node->GetName().c_str(), src_node->GetName().c_str(),
            dst_node->GetName().c_str());
     GE_ASSERT_GRAPH_SUCCESS(GraphUtils::RemoveEdge(src, dst));
     GE_ASSERT_GRAPH_SUCCESS(

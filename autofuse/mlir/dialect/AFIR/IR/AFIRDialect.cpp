@@ -781,7 +781,8 @@ mlir::LogicalResult mlir::afir::ReductionDomainAttr::verify(llvm::function_ref<m
   llvm::SmallDenseSet<int64_t> seen;
   for (int64_t axis : axes) {
     if (axis < 0) {
-      return emitError() << kInvalidDescriptorDiagnostic << ": reduction_domain axis must be non-negative";
+      return emitError() << kInvalidDescriptorDiagnostic << ": reduction_domain axis must be non-negative, got "
+                         << axis;
     }
     if (!seen.insert(axis).second) {
       return emitError() << kInvalidDescriptorDiagnostic << ": reduction_domain repeats axis " << axis;
@@ -812,17 +813,19 @@ mlir::LogicalResult mlir::afir::TensorDescAttr::verify(llvm::function_ref<mlir::
     return mlir::failure();
   }
   if (!repeats.empty() && repeats.size() != strides.size()) {
-    return emitError() << kDescriptorCountMismatchDiagnostic << ": repeats and strides must have the same length";
+    return emitError() << kDescriptorCountMismatchDiagnostic << ": repeats length " << repeats.size()
+                       << " and strides length " << strides.size() << " must be equal";
   }
   if (!vectorizedAxis.empty() && vectorizedAxis.size() != vectorizedStrides.size()) {
-    return emitError() << kDescriptorCountMismatchDiagnostic
-                       << ": vectorized_axis and vectorized_strides must have the same length";
+    return emitError() << kDescriptorCountMismatchDiagnostic << ": vectorized_axis length " << vectorizedAxis.size()
+                       << " and vectorized_strides length " << vectorizedStrides.size() << " must be equal";
   }
   if (!vectorizedStrides.empty() && vectorizedAxis.empty()) {
     return emitError() << kDescriptorCountMismatchDiagnostic << ": vectorized_strides requires vectorized_axis";
   }
   if (!axis.empty() && !repeats.empty() && axis.size() != repeats.size()) {
-    return emitError() << kDescriptorCountMismatchDiagnostic << ": axis and repeats must have the same length";
+    return emitError() << kDescriptorCountMismatchDiagnostic << ": axis length " << axis.size()
+                       << " and repeats length " << repeats.size() << " must be equal";
   }
   return mlir::success();
 }
@@ -833,7 +836,7 @@ mlir::LogicalResult mlir::afir::AxisBindingAttr::verify(llvm::function_ref<mlir:
                                                         int64_t axis, mlir::afir::AxisValueRole role) {
   (void)role;
   if (axis < 0) {
-    return emitError() << kInvalidDescriptorDiagnostic << ": axis_binding axis must be non-negative";
+    return emitError() << kInvalidDescriptorDiagnostic << ": axis_binding axis must be non-negative, got " << axis;
   }
   return mlir::success();
 }
@@ -896,7 +899,7 @@ mlir::LogicalResult mlir::afir::ScheduleAttr::verify(llvm::function_ref<mlir::In
                                                      mlir::afir::ExecCondition execCondition) {
   for (int64_t value : axis) {
     if (value < 0) {
-      return emitError() << kInvalidDescriptorDiagnostic << ": sched axis entries must be non-negative";
+      return emitError() << kInvalidDescriptorDiagnostic << ": sched axis entry must be non-negative, got " << value;
     }
   }
   // 缓存周期是「在 `loop_axis` 上隔多久重算一次」，没有 `loop_axis` 就没有它谈论的对象：
@@ -910,7 +913,8 @@ mlir::LogicalResult mlir::afir::ScheduleAttr::verify(llvm::function_ref<mlir::In
     return mlir::success();
   }
   if (loopAxis < -1) {
-    return emitError() << kInvalidDescriptorDiagnostic << ": sched loop_axis must be -1 or non-negative";
+    return emitError() << kInvalidDescriptorDiagnostic << ": sched loop_axis must be -1 or non-negative, got "
+                       << loopAxis;
   }
   if (!llvm::is_contained(axis, loopAxis)) {
     return emitError() << kInvalidDescriptorDiagnostic << ": sched loop_axis " << loopAxis << " is not present in axis";
@@ -933,7 +937,7 @@ mlir::LogicalResult mlir::afir::LayoutAttr::verify(llvm::function_ref<mlir::InFl
                                                    LayoutOrder outer, TileOrder tiling, llvm::ArrayRef<int64_t> tile,
                                                    int64_t rank) {
   if (rank < 0) {
-    return emitError() << "afir.layout rank must be non-negative";
+    return emitError() << "afir.layout rank must be non-negative, got " << rank;
   }
   // Affine dimensions use unsigned; tiled layouts add two results to the input rank.
   constexpr int64_t kMaxLayoutRank = std::numeric_limits<unsigned>::max() - 2U;
@@ -951,7 +955,7 @@ mlir::LogicalResult mlir::afir::LayoutAttr::verify(llvm::function_ref<mlir::InFl
     }
     for (int64_t extent : tile) {
       if (extent <= 0) {
-        return emitError() << "afir.layout tile extents must be positive";
+        return emitError() << "afir.layout tile extents must be positive, got " << extent;
       }
     }
   }
@@ -1040,7 +1044,7 @@ mlir::LogicalResult mlir::afir::BufferDescAttr::verify(llvm::function_ref<mlir::
                                                        int64_t alignmentBytes, int64_t lifeTimeAxisId) {
   auto checkOptionalNonNegative = [&](int64_t value, llvm::StringRef field) -> mlir::LogicalResult {
     if (value < -1) {
-      return emitError() << kInvalidBindingDiagnostic << ": " << field << " must be -1 or non-negative";
+      return emitError() << kInvalidBindingDiagnostic << ": " << field << " must be -1 or non-negative, got " << value;
     }
     return mlir::success();
   };
@@ -1054,13 +1058,13 @@ mlir::LogicalResult mlir::afir::BufferDescAttr::verify(llvm::function_ref<mlir::
     return mlir::failure();
   }
   if (slotCount == 0) {
-    return emitError() << kInvalidBindingDiagnostic << ": slot_count must be -1 or at least 1";
+    return emitError() << kInvalidBindingDiagnostic << ": slot_count must be -1 or at least 1, got " << slotCount;
   }
   if (queueDepth == 0) {
-    return emitError() << kInvalidBindingDiagnostic << ": queue_depth must be -1 or at least 1";
+    return emitError() << kInvalidBindingDiagnostic << ": queue_depth must be -1 or at least 1, got " << queueDepth;
   }
   if (alignmentBytes == 0) {
-    return emitError() << kInvalidBindingDiagnostic << ": alignment_bytes must be -1 or at least 1";
+    return emitError() << kInvalidBindingDiagnostic << ": alignment_bytes must be -1 or >= 1, got " << alignmentBytes;
   }
   if (lifeTimeAxisId != std::numeric_limits<int64_t>::min() && lifeTimeAxisId < -1) {
     return emitError() << kInvalidLifetimeDiagnostic << ": life_time_axis_id must be -1 or a loop axis id";

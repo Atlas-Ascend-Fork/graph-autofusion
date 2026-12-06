@@ -266,7 +266,7 @@ Status FusedGraphUnfolder::TransferInControlEdges(const std::set<af::NodePtr> &s
       if (in_node_set.count(ctrl_node) > 0UL) {
         continue;
       }
-      GELOGI("[%s] Restore control edge to [%s]", ctrl_node->GetName().c_str(), src_node->GetName().c_str());
+      GELOGD("[%s] Restore control edge to [%s]", ctrl_node->GetName().c_str(), src_node->GetName().c_str());
       // 添加连边
       af::GraphUtils::AddEdge(ctrl_node->GetOutControlAnchor(), src_node->GetInControlAnchor());
     }
@@ -512,7 +512,7 @@ Status FusedGraphUnfolder::UnfoldAscbcNode(af::Node *const &ascbc_node, const af
   for (auto &node : graph->GetDirectNode()) {
     GE_CHECK_NOTNULL(node);
     (void)target_computer_graph->AddNode(node);
-    GELOGI("[%s::%s] added to target graph: [%s].", graph->GetName().c_str(), node->GetName().c_str(),
+    GELOGD("[%s::%s] added to target graph: [%s].", graph->GetName().c_str(), node->GetName().c_str(),
            target_computer_graph->GetName().c_str());
     (void)node->SetOwnerComputeGraph(target_computer_graph);
   }

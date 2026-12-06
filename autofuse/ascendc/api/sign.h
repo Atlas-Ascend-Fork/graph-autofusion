@@ -25,7 +25,7 @@ inline __aicore__ void SignExtend(const AscendC::LocalTensor<T> &dst, const Asce
   uint32_t offset = tmp_buf.GetSize() / 3U / 32U * 32U;
 
   ASCENDC_ASSERT(offset > AscendC::ONE_REPEAT_BYTE_SIZE,
-                 { KERNEL_LOG(KERNEL_ERROR, "sign api tmpbuf is too small, tmpbuf is %d!", tmp_buf.GetSize()); });
+                 { KERNEL_LOG(KERNEL_ERROR, "sign tmp:%u<%u", tmp_buf.GetSize(), AscendC::ONE_REPEAT_BYTE_SIZE); });
 
   // Prepare float type tensor for src
   AscendC::LocalTensor<float> float_src = tmp_buf.template ReinterpretCast<float>();

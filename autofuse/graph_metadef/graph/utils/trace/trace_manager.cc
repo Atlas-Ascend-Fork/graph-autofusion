@@ -35,11 +35,12 @@ class TraceFileHolder {
     }
   }
 
-  void Write(const char_t *data, const char *separator = "\r\n") const {
+  void Write(const char_t *file_name, const char_t *data, const char *separator = "\r\n") const {
     if (fd_ >= 0) {
       const mmSsize_t written_count = mmWrite(fd_, const_cast<char_t *>(data), strlen(data));
       if ((written_count == EN_INVALID_PARAM) || (written_count == EN_ERROR)) {
-        GELOGE(INTERNAL_ERROR, "[trace] Failed to write trace info to trace file, fd:%d, data:%s", fd_, data);
+        GELOGE(INTERNAL_ERROR, "[trace] Failed to write trace info to trace file %s, fd:%d, data:%s", file_name, fd_,
+               data);
       }
       (void)mmWrite(fd_, const_cast<char_t *>(separator), strlen(separator));
     }
@@ -160,7 +161,7 @@ void TraceManager::SaveTraceBufferToFile(const ReadyPart ready_part) {
   for (size_t i = start; i < (start + kTraceSaveTriggerNum); i++) {
     if (!trace_array_[i].empty()) {
       current_file_saved_nums_++;
-      fh->Write(trace_array_[i].c_str());
+      fh->Write(current_saving_file_name_.c_str(), trace_array_[i].c_str());
     }
   }
 }
@@ -233,7 +234,7 @@ TraceManager::TraceManager() {
 
   if (Initialize(trace_env_path) != SUCCESS) {
     enabled_ = false;
-    GELOGE(INTERNAL_ERROR, "[trace] Trace not enabled as initialize failed");
+    GELOGW("[trace] Trace not enabled as initialize failed, trace is an optional diagnostic feature");
   }
 }
 

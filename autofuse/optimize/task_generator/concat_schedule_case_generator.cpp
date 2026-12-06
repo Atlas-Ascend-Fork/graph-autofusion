@@ -869,10 +869,14 @@ Status ConcatFusionCaseGenerator::ReconnectIfShareSameAncestor(
 
 Status ConcatFusionCaseGenerator::AddExtraShapeEnv(const af::AscNodePtr &concat_node, size_t concat_dim) {
   const auto &output_repeats = concat_node->outputs[0].attr.repeats;
+  GE_ASSERT_TRUE(!output_repeats.empty() && concat_dim < output_repeats.size(),
+                 "concat output rank %zu is invalid for concat_dim %zu.", output_repeats.size(), concat_dim);
   // axis开始, concat各输入的轴大小一致
   // 符号库无法推导存在限制, 这里将多个轴进行组合进行guard
   for (uint32_t k = 1; k < concat_node->inputs.Size(); ++k) {
     const auto &input_repeats = concat_node->inputs[k].attr.repeats;
+    GE_ASSERT_TRUE(input_repeats.size() == output_repeats.size(),
+                   "concat input rank %zu mismatch with output rank %zu.", input_repeats.size(), output_repeats.size());
     auto input_axis_size = af::ops::One;
     auto output_axis_size = af::ops::One;
     for (size_t i = output_repeats.size() - 1; i > concat_dim; --i) {

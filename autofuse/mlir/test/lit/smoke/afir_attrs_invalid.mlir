@@ -9,7 +9,7 @@
 
 module {
   func.func @invalid_tensor() attributes {
-    // expected-error @+1 {{DescriptorCountMismatch: axis and repeats must have the same length}}
+    // expected-error @+1 {{DescriptorCountMismatch: axis length 2 and repeats length 1 must be equal}}
     afir.result_descs = [#afir.tensor_desc<axis = [0, 1], repeats = [#afir.expr<"2">], strides = [#afir.expr<"1">], role = #afir.role<compute>>]
   } {
     return
@@ -64,7 +64,7 @@ module {
 
 module {
   func.func @invalid_repeat_stride_count() attributes {
-    // expected-error @+1 {{DescriptorCountMismatch: repeats and strides must have the same length}}
+    // expected-error @+1 {{DescriptorCountMismatch: repeats length 1 and strides length 2 must be equal}}
     afir.result_descs = [#afir.tensor_desc<repeats = [#afir.expr<"2">],
       strides = [#afir.expr<"1">, #afir.expr<"1">], role = #afir.role<compute>>]
   } {
@@ -76,7 +76,7 @@ module {
 
 module {
   func.func @invalid_vectorized_count() attributes {
-    // expected-error @+1 {{DescriptorCountMismatch: vectorized_axis and vectorized_strides must have the same length}}
+    // expected-error @+1 {{DescriptorCountMismatch: vectorized_axis length 2 and vectorized_strides length 1 must be equal}}
     afir.result_descs = [#afir.tensor_desc<vectorized_axis = [0, 1],
       vectorized_strides = [#afir.expr<"1">], role = #afir.role<compute>>]
   } {
@@ -309,7 +309,7 @@ module {
 
 module {
   func.func @invalid_alignment() attributes {
-    // expected-error @+1 {{InvalidBinding: alignment_bytes must be -1 or at least 1}}
+    // expected-error @+1 {{InvalidBinding: alignment_bytes must be -1 or >= 1, got 0}}
     afir.workspace_plan = [#afir.buffer_desc<space = #afir.space<gm>, alignment_bytes = 0,>]
   } {
     return

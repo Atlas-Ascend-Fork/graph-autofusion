@@ -368,6 +368,7 @@ void AddFallbackHeader(std::map<std::string, std::string> &headers, const std::s
                        autofuse::GeneratedCode code) {
   std::string output;
   if (autofuse::RenderGeneratedHeader(code, guard, output) != af::SUCCESS) {
+    GELOGE(af::FAILED, "Render generated header failed, key:%s, guard:%s", key.c_str(), guard.c_str());
     return;
   }
   headers.emplace(key, std::move(output));
@@ -1284,7 +1285,7 @@ std::string TilingLib::GenImplGraphWorkspaceSize(const ascir::ImplGraph &graph, 
 
   GenWorkspaceDenominatorGuards(ss, replaced_ws_size, "      ");
   ss << "      if (!CheckedWorkspaceAdd(ws_size, " << ws_size_str << ", ws_size)) {" << std::endl;
-  ss << "        OP_LOGE(OP_NAME, \"Workspace size add overflow.\");" << std::endl;
+  ss << "        OP_LOGE(OP_NAME, \"Workspace size overflow: %zu\", static_cast<size_t>(ws_size));" << std::endl;
   ss << "        return false;" << std::endl;
   ss << "      }" << std::endl;
   ss << "    }" << std::endl;
@@ -1333,7 +1334,7 @@ std::string TilingLib::GenGetWorkspaceSizeFunc(const std::string &tiling,
 
   ss << std::endl;
   ss << "  if (!CheckedWorkspaceAlign(ws_size, 512U, ws_size)) {" << std::endl;
-  ss << "    OP_LOGE(OP_NAME, \"Workspace size align overflow.\");" << std::endl;
+  ss << "    OP_LOGE(OP_NAME, \"Workspace align overflow %zu\", static_cast<size_t>(ws_size));" << std::endl;
   ss << "    return false;" << std::endl;
   ss << "  }" << std::endl;
   ss << "  workspace_size = ws_size;" << std::endl;
@@ -1367,9 +1368,8 @@ void TilingLib::TilingSetShapeDim(std::stringstream &tiling_set_shape_dim, const
                                   const std::string &tiling_expr) const {
   for (size_t i = 0; i < fused_schedule_result.node_idx_to_scheduled_results.size(); i++) {
     auto scheduled_results = fused_schedule_result.node_idx_to_scheduled_results[i];
-    if ((fused_schedule_result.node_idx_to_scheduled_results.size() == 1) &&
-        (scheduled_results.empty() ||
-         ((scheduled_results.size() == 1) && (scheduled_results[0].schedule_groups.size() == 1)))) {
+    if ((fused_schedule_result.node_idx_to_scheduled_results.size() == 1) && (scheduled_results.size() == 1) &&
+        (scheduled_results[0].schedule_groups.size() == 1)) {
       // 检查变量是否被此 schedule_group 使用
       if (!IsVarUsedInScheduleGroup(var_define, scheduled_results[0].schedule_groups[0])) {
         continue;

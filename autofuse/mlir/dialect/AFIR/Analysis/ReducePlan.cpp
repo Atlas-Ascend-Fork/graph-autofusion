@@ -179,6 +179,11 @@ FailureOr<ReduceAccumulationInfo> analyzeReduceAccumulation(Operation *op, std::
   return info;
 }
 
+static std::string VectorizedCountsMessage(size_t destAxis, size_t destStride, size_t inputStride) {
+  return "vectorized axes need >=2 identical axes, got " + std::to_string(destAxis) + "/" + std::to_string(destStride) +
+         "/" + std::to_string(inputStride);
+}
+
 FailureOr<ReducePlan> buildReducePlan(Operation *op, std::string *diagnostic) {
   if (diagnostic != nullptr) {
     diagnostic->clear();
@@ -207,8 +212,8 @@ FailureOr<ReducePlan> buildReducePlan(Operation *op, std::string *diagnostic) {
   auto vectorizedStrides = destination.getVectorizedStrides();
   if (vectorizedAxis.size() < 2 || vectorizedStrides.size() != vectorizedAxis.size() ||
       input.getVectorizedAxis() != vectorizedAxis || input.getVectorizedStrides().size() != vectorizedAxis.size()) {
-    return failWithReason(
-        diagnostic, "vectorized axes must be at least two and identical on both sides, with matching stride lists");
+    return failWithReason(diagnostic, VectorizedCountsMessage(vectorizedAxis.size(), vectorizedStrides.size(),
+                                                              input.getVectorizedStrides().size()));
   }
   auto inputVectorizedStrides = input.getVectorizedStrides();
   auto vectorizedIsReduced = [&](size_t position) {
@@ -274,7 +279,8 @@ LogicalResult collectOriginalAxes(int64_t axisId, const llvm::DenseMap<int64_t, 
     // 符号尺寸判不了，归运行期的 shape 合法性约束。
     int64_t literal = 0;
     if (!axis.getSize().getValue().getValue().getAsInteger(10, literal) && literal <= 0) {
-      return failWithReason(diagnostic, "an original reduction axis has a non-positive literal size");
+      return failWithReason(
+          diagnostic, "an original reduction axis has a non-positive literal size, got " + std::to_string(literal));
     }
     collected.insert(axisId);
     return success();

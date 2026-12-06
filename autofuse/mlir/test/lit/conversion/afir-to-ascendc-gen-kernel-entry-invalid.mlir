@@ -84,7 +84,7 @@ module @plan0 attributes {
       } {
     return
   }
-  // expected-error @+1 {{GenKernelEntry: duplicate tiling_key in stage 0}}
+  // expected-error @+1 {{GenKernelEntry: duplicate tiling_key 10 in stage 0}}
   func.func private @stage0_template1(
       %tiling: !emitasc.py_struct<"AscGraph0ScheduleResult0G0TilingData", [ui32], ["tiling_key"]>)
       attributes {

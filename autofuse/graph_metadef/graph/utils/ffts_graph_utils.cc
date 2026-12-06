@@ -37,7 +37,7 @@ graphStatus FftsGraphUtils::GraphPartition(ComputeGraph &graph, const std::set<N
   GE_CHK_STATUS_RET(CollectClipNodesAndGraphs(ffts_plus_graph, unsupported_nodes, nodes_need_clip, graphs_need_split),
                     "[Collect][NeedClip] nodes and subgraphs in graph %s failed", ffts_plus_graph->GetName().c_str());
   if (nodes_need_clip.empty() && graphs_need_split.empty()) {
-    GELOGI("Graph:%s, no node/subgraph need to be clipped, skip", ffts_plus_graph->GetName().c_str());
+    GELOGI("Graph:%s, no node/subgraph needs to be clipped, skip", ffts_plus_graph->GetName().c_str());
     return SUCCESS;
   }
   const auto &parent_node = ffts_plus_graph->GetParentNode();
@@ -431,7 +431,7 @@ std::vector<uint32_t> FftsGraphUtils::Calculate(const NodePtr &node, const CalcF
   std::vector<ComputeGraphPtr> subgraphs;
   if (NodeUtils::GetDirectSubgraphs(node, subgraphs) != GRAPH_SUCCESS) {
     REPORT_INNER_ERR_MSG("E18888", "Get subgraphs failed");
-    GELOGE(GRAPH_FAILED, "[Get][Subgraphs] failed");
+    GELOGE(GRAPH_FAILED, "[Get][Subgraphs] failed, node:%s", node->GetName().c_str());
     return {};
   }
   std::vector<uint32_t> cur_node_value;

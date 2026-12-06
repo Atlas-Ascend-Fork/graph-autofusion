@@ -11,6 +11,8 @@
 #include "pyascir.h"
 
 #include <algorithm>
+#include <memory>
+#include <new>
 
 #include "ascir_ops.h"
 #include "ascir_ops_utils.h"
@@ -90,7 +92,7 @@ bool CollectInputDtypes(const af::AscNodePtr &node, std::vector<af::DataType> &i
     return CollectInputDtypesForOutput(node, input_dtypes);
   }
   const auto op_desc = node->GetOpDesc();
-  PY_ASSERT_NOTNULL(op_desc, "Internal error!");
+  PY_ASSERT_NOTNULL(op_desc, "op_desc is null when collecting input dtypes");
 
   const auto &ir_inputs = op_desc->GetIrInputs();
   std::map<size_t, std::pair<size_t, size_t>> ir_input_2_range;
@@ -193,8 +195,8 @@ bool DoDynamicOutputInference(const af::AscNodePtr &node, InferDtypeFunc infer_f
   }
 
   PY_ASSERT_SUCCESS(infer_func(input_dtypes, output_dtyps, npu_arch),
-                    "Infer dtype failed for %s %s; input_dtypes: %s is not supported now", node->GetNamePtr(),
-                    node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
+                    "Infer dtype failed for %s %s; input_dtypes: %s, output_dtypes: %s is not supported now",
+                    node->GetNamePtr(), node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
                     DataTypesToString(output_dtyps).c_str());
 
   PY_ASSERT_EQ(output_dtyps.size(), ir_outputs.size());
@@ -243,8 +245,8 @@ bool DoInference(const af::AscNodePtr &node, InferDtypeFunc infer_func, const st
     return true;
   }
   PY_ASSERT_SUCCESS(infer_func(input_dtypes, output_dtyps, npu_arch),
-                    "Infer dtype failed for %s %s; input_dtypes: %s is not supported now", node->GetNamePtr(),
-                    node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
+                    "Infer dtype failed for %s %s; input_dtypes: %s, output_dtypes: %s is not supported now",
+                    node->GetNamePtr(), node->GetTypePtr(), DataTypesToString(input_dtypes).c_str(),
                     DataTypesToString(output_dtyps).c_str());
 
   PY_ASSERT_EQ(output_dtyps.size(), op_desc->GetOutputsSize());
@@ -330,7 +332,6 @@ PyObject *SizeExpr::FromSizeExpr(const af::Expression &expr) {
   auto size = New(&SizeExpr::type, nullptr, nullptr);
   PY_ASSERT_NOTNULL(size);
   Init(size, expr);
-  Py_IncRef(size);
   return size;
 }
 
@@ -339,6 +340,10 @@ const af::Expression SizeExpr::AsSizeExpr(PyObject *obj) {
     return af::Symbol(PyLong_AsLong(obj));
   } else if (PyObject_IsInstance(obj, reinterpret_cast<PyObject *>(&SizeExpr::type)) == kPythonSuccess) {
     auto size = reinterpret_cast<SizeExpr::Object *>(obj);
+    if (size->expression == nullptr) {
+      PyErr_SetString(PyExc_ValueError, "Expression is not initialized");
+      return af::Expression();
+    }
     return af::Expression(*size->expression);
   }
   PyErr_Format(PyExc_TypeError, "Only support type of SizeExpr or long");
@@ -483,7 +488,6 @@ int Axis::Init(PyObject *self_pyobject, int id, const af::Expression &size, cons
   }
 
   SizeExpr::Init(size_object, size);
-  Py_IncRef(size_object);
 
   auto self = reinterpret_cast<Axis::Object *>(self_pyobject);
   self->id = id;
@@ -595,6 +599,7 @@ PyObject *HintGraph::CreateSize(PyObject *self_pyobject, PyObject *args) {
   }
 
   auto self = reinterpret_cast<HintGraph::Object *>(self_pyobject);
+  PY_ASSERT_NOTNULL(self->graph, "graph is not ready");
   auto expression = self->graph->CreateSizeVar(size_var_name);
   if (!expression.IsValid()) {
     return nullptr;
@@ -604,7 +609,6 @@ PyObject *HintGraph::CreateSize(PyObject *self_pyobject, PyObject *args) {
   PY_ASSERT_NOTNULL(new_size_pyobject);
   SizeExpr::Init(new_size_pyobject, expression);
 
-  Py_INCREF(new_size_pyobject);
   return new_size_pyobject;
 }
 
@@ -616,11 +620,11 @@ PyObject *HintGraph::CreateAxis(PyObject *self_pyobject, PyObject *args, PyObjec
     return nullptr;
   }
   auto self = reinterpret_cast<HintGraph::Object *>(self_pyobject);
+  PY_ASSERT_NOTNULL(self->graph, "graph is not ready");
   auto new_axis = self->graph->CreateAxis(name, SizeExpr::AsSizeExpr(size));
   auto axis_object = Axis::New(&Axis::type, nullptr, nullptr);
   PY_ASSERT_NOTNULL(axis_object);
   Axis::Init(axis_object, new_axis.id, new_axis.size, new_axis.name.c_str(), new_axis.type);
-  Py_INCREF(axis_object);
   return axis_object;
 }
 
@@ -632,6 +636,55 @@ af::Expression GetAxisSize(const std::vector<af::AxisPtr> &all_axes, af::AxisId 
   }
   return af::Symbol(0);
 }
+static void UpdateTensorView(af::AscTensor *output, const std::map<af::AxisId, vector<af::AxisId>> &axis_map,
+                             const std::vector<af::AxisPtr> &all_axis) {
+  auto tensor_axis = output->attr.axis;
+  auto strides = output->attr.strides;
+  auto repeats = output->attr.repeats;
+  if (tensor_axis.size() != strides.size() || tensor_axis.size() != repeats.size()) {
+    GELOGE(af::FAILED, "axis/strides/repeats size mismatch: axis %zu, strides %zu, repeats %zu.", tensor_axis.size(),
+           strides.size(), repeats.size());
+    return;
+  }
+
+  vector<af::AxisId> updated_tensor_axis;
+  vector<af::Expression> updated_strides;
+  vector<af::Expression> updated_repeats;
+  for (size_t i = 0UL; i < tensor_axis.size(); i++) {
+    auto axis = tensor_axis[i];
+    auto stride = strides[i];
+    auto repeat = repeats[i];
+
+    if (axis_map.find(axis) != axis_map.end()) {
+      if (axis_map.at(axis).size() == 1) {
+        updated_repeats.emplace_back(repeat);
+      }
+      for (size_t j = 0UL; j < axis_map.at(axis).size(); j++) {
+        auto map_axis_id = axis_map.at(axis)[j];
+        updated_tensor_axis.emplace_back(map_axis_id);
+        if (axis_map.at(axis).size() > 1) {
+          updated_repeats.emplace_back(GetAxisSize(all_axis, map_axis_id));
+        }
+
+        auto new_stride = stride;
+        for (size_t n = j + 1UL; n < axis_map.at(axis).size(); n++) {
+          auto axis_id = axis_map.at(axis)[n];
+          new_stride = new_stride * GetAxisSize(all_axis, axis_id);
+        }
+
+        updated_strides.emplace_back(new_stride);
+      }
+    } else {
+      updated_tensor_axis.emplace_back(axis);
+      updated_strides.emplace_back(stride);
+      updated_repeats.emplace_back(repeat);
+    }
+  }
+  output->attr.axis = updated_tensor_axis;
+  output->attr.strides = updated_strides;
+  output->attr.repeats = updated_repeats;
+}
+
 // To be optimized.
 void UpdateEquivalentAxes(const std::map<af::AxisId, vector<af::AxisId>> &axis_map, af::AscGraph &asc_graph) {
   auto all_axis = asc_graph.GetAllAxis();
@@ -650,46 +703,7 @@ void UpdateEquivalentAxes(const std::map<af::AxisId, vector<af::AxisId>> &axis_m
     node->attr.sched.axis = updated_axis;
 
     for (auto output : node->outputs()) {
-      auto tensor_axis = output->attr.axis;
-      auto strides = output->attr.strides;
-      auto repeats = output->attr.repeats;
-
-      vector<af::AxisId> updated_tensor_axis;
-      vector<af::Expression> updated_strides;
-      vector<af::Expression> updated_repeats;
-      for (size_t i = 0UL; i < tensor_axis.size(); i++) {
-        auto axis = tensor_axis[i];
-        auto stride = strides[i];
-        auto repeat = repeats[i];
-
-        if (axis_map.find(axis) != axis_map.end()) {
-          if (axis_map.at(axis).size() == 1) {
-            updated_repeats.emplace_back(repeat);
-          }
-          for (size_t j = 0UL; j < axis_map.at(axis).size(); j++) {
-            auto map_axis_id = axis_map.at(axis)[j];
-            updated_tensor_axis.emplace_back(map_axis_id);
-            if (axis_map.at(axis).size() > 1) {
-              updated_repeats.emplace_back(GetAxisSize(all_axis, map_axis_id));
-            }
-
-            auto new_stride = stride;
-            for (size_t n = j + 1UL; n < axis_map.at(axis).size(); n++) {
-              auto axis_id = axis_map.at(axis)[n];
-              new_stride = new_stride * GetAxisSize(all_axis, axis_id);
-            }
-
-            updated_strides.emplace_back(new_stride);
-          }
-        } else {
-          updated_tensor_axis.emplace_back(axis);
-          updated_strides.emplace_back(stride);
-          updated_repeats.emplace_back(repeat);
-        }
-      }
-      output->attr.axis = updated_tensor_axis;
-      output->attr.strides = updated_strides;
-      output->attr.repeats = updated_repeats;
+      UpdateTensorView(output, axis_map, all_axis);
     }
   }
 }
@@ -736,7 +750,6 @@ PyObject *HintGraph::FromGraph(af::AscGraph *graph) {
   }
 
   graph_object->graph->CopyFrom(*graph);
-  Py_INCREF(graph_object);
   return reinterpret_cast<PyObject *>(graph_object);
 }
 
@@ -810,6 +823,7 @@ PyObject *HintGraph::SetName(PyObject *self_pyobject, PyObject *args) {
     PyErr_SetString(PyExc_TypeError, "name is invalid.");
     return nullptr;
   }
+  PY_ASSERT_NOTNULL(self->graph, "graph is not ready");
   self->name = PyUnicode_FromString(graph_name);
   auto compute_graph = af::AscGraphUtils::GetComputeGraph(*(self->graph));
   GE_ASSERT_NOTNULL(compute_graph);
@@ -840,6 +854,8 @@ PyTypeObject HintGraph::type = {PyVarObject_HEAD_INIT(nullptr, 0)};
 /** HintComputeGraph */
 namespace pyascir {
 void HintComputeGraph::Dealloc(PyObject *self_pyobject) {
+  auto self = reinterpret_cast<HintComputeGraph::Object *>(self_pyobject);
+  std::destroy_at(&self->compute_graph);
   Py_TYPE(self_pyobject)->tp_free(self_pyobject);
 }
 
@@ -848,7 +864,7 @@ PyObject *HintComputeGraph::New(PyTypeObject *type, PyObject *args, PyObject *kw
   (void)kwargs;
   auto self = reinterpret_cast<HintComputeGraph::Object *>(type->tp_alloc(type, 0));
   PY_ASSERT_NOTNULL(self);
-  self->compute_graph = nullptr;
+  new (&self->compute_graph) af::ComputeGraphPtr();
   return reinterpret_cast<PyObject *>(self);
 }
 
@@ -894,6 +910,8 @@ PyTypeObject HintComputeGraph::type = {PyVarObject_HEAD_INIT(nullptr, 0)};
 /** FusedGraph */
 namespace pyascir {
 void FusedGraph::Dealloc(PyObject *self_pyobject) {
+  auto self = reinterpret_cast<FusedGraph::Object *>(self_pyobject);
+  std::destroy_at(&self->graph);
   Py_TYPE(self_pyobject)->tp_free(self_pyobject);
 }
 
@@ -902,7 +920,7 @@ PyObject *FusedGraph::New(PyTypeObject *type, PyObject *args, PyObject *kwargs) 
   (void)kwargs;
   auto self = reinterpret_cast<FusedGraph::Object *>(type->tp_alloc(type, 0));
   PY_ASSERT_NOTNULL(self);
-  self->graph = nullptr;
+  new (&self->graph) af::ComputeGraphPtr();
   return reinterpret_cast<PyObject *>(self);
 }
 
@@ -932,7 +950,7 @@ namespace pyascir {
 void ShapeInfo::Dealloc(PyObject *self_pyobject) {
   auto self = reinterpret_cast<ShapeInfo::Object *>(self_pyobject);
 
-  self->shape_info.clear();
+  std::destroy_at(&self->shape_info);
 
   Py_TYPE(self_pyobject)->tp_free(self_pyobject);
 }
@@ -942,7 +960,7 @@ PyObject *ShapeInfo::New(PyTypeObject *type, PyObject *args, PyObject *kwargs) {
   (void)kwargs;
   ShapeInfo::Object *self = reinterpret_cast<ShapeInfo::Object *>(type->tp_alloc(type, 0));
   if (self != nullptr) {
-    self->shape_info = std::map<std::string, std::string>();
+    new (&self->shape_info) std::map<std::string, std::string>();
   }
   return reinterpret_cast<PyObject *>(self);
 }
@@ -1098,6 +1116,8 @@ static bool ProcessImplGraphs(PyObject *result_dict, const std::vector<af::AscGr
 }
 
 void FusedScheduledResult::Dealloc(PyObject *self_pyobject) {
+  auto self = reinterpret_cast<FusedScheduledResult::Object *>(self_pyobject);
+  std::destroy_at(&self->fused_schedule_result);
   Py_TYPE(self_pyobject)->tp_free(self_pyobject);
 }
 
@@ -1106,6 +1126,7 @@ PyObject *FusedScheduledResult::New(PyTypeObject *type, PyObject *args, PyObject
   (void)kwargs;
   auto self = reinterpret_cast<FusedScheduledResult::Object *>(type->tp_alloc(type, 0));
   PY_ASSERT_NOTNULL(self);
+  new (&self->fused_schedule_result) ascir::FusedScheduledResult();
 
   return reinterpret_cast<PyObject *>(self);
 }

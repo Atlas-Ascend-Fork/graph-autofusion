@@ -27,6 +27,9 @@ add_executable(codegen_st
         # CV bmm 融合 bias load 偏移折叠（GetCubeOperandLoadOffsetBytes / AppendMatMulInputArgs
         # 的 bias 槽位偏移路径）用例由 UT 维护，ST 复用以满足 ST 增量覆盖率门禁。
         ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_cube_bias_offset.cpp
+        # py_module 的空指针/引用计数/生命周期分支用例由 UT 维护，ST 复用同一组用例，
+        # 保证 ST 增量覆盖率覆盖 pyascir.cpp / pyascir_types.cpp 的异常分支。
+        ${CODE_ROOT_DIR}/tests/ut/py_module/test_py_module.cpp
 )
 target_compile_definitions(codegen_st PRIVATE
         CMAKE_BINARY_DIR="${CMAKE_BINARY_DIR}"

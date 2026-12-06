@@ -36,7 +36,9 @@ def main():
     ) as stream:
         rows = list(csv.DictReader(stream))
     if not rows:
-        raise SystemExit("[ERROR] no Round5 predictions found")
+        raise SystemExit(
+            f"[ERROR] no Round5 predictions found in {source / 'round5_3d_specialized_predictions.csv'}"
+        )
     for dtype in sorted({row["dtype"] for row in rows}):
         for core in sorted(
             {int(row["block_dim"]) for row in rows if row["dtype"] == dtype}

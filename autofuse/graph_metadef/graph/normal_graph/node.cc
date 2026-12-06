@@ -192,9 +192,11 @@ graphStatus Node::NodeImpl::AddLinkFrom(const NodePtr &input_node, const NodePtr
   const auto op_desc = input_node->GetOpDesc();
   GE_CHECK_NOTNULL(op_desc);
 
-  if (op_->AddInputDesc(op_desc->GetOutputDesc(0U)) != GRAPH_SUCCESS) {
+  const auto add_input_desc_ret = op_->AddInputDesc(op_desc->GetOutputDesc(0U));
+  if (add_input_desc_ret != GRAPH_SUCCESS) {
     REPORT_INNER_ERR_MSG("E18888", "add input desc failed, op:%s.", op_->GetName().c_str());
-    GELOGE(GRAPH_FAILED, "[Add][InputDesc] failed.");
+    GELOGE(GRAPH_FAILED, "[Add][InputDesc] failed, op:%s, ret:%d.", op_->GetName().c_str(),
+           static_cast<int32_t>(add_input_desc_ret));
     return GRAPH_FAILED;
   }
   const std::shared_ptr<InDataAnchor> anchor = ComGraphMakeShared<InDataAnchor>(owner_node, in_data_anchors_.size());
@@ -300,8 +302,9 @@ graphStatus Node::NodeImpl::AddLinkFrom(const std::string &name, const NodePtr &
   if (index != -1) {
     if (index >= static_cast<int32_t>(in_data_anchors_.size())) {
       REPORT_INNER_ERR_MSG("E18888",
-                           "op %s get input name %s 's index %d is illegal as which >= in data anchors size:%zu.",
-                           op_->GetName().c_str(), name.c_str(), index, in_data_anchors_.size());
+                           "The index %d of input %s for op %s is invalid because it is greater than or equal to "
+                           "the number of input data anchors (%zu).",
+                           index, name.c_str(), op_->GetName().c_str(), in_data_anchors_.size());
       GELOGE(GRAPH_FAILED, "[Check][Param] op %s get input name %s 's index %d is illegal.", op_->GetName().c_str(),
              name.c_str(), index);
       return GRAPH_FAILED;
@@ -437,7 +440,8 @@ std::vector<Anchor *> Node::NodeImpl::GetAllOutAnchorsPtr() const {
 
 InDataAnchorPtr Node::NodeImpl::GetInDataAnchor(const int32_t idx) const {
   if ((idx < 0) || (idx >= static_cast<int32_t>(in_data_anchors_.size()))) {
-    GELOGW("[Check][Param] Op %s doesn't have data input %d, type = %s", GetName().c_str(), idx, GetType().c_str());
+    GELOGW("[Check][Param] Op %s doesn't have data input %d, valid range is [0, %zu), type = %s", GetName().c_str(),
+           idx, in_data_anchors_.size(), GetType().c_str());
     return nullptr;
   } else {
     return in_data_anchors_[static_cast<size_t>(idx)];
@@ -447,7 +451,8 @@ InDataAnchorPtr Node::NodeImpl::GetInDataAnchor(const int32_t idx) const {
 AnchorPtr Node::NodeImpl::GetInAnchor(const int32_t idx) const {
   // Idx can't be less than -1 or >= in_data_anchors_.size(), -1 means index of control anchor_
   if ((idx < -1) || (idx >= static_cast<int32_t>(in_data_anchors_.size()))) {
-    GELOGW("[Check][Param] Op %s doesn't have input %d, type = %s", GetName().c_str(), idx, GetType().c_str());
+    GELOGW("[Check][Param] Op %s doesn't have input %d, valid range is [-1, %zu), type = %s", GetName().c_str(), idx,
+           in_data_anchors_.size(), GetType().c_str());
     return nullptr;
   } else {
     // Return control anchor
@@ -462,10 +467,11 @@ AnchorPtr Node::NodeImpl::GetInAnchor(const int32_t idx) const {
 AnchorPtr Node::NodeImpl::GetOutAnchor(const int32_t idx) const {
   // Idx can't be less than -1 or >= out_data_anchors_.size(), -1 means index of control anchor_
   if ((idx < -1) || (idx >= static_cast<int32_t>(out_data_anchors_.size()))) {
-    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchor name", GetName().c_str(),
-                         GetType().c_str(), idx);
-    GELOGE(GRAPH_FAILED, "[Check][Param] Op[%s] doesn't have index[%d]'s out_anchor which optype is %s.",
-           GetName().c_str(), idx, GetType().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchor name, valid range is [-1, %zu)",
+                         GetName().c_str(), GetType().c_str(), idx, out_data_anchors_.size());
+    GELOGE(GRAPH_FAILED,
+           "[Check][Param] Op[%s] doesn't have index[%d]'s out_anchor which optype is %s, valid range is [-1, %zu).",
+           GetName().c_str(), idx, GetType().c_str(), out_data_anchors_.size());
     return nullptr;
   } else {
     // Return control anchor
@@ -479,10 +485,12 @@ AnchorPtr Node::NodeImpl::GetOutAnchor(const int32_t idx) const {
 
 OutDataAnchorPtr Node::NodeImpl::GetOutDataAnchor(const int32_t idx) const {
   if ((idx < 0) || (idx >= static_cast<int32_t>(out_data_anchors_.size()))) {
-    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchor name", GetName().c_str(),
-                         GetType().c_str(), idx);
-    GELOGE(GRAPH_FAILED, "[Check][Param] Op[%s] doesn't have index[%d]'s out_data_anchor which optype is %s.",
-           GetName().c_str(), idx, GetType().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "Op:%s(%s) doesn't have index:%d's anchor name, valid range is [0, %zu)",
+                         GetName().c_str(), GetType().c_str(), idx, out_data_anchors_.size());
+    GELOGE(GRAPH_FAILED,
+           "[Check][Param] Op[%s] doesn't have index[%d]'s out_data_anchor which optype is %s, valid range is "
+           "[0, %zu).",
+           GetName().c_str(), idx, GetType().c_str(), out_data_anchors_.size());
     return nullptr;
   } else {
     return out_data_anchors_[static_cast<size_t>(idx)];

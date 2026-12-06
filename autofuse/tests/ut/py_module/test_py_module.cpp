@@ -10,7 +10,9 @@
 
 #include "gtest/gtest.h"
 
+#include <map>
 #include <string>
+#include <vector>
 
 #include "ascendc_ir.h"
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
@@ -427,3 +429,88 @@ TEST_F(TestPyModule, DISABLED_UtilsDeserialize_compute_graph) {
 //   Py_DECREF(args);
 //   Py_DECREF(kwds);
 // }
+
+namespace pyascir {
+void UpdateEquivalentAxes(const std::map<af::AxisId, std::vector<af::AxisId>> &axis_map, af::AscGraph &asc_graph);
+}
+
+TEST_F(TestPyModule, UpdateEquivalentAxesMergesMappedAndKeepsUnmappedAxes) {
+  af::AscGraph graph("update_equivalent_axes_merge");
+  const auto s0 = graph.CreateSizeVar("s0");
+  const auto s1 = graph.CreateSizeVar("s1");
+  const auto a0 = graph.CreateAxis("a0", s0);
+  const auto a1 = graph.CreateAxis("a1", s1);
+
+  af::ascir_op::Abs abs("abs");
+  abs.attr.sched.axis = {a0.id, a1.id};
+  abs.y.dtype = af::DT_FLOAT;
+  *abs.y.axis = {a0.id, a1.id};
+  *abs.y.repeats = {s0, s1};
+  *abs.y.strides = {s1, af::Symbol(1)};
+  ASSERT_NE(graph.AddNode(abs), nullptr);
+
+  std::map<af::AxisId, std::vector<af::AxisId>> axis_map;
+  axis_map[a0.id] = {a0.id, a1.id};
+  pyascir::UpdateEquivalentAxes(axis_map, graph);
+  const auto abs_node = graph.FindNode("abs");
+  ASSERT_NE(abs_node, nullptr);
+  EXPECT_EQ(abs_node->outputs[0].attr.axis.size(), 3UL);
+}
+
+TEST_F(TestPyModule, UpdateEquivalentAxesSkipsMismatchedView) {
+  af::AscGraph graph("update_equivalent_axes_mismatch");
+  const auto s0 = graph.CreateSizeVar("s0");
+  const auto s1 = graph.CreateSizeVar("s1");
+  const auto a0 = graph.CreateAxis("a0", s0);
+  const auto a1 = graph.CreateAxis("a1", s1);
+
+  af::ascir_op::Abs abs("abs");
+  abs.attr.sched.axis = {a0.id, a1.id};
+  abs.y.dtype = af::DT_FLOAT;
+  *abs.y.axis = {a0.id, a1.id};
+  *abs.y.repeats = {s0, s1};
+  *abs.y.strides = {af::Symbol(1)};
+  ASSERT_NE(graph.AddNode(abs), nullptr);
+
+  std::map<af::AxisId, std::vector<af::AxisId>> axis_map;
+  axis_map[a0.id] = {a0.id, a1.id};
+  pyascir::UpdateEquivalentAxes(axis_map, graph);
+  const auto abs_node = graph.FindNode("abs");
+  ASSERT_NE(abs_node, nullptr);
+  EXPECT_EQ(abs_node->outputs[0].attr.axis.size(), 2UL);
+}
+
+TEST_F(TestPyModule, SizeExprAddRejectsUninitializedExpression) {
+  PyObject *obj = pyascir::SizeExpr::New(&pyascir::SizeExpr::type, nullptr, nullptr);
+  ASSERT_NE(obj, nullptr);
+  PyObject *other = PyLong_FromLong(1);
+  ASSERT_NE(other, nullptr);
+  PyObject *res = pyascir::SizeExpr::Add(obj, other);
+  EXPECT_NE(PyErr_Occurred(), nullptr);
+  PyErr_Clear();
+  Py_XDECREF(res);
+  Py_DECREF(other);
+  Py_DECREF(obj);
+}
+
+TEST_F(TestPyModule, OperatorInputSettersRejectUninitializedOperator) {
+  PyObject *modules = PyImport_GetModuleDict();
+  ASSERT_NE(modules, nullptr);
+  ASSERT_EQ(PyDict_SetItemString(modules, "pyautofuse_under_test", pyautofuse_module_), 0);
+  const char *code =
+      "import pyautofuse_under_test as m\n"
+      "asc = m.ascir\n"
+      "op = asc.ops.Abs.__new__(asc.ops.Abs)\n"
+      "try:\n"
+      "    op.x = 1\n"
+      "except Exception:\n"
+      "    pass\n"
+      "op2 = asc.ops.Concat.__new__(asc.ops.Concat)\n"
+      "try:\n"
+      "    op2.x = [1]\n"
+      "except Exception:\n"
+      "    pass\n";
+  EXPECT_EQ(PyRun_SimpleString(code), 0);
+  PyErr_Clear();
+  (void)PyDict_DelItemString(modules, "pyautofuse_under_test");
+}

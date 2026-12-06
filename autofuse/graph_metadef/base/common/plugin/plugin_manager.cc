@@ -78,7 +78,8 @@ bool IsVersionWithInRequiredRange(const uint32_t effective_version,
     }
   }
 
-  GELOGW("[InvalidVersion] Effective version:%u not within the required range.", effective_version);
+  GELOGW("[InvalidVersion] Effective version:%u not within the required range %s.", effective_version,
+         TransRequiredOppAbiVersionToString(required_version).c_str());
   return false;
 }
 
@@ -136,7 +137,7 @@ void ProcessSubdirectoryAndSoFiles(const std::string &directory, const mmDirent 
     }
     const std::string path = custom_fusion_passes_dir + "/" + std::string(so_dir_ent->d_name);
     so_files.push_back(path);
-    GELOGI("Found custom pass library file: %s", path.c_str());
+    GELOGD("Found custom pass library file: %s", path.c_str());
   }
   mmScandirFree(so_entries, so_dir_num);
 }
@@ -265,10 +266,10 @@ void PluginManager::GetPluginPathFromCustomOppPath(const std::string &sub_path, 
     if ((!custom_path.empty()) && (mmIsDir((custom_path + "/" + sub_path).c_str()) == EN_OK)) {
       if (IsVendorVersionValid(custom_path)) {
         plugin_path += custom_path + "/" + sub_path + ":";
-        GELOGI("custom_path '%s' is valid.", custom_path.c_str());
+        GELOGD("custom_path '%s' is valid.", custom_path.c_str());
       }
     } else {
-      GELOGI("custom_path '%s' is invalid, which is skipped.", custom_path.c_str());
+      GELOGD("custom_path '%s' is invalid, which is skipped.", custom_path.c_str());
     }
   }
   GELOGI("Run GetPluginPathFromCustomOppPath finished, current plugin_path is %s.", plugin_path.c_str());
@@ -755,7 +756,7 @@ Status PluginManager::LoadSoWithFlags(const std::string &path, const int32_t fla
   SplitPath(path, path_vec);
   for (const auto &single_path : path_vec) {
     GE_IF_BOOL_EXEC(single_path.length() >= static_cast<ULONG>(MMPA_MAX_PATH),
-                    GELOGE(PARAM_INVALID, "The shared library file path is too long! path:%s", single_path.c_str());
+                    GELOGE(PARAM_INVALID, "Path length %zu exceeds %d", single_path.length(), MMPA_MAX_PATH);
                     continue);
     // load break when number of loaded so reach maximum
     if (num_of_loaded_so >= static_cast<uint32_t>(kMaxNumOfSo)) {
@@ -1016,7 +1017,7 @@ void PluginManager::GetOppSupportedOsAndCpuType(
   }
 
   if (mmIsDir(&(real_path[0U])) != EN_OK) {
-    GELOGW("Path %s is not directory, it may be an old version", real_path);
+    GELOGW("Path %s is not a directory, it may be an old version", real_path);
     return;
   }
 
@@ -1157,8 +1158,8 @@ void PluginManager::GetFileListWithSuffix(const std::string &path, const std::st
     return;
   }
   if (path.size() >= static_cast<size_t>(MMPA_MAX_PATH)) {
-    REPORT_INNER_ERR_MSG("E18888", "param path size:%zu >= max path:%d", path.size(), MMPA_MAX_PATH);
-    GELOGE(FAILED, "param path size:%zu >= max path:%d", path.size(), MMPA_MAX_PATH);
+    REPORT_INNER_ERR_MSG("E18888", "param path size:%zu bytes >= max path:%d bytes", path.size(), MMPA_MAX_PATH);
+    GELOGE(FAILED, "param path size:%zu bytes >= max path:%d bytes", path.size(), MMPA_MAX_PATH);
     return;
   }
 

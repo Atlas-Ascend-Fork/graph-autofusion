@@ -558,13 +558,13 @@ def validate_mode1_args(args):
     ]
     for name, value, is_file in required:
         if not value:
-            print(f"ERROR: 模式1需要 {name} 参数")
+            print(f"ERROR: mode 1 requires {name} argument")
             sys.exit(1)
         if is_file and not os.path.isfile(value):
-            print(f"ERROR: dump 图 JSON 文件不存在: {value}")
+            print(f"ERROR: dump graph JSON file does not exist: {value}")
             sys.exit(1)
         if not is_file and not os.path.isdir(value):
-            print(f"ERROR: datadump 目录不存在: {value}")
+            print(f"ERROR: datadump directory does not exist: {value}")
             sys.exit(1)
 
 
@@ -620,28 +620,28 @@ def run_mode1(args):
 
 def run_mode2(args):
     if not args.npy_a:
-        print("ERROR: 模式2需要 --npy-a 参数")
+        print("ERROR: mode 2 requires --npy-a argument")
         sys.exit(1)
     if not args.npy_b:
-        print("ERROR: 模式2需要 --npy-b 参数")
+        print("ERROR: mode 2 requires --npy-b argument")
         sys.exit(1)
     if not os.path.isfile(args.npy_a):
-        print(f"ERROR: NPY 文件不存在: {args.npy_a}")
+        print(f"ERROR: NPY file does not exist: {args.npy_a}")
         sys.exit(1)
     if not os.path.isfile(args.npy_b):
-        print(f"ERROR: NPY 文件不存在: {args.npy_b}")
+        print(f"ERROR: NPY file does not exist: {args.npy_b}")
         sys.exit(1)
 
     src_a = NpySource(args.npy_a, None, args.npy_a)
     src_b = NpySource(args.npy_b, None, args.npy_b)
     cosine, max_abs, max_rel, status = compare_data(src_a, src_b)
-    print(f"文件A: {args.npy_a}")
-    print(f"文件B: {args.npy_b}")
-    print(f"状态: {status}")
+    print(f"File A: {args.npy_a}")
+    print(f"File B: {args.npy_b}")
+    print(f"Status: {status}")
     if cosine is not None:
-        print(f"余弦相似度: {cosine:.10f}")
-        print(f"绝对误差最大值: {max_abs:.6e}")
-        print(f"相对误差最大值: {max_rel:.6e}")
+        print(f"Cosine similarity: {cosine:.10f}")
+        print(f"Max absolute error: {max_abs:.6e}")
+        print(f"Max relative error: {max_rel:.6e}")
 
 
 def main():

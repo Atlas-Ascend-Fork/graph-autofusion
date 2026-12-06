@@ -150,8 +150,8 @@ graphStatus InferenceContext::SetResourceContext(const ge::AscendString &key, Re
   }
   if (inner_inference_context_->resource_context_mgr == nullptr) {
     GELOGE(GRAPH_FAILED,
-           "No resource context mgr exist, resource context can not deliver in graph. "
-           "Please check session initialized success or not.");
+           "No resource context manager exists; resource context cannot be delivered in the graph. "
+           "Please check whether the session was initialized successfully.");
     return GRAPH_FAILED;
   }
   (void)inner_inference_context_->resource_context_mgr->SetResourceContext(key.GetString(), resource_context);

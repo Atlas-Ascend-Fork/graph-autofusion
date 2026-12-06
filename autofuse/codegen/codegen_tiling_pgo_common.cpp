@@ -719,7 +719,7 @@ void TilingLib::GenPgoAclProfilingInit(std::stringstream &ss, bool direct_link) 
   ss << R"(
 int InitAclPgoEvents() {
   const int status = AutofusePgoCollectorCreate(g_pgo_device_id, g_stream, &g_pgo_collector);
-  if (status != 0) { DLOGI("InitAclPgoEvents failed, status: %d", status); }
+  if (status != 0) { DLOGE("InitAclPgoEvents failed, status: %d", status); }
 )";
   if (!direct_link) {
     ss << "  if (status == kPgoProfileUnsupported || status == kPgoReporterBusy) { g_pgo_preflight_status = status; }"
@@ -790,7 +790,7 @@ void TilingLib::GenPgoAclProfilingBeginStatus(std::stringstream &ss, bool direct
   }
   ss << R"(
   if (begin_status != 0) {
-    DLOGI("PgoBeginCandidate failed, status: %d", begin_status);
+    DLOGE("PgoBeginCandidate failed, status: %d", begin_status);
     return begin_status;
   }
 )";
@@ -1137,7 +1137,9 @@ void TilingLib::GenPgoStaticFunc(const ascir::FusedScheduledResult &fused_schedu
   ss << "      return static_cast<int>(result);" << std::endl;
   ss << "    }" << std::endl;
   ss << "    if (result != 0 || IsEqual(out_cost, DBL_MAX)) {" << std::endl;
-  ss << "      DLOGD(\"get profiling failed, status: %\" PRId64, result);" << std::endl;
+  ss << "      DLOGD(\"get profiling failed, status: %\" PRId64 \", out_cost: %f, expected not equal to %f\", result, "
+        "out_cost, DBL_MAX);"
+     << std::endl;
   ss << "      if (std::getenv(\"AF_PGO_STARS_DIAGNOSTICS\") != nullptr) { break; }" << std::endl;
   ss << "    } else {" << std::endl;
   ss << "      break;" << std::endl;

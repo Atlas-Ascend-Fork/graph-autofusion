@@ -1111,8 +1111,13 @@ bool ScheduleUtils::IsLastAxisReduce(const ascir::ImplGraph &impl_graph) {
         return true;
       }
       std::vector<ascir::SizeExpr> src_strides;
-      ScheduleUtils::GetReduceInputStrides(*node, src_strides);
+      if (ScheduleUtils::GetReduceInputStrides(*node, src_strides) != af::SUCCESS) {
+        return false;
+      }
       const std::vector<ascir::SizeExpr> &dst_strides = node->outputs[0].attr.strides;
+      if (src_strides.empty() || src_strides.size() != dst_strides.size()) {
+        return false;
+      }
       auto last_index = src_strides.size() - 1;
       return (af::SymbolicUtils::StaticCheckEq(src_strides[last_index], dst_strides[last_index]) !=
               af::TriBool::kTrue) &&
@@ -1413,7 +1418,8 @@ bool ScheduleUtils::FindContinuesBroadcastNode(const ascir::NodeView &node,
     GE_ASSERT_NOTNULL(next_brc_node);
     // 如果下一个节点是brc，则本节点输出引用只能是1个；否则，本节点可以接多个引用。
     if (!af::ops::IsOps<af::ascir_op::Broadcast>(next_brc_node) || brc_node->GetOutDataNodesSize() != 1UL) {
-      GELOGD("Next node of Broadcast is %s[%s], stop find.", next_brc_node->GetTypePtr(), next_brc_node->GetNamePtr());
+      GELOGD("Next node of Broadcast is %s[%s], stop searching.", next_brc_node->GetTypePtr(),
+             next_brc_node->GetNamePtr());
       break;
     }
 

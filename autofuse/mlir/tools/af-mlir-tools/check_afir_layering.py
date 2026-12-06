@@ -235,7 +235,7 @@ def main() -> int:
     arguments = parser.parse_args()
 
     if not AFIR_DIR.is_dir():
-        ERROR_LOGGER.error("找不到 AFIR 方言目录：%s", AFIR_DIR)
+        ERROR_LOGGER.error("AFIR dialect directory not found: %s", AFIR_DIR)
         return 1
 
     source_violations, sources = scan_sources()
@@ -244,32 +244,40 @@ def main() -> int:
 
     if arguments.summary:
         OUTPUT_LOGGER.info(
-            "AFIR 分层方向门禁：扫描 %d 个源文件、%d 个 CMakeLists.txt", sources, builds
+            "AFIR layering direction gate: scanned %d source files, %d CMakeLists.txt",
+            sources,
+            builds,
         )
 
     if violations:
-        ERROR_LOGGER.error("AFIR 分层方向门禁失败：")
+        ERROR_LOGGER.error("AFIR layering direction gate failed: ")
         for violation in violations:
             ERROR_LOGGER.error(
-                "  %s:%d: %s\n    %s",
+                "  %s:%d: %s",
                 violation.path.relative_to(ROOT),
                 violation.line,
                 violation.reason,
-                violation.text,
             )
+            ERROR_LOGGER.error("    %s", violation.text)
         ERROR_LOGGER.error(
-            "依赖方向见 docs/design/2026-09-09-afir-public-dsl-architecture-design.md 2.2 与 "
-            "docs/design/2026-09-14-afir-layering-refactor.md 1.1。\n"
-            "  需要把某条信息从 afir 递给 afplan 时，方向是反的：属性挂在 afir 的容器上，由 afplan 自己校验。\n"
-            "  需要在 AFIR 层的 pass 里发射后端算子时，拆开：分析留在 dialect/AFIR/，发射留在 conversion/。\n"
-            "  两者之间用什么接，看通用的那半是不是一个算法（分层重构设计 2.1 的判据）：是算法就上 "
-            "provider 回调（LoopGenerate.h 的 SymbolBindingProvider 是现成的形状）；只是一串目标决策，"
-            "就让分析产出一张表、由 conversion 侧读表（Analysis/CanonicalBindings.h 是现成的形状），"
-            "不要为此造一组 std::function。"
+            "Dependency direction is documented in "
+            "docs/design/2026-09-09-afir-public-dsl-architecture-design.md 2.2 and "
+            "docs/design/2026-09-14-afir-layering-refactor.md 1.1.\n"
+            "  To pass information from afir to afplan, the direction is reversed: attach the attribute to the afir "
+            "container and let afplan validate it.\n"
+            "  To emit backend ops in an AFIR-layer pass, split it: keep analysis in dialect/AFIR/ and emission in "
+            "conversion/.\n"
+            "  To connect the two, check whether the shared half is an algorithm (criterion in layering refactor "
+            "design 2.1): if it is an algorithm, use a provider callback (SymbolBindingProvider in LoopGenerate.h is "
+            "the existing shape); if it is only a set of target decisions, let analysis produce a table and have the "
+            "conversion side read it (Analysis/CanonicalBindings.h is the existing shape). Do not build a set of "
+            "std::function for this."
         )
         return 1
 
-    OUTPUT_LOGGER.info("AFIR 分层方向门禁通过：afir 不依赖 afplan，也不依赖后端方言。")
+    OUTPUT_LOGGER.info(
+        "AFIR layering direction gate passed: afir does not depend on afplan or backend dialects."
+    )
     return 0
 
 

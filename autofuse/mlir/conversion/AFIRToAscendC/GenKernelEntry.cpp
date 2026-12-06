@@ -249,7 +249,8 @@ FailureOr<SmallVector<func::FuncOp>> collectStageTemplates(
   }
   llvm::sort(ids);
   if (static_cast<int64_t>(ids.size()) != stageRef.templateCount) {
-    return stageRef.module.emitError("GenKernelEntry: template count does not match retained variants");
+    return stageRef.module.emitError("GenKernelEntry: template count ")
+           << ids.size() << " does not match retained variants " << stageRef.templateCount;
   }
   for (int64_t templateId : ids) {
     auto function = collectTemplate(stageRef.module, stageRef.stage, templateId);
@@ -273,8 +274,8 @@ FailureOr<SmallVector<int64_t>> collectStageTilingKeys(ArrayRef<func::FuncOp> te
     if (llvm::is_contained(keys, *tilingKey)) {
       // 兜底。正常路径上 `ScheduleToAfir` 已经带着成因拦下来了（图级 `SetTilingKey` + 一个 stage
       // 多模板）；能走到这里说明 AFIR 是别处造的，所以把成因一并说出来。
-      return templateFunc.emitError("GenKernelEntry: duplicate tiling_key in stage ")
-             << afplan::getVariant(templateFunc).getStage()
+      return templateFunc.emitError("GenKernelEntry: duplicate tiling_key ")
+             << *tilingKey << " in stage " << afplan::getVariant(templateFunc).getStage()
              << "; each template in a stage needs its own key because host tiling selects by it";
     }
     keys.push_back(*tilingKey);
@@ -326,7 +327,7 @@ FailureOr<bool> collectStageInfo(StageRef stageRef, mlir::ascend::kernel::Tiling
   ModuleOp module = stageRef.module;
   size_t stage = stageRef.stage;
   if (stageRef.templateCount <= 0) {
-    return module.emitError("GenKernelEntry: template count must be positive");
+    return module.emitError("GenKernelEntry: template count must be positive, got ") << stageRef.templateCount;
   }
   auto stageType = getStageTilingType(tilingType, stage);
   if (failed(stageType)) {

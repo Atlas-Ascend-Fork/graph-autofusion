@@ -895,7 +895,7 @@ def main(argv: list[str]) -> int:
         # ElementTypeMatrixTest 用此表与 legacy 注册信息对比。
         # 检查模式必须报告快照漂移，否则测试可能只是在比对过期数据。
         print(
-            f"{args.output} 与当前 legacy 的 REG_ASC_IR 对不上。重新生成：\n"
+            f"{args.output} does not match the current legacy REG_ASC_IR. Regenerate with:\n"
             f"  python3 {Path(__file__).name} --format {args.format} --output {args.output}",
             file=sys.stderr,
         )

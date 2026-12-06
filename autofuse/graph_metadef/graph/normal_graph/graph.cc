@@ -111,7 +111,7 @@ class GraphImpl {
 
       const OpDescPtr tmp_op_ptr = node->GetOpDesc();
       if (tmp_op_ptr == nullptr) {
-        GELOGE(GRAPH_FAILED, "op_desc in node must not be null.");
+        GELOGE(GRAPH_FAILED, "op_desc in node[%s] must not be null.", out_name.GetString());
         continue;
       }
       const size_t out_size = tmp_op_ptr->GetOutputsSize();
@@ -686,7 +686,7 @@ graphStatus Graph::RemoveEdge(GNode &src_node, const int32_t src_port_index, GNo
 
   if ((src_port_index == -1) && (dst_port_index != -1)) {
     REPORT_INNER_ERR_MSG("E18888", "src_port_index == -1 and dst_port_index != -1, check invalid .");
-    GELOGE(GRAPH_FAILED, "[Check][Param] src control anchor link to dst data anchor does not exist.");
+    GELOGE(GRAPH_FAILED, "[Check][Param] invalid control(%d)-to-data(%d) link", src_port_index, dst_port_index);
     return GRAPH_FAILED;
   }
 

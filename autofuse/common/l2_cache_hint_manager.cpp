@@ -729,7 +729,8 @@ af::Status L2CacheHintManager::ValidateBroadcastInputSize(const af::AscNodePtr &
   int64_t l2_size = 0;
   GE_ASSERT_SUCCESS(GetL2Size(l2_size));
   if (l2_size <= 0 || l2_size % kHalfL2Divider != 0) {
-    GELOGD("L2Ctrl single broadcast skip rejected: invalid l2_size[%lld].", l2_size);
+    GELOGD("L2Ctrl single broadcast skip rejected: invalid l2_size[%lld], expect a positive value divisible by %lld.",
+           l2_size, kHalfL2Divider);
     return af::SUCCESS;
   }
   if (!CalcAttrSizeBytes(src_node->outputs[peer_out_anchor->GetIdx()].attr, input_bytes) ||

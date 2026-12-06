@@ -424,8 +424,12 @@ Status GetAllBrcAxisesFromNode(const NodePtr &brc_node, std::set<int64_t> &brc_a
   const bool brc_view_valid = brc_output_attr->axis.size() == brc_output_attr->repeats.size() &&
                               brc_output_attr->axis.size() == brc_output_attr->strides.size();
   if (!pre_view_valid || !brc_view_valid) {
-    GELOGW("Cannot infer broadcast axes from inconsistent views: broadcast[%s], source[%s].",
-           brc_node->GetName().c_str(), pre_brc_node->GetName().c_str());
+    GELOGW(
+        "Cannot infer broadcast axes from inconsistent views: broadcast[%s] axis/repeats/strides size [%zu/%zu/%zu], "
+        "source[%s] axis/repeats/strides size [%zu/%zu/%zu].",
+        brc_node->GetName().c_str(), brc_output_attr->axis.size(), brc_output_attr->repeats.size(),
+        brc_output_attr->strides.size(), pre_brc_node->GetName().c_str(), pre_brc_output_attr->axis.size(),
+        pre_brc_output_attr->repeats.size(), pre_brc_output_attr->strides.size());
     return FAILED;
   }
 

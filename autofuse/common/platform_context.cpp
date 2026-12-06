@@ -192,7 +192,7 @@ af::Status PlatformContext::GetPlatformInfo(PlatformInfo &platform_info) {
   }
   std::lock_guard<std::mutex> lg(mutex_);
   platform_info = platform_info_;
-  GELOGD("GetPlatformInfo: soc_ver=%s, aiv_num=%lld, ub_size=%lld", platform_info_.soc_ver.c_str(),
+  GELOGD("GetPlatformInfo: soc_ver=%s, aiv_num=%lld, ub_size=%lld bytes", platform_info_.soc_ver.c_str(),
          platform_info_.aiv_num, platform_info_.ub_size);
   return af::SUCCESS;
 }

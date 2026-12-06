@@ -38,7 +38,8 @@ using namespace mlir::afir;
 FailureOr<mlir::ascend::kernel::KernelArgumentIdentity> mlir::ascend::kernel::getKernelArgumentIdentity(
     func::FuncOp function, unsigned index, StringRef diagnosticPrefix) {
   if (index >= function.getNumArguments()) {
-    return function.emitError() << diagnosticPrefix << ": argument index is out of range";
+    return function.emitError() << diagnosticPrefix << ": argument index " << index << " is out of range [0, "
+                                << function.getNumArguments() << ")";
   }
   afir::KernelArgAttr argument = afir::getKernelArgAttr(function, index);
   if (!argument) {

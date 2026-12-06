@@ -336,7 +336,7 @@ void GetRelatedInfo(const ArgsManager &args_manager, const Expr &expr, ExprExprM
 
 af::Status UpdateRelatedVars(const Expr &expr, const ExprExprMap &param_map, std::set<std::string> &related_vars,
                              uint32_t depth) {
-  GE_ASSERT_TRUE(depth <= kMaxDepth, "Out of max depth!");
+  GE_ASSERT_TRUE(depth <= kMaxDepth, "Out of max depth! current depth[%u] exceeds max depth[%u].", depth, kMaxDepth);
   for (const auto &arg : expr.FreeSymbols()) {
     auto iter = param_map.find(arg);
     if (arg.GetExprType() == af::ExprType::kExprVariable) {
@@ -2976,7 +2976,7 @@ af::Status TilingCodeGenImpl::GenPGODefaultTiling() {
   tiling_func_.AddLine("    void* memory = malloc(malloc_size);");
   tiling_func_.AddLine("    if (memory == nullptr) {");
   tiling_func_.AddLine(
-      "      OP_LOGE(OP_NAME, \"Failed to allocate memory for tiling case, malloc_size = %zu.\", malloc_size);");
+      "      OP_LOGE(OP_NAME, \"Failed to allocate memory for tiling case, malloc_size = %zu bytes.\", malloc_size);");
   tiling_func_.AddLine("      return false;");
   tiling_func_.AddLine("    }");
   tiling_func_.AddLine("    TilingCaseImpl *tilingCaseImplPtr;");
@@ -3625,11 +3625,17 @@ void TilingCodeGenImpl::GenPGOSearchTilingKeyUniqGroupBatch() {
   tiling_func_.AddLine("      workspaceSize = workspaceSizeTmp;");
   tiling_func_.AddLine("    }");
   tiling_func_.AddLine("  }");
-  tiling_func_.AddLine("  if (__builtin_add_overflow(workspaceSize, 16ULL * 1024ULL * 1024ULL, &workspaceSize)) {");
-  tiling_func_.AddLine("    OP_LOGE(OP_NAME, \"Workspace size overflow in PGO batch profiling.\");");
+  tiling_func_.AddLine("  uint64_t workspaceSizeWithBatch = 0U;");
+  tiling_func_.AddLine(
+      "  if (__builtin_add_overflow(workspaceSize, 16ULL * 1024ULL * 1024ULL, &workspaceSizeWithBatch)) {");
+  tiling_func_.AddLine(
+      "    OP_LOGE(OP_NAME, \"Workspace size overflow in PGO batch profiling, workspace size = %zu bytes, extra = "
+      "%zu bytes, max = %zu bytes.\", static_cast<size_t>(workspaceSize), "
+      "static_cast<size_t>(16ULL * 1024ULL * 1024ULL), static_cast<size_t>(UINT64_MAX));");
   tiling_func_.AddLine("    free(memory);");
   tiling_func_.AddLine("    return false;");
   tiling_func_.AddLine("  }");
+  tiling_func_.AddLine("  workspaceSize = workspaceSizeWithBatch;");
   tiling_func_.AddLine("  if (PgoConfig::Instance().batch_callback != nullptr) {");
   tiling_func_.AddLine(
       "    if (PgoConfig::Instance().batch_callback(PgoConfig::Instance().tensor_args, stream, "
@@ -3981,7 +3987,9 @@ af::Status TilingCodeGenImpl::GenGetResultSummary(const size_t asc_graph_id) {
   tiling_func_.AddLine("  if (IsEqual(best_perf, -1)) {");
   const std::string failed_log_level =
       (config_.enable_autofuse_pgo || config_.is_inductor_scene) ? "OP_LOGW" : "OP_LOGE";
-  tiling_func_.AddLine("    " + failed_log_level + "(OP_NAME, \"GetTiling Failed.\");");
+  tiling_func_.AddLine("    " + failed_log_level + "(OP_NAME, \"GetTiling failed for graph[" +
+                       std::to_string(asc_graph_id) +
+                       "], reason: no valid tiling candidate (best_perf = %lf).\", best_perf);");
   tiling_func_.AddLine("    return false;");
   tiling_func_.AddLine("  }");
   std::string tiling_key_prefix = "graph" + std::to_string(asc_graph_id) + "_";
@@ -4264,7 +4272,7 @@ void TilingCodeGenImpl::GenWorkspaceOffsetHelpers() {
     tiling_func_.AddLine("  }");
   }
   tiling_func_.AddLine("  if (workspace_offset > capacity) {");
-  tiling_func_.AddLine("    OP_LOGE(OP_NAME, \"Workspace offsets exceed the allocated size.\");");
+  tiling_func_.AddLine("    OP_LOGE(OP_NAME, \"Workspace offset %lu over capacity\", workspace_offset);");
   tiling_func_.AddLine("    return false;");
   tiling_func_.AddLine("  }");
   tiling_func_.AddLine("  return true;");
@@ -5929,8 +5937,8 @@ af::Status TilingCodeGenImpl::GenGetTilingForAllSchedulesResults(const uint32_t 
     tiling_func_.AddLine("    const uint32_t segment_result = segment_ctx->entry.result_ids[" +
                          std::to_string(asc_graph_id) + "U];");
     tiling_func_.AddLine("    if (segment_result >= " + std::to_string(asc_graph_map.size()) + "U) {");
-    tiling_func_.AddLine(
-        "      ATT_SEGMENT_CACHE_LOGW(OP_NAME, \"[Segment Cache] cached result %u out of range.\", segment_result);");
+    tiling_func_.AddLine("      ATT_SEGMENT_CACHE_LOGW(OP_NAME, \"[Segment Cache] cached result %u out of range [0, " +
+                         std::to_string(asc_graph_map.size()) + ").\", segment_result);");
     tiling_func_.AddLine("      return false;");
     tiling_func_.AddLine("    }");
     const auto &result_scores = score_funcs_[kModelInfoLevel::K_SCHEDULE_RESULT_LEVEL][asc_graph_id];

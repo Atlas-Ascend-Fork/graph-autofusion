@@ -100,8 +100,9 @@ bool CheckAxisValid(const OneTransInfo &one_trans_info, const bool revert) {
       (!revert && trans_type == TransType::kMerge) || (revert && (trans_type == TransType::kSplit));
   const auto merged_axis = revert ? one_trans_info.src_axis.front() : one_trans_info.dst_axis.front();
   if (need_check_dst_merged) {
-    GE_ASSERT_TRUE(merged_axis->type == Axis::kAxisTypeMerged, "[Check][Axis] failed, axis id[%d], type[%d].",
-                   merged_axis->id, merged_axis->type);
+    GE_ASSERT_TRUE(merged_axis->type == Axis::kAxisTypeMerged,
+                   "[Check][Axis] failed, axis id[%d], type[%d], expected type Merged.", merged_axis->id,
+                   merged_axis->type);
   }
   bool need_check_dst_split =
       (!revert && trans_type == TransType::kSplit) || (revert && (trans_type == TransType::kMerge));
@@ -109,9 +110,11 @@ bool CheckAxisValid(const OneTransInfo &one_trans_info, const bool revert) {
   const auto inner_axis = revert ? one_trans_info.src_axis.back() : one_trans_info.dst_axis.back();
   if (need_check_dst_split) {
     GE_ASSERT_TRUE(outer_axis->type == Axis::kAxisTypeBlockOuter || outer_axis->type == Axis::kAxisTypeTileOuter,
-                   "[Check][Axis] failed, axis id[%d], type[%d]", outer_axis->id, outer_axis->type);
+                   "[Check][Axis] failed, axis id[%d], type[%d], expected type BlockOuter or TileOuter", outer_axis->id,
+                   outer_axis->type);
     GE_ASSERT_TRUE(inner_axis->type == Axis::kAxisTypeBlockInner || inner_axis->type == Axis::kAxisTypeTileInner,
-                   "[Check][Axis] failed, axis id[%d], type[%d]", outer_axis->id, outer_axis->type);
+                   "[Check][Axis] failed, axis id[%d], type[%d], expected type BlockInner or TileInner", inner_axis->id,
+                   inner_axis->type);
   }
   return true;
 }
@@ -137,9 +140,9 @@ std::pair<bool, View> ApplyViewTrans(const TransInfoRoadOfGraph &trans_info_road
     GE_ASSERT_TRUE(CheckAxisValid(one_trans_info, revert));
     switch (one_trans_info.trans_type) {
       case TransType::kSplit:
-        GE_ASSERT_TRUE(one_trans_info.src_axis.size() == 1U, "[Check][Axis], size[%zu]",
+        GE_ASSERT_TRUE(one_trans_info.src_axis.size() == 1U, "[Check][Axis], src axis size[%zu], expected 1",
                        one_trans_info.src_axis.size());
-        GE_ASSERT_TRUE(one_trans_info.dst_axis.size() == 2U, "[Check][Axis], size[%zu]",
+        GE_ASSERT_TRUE(one_trans_info.dst_axis.size() == 2U, "[Check][Axis], dst axis size[%zu], expected 2",
                        one_trans_info.dst_axis.size());
         GE_ASSERT_NOTNULL(one_trans_info.src_axis.front());
         GE_ASSERT_NOTNULL(one_trans_info.dst_axis.front());
@@ -150,9 +153,9 @@ std::pair<bool, View> ApplyViewTrans(const TransInfoRoadOfGraph &trans_info_road
 
         break;
       case TransType::kMerge: {
-        GE_ASSERT_TRUE(one_trans_info.src_axis.size() >= 2U, "[Check][Axis], size[%zu]",
+        GE_ASSERT_TRUE(one_trans_info.src_axis.size() >= 2U, "[Check][Axis], src axis size[%zu], expected at least 2",
                        one_trans_info.src_axis.size());
-        GE_ASSERT_TRUE(one_trans_info.dst_axis.size() == 1U, "[Check][Axis], size[%zu]",
+        GE_ASSERT_TRUE(one_trans_info.dst_axis.size() == 1U, "[Check][Axis], dst axis size[%zu], expected 1",
                        one_trans_info.dst_axis.size());
         GE_ASSERT_NOTNULL(one_trans_info.dst_axis.front());
         std::vector<int64_t> src_axis_ids;

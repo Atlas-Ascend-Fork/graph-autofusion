@@ -104,8 +104,8 @@ int32_t CreateDir(const std::string &directory_path, uint32_t mode) {
                    return -1, "[Check][Param] directory path is empty.");
   const auto dir_path_len = directory_path.length();
   GE_CHK_BOOL_EXEC(dir_path_len < static_cast<size_t>(MMPA_MAX_PATH), return -1,
-                   "[Util][mkdir] Path %s len is too long, it must be less than %d", directory_path.c_str(),
-                   MMPA_MAX_PATH);
+                   "[Util][mkdir] Path %s len %zu is too long, it must be less than %d", directory_path.c_str(),
+                   dir_path_len, MMPA_MAX_PATH);
   std::string current_path;
   current_path.reserve(dir_path_len);
   const auto mkdir_mode = static_cast<mmMode_t>(mode);

@@ -226,7 +226,7 @@ bool CompileOptionFeature::InitSk(const aclmdlRISpecOptions *options) {
 std::vector<std::string> CompileOptionFeature::Get(CompileOptionType type, std::string_view entry,
                                                    bool enableSk) const {
   if (type != CompileOptionType::BASIC && type != CompileOptionType::SK) {
-    SK_DLOGE("Unknown static compile option channel: %u", static_cast<unsigned>(type));
+    SK_DLOGE("Unknown static compile option channel: %u (expected BASIC or SK)", static_cast<unsigned>(type));
     return {};
   }
   std::vector<std::string> result;

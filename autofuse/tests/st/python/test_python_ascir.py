@@ -1187,7 +1187,10 @@ class TestAutofuseLoadConcatStore:
         try:
             load.infer_dtype()
         except Exception as e:
-            assert e.args[0] == "node load Load need set input before call infer dtype"
+            assert (
+                e.args[0]
+                == "node load Load needs to set input before calling infer dtype"
+            )
         load.attr.sched.axis = [z0, z1]
         load.x = arg2_1.y
         load.y.axis = [z0, z1]

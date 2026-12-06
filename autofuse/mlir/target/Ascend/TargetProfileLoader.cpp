@@ -114,8 +114,8 @@ LogicalResult ParseIniField(llvm::StringRef line, const std::string &section, co
 LogicalResult ParseIni(llvm::MemoryBufferRef buffer, FieldMap &fields, llvm::raw_ostream &diagnostic) {
   IniParseContext ctx{buffer.getBufferIdentifier(), diagnostic};
   if (buffer.getBufferSize() > kMaxTargetProfileBytes) {
-    return ctx.Error(llvm::Twine("target profile exceeds maximum size of ") + llvm::Twine(kMaxTargetProfileBytes) +
-                     " bytes");
+    return ctx.Error(llvm::Twine("target profile size ") + llvm::Twine(buffer.getBufferSize()) +
+                     " bytes exceeds maximum size of " + llvm::Twine(kMaxTargetProfileBytes) + " bytes");
   }
 
   llvm::StringRef remaining = buffer.getBuffer();
@@ -127,8 +127,8 @@ LogicalResult ParseIni(llvm::MemoryBufferRef buffer, FieldMap &fields, llvm::raw
     ++ctx.lineNumber;
 
     if (rawLine.size() > kMaxTargetProfileLineBytes) {
-      return ctx.LineError(llvm::Twine("exceeds maximum length of ") + llvm::Twine(kMaxTargetProfileLineBytes) +
-                           " bytes");
+      return ctx.LineError(llvm::Twine("line length ") + llvm::Twine(rawLine.size()) +
+                           " bytes exceeds maximum length of " + llvm::Twine(kMaxTargetProfileLineBytes) + " bytes");
     }
 
     llvm::StringRef line = rawLine.rtrim("\r").trim();

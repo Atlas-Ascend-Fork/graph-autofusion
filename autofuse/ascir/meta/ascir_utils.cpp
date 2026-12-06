@@ -128,7 +128,7 @@ bool IsStoreWithoutStride(const af::AscNode &node) {
 
   for (auto &peer_node : store_nodes) {
     const auto &output_tensor_attr = peer_node->outputs[0].attr;
-    GELOGI("%s output_repeat = %s, output_stride = %s", peer_node->GetNamePtr(),
+    GELOGD("%s output_repeat = %s, output_stride = %s", peer_node->GetNamePtr(),
            af::ToString(output_tensor_attr.repeats).c_str(), af::ToString(output_tensor_attr.strides).c_str());
     size_t concat_dim;
     GE_WARN_ASSERT(GetConcatDim(node, concat_dim));
@@ -166,7 +166,7 @@ bool GetConcatDimAndColSizes(const af::AscNode &node, size_t &concat_dim, std::v
     (void)dim_size_expr.GetConstValue(dim_size);
     concat_dim_stride *= dim_size;
   }
-  GELOGD("[%s] inputs = %s, output = %s, concat_dim = %u, concat_dim_stride = %ld", node.GetNamePtr(),
+  GELOGD("[%s] inputs = %s, output = %s, concat_dim = %zu, concat_dim_stride = %ld", node.GetNamePtr(),
          af::ToString(input_repeats).c_str(), af::ToString(output_repeats).c_str(), concat_dim, concat_dim_stride);
   for (uint32_t i = 0U; i < node_inputs.Size(); ++i) {
     const auto &dim_size_expr = node_inputs[i].attr.repeats[concat_dim];
@@ -959,9 +959,9 @@ bool UseSmallTailConcatApi(const af::AscNode &node, bool *output_need_align) {
                                  dst_col_size, gcd);
   if (!IsStoreWithoutStride(node)) {
     bool concat_last_dim = concat_dim == (node_inputs[0].attr.repeats.size() - 1UL);
-    GE_CHK_BOOL_RET_SPECIAL_STATUS((!concat_last_dim) && (dst_col_size % kAlignSize != 0), false,
-                                   "[%s] Concat on non tail dim, output is not aligned and need store with strides",
-                                   node.GetNamePtr());
+    GE_CHK_BOOL_RET_SPECIAL_STATUS(
+        (!concat_last_dim) && (dst_col_size % kAlignSize != 0), false,
+        "[%s] Concat on non tail dim, output is not aligned and needs to be stored with strides", node.GetNamePtr());
     if (output_need_align != nullptr) {
       *output_need_align = (dst_col_size % kAlignSize != 0);
     }

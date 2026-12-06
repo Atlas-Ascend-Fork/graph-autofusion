@@ -274,19 +274,22 @@ bool EquivalentGraphRecognizer::IsTensorViewEquivalent(const af::AscTensorAttr &
     return false;
   }
   if (!CompareExprs(tensor1.repeats, tensor2.repeats)) {
-    GELOGD("Tensor repeats is not equivalent");
+    GELOGD("Tensor repeats is not equivalent, [%s] vs [%s]", GetVecString(tensor1.repeats).c_str(),
+           GetVecString(tensor2.repeats).c_str());
     return false;
   }
   GELOGD("Tensors repeats are same, [%s] vs [%s]", GetVecString(tensor1.repeats).c_str(),
          GetVecString(tensor2.repeats).c_str());
   if (!CompareExprs(tensor1.strides, tensor2.strides)) {
-    GELOGD("Tensor strides is not equivalent");
+    GELOGD("Tensor strides is not equivalent, [%s] vs [%s]", GetVecString(tensor1.strides).c_str(),
+           GetVecString(tensor2.strides).c_str());
     return false;
   }
   GELOGD("Tensors strides are same, [%s] vs [%s]", GetVecString(tensor1.strides).c_str(),
          GetVecString(tensor2.strides).c_str());
   if (!CompareExprs(tensor1.vectorized_strides, tensor2.vectorized_strides)) {
-    GELOGD("Tensor vectorized_strides is not equivalent");
+    GELOGD("Tensor vectorized_strides is not equivalent, [%s] vs [%s]",
+           GetVecString(tensor1.vectorized_strides).c_str(), GetVecString(tensor2.vectorized_strides).c_str());
     return false;
   }
   GELOGD("Tensors vectorized_strides are same, [%s] vs [%s]", GetVecString(tensor1.vectorized_strides).c_str(),

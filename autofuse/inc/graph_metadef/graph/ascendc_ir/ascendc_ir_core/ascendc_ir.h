@@ -106,8 +106,8 @@ class AscOutputAttrDataType {
       return *this;
     }
     if (desc->MutableOutputDesc(output_index_) == nullptr) {
-      GELOGE(PARAM_INVALID, "output_index_ %u is invalid for %s %s", output_index_, desc->GetNamePtr(),
-             desc->GetTypePtr());
+      GELOGE(PARAM_INVALID, "output_index_ %u is invalid, valid range is [0, %zu), op %s type %s", output_index_,
+             desc->GetOutputsSize(), desc->GetNamePtr(), desc->GetTypePtr());
       return *this;
     }
     desc->MutableOutputDesc(output_index_)->SetDataType(value);
@@ -125,8 +125,8 @@ class AscOutputAttrDataType {
       return ge::DT_UNDEFINED;
     }
     if (desc->MutableOutputDesc(output_index_) == nullptr) {
-      GELOGE(PARAM_INVALID, "output_index_ %u is invalid for %s %s", output_index_, desc->GetNamePtr(),
-             desc->GetTypePtr());
+      GELOGE(PARAM_INVALID, "output_index_ %u is invalid, valid range is [0, %zu), op %s type %s", output_index_,
+             desc->GetOutputsSize(), desc->GetNamePtr(), desc->GetTypePtr());
       return ge::DT_UNDEFINED;
     }
     return desc->MutableOutputDesc(output_index_)->GetDataType();
@@ -152,8 +152,8 @@ class AscOutputAttrFormat {
       return *this;
     }
     if (desc->MutableOutputDesc(output_index_) == nullptr) {
-      GELOGE(PARAM_INVALID, "output_index_ %u is invalid for %s %s", output_index_, desc->GetNamePtr(),
-             desc->GetTypePtr());
+      GELOGE(PARAM_INVALID, "output_index_ %u is invalid, valid range is [0, %zu), op %s type %s", output_index_,
+             desc->GetOutputsSize(), desc->GetNamePtr(), desc->GetTypePtr());
       return *this;
     }
     desc->MutableOutputDesc(output_index_)->SetFormat(value);
@@ -171,8 +171,8 @@ class AscOutputAttrFormat {
       return ge::FORMAT_RESERVED;
     }
     if (desc->MutableOutputDesc(output_index_) == nullptr) {
-      GELOGE(PARAM_INVALID, "output_index_ %u is invalid for %s %s", output_index_, desc->GetNamePtr(),
-             desc->GetTypePtr());
+      GELOGE(PARAM_INVALID, "output_index_ %u is invalid, valid range is [0, %zu), op %s type %s", output_index_,
+             desc->GetOutputsSize(), desc->GetNamePtr(), desc->GetTypePtr());
       return ge::FORMAT_RESERVED;
     }
     return desc->MutableOutputDesc(output_index_)->GetFormat();

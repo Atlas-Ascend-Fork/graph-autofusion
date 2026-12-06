@@ -630,7 +630,7 @@ GeTensorDescImpl::GeTensorDescImpl(const GeShape &shape, const Format format, co
 
 GeTensorDescImpl::GeTensorDescImpl(proto::TensorDescriptor *const proto_msg) : GeTensorDescImpl() {
   if (proto_msg == nullptr) {
-    GELOGE(INTERNAL_ERROR, "Try assemble ge tensor desc from nullptr proto");
+    GELOGE(INTERNAL_ERROR, "Try to assemble ge tensor desc from nullptr proto");
     return;
   }
   // normalize the input TensorDescriptor，A metadata information maybe stored in different fields of TensorDescriptor,
@@ -1901,7 +1901,7 @@ bool TensorUtils::IsShapeEqual(const GeShape &src, const GeShape &dst) {
   const auto dst_dims = dst.GetDims();
   for (size_t i = 0UL; i < src_dims.size(); ++i) {
     if ((src_dims[i] == -1) || (dst_dims[i] == -1)) {
-      GELOGW("src dim %d is %d, dst dim %d is %d, there is an unknown shape.", i, src_dims[i], i, dst_dims[i]);
+      GELOGW("src dim %zu is %ld, dst dim %zu is %ld, there is an unknown shape.", i, src_dims[i], i, dst_dims[i]);
       continue;
     }
     if (src_dims[i] != dst_dims[i]) {

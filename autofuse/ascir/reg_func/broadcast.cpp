@@ -16,7 +16,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> GetExtraTmpBuf(const AscNode &node) {
   AscNodeOutputs node_outputs = node.outputs;
   AscNodeInputs node_inputs = node.inputs;
   std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf;
-  GELOGD("Node %s[%s] need extra buffer size.", node.GetTypePtr(), node.GetNamePtr());
+  GELOGD("Node %s[%s] needs extra buffer size.", node.GetTypePtr(), node.GetNamePtr());
   Expression total_size = Symbol(8192);
   GE_CHECK_NOTNULL_EXEC(node.GetOwnerComputeGraph(), return tmp_buf;);
   auto attr = node.GetOwnerComputeGraph()->GetOrCreateAttrsGroup<AscGraphAttr>();
@@ -51,7 +51,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> GetExtraTmpBuf(const AscNode &node) {
         sym::Mul(sym::Mul(a_axis_size, b_axis_size), Symbol(ge::GetSizeByDataType(node_outputs[0].attr.dtype))) +
         total_size;
   }
-  GELOGD("Get temp buffer size: %s", total_size.Str().get());
+  GELOGD("Get temp buffer size: %s bytes", total_size.Str().get());
   TmpBufDesc desc = {total_size, -1};
   std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_descs;
   tmp_buf_descs.emplace_back(std::make_unique<TmpBufDesc>(desc));

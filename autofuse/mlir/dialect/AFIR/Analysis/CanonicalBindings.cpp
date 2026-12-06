@@ -135,7 +135,8 @@ FailureOr<StorageView> CanonicalBindingCollector::makeStorageView(Value value, T
   for (int64_t size : type.getShape()) {
     if (size == 0 || size < ShapedType::kDynamic) {
       return emitError(value.getLoc()) << kInvalidBindingDiagnostic
-                                       << ": canonical StorageView has an invalid zero/negative dimension";
+                                       << ": canonical StorageView has an invalid zero/negative dimension " << size
+                                       << ", expected a positive value";
     }
   }
   StorageView view;
@@ -150,7 +151,9 @@ FailureOr<StorageView> CanonicalBindingCollector::makeStorageView(Value value, T
     }
     int64_t elementBytes = type.getElementType().getIntOrFloatBitWidth() / 8;
     if (elementBytes <= 0 || offset > std::numeric_limits<int64_t>::max() / elementBytes) {
-      return emitError(value.getLoc()) << kInvalidBindingDiagnostic << ": StorageView byte offset overflows int64_t";
+      return emitError(value.getLoc()) << kInvalidBindingDiagnostic << ": StorageView byte offset " << offset
+                                       << " overflows int64_t, max element offset is "
+                                       << std::numeric_limits<int64_t>::max() / elementBytes;
     }
     offset *= elementBytes;
   }
@@ -245,8 +248,9 @@ LogicalResult CanonicalBindingCollector::recordExternalStoreDestinations(Operati
   for (Value destination : destinations) {
     auto blockArgument = cast<BlockArgument>(destination);
     if (blockArgument.getArgNumber() >= argTensors.size()) {
-      return operation->emitError() << kDescriptorCountMismatchDiagnostic
-                                    << ": external store destination argument is outside descriptor arrays";
+      return operation->emitError() << kDescriptorCountMismatchDiagnostic << ": external store destination argument "
+                                    << blockArgument.getArgNumber() << " is outside descriptor arrays of size "
+                                    << argTensors.size();
     }
     auto tensor = dyn_cast<TensorDescAttr>(argTensors[blockArgument.getArgNumber()]);
     if (!tensor) {
@@ -345,7 +349,8 @@ LogicalResult CanonicalBindingCollector::collectOperationBinding(Operation *oper
       continue;
     }
     if (*tied >= operation->getNumResults()) {
-      operation->emitError() << kInvalidDescriptorDiagnostic << ": tied result index out of range";
+      operation->emitError() << kInvalidDescriptorDiagnostic << ": tied result index " << *tied << " out of range [0, "
+                             << operation->getNumResults() << ")";
       return failure();
     }
     auto resultValue = values.find(operation->getResult(*tied));

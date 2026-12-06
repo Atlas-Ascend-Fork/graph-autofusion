@@ -46,8 +46,9 @@ void OperatorImpl::SetInputImpl(const std::string &dst_name, const Operator &src
       REPORT_INNER_ERR_MSG("E18888", "The source op is nullptr, check invalid.");
       return;
     }
-    GELOGE(af::FAILED, "[Check][Param] The source operator[%s] must be single output operator",
-           src_oprt.operator_impl_->op_desc_->GetName().c_str());
+    GELOGE(af::FAILED,
+           "[Check][Param] The source operator[%s] must be single output operator, outputs_size=%zu, expected=1",
+           src_oprt.operator_impl_->op_desc_->GetName().c_str(), src_oprt.GetOutputsSize());
     REPORT_INNER_ERR_MSG("E18888", "The source operator[%s] must be single output operator",
                          src_oprt.operator_impl_->op_desc_->GetName().c_str());
     return;
@@ -239,7 +240,7 @@ graphStatus OperatorImpl::GetInputConstData(const uint32_t idx, ConstGeTensorPtr
   if (get_const_input_runtime_ != nullptr) {
     GeTensorPtr tensor_value = nullptr;
     GE_CHK_GRAPH_STATUS_RET(get_const_input_runtime_(node, idx, tensor_value),
-                            "Fail to get %d const input of %s from context.", idx, node->GetName().c_str());
+                            "Fail to get %u const input of %s from context.", idx, node->GetName().c_str());
     ge_tensor = tensor_value;
     return GRAPH_SUCCESS;
   }

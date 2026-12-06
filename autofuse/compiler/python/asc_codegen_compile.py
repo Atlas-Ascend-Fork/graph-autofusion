@@ -221,7 +221,7 @@ def strip_slim_so(so_path, cross_compiler_prefix=None):
         _log_warning("[SOSIZE] strip %s failed: %s", so_path, ret.stderr)
         return
     logger.info(
-        "[SOSIZE] strip %s: %d -> %d",
+        "[SOSIZE] strip %s: %d bytes -> %d bytes",
         so_path,
         size_before,
         os.path.getsize(so_path),
