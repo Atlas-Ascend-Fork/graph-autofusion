@@ -6345,6 +6345,54 @@ TEST_F(TestCodegenTiling, HostAbiRejectsZeroBlockDimExport) {
   EXPECT_LT(direct_code.find("*blockDim = tiling->get_block_dim();"), direct_code.find(guard));
 }
 
+namespace {
+const std::string kGeCvVectorTilingScopeFixture = R"(
+#include <cstdint>
+#define OP_LOGE(name, fmt, ...) ((void)0)
+#define OP_NAME "Autofuse"
+int32_t runtime_alignment = 0;
+void set_g_basen_basem_align(int32_t value) { runtime_alignment = value; }
+struct AutofuseTilingData {
+  uint32_t block_dim = 0U;
+  void set_block_dim(uint32_t value) { block_dim = value; }
+  void set_ub_size(uint32_t) {}
+  uint32_t get_block_dim() const { return block_dim; }
+};
+namespace optiling {
+bool GetTiling(AutofuseTilingData &, int32_t, double *) { return runtime_alignment > 0; }
+}
+bool GetWorkspaceSize(const AutofuseTilingData &, uint64_t &size) { size = 8U; return true; }
+bool CheckedWorkspaceAdd(uint64_t lhs, uint64_t rhs, uint64_t &sum) { sum = lhs + rhs; return true; }
+)";
+}  // namespace
+
+TEST_F(TestCodegenTiling, GeCvVectorTilingCompilesAndPreservesCallerAlignment) {
+  for (const auto cube_type : {ascir::CubeTemplateType::kUBFuse, ascir::CubeTemplateType::kCommon}) {
+    auto fused = this->GenBasicFusedScheduleResult();
+    fused.node_idx_to_scheduled_results[0][0].cube_type = cube_type;
+    const auto code = this->GenTilingFunc({}, fused, "AutofuseTiling", "AutofuseTilingData", "56");
+    const auto begin = code.find("extern \"C\" int64_t AutofuseTiling(");
+    ASSERT_NE(begin, std::string::npos);
+    const auto end = code.find("\n}\n", begin);
+    ASSERT_NE(end, std::string::npos);
+    const auto function = code.substr(begin, end + 3U - begin);
+    const std::string main = R"(
+int main() {
+  AutofuseTilingData tiling;
+  uint64_t workspace = 0U;
+  uint32_t blocks = 0U;
+  for (const int32_t alignment : {1, 32, 4096}) {
+    runtime_alignment = alignment;
+    if (AutofuseTiling(&tiling, &workspace, &blocks, 56U, 262144U) != 0 ||
+        runtime_alignment != alignment || blocks != 56U || workspace != 16U * 1024U * 1024U + 8U) { return 1; }
+  }
+  return 0;
+}
+)";
+    EXPECT_TRUE(CompileAndRunCode("#include <initializer_list>\n" + kGeCvVectorTilingScopeFixture + function + main));
+  }
+}
+
 TEST_F(TestCodegenTiling, HostAbiExecutesZeroBlockDimFailFast) {
   auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
   const auto inductor_code = this->GenTilingFuncForInductor(fused_schedule_result, fused_schedule_result,
