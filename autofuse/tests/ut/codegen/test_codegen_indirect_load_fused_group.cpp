@@ -1322,3 +1322,40 @@ TEST(IndirectLoadCodegenFusedGroupTest, PolicyUbReserveUpperBoundCoversOffsetWid
   EXPECT_EQ(reserve(Policy::kEmbedding, {Width::kUint64, Width::kUint32}), 2UL * 132UL);
   EXPECT_EQ(reserve(Policy::kEmbedding, {Width::kUint32, Width::kUint32}), 2UL * 44UL);
 }
+
+// [ST 增量覆盖率] SimtFusedPolicyBytes/SimtFusedParamsBytes 的逐 case 布局是 fused policy
+// UB 预留与 codegen static_assert 的共同真值源，六个 SimtAddressPolicy 变体都须被
+// codegen_st 实际执行（本文件经 tests/st/codegen/CMakeLists.txt 复用进 ST 二进制）。
+// 同时覆盖 SimtFusedEmitsDualOffsetBody 的非 kEmbedding / R!=2 / A!=0 早退分支。
+TEST(IndirectLoadCodegenFusedGroupTest, PolicyByteLayoutCoversAllAddressPolicyCases) {
+  namespace il = ascgen_utils::indirect_load;
+  using Policy = il::SimtAddressPolicy;
+  using Width = il::SimtOffsetWidth;
+  constexpr size_t kRank = 5UL;
+  constexpr size_t kOffsetSize = 8UL;
+  // Policy 布局：kStaticPowerOfTwo=1；kStaticInner=2×S；kStructuredMagic=7×S；
+  // kEmbedding=(5R+1)×S；kRecursive=(4R+1)×S；kStrided=(7R+1)×S。
+  EXPECT_EQ(il::SimtFusedPolicyBytes(Policy::kStaticPowerOfTwo, kRank, kOffsetSize), 1UL);
+  EXPECT_EQ(il::SimtFusedPolicyBytes(Policy::kStaticInner, kRank, kOffsetSize), 2UL * kOffsetSize);
+  EXPECT_EQ(il::SimtFusedPolicyBytes(Policy::kStructuredMagic, kRank, kOffsetSize), 7UL * kOffsetSize);
+  EXPECT_EQ(il::SimtFusedPolicyBytes(Policy::kEmbedding, kRank, kOffsetSize), (5UL * kRank + 1UL) * kOffsetSize);
+  EXPECT_EQ(il::SimtFusedPolicyBytes(Policy::kRecursive, kRank, kOffsetSize), (4UL * kRank + 1UL) * kOffsetSize);
+  EXPECT_EQ(il::SimtFusedPolicyBytes(Policy::kStrided, kRank, kOffsetSize), (7UL * kRank + 1UL) * kOffsetSize);
+  // Params 布局：kStaticPowerOfTwo=1；kStaticInner=S；kStructuredMagic=4×S；
+  // kRecursive=2R×S；kEmbedding/kStrided 共用 default = 3R×S。
+  EXPECT_EQ(il::SimtFusedParamsBytes(Policy::kStaticPowerOfTwo, kRank, kOffsetSize), 1UL);
+  EXPECT_EQ(il::SimtFusedParamsBytes(Policy::kStaticInner, kRank, kOffsetSize), kOffsetSize);
+  EXPECT_EQ(il::SimtFusedParamsBytes(Policy::kStructuredMagic, kRank, kOffsetSize), 4UL * kOffsetSize);
+  EXPECT_EQ(il::SimtFusedParamsBytes(Policy::kEmbedding, kRank, kOffsetSize), 3UL * kRank * kOffsetSize);
+  EXPECT_EQ(il::SimtFusedParamsBytes(Policy::kRecursive, kRank, kOffsetSize), 2UL * kRank * kOffsetSize);
+  EXPECT_EQ(il::SimtFusedParamsBytes(Policy::kStrided, kRank, kOffsetSize), 3UL * kRank * kOffsetSize);
+  // 双发资格判据：仅全员 kEmbedding R2/A0 且存在 u64 偏移成员时为 true（全 u32 单发），其余早退 false。
+  const auto dual = [](Policy policy_case, Width offset_width, uint32_t rank, int64_t axis) {
+    return il::SimtFusedEmitsDualOffsetBody({{policy_case, offset_width, rank, axis}});
+  };
+  EXPECT_FALSE(dual(Policy::kStrided, Width::kUint64, 5U, 4L));
+  EXPECT_FALSE(dual(Policy::kEmbedding, Width::kUint64, 3U, 0L));
+  EXPECT_FALSE(dual(Policy::kEmbedding, Width::kUint64, 2U, 1L));
+  EXPECT_TRUE(dual(Policy::kEmbedding, Width::kUint64, 2U, 0L));
+  EXPECT_FALSE(dual(Policy::kEmbedding, Width::kUint32, 2U, 0L));
+}
