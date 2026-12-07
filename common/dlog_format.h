@@ -8,23 +8,23 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef COMPONENT_DLOG_H
-#define COMPONENT_DLOG_H
+#ifndef DLOG_FORMAT_H
+#define DLOG_FORMAT_H
 
 #include "dlog_pub.h"
 
 // Shared formatting for the level-specific macros.
-#define COMPONENT_DLOG_IMPL(write, component, format, ...)                                                       \
+#define DLOG_FORMAT_IMPL(write, component, format, ...)                                                          \
   do {                                                                                                           \
     write(static_cast<int32_t>(ASCENDCKERNEL), "[" component "][%s] " format "\n", __FUNCTION__, ##__VA_ARGS__); \
   } while (0)
 
-#define COMPONENT_DLOGD(component, format, ...) COMPONENT_DLOG_IMPL(dlog_debug, component, format, ##__VA_ARGS__)
+#define DLOG_FORMAT_D(component, format, ...) DLOG_FORMAT_IMPL(dlog_debug, component, format, ##__VA_ARGS__)
 
-#define COMPONENT_DLOGI(component, format, ...) COMPONENT_DLOG_IMPL(dlog_info, component, format, ##__VA_ARGS__)
+#define DLOG_FORMAT_I(component, format, ...) DLOG_FORMAT_IMPL(dlog_info, component, format, ##__VA_ARGS__)
 
-#define COMPONENT_DLOGW(component, format, ...) COMPONENT_DLOG_IMPL(dlog_warn, component, format, ##__VA_ARGS__)
+#define DLOG_FORMAT_W(component, format, ...) DLOG_FORMAT_IMPL(dlog_warn, component, format, ##__VA_ARGS__)
 
-#define COMPONENT_DLOGE(component, format, ...) COMPONENT_DLOG_IMPL(dlog_error, component, format, ##__VA_ARGS__)
+#define DLOG_FORMAT_E(component, format, ...) DLOG_FORMAT_IMPL(dlog_error, component, format, ##__VA_ARGS__)
 
 #endif
