@@ -23,6 +23,7 @@
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "graph/utils/graph_utils.h"
 #include "task_generator/schedule_task_generator.h"
+#include "task_generator/reduce_schedule_case_generator.h"
 #include "fusion/autofuse_attrs.h"
 #include "buffer_allocate/buf_que_allocator.h"
 #include "ascgraph_info_complete.h"
@@ -1051,6 +1052,7 @@ Status Optimizer::OptimizeFusedAscBackend(const af::ComputeGraphPtr &fused_graph
   BufQueAllocator allocator;
   GE_CHK_STATUS_RET(allocator.PrepareImplGraphMemoryPlan(fused_scheduled_result));
   GE_CHK_STATUS_RET(StaticUbTemplateFilter().Filter(fused_scheduled_result));
+  GE_CHK_STATUS_RET(ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(fused_scheduled_result));
   GE_CHK_STATUS_RET(allocator.CollectFusedIoNodes(fused_scheduled_result));
   GE_CHK_STATUS_RET(optimize::L2CacheHintManager::ParseGraph(*fused_graph, fused_scheduled_result));
   GELOGI("AllocBufQue end");
@@ -1516,6 +1518,8 @@ Status Optimizer::Optimize(af::AscGraph &hint_graph, FusedScheduledResult &fused
   }
   GE_CHK_STATUS_RET(StaticUbTemplateFilter().Filter(fused_scheduled_result),
                     "Filter static ub templates failed, graph:[%s].", hint_graph.GetName().c_str());
+  GE_CHK_STATUS_RET(ReducePartitionCaseGenerator::PreferAllLoadForOrderedLayerNorm(fused_scheduled_result),
+                    "Prefer AllLoad for ordered LayerNorm failed, graph:[%s].", hint_graph.GetName().c_str());
   GE_CHK_STATUS_RET(allocator.CollectFusedIoNodes(fused_scheduled_result), "Collect fused io nodes failed, graph:[%s].",
                     hint_graph.GetName().c_str());
   const auto compute_graph = af::AscGraphUtils::GetComputeGraph(hint_graph);
