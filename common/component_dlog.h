@@ -8,23 +8,23 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef ASCENDC_DLOG_H
-#define ASCENDC_DLOG_H
+#ifndef COMPONENT_DLOG_H
+#define COMPONENT_DLOG_H
 
 #include "dlog_pub.h"
 
 // Shared formatting for the level-specific macros.
-#define ASCENDC_DLOG_IMPL(write, component, format, ...)                                                         \
+#define COMPONENT_DLOG_IMPL(write, component, format, ...)                                                       \
   do {                                                                                                           \
     write(static_cast<int32_t>(ASCENDCKERNEL), "[" component "][%s] " format "\n", __FUNCTION__, ##__VA_ARGS__); \
   } while (0)
 
-#define ASCENDC_DLOGD(component, format, ...) ASCENDC_DLOG_IMPL(dlog_debug, component, format, ##__VA_ARGS__)
+#define COMPONENT_DLOGD(component, format, ...) COMPONENT_DLOG_IMPL(dlog_debug, component, format, ##__VA_ARGS__)
 
-#define ASCENDC_DLOGI(component, format, ...) ASCENDC_DLOG_IMPL(dlog_info, component, format, ##__VA_ARGS__)
+#define COMPONENT_DLOGI(component, format, ...) COMPONENT_DLOG_IMPL(dlog_info, component, format, ##__VA_ARGS__)
 
-#define ASCENDC_DLOGW(component, format, ...) ASCENDC_DLOG_IMPL(dlog_warn, component, format, ##__VA_ARGS__)
+#define COMPONENT_DLOGW(component, format, ...) COMPONENT_DLOG_IMPL(dlog_warn, component, format, ##__VA_ARGS__)
 
-#define ASCENDC_DLOGE(component, format, ...) ASCENDC_DLOG_IMPL(dlog_error, component, format, ##__VA_ARGS__)
+#define COMPONENT_DLOGE(component, format, ...) COMPONENT_DLOG_IMPL(dlog_error, component, format, ##__VA_ARGS__)
 
 #endif

@@ -11,11 +11,11 @@
 #ifndef MODEL_SPEC_LOG_H
 #define MODEL_SPEC_LOG_H
 
-#include "../../common/ascendc_dlog.h"
+#include "../../common/component_dlog.h"
 
-#define MODEL_SPEC_DLOGE(format, ...) ASCENDC_DLOGE("MODEL_SPEC", format, ##__VA_ARGS__)
-#define MODEL_SPEC_DLOGW(format, ...) ASCENDC_DLOGW("MODEL_SPEC", format, ##__VA_ARGS__)
-#define MODEL_SPEC_DLOGI(format, ...) ASCENDC_DLOGI("MODEL_SPEC", format, ##__VA_ARGS__)
-#define MODEL_SPEC_DLOGD(format, ...) ASCENDC_DLOGD("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGE(format, ...) COMPONENT_DLOGE("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGW(format, ...) COMPONENT_DLOGW("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGI(format, ...) COMPONENT_DLOGI("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGD(format, ...) COMPONENT_DLOGD("MODEL_SPEC", format, ##__VA_ARGS__)
 
 #endif

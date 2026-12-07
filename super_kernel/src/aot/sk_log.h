@@ -42,7 +42,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <cstdlib>
-#include "../../../common/ascendc_dlog.h"
+#include "../../../common/component_dlog.h"
 
 // Forward declaration for aclmdlRI
 typedef void *aclmdlRI;
@@ -52,13 +52,13 @@ typedef void *aclmdlRI;
 
 // ==================== Low-Level Log Macros (SK_DLOG*) ====================
 // These macros directly call dlog_* interfaces, used for passthrough
-#define SK_DLOGD(format, ...) ASCENDC_DLOGD("SK", format, ##__VA_ARGS__)
+#define SK_DLOGD(format, ...) COMPONENT_DLOGD("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGW(format, ...) ASCENDC_DLOGW("SK", format, ##__VA_ARGS__)
+#define SK_DLOGW(format, ...) COMPONENT_DLOGW("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGI(format, ...) ASCENDC_DLOGI("SK", format, ##__VA_ARGS__)
+#define SK_DLOGI(format, ...) COMPONENT_DLOGI("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGE(format, ...) ASCENDC_DLOGE("SK", format, ##__VA_ARGS__)
+#define SK_DLOGE(format, ...) COMPONENT_DLOGE("SK", format, ##__VA_ARGS__)
 
 // ==================== Helper Macro Definitions ====================
 #define CHECK_ACL(x)                   \
