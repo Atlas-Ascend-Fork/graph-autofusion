@@ -1698,10 +1698,10 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxRaPartialColumnGateBoundaries) {
   // The gate uses validR, not storage R: both predicates must hold.
   ExpectArgReduceCycles(ArgReduceTestCost(false, 32, 129, false, false, kFloat32, 64), 3 + 64 * 3 + 63 * 7);
   ExpectArgReduceCycles(ArgReduceTestCost(false, 32, 129, false, false, kFloat32, 65), 10 + 32 * (24 + 7 + 2));
-  // b64 VL=32: partial-column mask/arange/duplicate/select have no b64 entries;
-  // only GE updates, int32 index Store and DeInterleave contribute.
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 16, 32, false, true, kInt64), 2 + 31 + 1);
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 16, 33, false, true, kInt64), 16 * (5 + 1 + 1));
+  // Packed b64 holds four complete R rows per double register for A=16.
+  // Setup 9; each update mask/compare/index Adds/Select costs 5, each value+index output costs 6.
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 16, 32, false, true, kInt64), 9 + 7 * 5 + 16 * 6, 5);
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 16, 33, false, true, kInt64), 9 + 8 * 5 + 16 * 6, 5);
   ExpectArgReduceCycles(ArgReduceTestCost(false, 33, 65, false, true, kInt64), 2 * (2 + 64 + 1));
 }
 
@@ -1714,7 +1714,28 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxRaRowGatherSinglePassAndOriginalValue) 
   ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kInt32), 7 + 13 * (12 + 8 + 2 + 8));
   // validR=64 still exceeds 2*A: one gathered block, no subsequent tail-mask/select.
   ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kFloat32, 64), 10 + 13 * (24 + 8));
-  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kInt64), 13 * (5 + 4 + 1));
+  // Non-power-of-two narrow b64 retains serial column updates; no DeInterleave is emitted.
+  ExpectArgReduceCycles(ArgReduceTestCost(false, 13, 129, false, true, kInt64), 1 + 128 + 1 + 1, 3);
+}
+
+TEST_F(UTestReduceMinMaxApiPerfV2, PackedInt64RaCountsCompleteRowsAndTail) {
+  for (const int64_t r : {1, 63, 64, 65, 1024, 1040}) {
+    const int64_t updates = (r + 7) / 8 - 1;
+    for (const bool is_min : {false, true}) {
+      for (const bool with_value : {false, true}) {
+        ExpectArgReduceCycles(ArgReduceTestCost(false, 8, r, false, with_value, kInt64, 0, false, 0, is_min),
+                              9 + 5 * updates + 8 * (5 + (with_value ? 1 : 0)), 5);
+      }
+    }
+  }
+}
+
+TEST_F(UTestReduceMinMaxApiPerfV2, NonPowerOfTwoInt64RaRetainsSerialColumnUpdates) {
+  for (const int64_t a : {3, 7, 9, 31}) {
+    for (const int64_t r : {1, 65, 1040}) {
+      ExpectArgReduceCycles(ArgReduceTestCost(false, a, r, false, true, kInt64), 1 + (r - 1) + 1 + 1, 3);
+    }
+  }
 }
 
 TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxRaColumnGroupsCountUpdatesAndIndexBaseOnce) {
@@ -1787,7 +1808,9 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxValidAChargesLogicalRowsAndForcesGather
         for (const int64_t pitch : {4, 8, 16, 64, 128}) {
           for (const int64_t r : {7, 65, 129}) {
             const auto logical = ArgReduceTestCost(false, pitch, r, false, with_value, dtype, 0, accumulate, 1);
-            const auto row = ArgReduceTestCost(false, 1, r, false, with_value, dtype, 0, accumulate);
+            // Keep validA < physicalA in the reference too: compact int64 A=1
+            // now uses the double-register narrow path instead of padded row-gather.
+            const auto row = ArgReduceTestCost(false, 2, r, false, with_value, dtype, 0, accumulate, 1);
             EXPECT_EQ(ResolvedPipeExpr(logical, PipeType::AIV_VEC), ResolvedPipeExpr(row, PipeType::AIV_VEC));
           }
         }

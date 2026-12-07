@@ -81,7 +81,8 @@ void CreateEnhanceDmaCall(const TPipe &tpipe, const Tensor &input, const Tensor 
                           const DataCopyParams &data_copy_param, const ascir::SizeExpr &offset, std::stringstream &ss,
                           bool copy_in);
 void CreateNddmaCall(const TPipe &tpipe, const Tensor &input, const Tensor &output, const string &gm_offset,
-                     const DataCopyParams &data_copy_param, const ascir::SizeExpr &offset, std::stringstream &ss);
+                     const DataCopyParams &data_copy_param, const ascir::SizeExpr &offset,
+                     const std::string &padding_mode, std::stringstream &ss);
 void SetNddmaParams(const TPipe &tpipe, const DataCopyParams &data_copy_param, NddmaParams &nddma_param,
                     const int64_t &tensor_id, std::string padding_mode, std::stringstream &ss);
 void SetLoopModeParams(const TPipe &tpipe, const DataCopyParams &data_copy_param, LoopModeParams &loop_mode_param,
