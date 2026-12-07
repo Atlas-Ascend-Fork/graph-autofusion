@@ -103,7 +103,8 @@ bool CanEmitSimtScalar(const af::AscNodePtr &node);
 af::AscNodePtr FindUnemittableSimtEvaluatorNode(const af::AscGraph &graph, const NodeSet &evaluator_nodes);
 
 // [边界化列分块] 把 IL 输出最内层连续轴拆成固定列块，并同步输出链/index 链/输入链
-// 闭包的视图与 sched.axis；同时标记 column_tile_inner 供 lowering 使用列块内跨度。
+// 闭包的视图与 sched.axis；同时标记 column_tile_inner 供 lowering 判定列分块形态
+// （prepass scratch 跳过 stash；policy span 不受影响，恒为全局语义）。
 af::Status SplitBoundaryFusionColumnTile(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                          const af::AscNodePtr &output_store,
                                          const std::vector<af::AscNodePtr> &index_region);
