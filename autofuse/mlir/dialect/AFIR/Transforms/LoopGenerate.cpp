@@ -363,8 +363,10 @@ class FunctionLoopGenerator {
   static constexpr size_t kBinaryInputCount = 2;
   static constexpr int64_t kClonedAllocCount = 2;
   static constexpr unsigned kUbBufferIdSetInlineCapacity = 8;
+  static constexpr unsigned kPrivateTileSubgraphInlineCapacity = 8;
   static constexpr unsigned kInterveningOpSetInlineCapacity = 16;
   using UbBufferIdSet = llvm::SmallDenseSet<int64_t, kUbBufferIdSetInlineCapacity>;
+  using PrivateTileOpSet = llvm::SmallDenseSet<Operation *, kPrivateTileSubgraphInlineCapacity>;
 
   static bool isStreamingBinaryOp(Operation *op) {
     return isa_and_nonnull<afir::AddOp, afir::SubOp, afir::MulOp, afir::DivOp, afir::TrueDivOp, afir::MinimumOp,
@@ -567,77 +569,117 @@ class FunctionLoopGenerator {
     return succeeded(accumulation) && llvm::is_contained(accumulation->accumulationAxes, scope->axisId);
   }
 
-  FailureOr<Operation *> getPrivateStreamingBinaryInput(Operation *node, LoopTreeNode *scope) {
+  LogicalResult collectPrivateStreamingBinaryInputs(Operation *node, LoopTreeNode *scope,
+                                                    SmallVectorImpl<Operation *> &inputsOut) {
     auto inputs = node->getAttrOfType<ArrayAttr>(afir::kOperandDescsAttrName);
     ValueRange values = node->getOperands().take_front(kBinaryInputCount);
     if (!inputs || inputs.size() != values.size()) {
       return failure();
     }
-    Operation *streamingInput = nullptr;
+    bool foundStreamingInput = false;
     for (auto [index, value] : llvm::enumerate(values)) {
       Operation *defOp = value.getDefiningOp();
       if (defOp && operationPlacement.lookup(defOp) == scope) {
-        if (streamingInput) {
-          return failure();
+        foundStreamingInput = true;
+        if (!llvm::is_contained(inputsOut, defOp)) {
+          inputsOut.push_back(defOp);
         }
-        streamingInput = defOp;
       } else if (!isSafeExternalInvariantOperand(value, inputs[index], scope)) {
         return failure();
       }
     }
-    if (!streamingInput) {
-      return failure();
-    }
-    return streamingInput;
+    return success(foundStreamingInput);
   }
 
-  // Collect a private chain that can read the same GM tile again after a reduction.
+  LogicalResult collectPrivateTileNodeInputs(Operation *node, LoopTreeNode *scope,
+                                             SmallVectorImpl<Operation *> &inputsOut) {
+    if (auto load = dyn_cast<afir::LoadOp>(node)) {
+      return success(isReadOnlyKernelInput(load.getInput()));
+    }
+    if (auto pow = dyn_cast<afir::PowOp>(node)) {
+      if (pow.getLhs() != pow.getRhs()) {
+        return failure();
+      }
+      Operation *input = pow.getLhs().getDefiningOp();
+      if (!input) {
+        return failure();
+      }
+      inputsOut.push_back(input);
+      return success();
+    }
+    if (isa<afir::CastOp, afir::ExpOp>(node)) {
+      Operation *input = node->getOperand(0).getDefiningOp();
+      if (!input) {
+        return failure();
+      }
+      inputsOut.push_back(input);
+      return success();
+    }
+    if (isStreamingBinaryOp(node)) {
+      return collectPrivateStreamingBinaryInputs(node, scope, inputsOut);
+    }
+    return failure();
+  }
+
+  static FailureOr<SmallVector<Operation *>> orderClosedPrivateTileSubgraph(Operation *producer, Operation *consumer,
+                                                                            LoopTreeNode *scope,
+                                                                            const PrivateTileOpSet &visited) {
+    for (Operation *node : visited) {
+      const bool closedToConsumer = llvm::all_of(node->getResult(0).getUsers(), [&](Operation *user) {
+        return node == producer ? user == consumer : visited.contains(user);
+      });
+      if (!closedToConsumer) {
+        return failure();
+      }
+    }
+
+    SmallVector<Operation *> ordered;
+    ordered.reserve(visited.size());
+    for (const LoopTreeItem &item : scope->items) {
+      if (item.operation != nullptr && visited.contains(item.operation)) {
+        ordered.push_back(item.operation);
+      }
+    }
+    if (ordered.size() != visited.size()) {
+      return failure();
+    }
+    return ordered;
+  }
+
+  // Collect a closed private tile subgraph (including multi-input and repeated-operand
+  // streaming binary ops) that can read the same GM tile(s) again after a reduction.
   FailureOr<SmallVector<Operation *>> collectPrivateTileChain(Operation *producer, Operation *consumer,
                                                               LoopTreeNode *scope) {
     auto schedule = producer->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
     if (!schedule) {
       return failure();
     }
-    SmallVector<Operation *> chain;
-    for (Operation *node = producer; node;) {
+    PrivateTileOpSet visited;
+    SmallVector<Operation *> worklist{producer};
+    while (!worklist.empty()) {
+      Operation *node = worklist.pop_back_val();
+      if (!visited.insert(node).second) {
+        continue;
+      }
       if (operationPlacement.lookup(node) != scope || node->getNumResults() != 1 ||
-          node->getAttr(afir::kSchedAttrName) != schedule || node->getResult(0).use_empty() ||
-          !llvm::all_of(node->getResult(0).getUsers(), [&](Operation *user) { return user == consumer; })) {
+          node->getAttr(afir::kSchedAttrName) != schedule || node->getResult(0).use_empty()) {
         return failure();
       }
       auto partition = afir::getOperandPartition(node);
       if (failed(partition) || partition->destinationCount != 1 || !partition->destinations(node).front().hasOneUse()) {
         return failure();
       }
-      chain.push_back(node);
-      if (auto load = dyn_cast<afir::LoadOp>(node)) {
-        if (!isReadOnlyKernelInput(load.getInput())) {
-          return failure();
-        }
-        std::reverse(chain.begin(), chain.end());
-        return chain;
-      }
-      if (auto pow = dyn_cast<afir::PowOp>(node)) {
-        if (pow.getLhs() != pow.getRhs()) {
-          return failure();
-        }
-        consumer = node;
-        node = node->getOperand(0).getDefiningOp();
-      } else if (isa<afir::CastOp, afir::ExpOp>(node)) {
-        consumer = node;
-        node = node->getOperand(0).getDefiningOp();
-      } else if (isStreamingBinaryOp(node)) {
-        auto nextNode = getPrivateStreamingBinaryInput(node, scope);
-        if (failed(nextNode)) {
-          return failure();
-        }
-        consumer = node;
-        node = *nextNode;
-      } else {
+      SmallVector<Operation *, kBinaryInputCount> nodeInputs;
+      if (failed(collectPrivateTileNodeInputs(node, scope, nodeInputs))) {
         return failure();
       }
+      for (Operation *input : nodeInputs) {
+        if (!visited.contains(input)) {
+          worklist.push_back(input);
+        }
+      }
     }
-    return failure();
+    return orderClosedPrivateTileSubgraph(producer, consumer, scope, visited);
   }
 
   static bool isChainSuffixAfterReduce(const LoopTreeNode *current, Operation *reduce, ArrayRef<Operation *> chain) {
