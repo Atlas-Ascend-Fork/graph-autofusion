@@ -1605,7 +1605,77 @@ void AppendInductorFixpipeReluSelection(std::stringstream &ss, const ascir::Fuse
           "  }\n";
   }
 }
+
+// [impl_graph 级累加] 遍历全部 IL 节点而非 front()：FindIndirectLoadNode 取节点
+// 序第一个，不保证是融合 primary（primary 靠 kSimtFusedPrimaryAttr 标记）——若某
+// 图内非 primary（单路 gather/SIMD 形态视图）排在 primary 之前，front() 路径会漏
+// 掉该融合簇的预留（member_count=0 跳过后不再回看）。逐节点遍去掉顺序依赖；非
+// primary 恒 member_count=0 自然跳过（不分配 TBuf）。节点名去重：同簇跨
+// impl_graph/候选的副本同名；异簇必然异名。
+uint32_t AccumulateImplGraphPolicyReserve(const af::AscGraph &impl_graph, std::set<std::string> &seen_il_nodes) {
+  uint32_t bytes = 0U;
+  for (const auto &il_node : ascgen_utils::indirect_load::GetAllIndirectLoadNodes(impl_graph)) {
+    if (il_node == nullptr) {
+      continue;
+    }
+    const auto merge_info = ascgen_utils::indirect_load::GetSimtFusedMergeInfo(il_node);
+    if (merge_info.member_count == 0U) {
+      continue;
+    }
+    const std::string il_name = (il_node->GetNamePtr() != nullptr) ? il_node->GetNamePtr() : "";
+    if (!il_name.empty() && !seen_il_nodes.insert(il_name).second) {
+      continue;
+    }
+    bytes += merge_info.policy_ub_reserve_bytes;
+  }
+  return bytes;
+}
 }  // namespace
+
+// [P1-2] fused 组 policy TBuf 的 UB 预留上界（字节）：候选内按 IL 节点名去重求和、跨候
+// 选取 max。同一融合 IL 簇会在多候选（SIMD/SIMT 备选）与多 impl_graph 中重复
+// 出现——按（节点名）去重；运行时 tiling_key 只选中一个候选执行（未选中候选的
+// TBuf 不分配），跨候选求和会过度预留（8 路×多候选 5KB+/2% UB → tile 缩），
+// 取 max 为紧界。逐簇上界取 merge_info.policy_ub_reserve_bytes（调度侧按成员
+// 策略布局求和，与 kernel 的 static_assert(sizeof(Policy)) 同源公式，见
+// SimtFusedPolicyUbReserveBytes）；kernel 实分配 = Σ变体 Σ组 sizeof(Policy) ≤ 该
+// 上界（同组成员 Policy 同型，组数 ≤ 成员数）。未检测到融合 IL 时返回 0（无副
+// 作用）；by-value（不中转）组不实际分配 TBuf，此预留对其是保守浪费（≤ few KB），
+// transit 判定上移 schedule 侧后可精确化。
+uint32_t TilingLib::ComputeFusedPolicyReserveBytes(const ascir::FusedScheduledResult &fused_schedule_result) const {
+  uint32_t fused_pol_bytes = 0U;
+  for (const auto &scheduled_results : fused_schedule_result.node_idx_to_scheduled_results) {
+    for (const auto &candidate : scheduled_results) {
+      uint32_t candidate_bytes = 0U;
+      std::set<std::string> seen_il_nodes;
+      for (const auto &group : candidate.schedule_groups) {
+        for (const auto &impl_graph : group.impl_graphs) {
+          candidate_bytes += AccumulateImplGraphPolicyReserve(impl_graph, seen_il_nodes);
+        }
+      }
+      fused_pol_bytes = std::max(fused_pol_bytes, candidate_bytes);
+    }
+  }
+  return fused_pol_bytes;
+}
+
+// [P1-2] torch（inductor）路径专用：policy 预留在 tiling UB 上限上的扣减语句。inductor 的
+// tiling 入口（AutofuseTiling / AutofuseTilingWithConfig / topn 搜索）都经 GetResLimit(res_limit)
+// 得到 effective_res_limit，再以它规划 tile；fused 组的 policy TBuf 在 tile 缓冲之后从同一
+// TPipe 预算切分，上限必须先扣掉预留。水平融合只属于 torch 后端，GE 路径（TilingFunc 与
+// 非 inductor 场景的 PGO）不调用本函数、产物不变。无 fused 组时返回空串（调用方产物不变）。
+std::string TilingLib::GenInductorPolicyReserveDeduct(const ascir::FusedScheduledResult &fused_schedule_result,
+                                                      const std::string &indent) const {
+  const uint32_t fused_pol_bytes = ComputeFusedPolicyReserveBytes(fused_schedule_result);
+  if (fused_pol_bytes == 0U) {
+    return "";
+  }
+  // 下溢保护：预留不小于上限时不扣，tiling 按原上限规划（kernel 侧 sizeof 断言与 InitBuffer 兜底）。
+  std::stringstream ss;
+  ss << indent << "if (effective_res_limit.ub_size > " << fused_pol_bytes
+     << "U) { effective_res_limit.ub_size -= " << fused_pol_bytes << "U; }" << std::endl;
+  return ss.str();
+}
 
 std::string TilingLib::GenCubeFusionTilingBodyInductor(const ascir::FusedScheduledResult &fused_schedule_result,
                                                        const ::ascir::FusedScheduledResult &elemwise_schedule_result,
@@ -1837,11 +1907,15 @@ std::string TilingLib::GenTilingFuncForInductor(const ascir::FusedScheduledResul
   ss << " ResLimit *res_limit = nullptr)" << std::endl;
   ss << "{" << std::endl;
 
+  // [P1-2] torch 路径扣 fused policy UB 预留：需扣减时 effective_res_limit 去掉 const；无融合组时产物不变。
+  const std::string policy_reserve_deduct = GenInductorPolicyReserveDeduct(elemwise_schedule_result, " ");
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
-    ss << " ResLimit effective_res_limit = GetResLimit(res_limit);\n";
+    ss << " ResLimit effective_res_limit = GetResLimit(res_limit);\n" << policy_reserve_deduct;
     ss << " ResLimit *limit = &effective_res_limit;\n";
   } else {
-    ss << " const ResLimit effective_res_limit = GetResLimit(res_limit);\n";
+    ss << (policy_reserve_deduct.empty() ? " const ResLimit effective_res_limit = GetResLimit(res_limit);\n"
+                                         : " ResLimit effective_res_limit = GetResLimit(res_limit);\n")
+       << policy_reserve_deduct;
     ss << " const ResLimit *limit = &effective_res_limit;\n";
   }
 
@@ -2408,72 +2482,12 @@ std::string TilingLib::GenCubeFusionTilingBody(const ascir::FusedScheduledResult
   return ss.str();
 }
 
-// [impl_graph 级累加] 遍历全部 IL 节点而非 front()：FindIndirectLoadNode 取节点
-// 序第一个，不保证是融合 primary（primary 靠 kSimtFusedPrimaryAttr 标记）——若某
-// 图内非 primary（单路 gather/SIMD 形态视图）排在 primary 之前，front() 路径会漏
-// 掉该融合簇的预留（member_count=0 跳过后不再回看）。逐节点遍去掉顺序依赖；非
-// primary 恒 member_count=0 自然跳过（不分配 TBuf）。节点名去重：同簇跨
-// impl_graph/候选的副本同名；异簇必然异名。
-static uint32_t AccumulateImplGraphPolicyReserve(const af::AscGraph &impl_graph, std::set<std::string> &seen_il_nodes) {
-  uint32_t bytes = 0U;
-  for (const auto &il_node : ascgen_utils::indirect_load::GetAllIndirectLoadNodes(impl_graph)) {
-    if (il_node == nullptr) {
-      continue;
-    }
-    const auto merge_info = ascgen_utils::indirect_load::GetSimtFusedMergeInfo(il_node);
-    if (merge_info.member_count == 0U) {
-      continue;
-    }
-    const std::string il_name = (il_node->GetNamePtr() != nullptr) ? il_node->GetNamePtr() : "";
-    if (!il_name.empty() && !seen_il_nodes.insert(il_name).second) {
-      continue;
-    }
-    bytes += merge_info.member_count * 232U;
-  }
-  return bytes;
-}
-
-// [seq-V2] SIMT fused policy TBuf 预算预留扫描：候选内按 IL 节点名去重求和、跨候
-// 选取 max。同一融合 IL 簇会在多候选（SIMD/SIMT 备选）与多 impl_graph 中重复
-// 出现——按（节点名）去重；运行时 tiling_key 只选中一个候选执行（未选中候选的
-// TBuf 不分配），跨候选求和会过度预留（8 路×多候选 5KB+/2% UB → tile 缩），
-// 取 max 为紧界。保守上界 = Σ组 member_count × 232B（kStrided R4 u64 Policy
-// 最大布局）；kernel 实分配 = Σ组 组数 × sizeof(Policy) ≤ 该上界（分层使组数
-// ≤ 成员数）。未检测到融合 IL 时返回 0（无副作用）；by-value（不中转）组不实际
-// 分配 TBuf，此预留对其是保守浪费（≤ few KB），transit 判定上移 schedule 侧后
-// 可精确化。
-static uint32_t ComputeFusedPolicyReserveBytes(const ascir::FusedScheduledResult &fused_schedule_result) {
-  uint32_t fused_pol_bytes = 0U;
-  for (const auto &scheduled_results : fused_schedule_result.node_idx_to_scheduled_results) {
-    for (const auto &candidate : scheduled_results) {
-      uint32_t candidate_bytes = 0U;
-      std::set<std::string> seen_il_nodes;
-      for (const auto &group : candidate.schedule_groups) {
-        for (const auto &impl_graph : group.impl_graphs) {
-          candidate_bytes += AccumulateImplGraphPolicyReserve(impl_graph, seen_il_nodes);
-        }
-      }
-      fused_pol_bytes = std::max(fused_pol_bytes, candidate_bytes);
-    }
-  }
-  return fused_pol_bytes;
-}
-
 std::string TilingLib::GenNonCubeFusionTilingBody(const ascir::FusedScheduledResult &fused_schedule_result,
                                                   const std::string &tiling, const std::string &shape_dim_param) const {
   std::stringstream ss;
   ss << "  auto tiling_data =  context->GetTilingData<" << tiling << ">();" << std::endl;
   ss << "  ResLimit limit;" << std::endl << "  limit.aiv_num = parse->aiv_num;" << std::endl;
   ss << "  limit.ub_size = (uint32_t)parse->ub_size;" << std::endl;
-  {
-    const uint32_t fused_pol_bytes = ComputeFusedPolicyReserveBytes(fused_schedule_result);
-    if (fused_pol_bytes > 0U) {
-      // [预算预留] 内联常量直接扣减——不落 tiling data 字段：P1 修复后 kernel 逐
-      // TBuf 恒 sizeof(Policy)，不读 t->fused_pol_size；字段只在本函数内"设了即读"，
-      // 落结构体是无谓的 tiling ABI 变更（无条件 +4B 平移所有后续字段偏移）。
-      ss << "  limit.ub_size = limit.ub_size - " << fused_pol_bytes << "U;" << std::endl;
-    }
-  }
   ss << "  auto ret = AutofuseTilingWithConfig(config_file, ";
   ss << shape_dim_param;
   ss << "tiling_data, &workspace_size, &block_dim, &limit);" << std::endl;

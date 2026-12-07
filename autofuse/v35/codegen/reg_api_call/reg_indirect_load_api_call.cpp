@@ -27,6 +27,9 @@
 
 namespace codegen {
 namespace semantic = ascgen_utils::template_semantic;
+// [P1-2] Policy/Params 布局公式与调度侧 policy UB 预留同源（indirect_load_utils）。
+using ascgen_utils::indirect_load::SimtFusedParamsBytes;
+using ascgen_utils::indirect_load::SimtFusedPolicyBytes;
 namespace {
 constexpr size_t kIndirectLoadInputCount = 2UL;
 constexpr size_t kIndirectLoadOutputCount = 1UL;
@@ -912,74 +915,18 @@ std::string GetSimtPolicyParams(const ascgen_utils::indirect_load::SimtPolicyMet
 // 纯按预算路由。未超预算的形态（单路、静态小 Policy）维持按值路径逐字节不变。
 constexpr size_t kSimtFusedCtxByValueBudget = 1152U * 95U / 100U;
 
-// [seq-V2] 逐 case 的 Policy/Params 布局字节数（字段和，不含 padding；与 runtime header
-// 各 case 的字段一一对应，生成侧 static_assert 兜底漂移）：
-//   kStaticPowerOfTwo: params 空（1）+ policy 空（1，全 constexpr 静态成员无存储）
-//   kStaticInner:      params 1×S + policy 2×S（input_axis_stride 为 constexpr 无存储）
-//   kStructuredMagic:  params 4×S + policy 7×S
-//   kEmbedding:        params shape[3R]×S + policy (shape[3R]+magic[R]+shift[R]+stride)×S
-//   kRecursive:        params shape[2R]×S + policy (shape[2R]+magic[R]+shift[R]+stride)×S
-//   kStrided:          params shape[3R]×S + policy (shape[3R]+magic/shift/magic32/shift32[4R]+stride)×S
-size_t SimtFusedPolicyBytes(const ascgen_utils::indirect_load::SimtAddressPolicy policy_case, const size_t rank,
-                            const size_t offset_size) {
-  using ascgen_utils::indirect_load::SimtAddressPolicy;
-  const size_t s = offset_size;
-  switch (policy_case) {
-    case SimtAddressPolicy::kStaticPowerOfTwo:
-      return 1UL;
-    case SimtAddressPolicy::kStaticInner:
-      return 2UL * s;
-    case SimtAddressPolicy::kStructuredMagic:
-      return 7UL * s;
-    case SimtAddressPolicy::kEmbedding:
-      return (5UL * rank + 1UL) * s;
-    case SimtAddressPolicy::kRecursive:
-      return (4UL * rank + 1UL) * s;
-    case SimtAddressPolicy::kStrided:
-      return (7UL * rank + 1UL) * s;
-    default:
-      GE_ASSERT_TRUE(false, "Unknown policy case %d in fused estimate.", static_cast<int64_t>(policy_case));
-      return (7UL * rank + 1UL) * s;
-  }
-}
-
-size_t SimtFusedParamsBytes(const ascgen_utils::indirect_load::SimtAddressPolicy policy_case, const size_t rank,
-                            const size_t offset_size) {
-  using ascgen_utils::indirect_load::SimtAddressPolicy;
-  const size_t s = offset_size;
-  switch (policy_case) {
-    case SimtAddressPolicy::kStaticPowerOfTwo:
-      return 1UL;
-    case SimtAddressPolicy::kStaticInner:
-      return s;
-    case SimtAddressPolicy::kStructuredMagic:
-      return 4UL * s;
-    case SimtAddressPolicy::kEmbedding:
-      return 3UL * rank * s;
-    case SimtAddressPolicy::kRecursive:
-      return 2UL * rank * s;
-    case SimtAddressPolicy::kStrided:
-      return 3UL * rank * s;
-    default:
-      GE_ASSERT_TRUE(false, "Unknown policy case %d in fused params estimate.", static_cast<int64_t>(policy_case));
-      return 3UL * rank * s;
-  }
-}
-
 // [seq-V2] 按值 FusedCtx 字节数（字段和，不含 padding；padding 只会放大 sizeof，方向
-// 保守——宁可多切 UB）。逐成员：in 指针 8B + params + policy（逐 case 布局，见上）
-// + 负索引回绕尺寸 8B（negative_index_support 成员的尾字段 input_axis_sizeK）；
-// 另计 context 张量（上界 8B/个）、rt 三元组（size/magic/shift 恒 uint64）与
-// u32 变体的 rt magic32/shift32 附加对（4B×2/项）。
-size_t EstimateFusedCtxBytes(const std::vector<ascgen_utils::indirect_load::SimtPolicyMetadata> &policies,
-                             const std::vector<size_t> &member_ranks, size_t negative_index_member_count,
-                             size_t context_tensor_count, size_t runtime_size_count, size_t offset_size) {
-  GE_ASSERT_TRUE(policies.size() == member_ranks.size(), "Fused ctx estimate: policies size %zu != ranks size %zu.",
-                 policies.size(), member_ranks.size());
+// 保守——宁可多切 UB）。逐成员：in 指针 8B + params + policy（逐 case 布局，见
+// SimtFusedPolicyBytes/SimtFusedParamsBytes）+ 负索引回绕尺寸 8B（negative_index_support
+// 成员的尾字段 input_axis_sizeK）；另计 context 张量（上界 8B/个）、rt 三元组（size/magic/
+// shift 恒 uint64）与 u32 变体的 rt magic32/shift32 附加对（4B×2/项）。
+size_t EstimateFusedCtxBytes(const std::vector<ascgen_utils::indirect_load::SimtFusedMemberPolicy> &member_policies,
+                             size_t negative_index_member_count, size_t context_tensor_count, size_t runtime_size_count,
+                             size_t offset_size) {
   size_t bytes = 0UL;
-  for (size_t k = 0UL; k < policies.size(); ++k) {
-    bytes += 8UL + SimtFusedParamsBytes(policies[k].policy, member_ranks[k], offset_size) +
-             SimtFusedPolicyBytes(policies[k].policy, member_ranks[k], offset_size);
+  for (const auto &member : member_policies) {
+    bytes += 8UL + SimtFusedParamsBytes(member.policy, member.rank, offset_size) +
+             SimtFusedPolicyBytes(member.policy, member.rank, offset_size);
   }
   bytes += 8UL * negative_index_member_count;
   bytes += 8UL * context_tensor_count;
@@ -2639,11 +2586,34 @@ Status IndirectLoadRegApiCall::Generate(const TPipe &tpipe, const std::vector<as
     result = "// IndirectLoad SIMT group member (emitted by fused primary)\n";
     return af::SUCCESS;
   }
+  const Tensor *input_tensor = SimtInputTensor(tpipe);
+  // policy 区前导段不随调用体发射：由 GenerateHoistedPreamble 经 Loop 在循环嵌套之外每 kernel 发一次。
+  std::string hoisted_policy;
+  return GenerateSimt(tpipe, current_axis, *input_tensor, result, hoisted_policy);
+}
+
+const Tensor *IndirectLoadRegApiCall::SimtInputTensor(const TPipe &tpipe) const {
   GE_ASSERT_TRUE(inputs.size() == kIndirectLoadInputCount, "Invalid IndirectLoad SIMT input number:%zu.",
                  inputs.size());
   const Tensor *input_tensor = tpipe.GetTensor(inputs[ascgen_utils::indirect_load::kInputTensorIndex]->id);
   GE_ASSERT_NOTNULL(input_tensor, "IndirectLoad SIMT input tensor is missing.");
-  return GenerateSimt(tpipe, current_axis, *input_tensor, result);
+  return input_tensor;
+}
+
+Status IndirectLoadRegApiCall::GenerateHoistedPreamble(const TPipe &tpipe,
+                                                       const std::vector<ascir::AxisId> &current_axis,
+                                                       std::string &result) const {
+  result.clear();
+  if (template_id_ != ascir::TemplateId::kIndirectLoadSimt || node == nullptr ||
+      !ascgen_utils::indirect_load::IsSimtFusedPrimary(node)) {
+    return af::SUCCESS;
+  }
+  // 只有 fused primary 的 UB 中转形态带前导段（policy 区）；单路 / 成员 / 按值形态返回空。
+  // 调用体（含 fused 调用）仍由 Generate 在调用点发射——两处同跑 GenerateSimt（纯函数，无共享
+  // 状态），policy 区名字带 primary 节点标签，供调用体跨作用域引用。
+  const Tensor *input_tensor = SimtInputTensor(tpipe);
+  std::string call_body;
+  return GenerateSimt(tpipe, current_axis, *input_tensor, call_body, result);
 }
 
 Status IndirectLoadRegApiCall::GenerateSk(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
@@ -3654,7 +3624,9 @@ const Tensor *ResolveFusedMemberInputTensor(const TPipe &tpipe, const af::AscNod
 }
 
 Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
-                                            const Tensor &input, std::string &result) const {
+                                            const Tensor &input, std::string &result,
+                                            std::string &hoisted_policy) const {
+  hoisted_policy.clear();
   GE_ASSERT_TRUE(logical_view_.input.kind != ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported &&
                      logical_view_.index.kind != ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported,
                  "IndirectLoad SIMT input or index layout is unsupported.");
@@ -4027,17 +3999,21 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     // rank2/axis0。input 的 padded 行距由真偏移上界 guard 现场判定（见调用点
     // [真偏移上界] 注释），不做 kDense 前置；多归并链同法放开（guard 逐链核 target
     // 跨度，见调用点）。L2/L3 之外的成员策略（strided/recursive）混入时不放行，
-    // 维持 u64 单体。
-    bool fused_dual_eligible = !all_offset_uint32;
-    if (fused_dual_eligible) {
-      for (const FusedMemberData &member : members) {
-        if (member.policy.policy != ascgen_utils::indirect_load::SimtAddressPolicy::kEmbedding || member.rank != 2UL ||
-            member.axis != 0L) {
-          fused_dual_eligible = false;
-          break;
-        }
+    // 维持 u64 单体。判据取 SimtFusedEmitsDualOffsetBody（与调度侧 policy UB 预留同源；
+    // 仅 fused 组发射使用，区别于单 gather 的 SimtSupportsDualOffsetBody）。
+    // [seq-V2] 逐成员策略布局同时是按值 FusedCtx 预算估算的输入（六个 case 全支持，无
+    // case 资格约束——GetAddressUb/StorePolicyUb 全 case 覆盖，纯按预算路由）。
+    std::vector<ascgen_utils::indirect_load::SimtFusedMemberPolicy> fused_member_policies;
+    size_t fused_negative_index_count = 0UL;
+    fused_member_policies.reserve(member_count);
+    for (const FusedMemberData &member : members) {
+      fused_member_policies.push_back(
+          {member.policy.policy, member.policy.offset_width, static_cast<uint32_t>(member.rank), member.axis});
+      if (member.negative_index_support) {
+        ++fused_negative_index_count;
       }
     }
+    const bool fused_dual_eligible = ascgen_utils::indirect_load::SimtFusedEmitsDualOffsetBody(fused_member_policies);
     // [strided GM 目标寻址] 目标视图元数据的空/秩一致性在 merge_chains 构建处已显式
     // 断言（register_merge 分支，见构建点注释）——此处不再需要"空则退 u64 单体"的
     // 降级防御：guard 逐链计 target 跨度时元数据必已完备。
@@ -4067,20 +4043,11 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         fused_dual_eligible
             ? std::vector<std::pair<std::string, std::string>>{{"uint64_t", "_u64"}, {"uint32_t", "_u32"}}
             : std::vector<std::pair<std::string, std::string>>{{fused_offset_type, ""}};
-    // [seq-V2] 预算估算输入：逐成员策略元数据与 rank（六个 case 全支持，无 case 资格
-    // 约束——GetAddressUb/StorePolicyUb 全 case 覆盖，纯按预算路由）。
-    std::vector<ascgen_utils::indirect_load::SimtPolicyMetadata> fused_policies;
-    std::vector<size_t> fused_member_ranks;
-    size_t fused_negative_index_count = 0UL;
-    fused_policies.reserve(member_count);
-    fused_member_ranks.reserve(member_count);
-    for (size_t k = 0UL; k < member_count; ++k) {
-      fused_policies.push_back(members[k].policy);
-      fused_member_ranks.push_back(members[k].rank);
-      if (members[k].negative_index_support) {
-        ++fused_negative_index_count;
-      }
-    }
+    // [P1-1/P1-2 policy 区] 前导段文本与实配字节数：前导段由 GenerateHoistedPreamble 取走、
+    // 经 Loop 在循环嵌套之外每 kernel 发射一次；名字带 primary 节点标签（kernel 作用域唯一）。
+    std::ostringstream fused_policy_preamble;
+    size_t fused_policy_tbuf_bytes = 0UL;
+    const std::string fused_policy_name_suffix = "_" + valid_node_name;
     for (const auto &fused_variant : fused_variants) {
       const std::string &body_offset_type = fused_variant.first;
       const std::string &body_suffix = fused_variant.second;
@@ -4088,7 +4055,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       // [seq-V2] 按值 FusedCtx 栈预算判定（逐变体：u32/u64 宽度不同、估算独立）。
       const size_t fused_offset_size = (body_offset_type == "uint32_t") ? 4UL : 8UL;
       const size_t fused_ctx_bytes =
-          EstimateFusedCtxBytes(fused_policies, fused_member_ranks, fused_negative_index_count, context_tensors.size(),
+          EstimateFusedCtxBytes(fused_member_policies, fused_negative_index_count, context_tensors.size(),
                                 fused_runtime_sizes.Entries().size(), fused_offset_size);
       const bool fused_ub_transit = fused_ctx_bytes > kSimtFusedCtxByValueBudget;
       // [共享解码分组] UB 中转时按"视图几何相同"分组：case 标签（Rank/Axis/掩码——
@@ -4333,63 +4300,70 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
           ss << "  }\n";
         }
       }
-      // Policy 每 tile 构造一次，热循环内 FusedEval 只读。
+      // Policy 构造一次，热循环内 FusedEval 只读。
       // [seq-V2] UB 中转：MakePolicy 先在向量侧局部对象上算好（与按值路径同式），
       // 经 StorePolicyUb（u32 粒度，规避 u32 变体下 u64 视图错位读）落入 TBuf
       // 管理的 UB 缓冲（结构体整体赋值在 __ubuf__ 指针上被编译器禁止），ctx 持其
       // __ubuf__ 指针。TBuf 走 TPipe 预算管理，替代裸 __ubuf__ 静态数组
       // （裸数组计入 launch 期 kernel shared memory 检查，贴天花板核（TPipe 216KB）
       // 会 EE1017 拒发；TBuf 计入 TPipe 动态预算，由规划器统一记账）。
+      // [P1-1 policy 区前导] TBuf 声明 / InitBuffer / MakePolicy / StorePolicyUb 全是 tile
+      // 不变量，发到前导段 fused_policy_preamble（GenerateHoistedPreamble 取走、Loop 在循环
+      // 嵌套之外每 kernel 发射一次），调用体只回填 __ubuf__ 指针：TPipe::InitBuffer 从单调
+      // 游标切分 UB，逐 tile 调用形态下随调用体进 tile 循环会按迭代数重复消耗预算，而 tiling
+      // 只扣一份。前导段位于 kernel 作用域，名字带 primary 节点标签以免多组同名冲突。
       // [S→V 可见性] 写（向量侧标量通路）与读（VF 线程）跨通路，不补显式
       // SetFlag/WaitFlag<HardEvent::S_V>：SASS 实测 async_invoke 对每次 VF 发射固定
       // 伴随 DSB（3/3 发射点前置），按值路径传参中转区（scalar 写 UB→VF 线程读）
-      // 同机制生产验证，本写同处发射前程序序、同被覆盖；每 tile 2 条标量指令的
-      // HardEvent 开销留作性能取舍。若出现 UB 中转组静默精度错值优先复查此处。
+      // 同机制生产验证，本写在全部发射之前、同被覆盖。若出现 UB 中转组静默精度错值优先复查此处。
       if (fused_ub_transit) {
         // [共享解码] 按组发射：一组一份 TBuf/MakePolicy/StorePolicyUb（类型与参数取
-        // 组首成员的 CaseTag/参数串），TBuf/变量名用组号 g——无共享时 g==k，文本与
-        // 逐成员形态逐字节等价。
-        // [TBuf 预算契约] 每 TBuf 恒 sizeof(Policy)（一组恰一份 232B 级对象）；全图
-        // 实分配 = Σ组数 × sizeof ≤ tiling 预留（codegen_tiling.cpp 以内联常量扣减
-        // limit.ub_size，候选内按 IL 节点名去重、跨候选取 max——member_count ≥ 组数
-        // 的上界）。kernel 不读任何 tiling 字段做 TBuf 尺寸（历史 fused_pol_size
-        // "写顶层/读子结构从未对上"且按总量放大会在 G>1 时实配 G×N×232 超预留
-        // (G-1)×N×232——已随字段一并移除，tiling ABI 回基线）。
+        // 组首成员的 CaseTag/参数串），名字以组号 g 区分——无共享时 g==k。
+        // [TBuf 预算契约] 每 TBuf 恒 sizeof(Policy)（kernel 不读任何 tiling 字段做 TBuf 尺寸：
+        // 历史 fused_pol_size "写顶层/读子结构从未对上"，已随字段移除，tiling ABI 回基线）。
+        // 全图实配 = Σ变体 Σ组 sizeof ≤ 预留 merge_info.policy_ub_reserve_bytes
+        // （调度侧按成员策略布局给的上界；候选内按 IL 节点名去重、跨候选取 max；torch 路径的
+        // tiling 入口在 GetResLimit 之后从 UB 上限扣减，GE 路径不扣——水平融合只属于
+        // torch 后端），变体循环后断言兜底。
         for (size_t g = 0UL; g < fused_group_leaders.size(); ++g) {
           const size_t l = fused_group_leaders[g];
-          ss << "  AscendC::TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf" << body_suffix << g << ";\n";
-          ss << "  tpipe.InitBuffer(fused_pol_tbuf" << body_suffix << g
-             << ", static_cast<uint32_t>(sizeof(AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase"
-             << body_suffix << l << ">::Policy)));\n";
-          ss << "  AscendC::LocalTensor<uint8_t> fused_pol_lt" << body_suffix << g << " = fused_pol_tbuf" << body_suffix
-             << g << ".Get<uint8_t>();\n";
-          ss << "  __ubuf__ AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << l
-             << ">::Policy *fused_pol_ub" << body_suffix << g
-             << " = (__ubuf__ AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << l
-             << ">::Policy *)fused_pol_lt" << body_suffix << g << ".GetPhyAddr();\n";
+          const std::string policy_name = body_suffix + std::to_string(g) + fused_policy_name_suffix;
+          const std::string policy_case =
+              "AscendC::Internal::IndirectLoadSimtCaseSelector<FusedPolicyCase" + policy_name + ">";
+          const std::string policy_type = policy_case + "::Policy";
+          fused_policy_preamble << "  using FusedPolicyCase" << policy_name << " = " << fused_case_tags[l] << ";\n";
+          fused_policy_preamble << "  AscendC::TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf" << policy_name
+                                << ";\n";
+          fused_policy_preamble << "  tpipe.InitBuffer(fused_pol_tbuf" << policy_name
+                                << ", static_cast<uint32_t>(sizeof(" << policy_type << ")));\n";
+          fused_policy_preamble << "  AscendC::LocalTensor<uint8_t> fused_pol_lt" << policy_name << " = fused_pol_tbuf"
+                                << policy_name << ".Get<uint8_t>();\n";
+          fused_policy_preamble << "  __ubuf__ " << policy_type << " *fused_pol_ub" << policy_name << " = (__ubuf__ "
+                                << policy_type << " *)fused_pol_lt" << policy_name << ".GetPhyAddr();\n";
           // [params 剥离] 不引用 fctx.paramsK（已从 FusedCtx 移除），改为直接构造临时
           // Params 聚合初始化（向量侧本地值，VF 侧不可见）；组共享时全组一份。
-          ss << "  const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << l
-             << ">::Policy fused_pol_v" << body_suffix << g
-             << " = AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << l << ">::MakePolicy({"
-             << fused_policy_params[l] << "});\n";
-          ss << "  AscendC::Internal::IndirectLoadSimtStorePolicyUb(fused_pol_ub" << body_suffix << g << ", fused_pol_v"
-             << body_suffix << g << ");\n";
-          // 兜底公式漂移：逐 case 布局（SimtFusedPolicyBytes/SimtFusedParamsBytes 同源
-          // 公式），Policy/Params 布局改动会在此报错（组首成员代表全组）。
-          ss << "  static_assert(sizeof(AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << l
-             << ">::Policy) == " << SimtFusedPolicyBytes(members[l].policy.policy, members[l].rank, fused_offset_size)
-             << "UL, \"policy size drifted from the seq-V2 estimate model\");\n";
-          ss << "  static_assert(sizeof(AscendC::IndirectLoadSimtParams<FusedCase" << body_suffix << l
-             << ">) == " << SimtFusedParamsBytes(members[l].policy.policy, members[l].rank, fused_offset_size)
-             << "UL, \"params size drifted from the seq-V2 estimate model\");\n";
+          fused_policy_preamble << "  const " << policy_type << " fused_pol_v" << policy_name << " = " << policy_case
+                                << "::MakePolicy({" << fused_policy_params[l] << "});\n";
+          fused_policy_preamble << "  AscendC::Internal::IndirectLoadSimtStorePolicyUb(fused_pol_ub" << policy_name
+                                << ", fused_pol_v" << policy_name << ");\n";
+          // 兜底公式漂移：逐 case 布局（SimtFusedPolicyBytes/SimtFusedParamsBytes 与调度侧
+          // 预留同源），Policy/Params 布局改动会在此报错（组首成员代表全组）。
+          const size_t policy_bytes =
+              SimtFusedPolicyBytes(members[l].policy.policy, members[l].rank, fused_offset_size);
+          fused_policy_tbuf_bytes += policy_bytes;
+          fused_policy_preamble << "  static_assert(sizeof(" << policy_type << ") == " << policy_bytes
+                                << "UL, \"policy size drifted from the seq-V2 estimate model\");\n";
+          fused_policy_preamble << "  static_assert(sizeof(AscendC::IndirectLoadSimtParams<FusedPolicyCase"
+                                << policy_name << ">) == "
+                                << SimtFusedParamsBytes(members[l].policy.policy, members[l].rank, fused_offset_size)
+                                << "UL, \"params size drifted from the seq-V2 estimate model\");\n";
         }
         // 逐成员 policy 指针回填：组内成员同指该组 UB 对象（类型按各自 FusedCaseK 转换，
         // 布局由分组键保证一致）。仅组首成员的字段在 FusedEval/HoistPolicyFields 被读。
         for (size_t k = 0UL; k < member_count; ++k) {
           ss << "  fctx" << body_suffix << ".policy" << k
              << " = (__ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k
-             << ">::Policy *)fused_pol_ub" << body_suffix << fused_group_of[k] << ";\n";
+             << ">::Policy *)fused_pol_ub" << body_suffix << fused_group_of[k] << fused_policy_name_suffix << ";\n";
         }
       } else {
         for (size_t k = 0UL; k < member_count; ++k) {
@@ -4757,6 +4731,13 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       }
       fused_variant_size_offset.emplace_back(fused_actual_size_expr, fused_output_offset_expr);
     }
+    // [P1-2 预算契约] 实配 policy 区 ≤ 预留（调度侧按成员策略布局给的上界，同一公式；torch 路径的
+    // tiling 入口从 UB 上限扣减这份预留）。超限即显性失败，不再静默越出规划预算。
+    GE_ASSERT_TRUE(fused_policy_tbuf_bytes <= merge_info.policy_ub_reserve_bytes,
+                   "IndirectLoad SIMT fused policy region[%zuB] of node[%s] exceeds the schedule-side UB "
+                   "reserve[%uB].",
+                   fused_policy_tbuf_bytes, node_name.c_str(), merge_info.policy_ub_reserve_bytes);
+    hoisted_policy = fused_policy_preamble.str();
     // 调用点（变体循环外）：单变体直接调用（产物与历史一致）；双变体按运行期 guard
     // 现场选宽——[真偏移上界] 与单 gather 双发同法（物理跨度 Σ(size_i−1)×stride_i，
     // 对 padded 视图同样严格成立）：逐成员 input/index + 共享 output 视图全量检查。

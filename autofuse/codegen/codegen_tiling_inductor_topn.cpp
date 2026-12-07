@@ -432,7 +432,13 @@ std::string TilingLib::GenGetTopnSolutionsFuncForInductor(const ascir::FusedSche
 void TilingLib::GenTopnInitSearchTiling(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
                                         const std::string &tiling, int symbol_value_count,
                                         bool use_measured_perf) const {
-  ss << "  const ResLimit effective_res_limit = GetResLimit(request.res_limit);" << std::endl;
+  // [P1-2] torch（inductor）topn 搜索与线上 AutofuseTiling 同口径：先扣 fused policy UB 预留；
+  // 需扣减时 effective_res_limit 去掉 const，无融合组时产物不变。
+  const std::string policy_reserve_deduct = GenInductorPolicyReserveDeduct(fused_schedule_result, "  ");
+  ss << (policy_reserve_deduct.empty() ? "  const ResLimit effective_res_limit = GetResLimit(request.res_limit);"
+                                       : "  ResLimit effective_res_limit = GetResLimit(request.res_limit);")
+     << std::endl;
+  ss << policy_reserve_deduct;
   ss << "  const ResLimit *limit = &effective_res_limit;" << std::endl;
   ss << "  if (request.symbol_values.size() != " << symbol_value_count << "ULL) {" << std::endl;
   ss << "    response.error_message = \"symbol_values size mismatch\";" << std::endl;

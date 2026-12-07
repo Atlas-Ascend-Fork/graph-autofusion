@@ -10,6 +10,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -332,9 +335,12 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_po
 // output/index 视图、异 input 视图的 mixed 几何组（层1/2 共享、层3/全组拆分）。
 // mixed_axis_stride：成员 3.. 轴步长改 2（常量表达式 → case 标签静态携带
 // InputAxisStride=2 vs 基础 1，标签不同但坐标可共享——键收窄回归场景）。
+// with_post_reduce：归并后接尾轴 Sum 共享 AR 后置 Reduce（生产 dy_097 形态）——fused 调用
+// 不整核提升，调用体连同 tile 相关发射落在 tile 循环体内（逐 tile 调用形态）。
 std::shared_ptr<af::AscGraph> BuildSharedIndexMultiGatherGraph(const size_t member_count,
                                                                const bool mixed_input_strides = false,
-                                                               const bool mixed_axis_stride = false) {
+                                                               const bool mixed_axis_stride = false,
+                                                               const bool with_post_reduce = false) {
   auto graph = std::make_shared<af::AscGraph>("fused_group_ub_ut_graph");
   const af::Expression rows = graph->CreateSizeVar(8L);
   const af::Expression width = graph->CreateSizeVar(16L);
@@ -437,12 +443,28 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexMultiGatherGraph(const size_t memb
 
   af::ascir_op::Store store("store");
   graph->AddNode(store);
-  store.x = af::AscOpOutput(&acc, 0U);
   store.y.dtype = ge::DT_FLOAT16;
   store.attr.sched.axis = axes;
   *store.y.axis = axes;
-  *store.y.repeats = output;
-  *store.y.strides = output_strides;
+  if (with_post_reduce) {
+    // 与 BuildSharedIndexDualGatherGraph 的后置 Reduce 同构：归约视图重复数坍缩尾轴、步长 1/0。
+    af::ascir_op::Sum sum("sum");
+    graph->AddNode(sum);
+    sum.x = af::AscOpOutput(&acc, 0U);
+    sum.y.dtype = ge::DT_FLOAT16;
+    sum.attr.sched.axis = axes;
+    *sum.y.axis = axes;
+    *sum.y.repeats = {rows, One};
+    *sum.y.strides = {One, Zero};
+    sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
+    store.x = sum.y;
+    *store.y.repeats = {rows, One};
+    *store.y.strides = {One, Zero};
+  } else {
+    store.x = af::AscOpOutput(&acc, 0U);
+    *store.y.repeats = output;
+    *store.y.strides = output_strides;
+  }
 
   af::ascir_op::Output output_node("output");
   graph->AddNode(output_node);
@@ -758,6 +780,184 @@ TEST(IndirectLoadCodegenFusedGroupTest, Form1LongBroadcastChainFoldsToRegisterMe
 
 }  // namespace
 
+// ===== [policy TBuf 预算契约] 生成产物解析辅助：kernel 与 tiling 两个生成产物互相核对 =====
+namespace {
+constexpr char kPolicyTbufDecl[] = "TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf";
+
+// kFusedAscBackend 管线端到端（生产同款）：Optimizer::Optimize → Codegen 生成，kernel 与 tiling
+// 同批产出。for_inductor=true 走 torch（inductor）入口 GenerateForInductor；否则走 GE 入口
+// Codegen::Generate（TilingFunc 形态）。
+bool GenerateFusedKernel(const char *host_name, const std::vector<af::DataType> &input_dtypes,
+                         const std::shared_ptr<af::AscGraph> &graph, codegen::CodegenResult &result,
+                         const bool for_inductor = false) {
+  AscBackendGraph backend(host_name, input_dtypes, {ge::DT_FLOAT16});
+  const auto finalized = backend.Finalize(graph);
+  if (finalized == nullptr) {
+    return false;
+  }
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  if (optimizer.Optimize(finalized, scheduled_result) != af::SUCCESS) {
+    return false;
+  }
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  if (for_inductor) {
+    return codegen.GenerateForInductor(scheduled_result, result) == af::SUCCESS;
+  }
+  return codegen.Generate({}, scheduled_result, result) == af::SUCCESS;
+}
+
+// 返回 pos 处最近的未闭合 `for (...)` 循环头；空串表示不在任何循环体内。按行扫描：先剥离 //
+// 注释，再按大括号计数维护块深度；循环头与其 `{` 同行发射（生成代码的 for 恒带大括号）。
+std::string EnclosingForHeader(const std::string &text, const size_t pos) {
+  std::vector<std::pair<size_t, std::string>> open_fors;  // (开括号后的块深度, 循环头)
+  size_t depth = 0UL;
+  size_t line_begin = 0UL;
+  while (line_begin <= pos && line_begin < text.size()) {
+    const size_t line_end = std::min(text.find('\n', line_begin), pos);
+    std::string line = text.substr(line_begin, line_end - line_begin);
+    line = line.substr(0UL, line.find("//"));
+    std::string for_header;
+    const size_t for_pos = line.find("for (");
+    if (for_pos != std::string::npos) {
+      for_header = line.substr(for_pos, line.rfind(')', line.find('{', for_pos)) - for_pos + 1UL);
+    }
+    for (const char ch : line) {
+      if (ch == '{') {
+        ++depth;
+        if (!for_header.empty()) {
+          open_fors.emplace_back(depth, for_header);
+          for_header.clear();
+        }
+      } else if (ch == '}') {
+        while (!open_fors.empty() && open_fors.back().first >= depth) {
+          open_fors.pop_back();
+        }
+        --depth;
+      }
+    }
+    line_begin = line_end + 1UL;
+  }
+  return open_fors.empty() ? std::string() : open_fors.back().second;
+}
+
+// marker 之后第一个十进制无符号整数（如 tiling 预留行 `limit.ub_size = limit.ub_size - 864U;`）。
+uint64_t ParseU64After(const std::string &text, const std::string &marker) {
+  const size_t marker_pos = text.find(marker);
+  if (marker_pos == std::string::npos) {
+    return 0UL;
+  }
+  const size_t begin = text.find_first_not_of(" =", marker_pos + marker.size());
+  const size_t end = text.find_first_not_of("0123456789", begin);
+  return end == begin ? 0UL : std::stoull(text.substr(begin, end - begin));
+}
+
+// 内核中全部 policy TBuf 声明的位置（份数 = 共享组数 × 发射的偏移位宽变体数）。
+std::vector<size_t> PolicyTbufDeclPositions(const std::string &kernel) {
+  std::vector<size_t> positions;
+  for (size_t pos = kernel.find(kPolicyTbufDecl); pos != std::string::npos;
+       pos = kernel.find(kPolicyTbufDecl, pos + std::strlen(kPolicyTbufDecl))) {
+    positions.emplace_back(pos);
+  }
+  return positions;
+}
+
+// 逐 TBuf 的 sizeof(Policy)：取公式漂移兜底断言
+// `static_assert(sizeof(...::Policy) == NUL, "policy size drifted ...")` 中的 N。
+uint64_t ParsePolicyBytes(const std::string &kernel) {
+  const size_t message = kernel.find("\"policy size drifted from the seq-V2 estimate model\"");
+  const size_t eq = kernel.rfind("== ", message);
+  return eq == std::string::npos ? 0UL : ParseU64After(kernel.substr(eq), "== ");
+}
+
+// 节点输出视图统一设置（Data / Load / elementwise 共用同一 Operator 输出接口）。
+template <typename Op>
+void SetOpView(Op &op, const ge::DataType dtype, const std::vector<af::AxisId> &axes,
+               const std::vector<af::Expression> &repeats, const std::vector<af::Expression> &strides) {
+  op.y.dtype = dtype;
+  op.attr.sched.axis = axes;
+  *op.y.axis = axes;
+  *op.y.repeats = repeats;
+  *op.y.strides = strides;
+}
+
+// 行主序稠密步长。
+std::vector<af::Expression> RowMajorStrides(const std::vector<af::Expression> &sizes) {
+  std::vector<af::Expression> strides(sizes.size(), af::ops::One);
+  for (size_t i = sizes.size() - 1UL; i > 0UL; --i) {
+    strides[i - 1UL] = af::sym::Mul(strides[i], sizes[i]);
+  }
+  return strides;
+}
+
+constexpr size_t kRankFive = 5UL;
+
+// rank-5 形态的共享 index 输入（int64，与输出同视图）。
+void AddRankFiveIndexInput(af::AscGraph &graph, const std::vector<af::AxisId> &axes,
+                           const std::vector<af::Expression> &sizes, const std::vector<af::Expression> &strides,
+                           const size_t input_index) {
+  af::ascir_op::Data indices("p_indices", graph);
+  indices.ir_attr.SetIndex(static_cast<int32_t>(input_index));
+  SetOpView(indices, ge::DT_INT64, axes, sizes, strides);
+  af::ascir_op::Load index_load("p_index_load");
+  graph.AddNode(index_load);
+  index_load.x = indices.y;
+  SetOpView(index_load, ge::DT_INT64, axes, sizes, strides);
+}
+
+// rank-5 形态的 gather 成员 k：值表视图取 table_sizes/table_strides，gather 轴 = 4。
+void AddRankFiveGatherMember(af::AscGraph &graph, const std::vector<af::AxisId> &axes, const size_t k,
+                             const std::vector<af::Expression> &table_sizes,
+                             const std::vector<af::Expression> &table_strides, const std::vector<af::Expression> &sizes,
+                             const std::vector<af::Expression> &output_strides) {
+  const std::string suffix = std::to_string(k);
+  af::ascir_op::Data input(("p_input" + suffix).c_str(), graph);
+  input.ir_attr.SetIndex(static_cast<int32_t>(k));
+  SetOpView(input, ge::DT_FLOAT16, axes, table_sizes, table_strides);
+  af::ascir_op::Load input_load(("p_input" + suffix + "_load").c_str());
+  graph.AddNode(input_load);
+  input_load.x = input.y;
+  SetOpView(input_load, ge::DT_FLOAT16, axes, table_sizes, table_strides);
+  af::Operator index_load = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode("p_index_load"));
+  af::ascir_op::IndirectLoad indirect_load(("p_indirect_load" + suffix).c_str());
+  graph.AddNode(indirect_load);
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = af::AscOpOutput(&index_load, 0U);
+  indirect_load.ir_attr.SetAxis(static_cast<int64_t>(kRankFive - 1UL));
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(table_sizes.back());
+  SetOpView(indirect_load, ge::DT_FLOAT16, axes, sizes, output_strides);
+}
+
+// 成员 0 与成员 1..N-1 顺序 Add 挂接后 Store / Output。
+void AddChainStoreOutput(af::AscGraph &graph, const std::vector<af::AxisId> &axes,
+                         const std::vector<af::Expression> &sizes, const std::vector<af::Expression> &strides,
+                         const size_t member_count) {
+  af::Operator acc = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode("p_indirect_load0"));
+  for (size_t k = 1UL; k < member_count; ++k) {
+    const std::string add_name = "p_add" + std::to_string(k);
+    af::ascir_op::Add add(add_name.c_str());
+    graph.AddNode(add);
+    add.x1 = af::AscOpOutput(&acc, 0U);
+    af::Operator member =
+        af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(("p_indirect_load" + std::to_string(k)).c_str()));
+    add.x2 = af::AscOpOutput(&member, 0U);
+    SetOpView(add, ge::DT_FLOAT16, axes, sizes, strides);
+    acc = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(add_name.c_str()));
+  }
+  af::ascir_op::Store store("p_store");
+  graph.AddNode(store);
+  store.x = af::AscOpOutput(&acc, 0U);
+  SetOpView(store, ge::DT_FLOAT16, axes, sizes, strides);
+  af::ascir_op::Output output_node("p_output");
+  graph.AddNode(output_node);
+  output_node.ir_attr.SetIndex(0);
+  output_node.x = store.y;
+  output_node.y.dtype = ge::DT_FLOAT16;
+}
+}  // namespace
+
 TEST(IndirectLoadCodegenFusedGroupTest, HoistPrefersFusedPrimaryWhenMemberPrecedesPrimary) {
   // [hoist 点 primary 优先] 多 gather 水平融合的循环树 DFS 序中非 primary 成员可先于
   // primary 出现（baize gather_fusion_095/096/026/132 实测形态）：通用查找选中成员时其
@@ -850,8 +1050,14 @@ TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetStridedGroupEmitsUbTransit) {
                                "*policy0;"),
             std::string::npos);
   // [TBuf 形态] policy 落 TBuf（VECCALC），经 GetPhyAddr 转 __ubuf__ 指针——函数内
-  // 裸 __ubuf__ 数组已废弃（EE1017 拒绝发射）。
-  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
+  // 裸 __ubuf__ 数组已废弃（EE1017 拒绝发射）。[P1-1] policy 区恒在循环嵌套之外
+  // （每 kernel 一次 InitBuffer，tiling 只扣一份）。
+  const auto policy_tbufs = PolicyTbufDeclPositions(result.kernel);
+  ASSERT_FALSE(policy_tbufs.empty());
+  for (const size_t pos : policy_tbufs) {
+    EXPECT_TRUE(EnclosingForHeader(result.kernel, pos).empty())
+        << "policy TBuf must be declared outside any loop: " << EnclosingForHeader(result.kernel, pos);
+  }
   EXPECT_NE(result.kernel.find("IndirectLoadSimtStorePolicyUb"), std::string::npos);
   // [params 剥离] transit 时 FusedCtx 不含 params 字段，MakePolicy 用临时聚合初始化
   // （fctx.paramsK 引用不应出现）。
@@ -878,9 +1084,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetStridedGroupEmitsUbTransit) {
   // 共享、层3 逐组——liveness 12+4+8x4=48，不再回退 152 整链驻留）。
   // SASS 消融：逐成员独立解码 8 路 = 152 个提升字段驻留（帧 1264B）；共享后 19 个
   // + floor（mini 实测帧 128B）。
-  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
-  EXPECT_EQ(result.kernel.find("fused_pol_tbuf1;"), std::string::npos)
-      << "members with identical policy params must share one policy TBuf.";
+  EXPECT_EQ(policy_tbufs.size(), 1UL) << "members with identical policy params must share one policy TBuf.";
   EXPECT_EQ(result.kernel.find("coords1"), std::string::npos)
       << "identical output views must share one layer-1 coordinate decomposition.";
   EXPECT_EQ(result.kernel.find("index_offset1"), std::string::npos)
@@ -934,9 +1138,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetMixedInputStridesKeepsLayer12S
   EXPECT_EQ(result.kernel.find("index_offset1"), std::string::npos)
       << "mixed group must still share one layer-2 index_offset.";
   // 层3/全组拆两组：恰两个 TBuf（tbuf0/tbuf1，无 tbuf2），input_base 逐组首。
-  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
-  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf1;"), std::string::npos);
-  EXPECT_EQ(result.kernel.find("fused_pol_tbuf2;"), std::string::npos)
+  EXPECT_EQ(PolicyTbufDeclPositions(result.kernel).size(), 2UL)
       << "two distinct input views must produce exactly two full groups.";
   EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy0, coords0)"), std::string::npos);
   EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy3, coords0)"), std::string::npos)
@@ -987,9 +1189,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetAxisStrideDiffStillSharesLayer
   EXPECT_NE(result.kernel.find("IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)"), std::string::npos);
   EXPECT_NE(result.kernel.find("IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy0, coords0)"), std::string::npos);
   // 层3/全组按 input 拆两组：tbuf0/tbuf1 各一、无 tbuf2，input_base 逐组首。
-  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf0;"), std::string::npos);
-  EXPECT_NE(result.kernel.find("TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf1;"), std::string::npos);
-  EXPECT_EQ(result.kernel.find("fused_pol_tbuf2;"), std::string::npos);
+  EXPECT_EQ(PolicyTbufDeclPositions(result.kernel).size(), 2UL);
   EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy0, coords0)"), std::string::npos);
   EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy3, coords0)"), std::string::npos);
   // 组内 follower 复用各自组首的 input_offset 与 hoisted stride。
@@ -997,4 +1197,128 @@ TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetAxisStrideDiffStillSharesLayer
   EXPECT_NE(result.kernel.find("value4 = context.in4[input_offset3];"), std::string::npos);
   EXPECT_NE(result.kernel.find("h.input_axis_stride1 = h.input_axis_stride0;"), std::string::npos);
   EXPECT_NE(result.kernel.find("h.input_axis_stride4 = h.input_axis_stride3;"), std::string::npos);
+}
+
+namespace {
+// [P1-2 回归] rank-5（sizes [2,2,2,2,16]、gather 轴 4）、成员值表视图互异的多路 gather：输出/索引
+// 视图稠密；值表尾维放宽到 2^33（强制 u64 偏移体），成员 k 的最外层 stride 乘 2×(k+1)——padding +
+// 逐成员不同几何，使每个成员各自成一个共享组（每组一份 Policy）。
+std::shared_ptr<af::AscGraph> BuildRankFiveDistinctGeometryGraph(const size_t member_count) {
+  auto graph = std::make_shared<af::AscGraph>("fused_group_policy_reserve_ut_graph");
+  std::vector<af::Expression> sizes;
+  std::vector<af::AxisId> axes;
+  for (size_t i = 0UL; i < kRankFive; ++i) {
+    sizes.push_back(graph->CreateSizeVar(i + 1UL == kRankFive ? 16L : 2L));
+    axes.push_back(graph->CreateAxis("p" + std::to_string(i), sizes.back()).id);
+  }
+  const std::vector<af::Expression> output_strides = RowMajorStrides(sizes);
+  std::vector<af::Expression> table_sizes = sizes;
+  table_sizes.back() = graph->CreateSizeVar(1LL << 33);
+  const std::vector<af::Expression> table_strides = RowMajorStrides(table_sizes);
+  AddRankFiveIndexInput(*graph, axes, sizes, output_strides, member_count);
+  for (size_t k = 0UL; k < member_count; ++k) {
+    std::vector<af::Expression> member_strides = table_strides;
+    member_strides.front() = af::sym::Mul(table_strides.front(), af::Symbol(static_cast<int64_t>(2UL * (k + 1UL))));
+    AddRankFiveGatherMember(*graph, axes, k, table_sizes, member_strides, sizes, output_strides);
+  }
+  AddChainStoreOutput(*graph, axes, sizes, output_strides, member_count);
+  return graph;
+}
+}  // namespace
+
+// [P1-1 回归] policy TBuf（连同 InitBuffer）必须位于循环嵌套之外、每 kernel 声明一次：逐 tile
+// 调用形态（共享尾轴 Sum 后置 Reduce 的 6 路 gather）下 fused 调用体落在 tile 循环体内，而
+// TPipe::InitBuffer 从单调游标切分 UB、逐迭代重复消耗预算，tiling 只预留一份——多 tile 时自第二个
+// 迭代起即可能 InitBuffer 失败、policy 写到错误位置。判定用块深度扫描，不依赖循环变量名。
+// 走 torch（inductor）入口生成：水平融合只属于 torch 后端，设备代码生成各后端共用。
+TEST(IndirectLoadCodegenFusedGroupTest, PolicyTbufStaysOutsideTileLoopForPerTileInvocation) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  const size_t member_count = 6UL;
+  std::vector<af::DataType> input_dtypes(member_count, ge::DT_FLOAT16);
+  input_dtypes.push_back(ge::DT_INT64);
+  codegen::CodegenResult result;
+  ASSERT_TRUE(GenerateFusedKernel("fused_group_policy_loop_ut_host", input_dtypes,
+                                  BuildSharedIndexMultiGatherGraph(member_count, false, false, true), result, true));
+  // 形态锚点：逐 tile 调用（fused 调用体在 tile 循环内）+ UB 中转（6 路同几何共享一份 policy TBuf）。
+  const size_t call_pos = result.kernel.find("AscendC::IndirectLoadSimtFused<FusedBody>(ftgt, fctx");
+  ASSERT_NE(call_pos, std::string::npos) << result.kernel;
+  EXPECT_FALSE(EnclosingForHeader(result.kernel, call_pos).empty())
+      << "post-reduce fused group must keep the per-tile invocation form.\n"
+      << result.kernel;
+  const auto decl_positions = PolicyTbufDeclPositions(result.kernel);
+  ASSERT_EQ(decl_positions.size(), 1UL) << result.kernel;
+  for (const size_t pos : decl_positions) {
+    EXPECT_TRUE(EnclosingForHeader(result.kernel, pos).empty())
+        << "policy TBuf InitBuffer is emitted inside tile loop [" << EnclosingForHeader(result.kernel, pos)
+        << "]: UB is consumed once per tile iteration while tiling reserves a single copy.\n"
+        << result.kernel;
+  }
+}
+
+// [P1-2 回归] torch（inductor）路径的 tiling 必须在 UB 上限上扣掉 policy 区：Σ变体 Σ组
+// sizeof(Policy)。#3388 的 tiling 预留按 member_count × 232B（仅 kStrided R4 u64 成立）且只扣在
+// GE 的 TilingFunc 上，inductor 入口一分未扣；rank=5 时逐 TBuf (7×5+1)×8 = 288B——3 个几何互异
+// 成员 3 组实配 864B。tiling 会把预算用满，缺口足以让最后一个 InitBuffer 失败。GE 路径不扣
+// （水平融合只属于 torch 后端），同图经 Codegen::Generate 产出的 TilingFunc 不含扣减。
+TEST(IndirectLoadCodegenFusedGroupTest, PolicyTbufReserveCoversRankFivePolicyBytes) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  std::vector<af::DataType> input_dtypes(3UL, ge::DT_FLOAT16);
+  input_dtypes.push_back(ge::DT_INT64);
+  codegen::CodegenResult inductor;
+  ASSERT_TRUE(GenerateFusedKernel("fused_group_policy_reserve_ut_host", input_dtypes,
+                                  BuildRankFiveDistinctGeometryGraph(3UL), inductor, true));
+  // 形态锚点：3 个几何互异成员 → 3 个共享组，逐 TBuf sizeof(Policy) = 288B（kStrided R5 u64）。
+  ASSERT_EQ(PolicyTbufDeclPositions(inductor.kernel).size(), 3UL) << inductor.kernel;
+  const uint64_t policy_bytes = ParsePolicyBytes(inductor.kernel);
+  ASSERT_EQ(policy_bytes, 288UL) << inductor.kernel;
+  const uint64_t reserve = ParseU64After(inductor.tiling, "effective_res_limit.ub_size -= ");
+  ASSERT_GT(reserve, 0UL) << "fused policy reserve is missing from the torch (inductor) tiling:\n" << inductor.tiling;
+  EXPECT_GE(reserve, 3UL * policy_bytes) << "inductor tiling reserve(" << reserve << ")B < kernel policy region("
+                                         << 3UL * policy_bytes
+                                         << "B): the policy region overruns the planned UB budget.";
+  // GE 路径产物不变：TilingFunc 不含 policy 扣减。
+  codegen::CodegenResult ge_result;
+  ASSERT_TRUE(GenerateFusedKernel("fused_group_policy_reserve_ut_host", input_dtypes,
+                                  BuildRankFiveDistinctGeometryGraph(3UL), ge_result));
+  // 精确匹配扣减形态：GE 产物含既有平台预留语句 `ub_size -= (...) ? 256 : 0`，不能宽匹配。
+  EXPECT_EQ(ge_result.tiling.find("effective_res_limit.ub_size -= "), std::string::npos) << ge_result.tiling;
+  EXPECT_EQ(ge_result.tiling.find("limit.ub_size = limit.ub_size - "), std::string::npos) << ge_result.tiling;
+}
+
+// [P1-2] policy UB 预留上界（调度侧 SimtFusedPolicyUbReserveBytes）按成员策略布局求和，须覆盖
+// 内核实配的全部偏移位宽变体：单宽度 u64 主体（8B）/ 全员 u32（4B）/ 双发（u64 + u32 两套 body）。
+TEST(IndirectLoadCodegenFusedGroupTest, PolicyUbReserveUpperBoundCoversOffsetWidthVariants) {
+  namespace il = ascgen_utils::indirect_load;
+  const auto reserve = [](const il::SimtAddressPolicy policy_case, const std::vector<il::SimtOffsetWidth> &offsets) {
+    std::vector<il::SimtFusedMemberPolicy> members;
+    for (const il::SimtOffsetWidth offset_width : offsets) {
+      const bool embedding = policy_case == il::SimtAddressPolicy::kEmbedding;
+      members.push_back({policy_case, offset_width, embedding ? 2U : 5U, embedding ? 0L : 4L});
+    }
+    return il::SimtFusedPolicyUbReserveBytes(members);
+  };
+  using Width = il::SimtOffsetWidth;
+  using Policy = il::SimtAddressPolicy;
+  // kStrided R5：u64 主体每成员 (7×5+1)×8 = 288B；全员 u32 为 144B；混入一个 u64 成员即回 u64 主体。
+  EXPECT_EQ(reserve(Policy::kStrided, {Width::kUint64, Width::kUint64, Width::kUint64}), 3UL * 288UL);
+  EXPECT_EQ(reserve(Policy::kStrided, {Width::kUint32, Width::kUint32, Width::kUint32}), 3UL * 144UL);
+  EXPECT_EQ(reserve(Policy::kStrided, {Width::kUint32, Width::kUint32, Width::kUint64}), 3UL * 288UL);
+  // kEmbedding R2/A0 双发（u64 + u32 两套 body）：每成员 (5×2+1)×8 + (5×2+1)×4 = 88 + 44B；
+  // 全员 u32 只有单套 u32 body。
+  EXPECT_EQ(reserve(Policy::kEmbedding, {Width::kUint64, Width::kUint32}), 2UL * 132UL);
+  EXPECT_EQ(reserve(Policy::kEmbedding, {Width::kUint32, Width::kUint32}), 2UL * 44UL);
 }

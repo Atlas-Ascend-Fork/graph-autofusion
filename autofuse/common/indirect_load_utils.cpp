@@ -2716,6 +2716,97 @@ SimtFusedMergeInfo GetSimtFusedMergeInfo(const af::AscNodePtr &node) {
   return node->GetOpDesc()->TryGetExtAttr(kSimtFusedMergeInfoAttr, SimtFusedMergeInfo{});
 }
 
+// 逐 case 布局（与 runtime header 各 case 的字段一一对应，生成侧 static_assert 兜底漂移）：
+//   kStaticPowerOfTwo: params 空（1）+ policy 空（1，全 constexpr 静态成员无存储）
+//   kStaticInner:      params 1×S + policy 2×S（input_axis_stride 为 constexpr 无存储）
+//   kStructuredMagic:  params 4×S + policy 7×S
+//   kEmbedding:        params shape[3R]×S + policy (shape[3R]+magic[R]+shift[R]+stride)×S
+//   kRecursive:        params shape[2R]×S + policy (shape[2R]+magic[R]+shift[R]+stride)×S
+//   kStrided:          params shape[3R]×S + policy (shape[3R]+magic/shift/magic32/shift32[4R]+stride)×S
+size_t SimtFusedPolicyBytes(const SimtAddressPolicy policy_case, const size_t rank, const size_t offset_size) {
+  switch (policy_case) {
+    case SimtAddressPolicy::kStaticPowerOfTwo:
+      return 1UL;
+    case SimtAddressPolicy::kStaticInner:
+      return 2UL * offset_size;
+    case SimtAddressPolicy::kStructuredMagic:
+      return 7UL * offset_size;
+    case SimtAddressPolicy::kEmbedding:
+      return (5UL * rank + 1UL) * offset_size;
+    case SimtAddressPolicy::kRecursive:
+      return (4UL * rank + 1UL) * offset_size;
+    default:
+      GE_ASSERT_TRUE(policy_case == SimtAddressPolicy::kStrided, "Unknown policy case %d in fused policy bytes.",
+                     static_cast<int64_t>(policy_case));
+      return (7UL * rank + 1UL) * offset_size;
+  }
+}
+
+size_t SimtFusedParamsBytes(const SimtAddressPolicy policy_case, const size_t rank, const size_t offset_size) {
+  switch (policy_case) {
+    case SimtAddressPolicy::kStaticPowerOfTwo:
+      return 1UL;
+    case SimtAddressPolicy::kStaticInner:
+      return offset_size;
+    case SimtAddressPolicy::kStructuredMagic:
+      return 4UL * offset_size;
+    case SimtAddressPolicy::kRecursive:
+      return 2UL * rank * offset_size;
+    default:
+      GE_ASSERT_TRUE(policy_case == SimtAddressPolicy::kEmbedding || policy_case == SimtAddressPolicy::kStrided,
+                     "Unknown policy case %d in fused params bytes.", static_cast<int64_t>(policy_case));
+      return 3UL * rank * offset_size;
+  }
+}
+
+bool SimtFusedEmitsDualOffsetBody(const std::vector<SimtFusedMemberPolicy> &members) {
+  bool has_uint64_offset = false;
+  for (const SimtFusedMemberPolicy &member : members) {
+    if (member.policy != SimtAddressPolicy::kEmbedding || member.rank != 2UL || member.axis != 0L) {
+      return false;
+    }
+    has_uint64_offset = has_uint64_offset || member.offset_width != SimtOffsetWidth::kUint32;
+  }
+  return has_uint64_offset;
+}
+
+uint32_t SimtFusedPolicyUbReserveBytes(const std::vector<SimtFusedMemberPolicy> &members) {
+  bool all_offset_uint32 = true;
+  for (const SimtFusedMemberPolicy &member : members) {
+    all_offset_uint32 = all_offset_uint32 && member.offset_width == SimtOffsetWidth::kUint32;
+  }
+  const size_t body_offset_size = all_offset_uint32 ? 4UL : 8UL;
+  const bool dual_offset_body = SimtFusedEmitsDualOffsetBody(members);
+  size_t bytes = 0UL;
+  for (const SimtFusedMemberPolicy &member : members) {
+    bytes += SimtFusedPolicyBytes(member.policy, member.rank, body_offset_size);
+    if (dual_offset_body) {
+      bytes += SimtFusedPolicyBytes(member.policy, member.rank, 4UL);
+    }
+  }
+  return static_cast<uint32_t>(bytes);
+}
+
+af::Status UpdateSimtFusedPolicyUbReserve(const af::AscGraph &graph, const af::AscNodePtr &fused_primary) {
+  std::vector<SimtFusedMemberPolicy> member_policies;
+  for (const std::string &member_name : GetSimtFusedMemberNames(fused_primary)) {
+    const af::AscNodePtr member = graph.FindNode(member_name.c_str());
+    GE_ASSERT_NOTNULL(member, "SIMT fused group member[%s] of primary[%s] is missing in graph[%s].",
+                      member_name.c_str(), fused_primary->GetNamePtr(), graph.GetName().c_str());
+    IndirectLoadLoweringMetadata metadata;
+    GE_ASSERT_SUCCESS(GetLoweringMetadata(member, metadata));
+    SimtFusedMemberPolicy member_policy;
+    member_policy.policy = metadata.simt.policy.policy;
+    member_policy.offset_width = metadata.simt.policy.offset_width;
+    member_policy.rank = static_cast<uint32_t>(metadata.logical_view.input.sizes.size());
+    member_policy.axis = metadata.axis;
+    member_policies.emplace_back(member_policy);
+  }
+  SimtFusedMergeInfo merge_info = GetSimtFusedMergeInfo(fused_primary);
+  merge_info.policy_ub_reserve_bytes = SimtFusedPolicyUbReserveBytes(member_policies);
+  return SetSimtFusedMergeInfo(fused_primary, merge_info);
+}
+
 constexpr char kSimtFusedMemberEmittedAttr[] = "af.internal.indirect_load.simt_fused_member_emitted";
 
 af::Status SetSimtFusedMemberEmitted(const af::AscNodePtr &node) {
