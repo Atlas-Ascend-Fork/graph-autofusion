@@ -280,7 +280,14 @@ af::Status BaseAlignmentStrategy::StoreAlignmentInferFunc(const af::AscNodePtr &
 }
 
 af::Status BaseAlignmentStrategy::SplitAlignmentInferFunc(const af::AscNodePtr &node) {
-  return DefaultAlignmentInferFunc(node);
+  // Split 的寄存器实现按紧凑行读写：输入必须是连续无 padding 的源，输出也按紧凑行写回。
+  // 因此把输出固定为 kFixedNotAligned，禁止对齐改写；下游 aligned 需求由冲突机制在
+  // Split 输出边上插入 Pad 满足，避免反向对齐穿透 Split 把输入 Load 也垫整。
+  for (const auto &output : node->outputs()) {
+    auto &align_info = tensor_to_align_type_[&output->attr];
+    align_info.align_type = AlignmentType::kFixedNotAligned;
+  }
+  return af::SUCCESS;
 }
 
 void BaseAlignmentStrategy::InitAlignmentInferFunc() {
@@ -551,11 +558,27 @@ af::Status BaseAlignmentStrategy::InferAlignmentForOneNode(ascir::ImplGraph &, c
 void BaseAlignmentStrategy::SetAlignInfoForNodeInputs(AlignmentType aligned_type, af::AscNode *node,
                                                       std::set<af::Node *> &visited_nodes,
                                                       std::queue<af::Node *> &node_queue) {
+  // Split 输入必须保持紧凑，反向对齐不能穿透 Split 传播到其输入生产者。
+  if (node->attr.api.compute_type == af::ComputeType::kComputeSplit) {
+    GELOGD("Stop reverse alignment propagation through Split node [%s].", node->GetNamePtr());
+    return;
+  }
   for (const auto &input : node->inputs()) {
     auto asc_node = std::dynamic_pointer_cast<af::AscNode>(input->anchor.GetOwnerNode());
     if ((asc_node == nullptr) || ShouldSkipRegularAlignment(asc_node)) {
       GELOGD("SetAlignInfoForNodeInputs: skip input node[%s] (null or should skip).",
              asc_node != nullptr ? asc_node->GetNamePtr() : "null");
+      continue;
+    }
+
+    // Split 输出固定紧凑（寄存器实现按紧凑行写回）。aligned 消费边由冲突机制插 Pad，
+    // 不能把对齐需求继续反向传播到 Split 的输入。
+    if (ScheduleUtils::IsSplit(asc_node)) {
+      auto &split_align_info = tensor_to_align_type_[&input->attr];
+      split_align_info.align_type = AlignmentType::kFixedNotAligned;
+      split_align_info.conflict_with_output = true;
+      GELOGD("SetAlignInfoForNodeInputs: producer[%s] is Split, keep compact and set conflict_with_output=true.",
+             asc_node->GetNamePtr());
       continue;
     }
 
@@ -581,6 +604,14 @@ void BaseAlignmentStrategy::SetAlignInfoForNodeInputs(AlignmentType aligned_type
 bool BaseAlignmentStrategy::SetAlignInfoForNodeOutputs(AlignmentType aligned_type, af::AscNode *node,
                                                        std::set<af::Node *> &visited_nodes,
                                                        std::queue<af::Node *> &node_queue) {
+  // Split 输出布局固定紧凑，不接受反向对齐改写，也不继续向下游传播。
+  if (node->attr.api.compute_type == af::ComputeType::kComputeSplit) {
+    for (const auto &output : node->outputs()) {
+      tensor_to_align_type_[&output->attr].align_type = AlignmentType::kFixedNotAligned;
+    }
+    GELOGD("SetAlignInfoForNodeOutputs: stop alignment propagation through Split node [%s].", node->GetNamePtr());
+    return false;
+  }
   bool alignment_changed = false;
   for (const auto &output : node->outputs()) {
     auto &align_info = tensor_to_align_type_[&output->attr];

@@ -7718,6 +7718,94 @@ TEST_F(TestOptimizerV2, PadNddmaOutputVectorizedStridesKeepBroadcastZeroStride) 
 }
 
 namespace {
+void BuildNddmaSplitBranch(af::AscGraph &graph, const std::vector<af::AxisId> &axes) {
+  Data split_data("split_data", graph);
+  split_data.y.dtype = af::DT_FLOAT;
+  split_data.ir_attr.SetIndex(0);
+
+  Load split_input("split_input");
+  split_input.x = split_data.y;
+  split_input.y.dtype = af::DT_FLOAT;
+  split_input.attr.sched.axis = axes;
+  *split_input.y.axis = axes;
+  *split_input.y.repeats = {af::Symbol(52), af::Symbol(89)};
+  *split_input.y.strides = {af::Symbol(89), One};
+  *split_input.y.vectorized_axis = axes;
+  *split_input.y.vectorized_strides = {af::Symbol(89), One};
+
+  Split split("split");
+  split.InstanceOutputy(2U);
+  split.x = split_input.y;
+  split.attr.sched.axis = axes;
+  for (uint32_t i = 0U; i < 2U; ++i) {
+    split.y[i].dtype = af::DT_FLOAT;
+    *split.y[i].axis = axes;
+    *split.y[i].repeats = {af::Symbol(52), af::Symbol(45)};
+    *split.y[i].strides = {af::Symbol(45), One};
+    *split.y[i].vectorized_axis = axes;
+    *split.y[i].vectorized_strides = {af::Symbol(45), One};
+  }
+
+  Abs abs("abs");
+  abs.x = split.y[0];
+  abs.y.dtype = af::DT_FLOAT;
+  abs.attr.sched.axis = axes;
+  *abs.y.axis = axes;
+  *abs.y.repeats = {af::Symbol(52), af::Symbol(45)};
+  *abs.y.strides = {af::Symbol(45), One};
+  *abs.y.vectorized_axis = axes;
+  *abs.y.vectorized_strides = {af::Symbol(45), One};
+}
+
+void AddNddmaOtherLoad(af::AscGraph &graph, const std::vector<af::AxisId> &axes) {
+  Data other_data("other_data", graph);
+  other_data.y.dtype = af::DT_FLOAT;
+  other_data.ir_attr.SetIndex(1);
+  Load other_load("other_load");
+  other_load.x = other_data.y;
+  other_load.y.dtype = af::DT_FLOAT;
+  other_load.attr.sched.axis = axes;
+  *other_load.y.axis = axes;
+  *other_load.y.repeats = {af::Symbol(52), af::Symbol(89)};
+  *other_load.y.strides = {af::Symbol(89), One};
+  *other_load.y.vectorized_axis = axes;
+  *other_load.y.vectorized_strides = {af::Symbol(89), One};
+}
+}  // namespace
+
+TEST_F(TestOptimizerV2, PadNddmaOutputVectorizedStridesSkipsSplitBoundary) {
+  af::AscGraph graph("pad_nddma_output_split_boundary");
+  auto z0 = graph.CreateAxis("z0", af::Symbol(52));
+  auto z1 = graph.CreateAxis("z1", af::Symbol(89));
+  const std::vector<af::AxisId> axes = {z0.id, z1.id};
+  BuildNddmaSplitBranch(graph, axes);
+  AddNddmaOtherLoad(graph, axes);
+
+  ASSERT_EQ(PadNddmaOutputVectorizedStrides(graph), af::SUCCESS);
+
+  // Split 的直接输入生产者不能被垫整，否则 Split 源带 padding。
+  EXPECT_EQ(graph.FindNode("split_input")->outputs[0].attr.vectorized_strides,
+            (std::vector<af::Expression>{af::Symbol(89), One}));
+  // Split 两个输出都保持紧凑，避免只垫 outputs[0] 造成 y[0]/y[1] 布局不一致。
+  EXPECT_EQ(graph.FindNode("split")->outputs[0].attr.vectorized_strides,
+            (std::vector<af::Expression>{af::Symbol(45), One}));
+  EXPECT_EQ(graph.FindNode("split")->outputs[1].attr.vectorized_strides,
+            (std::vector<af::Expression>{af::Symbol(45), One}));
+  // 参考 Reduce：Split 输出保持紧凑，在需要 padded 的消费边上插 Pad，下游继续按 padded 布局走。
+  auto abs_node = graph.FindNode("abs");
+  ASSERT_NE(abs_node, nullptr);
+  auto pad_node = std::dynamic_pointer_cast<af::AscNode>(abs_node->inputs[0].anchor.GetOwnerNode());
+  ASSERT_NE(pad_node, nullptr);
+  EXPECT_EQ(pad_node->GetType(), af::ascir_op::Pad::Type);
+  const std::vector<af::Expression> padded = {af::Symbol(48), One};
+  EXPECT_EQ(pad_node->outputs[0].attr.vectorized_strides, padded);
+  EXPECT_EQ(abs_node->outputs[0].attr.vectorized_strides, padded);
+  // 非 Split 边界节点仍按 NDDMA 目的侧要求垫整。
+  EXPECT_EQ(graph.FindNode("other_load")->outputs[0].attr.vectorized_strides,
+            (std::vector<af::Expression>{af::Symbol(96), One}));
+}
+
+namespace {
 // 构造 Data->Load->Broadcast->Store->Output 图，窗口轴为{z0, z1(TileInner)}，
 // z1 位于 i=1>0 触发 IsVectorizedAxisDoubleCut；input_vec_strides 为 Load 输出的向量化步长
 // 构建transpose+brc双切分图（Data→load0→broadcast→store→Output，z1为TileInner双切分轴）。
