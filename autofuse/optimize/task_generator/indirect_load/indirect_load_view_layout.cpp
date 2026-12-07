@@ -676,7 +676,10 @@ void IncludeVectorizedSideTenants(const NodeSet &chain, const NodeSet &gm_direct
 
 // [多分支 UB 预算求解] 在 usable 预算内求最大 8 对齐整除列块。需求模型（安全侧粗估，
 // 非精确账本，勿据此对账）：驻留集合（脊 + vectorized 侧链租户，见
-// IncludeVectorizedSideTenants）每家一份列块 × dtype_bytes + 每块 tmp 占
+// IncludeVectorizedSideTenants）每家的窗口物化面 = 窗口行乘子 × w × dtype_bytes
+// （1D 列块窗口行乘子恒 1，window_row_total = 驻留张量数，多 Store 收缩路径行为
+// 不变；R5 广播窗口按视图物化面行数求和传入，见 ResplitBroadcastWindowColumnTile）
+// + 每块 tmp 占
 // max(固定值, w×4B)（tmp 侧 4B 为保守上界，fp16 实际 2B——保守套保守，只放大不缩小）。
 // 有意未计入的口径：流水/乒乓双缓冲按单份驻留计；多输出节点按一份计；ub_size 为平台
 // 整池口径（32KB 预留对齐 IL dcache）。偏保守方向最坏结果是块偏小（循环变多、性能
@@ -686,11 +689,11 @@ void IncludeVectorizedSideTenants(const NodeSet &chain, const NodeSet &gm_direct
 // 32B 对齐（由 DataCopy 非 8 对齐/tail 路径处理），避免静默保持超预算大块后被静态
 // UB 过滤判死全模板。无解（预算容不下任何 ≥8 的整除因子）返回 0，由 caller 放弃
 // 列分块走回退，不返回原大块（否则与上述 fail-safe 语义自相矛盾）。
-int64_t SolveUbBudgetColumnTile(int64_t col_size, int64_t col_tile, int64_t usable, int64_t ub_tensors,
+int64_t SolveUbBudgetColumnTile(int64_t col_size, int64_t col_tile, int64_t usable, int64_t window_row_total,
                                 int64_t dtype_bytes, const std::vector<int64_t> &tmp_orig_bytes) {
-  const int64_t budget_elems = usable / (dtype_bytes * ub_tensors);
-  const auto ub_demand = [&ub_tensors, &dtype_bytes, &tmp_orig_bytes](int64_t w) {
-    int64_t total = ub_tensors * w * dtype_bytes;
+  const int64_t budget_elems = usable / (dtype_bytes * window_row_total);
+  const auto ub_demand = [&window_row_total, &dtype_bytes, &tmp_orig_bytes](int64_t w) {
+    int64_t total = window_row_total * w * dtype_bytes;
     for (const int64_t orig : tmp_orig_bytes) {
       total += std::max(orig, w * 4L);
     }
@@ -713,12 +716,17 @@ int64_t SolveUbBudgetColumnTile(int64_t col_size, int64_t col_tile, int64_t usab
 // [列分块] 按生效块宽建轴并应用到链上全部节点：拆列轴（col_outer/col_inner）、tmp 扩容
 // （与 applied 块宽对齐——收缩后按 applied 口径扩容，与"缩块省 UB"的初衷一致，未收缩时
 // 等于原行为；4B 对 fp16/bf16 为保守上界，扩容只放大不缩小，桶大水小不会错）、标记
-// IL 输入 GM 直读角色与 tile 内跨度属性。
+// IL 输入 GM 直读角色与 tile 内跨度属性。col_outer_id 非空时回写新建的列外块轴 id
+// （R5 列内轴预算再切分需将其并入 outer 子集，缺省不回写）。
 af::Status ApplyBoundaryFusionColumnTile(af::AscGraph &graph, const NodeSet &chain, const af::AscNodePtr &indirect_load,
-                                         const ascir::AxisId col_axis_id, int64_t applied_col_tile) {
+                                         const ascir::AxisId col_axis_id, int64_t applied_col_tile,
+                                         ascir::AxisId *col_outer_id) {
   ascir::AxisId col_outer = af::kIdNone;
   ascir::AxisId col_inner = af::kIdNone;
   GE_ASSERT_SUCCESS(CreateFixedTileSplit(graph, col_axis_id, col_outer, col_inner, applied_col_tile));
+  if (col_outer_id != nullptr) {
+    *col_outer_id = col_outer;
+  }
   const auto *inner_axis = graph.FindAxis(col_inner);
   GE_ASSERT_NOTNULL(inner_axis);
   const int64_t min_tmp_bytes = applied_col_tile * 4L;
@@ -762,23 +770,24 @@ int64_t ShrinkTileByUbBudget(const NodeSet &chain, NodeSet &ub_resident, const a
   int64_t dtype_bytes = 4L;
   std::vector<int64_t> tmp_orig_bytes;
   CollectUbBudgetModel(ub_resident, chain, dtype_bytes, tmp_orig_bytes);
-  const int64_t ub_tensors = static_cast<int64_t>(std::max<size_t>(ub_resident.size(), 1UL));
-  const int64_t solved = SolveUbBudgetColumnTile(col_size, col_tile, ub_size - kIndirectLoadUbReservedBytes, ub_tensors,
-                                                 dtype_bytes, tmp_orig_bytes);
+  // 1D 列块窗口（多 Store 列分块）行乘子恒 1：行总数 = 驻留张量数，与旧口径逐字节一致。
+  const int64_t window_row_total = static_cast<int64_t>(std::max<size_t>(ub_resident.size(), 1UL));
+  const int64_t solved = SolveUbBudgetColumnTile(col_size, col_tile, ub_size - kIndirectLoadUbReservedBytes,
+                                                 window_row_total, dtype_bytes, tmp_orig_bytes);
   if (solved <= 0) {
     // [P1-1 fail-safe] 预算容不下任何 ≥8 的整除因子：返回 0 由 caller 放弃列分块（不建
     // 轴，原图不变），形态决策交还上游调度走回退路径——避免按原大块建轴后被静态 UB
     // 过滤判死全模板（afError，根因 B 复发）。
     GELOGW(
-        "[IndirectLoad] boundary fusion column tile abandoned: no feasible tile within ub=%ld, ub_tensors=%ld, "
+        "[IndirectLoad] boundary fusion column tile abandoned: no feasible tile within ub=%ld, window_row_total=%ld, "
         "dtype_bytes=%ld, keep whole column and fall back, node[%s].",
-        ub_size, ub_tensors, dtype_bytes, indirect_load->GetNamePtr());
+        ub_size, window_row_total, dtype_bytes, indirect_load->GetNamePtr());
     return 0L;
   }
   GELOGI(
-      "[IndirectLoad] boundary fusion column tile budget: ub=%ld, ub_tensors=%ld, tmp_bufs=%zu, dtype_bytes=%ld, "
+      "[IndirectLoad] boundary fusion column tile budget: ub=%ld, window_row_total=%ld, tmp_bufs=%zu, dtype_bytes=%ld, "
       "tile=%ld (picked %ld), node[%s].",
-      ub_size, ub_tensors, tmp_orig_bytes.size(), dtype_bytes, solved, col_tile, indirect_load->GetNamePtr());
+      ub_size, window_row_total, tmp_orig_bytes.size(), dtype_bytes, solved, col_tile, indirect_load->GetNamePtr());
   return solved;
 }
 
@@ -822,6 +831,184 @@ af::Status SplitBoundaryFusionColumnTile(af::AscGraph &graph, const af::AscNodeP
   }
   return ApplyBoundaryFusionColumnTile(graph, chain, indirect_load, col_axis_id, applied_col_tile);
 }
+
+// [R5 列内轴预算再切分] 链与驻留集合收集：与首次列分块同口径（同参数重收集：两时点
+// 间仅角色标注变化，图结构未变，收集结果一致），失败时整体不切（fail-safe）。
+static bool CollectBroadcastWindowResidentSet(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                              const af::AscNodePtr &output_store,
+                                              const std::vector<af::AscNodePtr> &index_region, NodeSet &chain,
+                                              NodeSet &ub_resident) {
+  NodePath sink_roots;
+  size_t store_count = 0UL;
+  if (!CollectBoundaryFusionChain(graph, indirect_load, output_store, index_region, sink_roots, chain, ub_resident,
+                                  store_count)) {
+    return false;
+  }
+  NodeSet gm_direct_excluded;
+  for (size_t input_idx = 0UL; input_idx < static_cast<size_t>(kIndirectLoadInputCount); ++input_idx) {
+    const auto producer = ascgen_utils::indirect_load::GetInputProducer(indirect_load, input_idx);
+    if (producer != nullptr) {
+      gm_direct_excluded.emplace(producer.get());
+    }
+  }
+  IncludeVectorizedSideTenants(chain, gm_direct_excluded, ub_resident);
+  return true;
+}
+
+// [R5 行乘子] 驻留张量在行维上的物化行数（按输出取 max，多输出节点计一份与旧口径
+// 一致）：视图 repeat 非常量（动态 shape）或视图非法时返回 false（保守侧：整体放弃
+// 再切分）；缺该轴的输出（如标量）按乘 1 计。行乘子总和 ≤ 0（驻留集合为空的异常
+// 形态，预算模型无意义）同样返回 false，由 caller 按不切处理。
+static bool CalcBroadcastWindowRowTotal(const NodeSet &ub_resident, const std::vector<af::AxisId> &row_axes,
+                                        int64_t &window_row_total) {
+  window_row_total = 0L;
+  for (const auto *resident : ub_resident) {
+    if (resident == nullptr) {
+      continue;
+    }
+    int64_t node_rows = 1L;
+    for (const auto &out : const_cast<af::AscNode *>(resident)->outputs()) {
+      if (out == nullptr) {
+        continue;
+      }
+      const auto &attr = out->attr;
+      if (attr.axis.size() != attr.repeats.size()) {
+        return false;  // 视图非法：行乘子不可判定，保持 R5 原布局
+      }
+      int64_t view_rows = 1L;
+      for (size_t axis_index = 0UL; axis_index < attr.axis.size(); ++axis_index) {
+        if (std::find(row_axes.begin(), row_axes.end(), attr.axis[axis_index]) == row_axes.end()) {
+          continue;
+        }
+        int64_t repeat = 0L;
+        if (!attr.repeats[axis_index].GetConstValue(repeat) || repeat <= 0L) {
+          return false;  // 动态行乘子：预算不可静态判定，保持 R5 原布局
+        }
+        view_rows *= repeat;
+      }
+      node_rows = std::max(node_rows, view_rows);
+    }
+    window_row_total += node_rows;
+  }
+  return window_row_total > 0L;
+}
+
+// [R5 过滤器口径对齐] 需求模型按静态 UB 过滤器的真实计量口径包络（B0Y6 实测校准）：
+// ① 每份驻留物化面按 32B 块对齐（w=1025 元素 ×4B=4100B → 4128B）；
+// ② 队列张量双缓冲 ×2（partition 期的 queue 分配在再切分时点不可预知，保守全额
+//    放大；实测 C0/nddma 放大系数 1.37/1.57，×2 包络留 ≥27% 裕量）；
+// ③ IL 预留（dcache/tmp/sync）计入需求侧，usable_ub_bytes 取平台 UB 整池。
+// 求解器内部需求为行乘子 × w × dtype 的未对齐式：传入等效行乘子（×2 双缓冲）与
+// 扣除预留的预算，除 32B 对齐项（≤2%）外与本处需求模型等价（因子档距 ≥5 倍，
+// 边界不翻转）。返回再切分后的列内轴宽；现块宽整列需求已满足（求解器只返回严格
+// 小于列宽的整除因子，避免无谓缩小窗口增加列块循环）或无解（容不下任何 ≥8 的
+// 整除因子）时返回 0（不切）。
+static int64_t SolveBroadcastWindowInnerWidth(int64_t col_size, int64_t usable_ub_bytes, int64_t window_row_total,
+                                              int64_t dtype_bytes, const std::vector<int64_t> &tmp_orig_bytes,
+                                              const char *node_name) {
+  constexpr int64_t kResplitUbDoubleBufferScale = 2L;
+  const auto window_demand = [&window_row_total, &dtype_bytes, &tmp_orig_bytes](int64_t w) {
+    int64_t total = kResplitUbDoubleBufferScale * window_row_total * ((w * dtype_bytes + 31L) / 32L) * 32L +
+                    kIndirectLoadUbReservedBytes;
+    for (const int64_t orig : tmp_orig_bytes) {
+      total += std::max(orig, w * 4L);
+    }
+    return total;
+  };
+  if (window_demand(col_size) <= usable_ub_bytes) {
+    return 0L;
+  }
+  const int64_t solved =
+      SolveUbBudgetColumnTile(col_size, col_size, usable_ub_bytes - kIndirectLoadUbReservedBytes,
+                              kResplitUbDoubleBufferScale * window_row_total, dtype_bytes, tmp_orig_bytes);
+  if (solved <= 0) {
+    GELOGW(
+        "[IndirectLoad] broadcast window column resplit abandoned: no feasible inner width within ub=%ld, "
+        "window_row_total=%ld, scale=%ld, dtype_bytes=%ld, node[%s].",
+        usable_ub_bytes, window_row_total, kResplitUbDoubleBufferScale, dtype_bytes, node_name);
+    return 0L;
+  }
+  GELOGI(
+      "[IndirectLoad] broadcast window column resplit: ub=%ld, window_row_total=%ld, scale=%ld, tmp_bufs=%zu, "
+      "dtype_bytes=%ld, col=%ld, inner=%ld, node[%s].",
+      usable_ub_bytes, window_row_total, kResplitUbDoubleBufferScale, tmp_orig_bytes.size(), dtype_bytes, col_size,
+      solved, node_name);
+  return solved;
+}
+
+// [R5 列内轴预算再切分] 广播投影轴留窗口后，窗口物化面从 1D 列块（w 元素）变为
+// 行 × 列的二维窗口（如 [11,5125]×4B≈225KB）：首次列分块的 1D 预算模型（每驻留
+// 张量一份列块，行乘子恒 1）不感知行乘子，块宽不被收缩，静态 UB 过滤按模板真实
+// 用量把全部实现判死（min_ub_usage 超平台 UB，融合白丢）。挽救式收缩：R5 谓词真实
+// 触发后（视图已就绪）对首个列分块的列内轴（输出轴尾轴）再做一次固定切分
+// col → col_outer/col_inner：col_outer 并入 outer 子集（列块计数承载外层循环），
+// 窗口宽收缩为 col_inner；merged outer（原 outer 子集 + col_outer）的连续性与既有
+// 稠密路径的合并外轴同机制，调度若拒绝则本候选死（fail-safe，不劣于修复前）。
+// 预算口径（静态 UB 过滤器实测校准的保守包络）：行乘子取驻留张量视图在行维（输出
+// 轴上 outer 子集与列内轴之外的轴）上的 repeat 之和（广播源 repeat==1 计 1、稠密
+// 计行数），需求 = 行乘子总和 ×2（队列双缓冲保守全额，实测 C0/nddma 放大 1.37/1.57）
+// × 32B 块对齐的窗口字节 + IL 预留（kIndirectLoadUbReservedBytes）+ tmp 项；
+// usable_ub_bytes 取平台 UB 整池（预留由需求侧扣）。fail-safe 语义与首次收缩一致：
+// usable ≤ 0 /
+// 输出无前缀 / 列内轴尺寸非常量或 ≤ 8 / 行乘子非常量（动态 shape）/ 现块需求已
+// 满足 / 链收集失败 / 无解（容不下任何 ≥8 的整除因子）时一律不切，保持 R5 原布局
+// 交静态 UB 过滤终审（与修复前行为一致，不引入新失败模式）。usable 由 caller 显式
+// 注入（host UT 取不到平台 UB 尺寸，图级测试以参数注入复现求解路径）。
+af::Status ResplitBroadcastWindowColumnTile(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                            const af::AscNodePtr &output_store,
+                                            const std::vector<af::AscNodePtr> &index_region, int64_t usable_ub_bytes,
+                                            std::vector<af::AxisId> &outer_subset, size_t &boundary) {
+  if (usable_ub_bytes <= 0L) {
+    return af::SUCCESS;
+  }
+  const auto &out_attr = indirect_load->outputs()[0]->attr;
+  if (out_attr.axis.size() < 2UL) {
+    return af::SUCCESS;
+  }
+  // 列内轴 = 输出轴尾轴（首次列分块的 TILE_IN）。尺寸非常量（动态 shape）时预算不可
+  // 静态判定，不切。
+  const ascir::AxisId col_axis_id = out_attr.axis.back();
+  const auto *col_axis = graph.FindAxis(col_axis_id);
+  GE_ASSERT_NOTNULL(col_axis, "IndirectLoad broadcast window column axis %ld is not found.", col_axis_id);
+  int64_t col_size = 0L;
+  if (!col_axis->size.GetConstValue(col_size) || col_size <= kColumnTileAlign) {
+    return af::SUCCESS;
+  }
+  // 行维 = 输出轴上 outer 子集与列内轴之外的轴（R5 剔除后留在窗口侧的广播投影维）。
+  std::vector<af::AxisId> row_axes;
+  for (const auto &axis_id : out_attr.axis) {
+    if (axis_id != col_axis_id && std::find(outer_subset.begin(), outer_subset.end(), axis_id) == outer_subset.end()) {
+      row_axes.emplace_back(axis_id);
+    }
+  }
+  // 链/预算分母口径与首次列分块同源（同参数重收集：两时点间仅角色标注变化，图结构
+  // 未变，收集结果一致）。
+  NodeSet chain;
+  NodeSet ub_resident;
+  if (!CollectBroadcastWindowResidentSet(graph, indirect_load, output_store, index_region, chain, ub_resident)) {
+    return af::SUCCESS;
+  }
+  int64_t window_row_total = 0L;
+  if (!CalcBroadcastWindowRowTotal(ub_resident, row_axes, window_row_total)) {
+    return af::SUCCESS;
+  }
+  int64_t dtype_bytes = 4L;
+  std::vector<int64_t> tmp_orig_bytes;
+  CollectUbBudgetModel(ub_resident, chain, dtype_bytes, tmp_orig_bytes);
+  const int64_t solved = SolveBroadcastWindowInnerWidth(col_size, usable_ub_bytes, window_row_total, dtype_bytes,
+                                                        tmp_orig_bytes, indirect_load->GetNamePtr());
+  if (solved <= 0L) {
+    return af::SUCCESS;
+  }
+  ascir::AxisId col_outer = af::kIdNone;
+  GE_ASSERT_SUCCESS(ApplyBoundaryFusionColumnTile(graph, chain, indirect_load, col_axis_id, solved, &col_outer));
+  outer_subset.push_back(col_outer);
+  // 切分后输出 rank +1：boundary 覆写为新 rank-1（轴子集路径仅作合法性断言，视图构造
+  // 由 subset 成员关系决定）。
+  boundary = indirect_load->outputs()[0]->attr.axis.size() - 1UL;
+  return af::SUCCESS;
+}
+
 af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::AxisId> &axes, size_t boundary,
                                    af::AxisId &outer_axis, af::AxisId &inner_axis) {
   GE_ASSERT_TRUE(!axes.empty(), "IndirectLoad output axis is empty.");
@@ -835,6 +1022,235 @@ af::Status BuildAxisViewByBoundary(af::AscGraph &graph, const std::vector<af::Ax
   } else {
     GE_ASSERT_SUCCESS(MergeAxesForTemplate(graph, outer_axes, kOuterAxisName, outer_axis));
   }
+  if (!inner_axes.empty()) {
+    GE_ASSERT_SUCCESS(MergeAxesForTemplate(graph, inner_axes, kInnerAxisName, inner_axis));
+  }
+  return af::SUCCESS;
+}
+
+// ==================== [R5] 广播投影轴留窗口切分 ====================
+
+// [R5 同源镜像] 节点是否存在会校验输入输出轴一致性的消费者。镜像 schedule.cpp
+// HasShapeValidatingConsumer（豁免集与 skips_main_schedule_tiling 判定逐条对齐，
+// 修改需两处同步）：Load/Store/Gather/Invalid 与 SIMT 标量域节点（跳过主 tiling）
+// 不校验轴一致性；其余消费者要求生产者视图与之同轴空间。
+static bool HasShapeValidatingConsumerForTensorMerge(const af::AscNodePtr &node) {
+  for (const auto &out_node : node->GetOutDataNodes()) {
+    const auto asc_out_node = std::dynamic_pointer_cast<af::AscNode>(out_node);
+    if (asc_out_node == nullptr) {
+      continue;
+    }
+    const auto compute_type = asc_out_node->attr.api.compute_type;
+    if (compute_type == af::ComputeType::kComputeLoad || compute_type == af::ComputeType::kComputeStore ||
+        compute_type == af::ComputeType::kComputeGather || compute_type == af::ComputeType::kComputeInvalid) {
+      continue;
+    }
+    if (ascgen_utils::indirect_load::GetTemplateBehavior(asc_out_node).skips_main_schedule_tiling) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+// [R5 同源镜像] 节点全部输出视图在给定轴组上的物理连续性（子序列相邻轴满足
+// stride_i == repeat_{i+1} * stride_{i+1}，子序列成员 <= 1 视为连续）。镜像
+// schedule.cpp IsOutputViewContinuousForMerge（修改需两处同步）。归一化期预判与
+// 调度期拒绝判定共用同一口径，保证枚举范围内"预判必败 <=> 调度拒绝"成立。
+static bool IsOutputViewContinuousOnAxes(const af::AscNodePtr &node, const std::vector<af::AxisId> &axes) {
+  const std::set<af::AxisId> axis_set(axes.begin(), axes.end());
+  for (const auto &output : node->outputs()) {
+    if (output == nullptr) {
+      continue;
+    }
+    const auto &attr = output->attr;
+    if (attr.axis.size() != attr.repeats.size() || attr.axis.size() != attr.strides.size()) {
+      return false;
+    }
+    std::vector<af::Expression> repeats;
+    std::vector<af::Expression> strides;
+    for (size_t axis_index = 0UL; axis_index < attr.axis.size(); ++axis_index) {
+      if (axis_set.count(attr.axis[axis_index]) != 0UL) {
+        repeats.emplace_back(attr.repeats[axis_index]);
+        strides.emplace_back(attr.strides[axis_index]);
+      }
+    }
+    if (repeats.size() <= 1UL) {
+      continue;
+    }
+    for (size_t i = 0UL; i + 1UL < repeats.size(); ++i) {
+      if (af::SymbolicUtils::StaticCheckEq(strides[i], repeats[i + 1UL] * strides[i + 1UL]) != af::TriBool::kTrue) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// [R5] 节点是否走调度期 outer tensor merge 检查路径（schedule.cpp ApplyIndirectLoadNodeAxes
+// 普通节点分支：merge_tensor_axis = !is_input_pre && !is_index_pre）。SIMT 标量域节点
+// （skips_main_schedule_tiling）与 input/index 前置角色不参与 tensor 视图折叠，其视图
+// 不连续不会触发调度拒绝（保留原轴空间由消费者侧统一处理）。
+static bool JoinsOuterTensorMergeCheck(const af::AscNodePtr &node) {
+  if (ascgen_utils::indirect_load::GetTemplateBehavior(node).skips_main_schedule_tiling) {
+    return false;
+  }
+  if (ascgen_utils::indirect_load::ShouldApplyInputInnerVectorization(node)) {
+    return false;
+  }
+  return ascgen_utils::indirect_load::GetTemplateRole(node) != ascgen_utils::indirect_load::TemplateRole::kSimdIndexPre;
+}
+
+// [R5] 前缀 outer 候选组内的广播投影轴：IL 输出视图上稠密（repeat != 1，轴承载真实
+// 输出维度），且在输出链某节点视图上广播（repeat == 1 且 stride == 0，源在窗口内
+// 重读同一份）。该类轴参与外轴折叠时嵌套连续性必然失败（零步长无法与正跨度相等），
+// 数学上不可折叠——merged 单轴线性寻址（等差）装不下广播源的锯齿读取模式。动态
+// 表达式无法静态判定时按非广播处理（保守：不剔除，维持既有切分）。
+static std::set<af::AxisId> FindBroadcastProjectionAxes(const af::AscNodePtr &indirect_load,
+                                                        const std::vector<af::AscNodePtr> &merge_check_nodes,
+                                                        const std::vector<af::AxisId> &prefix_axes) {
+  const std::set<af::AxisId> prefix_set(prefix_axes.begin(), prefix_axes.end());
+  std::set<af::AxisId> dense_axes;
+  const auto &out_attr = indirect_load->outputs()[0]->attr;
+  if (out_attr.axis.size() == out_attr.repeats.size()) {
+    for (size_t i = 0UL; i < out_attr.axis.size(); ++i) {
+      if (prefix_set.count(out_attr.axis[i]) != 0UL &&
+          af::SymbolicUtils::StaticCheckEq(out_attr.repeats[i], af::sym::kSymbolOne) != af::TriBool::kTrue) {
+        dense_axes.emplace(out_attr.axis[i]);
+      }
+    }
+  }
+  std::set<af::AxisId> broadcast_axes;
+  for (const auto &node : merge_check_nodes) {
+    for (const auto &output : node->outputs()) {
+      if (output == nullptr) {
+        continue;
+      }
+      const auto &attr = output->attr;
+      if (attr.axis.size() != attr.repeats.size() || attr.axis.size() != attr.strides.size()) {
+        continue;
+      }
+      for (size_t i = 0UL; i < attr.axis.size(); ++i) {
+        if (dense_axes.count(attr.axis[i]) == 0UL) {
+          continue;
+        }
+        const bool repeat_is_one =
+            af::SymbolicUtils::StaticCheckEq(attr.repeats[i], af::sym::kSymbolOne) == af::TriBool::kTrue;
+        const bool stride_is_zero =
+            af::SymbolicUtils::StaticCheckEq(attr.strides[i], af::sym::kSymbolZero) == af::TriBool::kTrue;
+        if (repeat_is_one && stride_is_zero) {
+          broadcast_axes.emplace(attr.axis[i]);
+        }
+      }
+    }
+  }
+  return broadcast_axes;
+}
+
+// [R5] 输出链闭包收集：backward 闭包（数据汇点为根）+ IL 本身内、参与 outer tensor
+// merge 检查的节点（GetAllNodes 拓扑序，图改写确定性红线）。边界化场景下这些节点
+// 处于 normal schedule 域（kSimtOp behavior 被边界化复位，见 GetTemplateBehavior），
+// 调度期 outer tensor merge 检查的作用域即此闭包；闭包外独立子图节点若触发调度拒绝，
+// 本预判不感知（保守方向：不切换，保持既有失败路径）。收集失败（无汇点/闭包不可得）
+// 返回空集，由 caller 按不启用处理（与原路径"收集失败返回 false"语义一致）。
+static std::vector<af::AscNodePtr> CollectBroadcastMergeCheckNodes(af::AscGraph &graph,
+                                                                   const af::AscNodePtr &indirect_load) {
+  NodeSet consumer_closure;
+  CollectSimtOutputConsumerClosure(indirect_load, consumer_closure);
+  NodePath sink_roots;
+  size_t store_count = 0UL;
+  CollectDataSinkRoots(graph, nullptr, consumer_closure, sink_roots, store_count);
+  NodeSet chain;
+  if (sink_roots.empty() || !CollectSimtBackwardRegion(sink_roots, indirect_load, chain)) {
+    return {};
+  }
+  chain.emplace(indirect_load.get());
+  std::vector<af::AscNodePtr> merge_check_nodes;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (node != nullptr && chain.count(node.get()) != 0UL && JoinsOuterTensorMergeCheck(node)) {
+      merge_check_nodes.emplace_back(node);
+    }
+  }
+  return merge_check_nodes;
+}
+
+// [R5 广播投影轴留窗口切分] 前缀切分（boundary=rank-1）必然被调度拒绝时的挽救式
+// 切分决策。触发硬约束（防止已成功用例行为变化，修改不得放宽）：
+// 1) 输出链闭包内全部 outer-merge 检查节点在前缀组上"连续或无校验消费者"→ 返回
+//    false，保持既有前缀切分（已成功用例逐字节等价）；
+// 2) 前缀组内无广播投影轴（不连续由其他原因造成，如索引跨维切片）→ 返回 false，
+//    维持既有 UNSUPPORTED 语义；
+// 3) 剔除广播投影轴后 outer 组为空（全广播前缀）→ 返回 false，维持现状。
+// 全部排除条件通过后才返回 true：outer_subset 为剔除广播投影轴后的前缀子集（按原
+// 轴序），广播维留在 inner（向量化窗口）侧，outer 只含可折叠的真实维度。枚举确定性：
+// 轴按 IL 输出轴序，节点按 GetAllNodes() 拓扑序（图改写确定性红线）。
+bool TryExcludeBroadcastProjectionAxes(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                       std::vector<af::AxisId> &outer_subset) {
+  outer_subset.clear();
+  GE_ASSERT_TRUE(!indirect_load->outputs().empty(), "IndirectLoad node[%s] has no output.",
+                 indirect_load->GetNamePtr());
+  const auto &out_attr = indirect_load->outputs()[0]->attr;
+  if (out_attr.axis.size() < 2UL) {
+    return false;
+  }
+  const std::vector<af::AxisId> prefix_axes(out_attr.axis.begin(), out_attr.axis.end() - 1);
+  const std::vector<af::AscNodePtr> merge_check_nodes = CollectBroadcastMergeCheckNodes(graph, indirect_load);
+  if (merge_check_nodes.empty()) {
+    return false;
+  }
+  // 步骤 1：前缀组折叠可行性（与调度拒绝判定同源）。全部节点可折叠 → 零改动退出。
+  bool prefix_fatal = false;
+  for (const auto &node : merge_check_nodes) {
+    if (!IsOutputViewContinuousOnAxes(node, prefix_axes) && HasShapeValidatingConsumerForTensorMerge(node)) {
+      prefix_fatal = true;
+      break;
+    }
+  }
+  if (!prefix_fatal) {
+    return false;
+  }
+  // 步骤 2：广播投影轴剔除（前缀组 \ 广播投影轴）。
+  const std::set<af::AxisId> broadcast_axes =
+      FindBroadcastProjectionAxes(indirect_load, merge_check_nodes, prefix_axes);
+  for (const auto axis_id : prefix_axes) {
+    if (broadcast_axes.count(axis_id) == 0UL) {
+      outer_subset.emplace_back(axis_id);
+    }
+  }
+  if (broadcast_axes.empty() || outer_subset.empty()) {
+    outer_subset.clear();
+    return false;
+  }
+  GELOGI(
+      "[IndirectLoad] broadcast window split for node[%s]: excluded broadcast projection axes from outer view, "
+      "outer keeps %zu of %zu prefix axes.",
+      indirect_load->GetNamePtr(), outer_subset.size(), prefix_axes.size());
+  return true;
+}
+
+// [R5] 按显式 outer 轴子集构造模板轴视图（inner 取补集）。BuildAxisViewByBoundary 的
+// 兄弟函数：前缀切分语义与旧签名保留（SK/SIMD/SIMT 共用路径零改动），本函数仅服务
+// 广播投影轴剔除切分（SIMT 边界化挽救路径）。outer 子集非空由调用方（触发硬约束）
+// 保证；inner 为空时 inner_axis 保持 kIdNone（与 BuildAxisViewByBoundary 一致）。
+af::Status BuildAxisViewByAxisSubset(af::AscGraph &graph, const std::vector<af::AxisId> &axes,
+                                     const std::vector<af::AxisId> &outer_subset, af::AxisId &outer_axis,
+                                     af::AxisId &inner_axis) {
+  GE_ASSERT_TRUE(!axes.empty(), "IndirectLoad output axis is empty.");
+  const std::set<af::AxisId> subset_set(outer_subset.begin(), outer_subset.end());
+  GE_ASSERT_TRUE(!outer_subset.empty() && subset_set.size() == outer_subset.size(),
+                 "IndirectLoad broadcast window outer subset is empty or has duplicated axes.");
+  std::vector<af::AxisId> outer_axes;
+  std::vector<af::AxisId> inner_axes;
+  for (const auto axis_id : axes) {
+    if (subset_set.count(axis_id) != 0UL) {
+      outer_axes.emplace_back(axis_id);
+    } else {
+      inner_axes.emplace_back(axis_id);
+    }
+  }
+  GE_ASSERT_TRUE(outer_axes.size() == outer_subset.size(),
+                 "IndirectLoad broadcast window outer subset has axes outside the output view.");
+  GE_ASSERT_SUCCESS(MergeAxesForTemplate(graph, outer_axes, kOuterAxisName, outer_axis));
   if (!inner_axes.empty()) {
     GE_ASSERT_SUCCESS(MergeAxesForTemplate(graph, inner_axes, kInnerAxisName, inner_axis));
   }
