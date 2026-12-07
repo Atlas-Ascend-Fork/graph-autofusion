@@ -9,6 +9,7 @@
  */
 #ifndef __AUTOFUSE_COMPARE_API_CALL_H__
 #define __AUTOFUSE_COMPARE_API_CALL_H__
+#include "api_call/utils/api_call_utils.h"
 #include "codegen_kernel.h"
 
 namespace codegen {
@@ -20,6 +21,21 @@ class CompareApiCall final : public ApiCall {
   Status Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                   const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                   const std::vector<std::reference_wrapper<const Tensor>> &outputs, std::string &result) const override;
+
+ private:
+  Status GenerateX2ScalarCase(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &x1,
+                              const Tensor &x2, const Tensor &y, const std::string &dtype_name,
+                              const std::string &x2_scalar, int64_t id, std::stringstream &ss) const;
+  void GenerateX2ScalarCompareExtend(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                     const Tensor &x1, const Tensor &y, const std::string &x2_name,
+                                     const std::string &dtype_name, const std::string &actual_size,
+                                     const ApiLoopParams &param, int64_t id, std::stringstream &ss) const;
+  Status GenerateX2TensorCase(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &x1,
+                              const Tensor &x2, const Tensor &y, const std::string &dtype_name, int64_t id,
+                              std::stringstream &ss) const;
+  void GenerateX2TensorCompareExtend(const TPipe &tpipe, const ApiLoopParams &param, const Tensor &x1, const Tensor &x2,
+                                     const Tensor &y, const std::string &dtype_name, int64_t id,
+                                     std::stringstream &ss) const;
 };
 }  // namespace codegen
 #endif  // __AUTOFUSE_COMPARE_API_CALL_H__
