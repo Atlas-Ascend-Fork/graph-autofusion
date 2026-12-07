@@ -842,17 +842,13 @@ LocalViewCompatibility checkLocalTensorCapacity(TensorDescAttr desc, Value value
       (requiredSpan && *capacity >= 0 && *requiredSpan > *capacity / elementBytes)) {
     return LocalViewCompatibility::UnsupportedShape;
   }
-  // Resource-sized tensors may exceed their logical shape only through padding.
-  // Preserve the original real-stride geometry check without treating the shape
-  // as the backing allocation size.
-  auto buffer = getBufferDescAttr(value);
-  if (*capacity < 0 && buffer && buffer.getSizeFromResource()) {
-    auto logicalCapacity = localShapeCapacityBytes(value);
-    if (failed(logicalCapacity) || (*logicalCapacity >= 0 && laneSpan && *laneSpan > *logicalCapacity / elementBytes &&
-                                    (!realSpan || *realSpan > *logicalCapacity / elementBytes))) {
-      return LocalViewCompatibility::UnsupportedShape;
-    }
-  }
+  // ATT sizes this buffer from the vectorized geometry: `AlignToBlock(repeats * aligned stride *
+  // dtype size)` per tensor, max over the tensors sharing the resource
+  // (`common/ub_expr/asc_graph_ub_expr_builder.cpp:89`). Addressing uses the same
+  // `vectorized_strides`, and `staticSpan`'s monotonicity guard (`:433` above) gives
+  // `laneSpan <= count * outermost aligned stride` — exactly that per-tensor size — so the walk
+  // never leaves the allocation. The shape product and the origin-format `strides` bound
+  // neither, so no cap is synthesized here.
   return LocalViewCompatibility::Compatible;
 }
 
