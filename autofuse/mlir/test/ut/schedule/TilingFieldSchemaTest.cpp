@@ -65,6 +65,35 @@ TEST(TilingSchemaTest, UsesFrontendMembershipForSignedShapeFields) {
   EXPECT_EQ(mlir::common::EmitTilingDataStructCpp(schema).find("TILING_DATA_FIELD_DEF_T(int64_t,"), std::string::npos);
 }
 
+TEST(TilingSchemaTest, RetainsRuntimeShapeVarsWithinTheirStage) {
+  for (const size_t stage_count : {1U, 2U}) {
+    auto result = mlir::test::MakeFusedResult(1U, 2U, false, true);
+    auto &plan = result.node_idx_to_scheduled_results[0][0];
+    plan = mlir::test::MakeMultiStageScheduledResult(stage_count, 2U);
+    plan.schedule_groups[0].runtime_shape_vars = {af::Symbol("s0"), af::Symbol("guard_dim"), af::Symbol("guard_dim")};
+    result.frontend_shape_vars_collected = true;
+    result.frontend_shape_vars = {af::Symbol("s0"), af::Symbol("guard_dim")};
+    mlir::common::TilingFieldSchema schema;
+    ASSERT_TRUE(mlir::common::BuildTilingFieldSchema(result, schema));
+    size_t guard_count = 0U;
+    size_t s0_count = 0U;
+    for (const auto &field : schema.fields) {
+      if (field.name == "guard_dim") {
+        ++guard_count;
+        EXPECT_EQ(field.path, stage_count == 1U ? "" : "graph0_result0_g0_tiling_data");
+        EXPECT_EQ(field.type, mlir::common::TilingFieldType::kInt64);
+      }
+      if (field.name == "s0") {
+        ++s0_count;
+      }
+    }
+    EXPECT_EQ(guard_count, 1U);
+    EXPECT_EQ(s0_count, stage_count);
+    EXPECT_NE(mlir::common::EmitTilingDataStructCpp(schema).find("TILING_DATA_FIELD_DEF_T(int64_t, guard_dim);"),
+              std::string::npos);
+  }
+}
+
 TEST(TilingSchemaTest, RejectsEmptyStage) {
   const auto result = mlir::test::MakeFusedResult(1U, 1U, true);
   mlir::common::TilingFieldSchema schema;

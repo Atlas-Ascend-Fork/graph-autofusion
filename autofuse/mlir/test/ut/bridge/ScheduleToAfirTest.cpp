@@ -618,6 +618,53 @@ TEST(ScheduleToAfirTest, TwoGraphsRunBridgeAndAllAggregateEntryPasses) {
   VerifyAggregateEntry(modules, entryModule);
 }
 
+TEST(ScheduleToAfirTest, RetainsRuntimeShapeVarsInGeneratedStageTiling) {
+  mlir::MLIRContext context;
+  ascir::FusedScheduledResult fusedResult;
+  fusedResult.frontend_shape_vars_collected = true;
+  fusedResult.frontend_shape_vars = {af::Symbol("guard_dim")};
+  ascir::ScheduledResult scheduledResult;
+  for (size_t stageId = 0U; stageId < 2U; ++stageId) {
+    ascir::ScheduleGroup group;
+    group.impl_graphs.push_back(MakeBinaryGraph(0));
+    group.impl_graphs.push_back(MakeUnaryGraph(1));
+    if (stageId == 0U) {
+      group.runtime_shape_vars = {af::Symbol("guard_dim"), af::Symbol("guard_dim")};
+    }
+    scheduledResult.schedule_groups.push_back(std::move(group));
+  }
+  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduledResult, 0, 0);
+  ASSERT_TRUE(module);
+  for (auto function : module->getOps<mlir::func::FuncOp>()) {
+    auto variant = mlir::afplan::getVariant(function);
+    auto graph = function->getAttrOfType<mlir::afir::AscGraphAttrGroupsAttr>("afir.asc_graph");
+    ASSERT_TRUE(variant);
+    ASSERT_TRUE(graph);
+    size_t count = 0U;
+    for (auto var : graph.getSizeVar()) {
+      count += var.getValue().getValue() == "guard_dim";
+    }
+    EXPECT_EQ(count, variant.getStage() == 0 ? 1U : 0U);
+  }
+  RunSrEntryPasses(context, *module);
+  auto schemaAttr = module->getOperation()->getAttrOfType<mlir::TypeAttr>("ascendc.tiling_schema");
+  ASSERT_TRUE(schemaAttr);
+  auto schema = mlir::cast<mlir::emitasc::PyStructType>(schemaAttr.getValue());
+  ASSERT_EQ(schema.getTypesAttr().size(), 2U);
+  for (size_t stageId = 0U; stageId < 2U; ++stageId) {
+    auto stage =
+        mlir::cast<mlir::emitasc::PyStructType>(mlir::cast<mlir::TypeAttr>(schema.getTypesAttr()[stageId]).getValue());
+    EXPECT_EQ(HasStructField(stage, "guard_dim"), stageId == 0U);
+    for (auto [name, type] : llvm::zip(stage.getNamesAttr(), stage.getTypesAttr())) {
+      if (mlir::cast<mlir::StringAttr>(name).getValue() == "guard_dim") {
+        auto integer = mlir::cast<mlir::IntegerType>(mlir::cast<mlir::TypeAttr>(type).getValue());
+        EXPECT_TRUE(integer.isSigned());
+        EXPECT_EQ(integer.getWidth(), 64U);
+      }
+    }
+  }
+}
+
 TEST(ScheduleToAfirTest, DefaultsUnsetTilingKeysToTemplateIds) {
   mlir::MLIRContext context;
   ascir::FusedScheduledResult fusedResult;
