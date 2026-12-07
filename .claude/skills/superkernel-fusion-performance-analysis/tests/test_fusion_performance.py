@@ -30,6 +30,7 @@ sys.path.insert(0, str(ADAPTATION_SCRIPTS))
 
 import analyze_fusion_performance  # noqa: E402 - load sibling scripts after sys.path setup
 import artifact_contract  # noqa: E402 - load sibling scripts after sys.path setup
+import structural_association  # noqa: E402 - load sibling scripts after sys.path setup
 
 
 CSV_FIELDS = [
@@ -2191,6 +2192,21 @@ class ProfilerAnalysisTest(unittest.TestCase):
         self.assertEqual(coverage["bound_sk_ids"], 3)
         self.assertEqual(coverage["unmapped_sk_ids"], 3)
         self.assertEqual(coverage["child_count_distribution"], {"2": 3})
+
+    def test_fused_metadata_accepts_launch_header_and_debug_node(self):
+        prefix = "2026-12-07 12:00:01.123 [1:2]"
+        header = "SK Function: sk_5, scope id: 5, Node Count: 1, kernelType: AIV_ONLY, numBlocks: 8, batchMode: 0"
+        node = "[0] [nodeId:4, streamId:2] - KernelInfos{funcName:static_kernel_Add}"
+        header_line = f"{prefix} [INFO] [sk_optimizer.cpp:44] [PrintSKNodesWithLaunchInfoDetail]   {header}"
+        node_line = f"{prefix} [DEBUG] [sk_optimizer.cpp:48] [PrintSKNodesWithLaunchInfoDetail]     {node}"
+
+        payload = structural_association._candidate_fused_payload(header_line)
+        self.assertEqual(
+            structural_association._FUSED_HEADER.fullmatch(payload).group("count"), "1"
+        )
+        self.assertEqual(
+            structural_association._candidate_fused_payload(node_line), node
+        )
 
     def test_strict_structural_binding_uses_association_metadata_sequence(self):
         association = {

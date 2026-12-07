@@ -163,14 +163,15 @@ bool LowerPayload(const SuperKernelBaseNode &node, const SuperKernelOptionsManag
   }
   const KernelInfos &kernelInfo = node.GetNodeInfos().kernelInfos;
   if (kernelInfo.resolvedNum > K_MAX_SPLIT_BIN_COUNT) {
-    SK_LOGE("Lower failed: resolved function count overflow, nodeId=%lu, count=%u", node.GetNodeId(),
-            kernelInfo.resolvedNum);
+    SK_LOGE("Lower failed: resolved function count overflow, nodeId=%lu, count=%u, maxCount=%zu", node.GetNodeId(),
+            kernelInfo.resolvedNum, K_MAX_SPLIT_BIN_COUNT);
     return false;
   }
   const uint32_t preloadMode = GetIntOption(options, aclskOptionType::PRELOAD_CODE, ACLSK_PRELOAD_PER_FUNC);
   const uint32_t splitBinCount = GetIntOption(options, aclskOptionType::SPLIT_MODE, kSkDefaultSplitBinCount);
   if (splitBinCount == 0 || splitBinCount > K_MAX_SPLIT_BIN_COUNT) {
-    SK_LOGE("Lower failed: invalid split binary count, count=%u", splitBinCount);
+    SK_LOGE("Lower failed: invalid split binary count, count=%u, expected 1..%zu", splitBinCount,
+            K_MAX_SPLIT_BIN_COUNT);
     return false;
   }
   const auto disableDcciList = GetStringListOption(options, aclskOptionType::DCCI_DISABLE_ON_KERNEL);

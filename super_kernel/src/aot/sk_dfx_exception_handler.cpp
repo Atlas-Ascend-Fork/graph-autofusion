@@ -1296,7 +1296,7 @@ static void PrintExceptionDumpInfoArray(Adx::ExceptionDumpInfo *dumpInfos, uint3
       PrintVector(tensor.originShape, "originShape");
     }
   }
-  SK_LOGI("==============================================================\n");
+  SK_LOGI("==============================================================");
 }
 
 void SuperKernelExceptionCallBackFunc(aclrtExceptionInfo *exceptionInfo) {

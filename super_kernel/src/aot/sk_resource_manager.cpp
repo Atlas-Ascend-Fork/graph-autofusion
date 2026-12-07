@@ -143,7 +143,7 @@ aclError SkResourceManager::ReleaseRecord(const ResourceRecord &record) {
       return ret;
     }
     default:
-      SK_LOGE("unknown resource kind: addr=%p", record.addr);
+      SK_LOGE("Unknown resource kind: kind=%u, addr=%p", static_cast<unsigned int>(record.kind), record.addr);
       return ACL_ERROR_FAILURE;
   }
 }

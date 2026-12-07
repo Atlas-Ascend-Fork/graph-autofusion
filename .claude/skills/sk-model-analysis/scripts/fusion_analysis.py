@@ -223,9 +223,10 @@ def _parse_scope_split(
                 "line": line_no,
             }
             current_batch["scopes"].append(current_scope)
-            continue
 
-        break_match = _SCOPE_BREAK.search(line)
+        break_match = _SCOPE_BREAK.search(
+            line, summary_match.end() if summary_match else 0
+        )
         if break_match:
             record = {
                 "scope_id": (current_scope.get("scope_id") if current_scope else None),
@@ -250,6 +251,9 @@ def _parse_scope_split(
                 "pass": current_batch["pass"],
             }
             current_batch["breaks"].append(record)
+            continue
+
+        if summary_match:
             continue
 
         if current_scope is not None and "nodeId:" in line:

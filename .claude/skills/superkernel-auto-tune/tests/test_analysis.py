@@ -829,7 +829,7 @@ class MetadataAnalysisTest(unittest.TestCase):
                 "Scope 1 (scopeId=1): 3 nodes, 2 streams, scopeNames=[decoder.layer.0.attention]\n"
                 "BreakInfo: breakReason=There exists unfusible node in scope, triggerNode=13, "
                 'triggerStream=1, fusionFailReason=Insufficient resources, detail="split"\n'
-                "Scope 1 (scopeId=1): 3 nodes, 2 streams, scopeNames=[decoder.layer.0.attention]\n"
+                "Scope 1 (scopeId=1): 3 nodes, 2 streams, scopeNames=[decoder.layer.0.attention], "
                 "BreakInfo: breakReason=There exists unfusible node in scope, triggerNode=13, "
                 'triggerStream=1, fusionFailReason=Insufficient resources, detail="split"\n'
             )
