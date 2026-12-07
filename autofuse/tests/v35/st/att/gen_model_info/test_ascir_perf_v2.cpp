@@ -27,6 +27,9 @@
 #include "api_perf_register/utils/api_perf_utils.h"
 #include "v35/att/api_perf_register/ascendc_regbase_perf.h"
 #include "v35/att/api_perf_register/nddma_model.h"
+#include "v35/att/api_perf_register/ascir_reduce_api_perf_v2.h"
+#include "ascir_node_param/ascir_node_param.h"
+#include "codegen_api_param/codegen_api_param.h"
 #include "../../../att/gen_model_info/api_perf_register/nddma_test_utils.h"
 
 using namespace att;
@@ -770,6 +773,41 @@ TEST_F(STestAscirPerfV2, TestGetReduceSumApiPerf) {
 TEST_F(STestAscirPerfV2, TestGetReduceProdApiPerf) {
   ReduceProdAscIrAttImplV2 reduce_prod_ir_att_v2;
   EXPECT_NE(reduce_prod_ir_att_v2.GetApiPerf(), nullptr);
+}
+
+TEST_F(STestAscirPerfV2, TestReduceUnsupportedDtypeSkipsGracefully) {
+  TensorShapeInfo input;
+  input.data_type = kFloat16;
+  input.data_type_size = 2U;
+  input.dims = {CreateExpr(8), CreateExpr(64)};
+  input.repeats = input.dims;
+  input.strides = {CreateExpr(64), CreateExpr(1)};
+  input.gm_strides = input.strides;
+  TensorShapeInfo output;
+  output.data_type = kFloat16;
+  output.data_type_size = 2U;
+  output.dims = {CreateExpr(8), CreateExpr(1)};
+  output.repeats = output.dims;
+  output.strides = {CreateExpr(1), CreateExpr(0)};
+  output.gm_strides = output.strides;
+  const std::vector<TensorShapeInfo> input_shapes = {input};
+  const std::vector<TensorShapeInfo> output_shapes = {output};
+
+  NodeInfo reduce_node;
+  auto &params = reduce_node.reduce_specific_params;
+  params = ascir_param::ReduceNodeParams{};
+  params.canonical_params.valid = true;
+  params.canonical_params.pattern = codegen::ReducePattern::kRA;
+  params.canonical_params.merge_mode = codegen::ReduceMergeMode::kNone;
+  params.canonical_params.merge_size = CreateExpr(8);
+  params.canonical_params.merge_times = CreateExpr(1);
+  params.canonical_params.reuse = {true, true};
+  params.exprs.merge_size = {true, {{CreateExpr(8), ascir_param::ParamExprRole::kSemantic}}};
+  params.exprs.merge_times = {true, {{CreateExpr(1), ascir_param::ParamExprRole::kSemantic}}};
+
+  PerfOutputInfo perf_res;
+  EXPECT_EQ(ascir_reduce_v2::ReduceSumApi(input_shapes, output_shapes, reduce_node, perf_res), af::SUCCESS);
+  EXPECT_TRUE(perf_res.pipe_res.empty());
 }
 
 TEST_F(STestAscirPerfV2, TestGetRemovePadApiPerf) {

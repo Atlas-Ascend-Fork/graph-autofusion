@@ -1559,7 +1559,10 @@ af::Status BuildLogicalReduceCost(const ReduceApiPerfContext &context, const Red
 af::Status BuildValidatedReduceExecContext(const ReduceApiPerfContext &context, const ReduceOpCostModel &model,
                                            ReduceApiPerfContext &exec_context) {
   GE_ASSERT_SUCCESS(ValidateReduceContext(context));
-  GE_ASSERT_SUCCESS(ValidateReduceDtype(context, model));
+  const af::Status dtype_status = ValidateReduceDtype(context, model);
+  if (dtype_status != af::SUCCESS) {
+    return dtype_status;
+  }
   exec_context = context;
   std::string input_exec_dtype = context.node_detail.input_dtype[0];
   if (IsLogicalReduce(model) || IsProdReduce(model)) {
