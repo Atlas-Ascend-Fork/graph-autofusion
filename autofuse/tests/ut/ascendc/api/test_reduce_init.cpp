@@ -260,3 +260,74 @@ TEST_P(TestApiReduceInit_RepeatStrideOverLimit, Test_reduce_init_sum) {
 
 INSTANTIATE_TEST_SUITE_P(CalcWithDifferentShape, TestApiReduceInit_RepeatStrideOverLimit,
                          ::testing::Values(std::vector<int>{4, 2136, 2136, 2132}));
+
+// dim_a 超过单条 Duplicate 的最大 repeat 次数（255），且本 tile 的行内有效长度 dim_r_current 小于对齐长度 dim_r
+class TestApiReduceInit_DimAOverLimit : public testing::Test, public testing::WithParamInterface<std::vector<int>> {};
+
+TEST_P(TestApiReduceInit_DimAOverLimit, Test_reduce_init_sum) {
+  // 构造测试输入和预期结果
+  int32_t dim_a = this->GetParam()[0];
+  int32_t dim_r = this->GetParam()[1];
+  int32_t dim_r_current = this->GetParam()[2];
+  int32_t inner_r = this->GetParam()[3];
+  int32_t is_tail_last = this->GetParam()[4];
+  int32_t inner_r_align = (inner_r + 7) / 8 * 8;
+  auto *x = (float *)AscendC::GmAlloc(sizeof(float) * dim_a * dim_r);
+  float expect[dim_a * dim_r];
+
+  for (int i = 0; i < dim_a * dim_r; i++) {
+    expect[i] = 1.0f;
+    x[i] = 1.0f;
+  }
+  for (int i = 0; i < dim_a; i++) {
+    for (int j = 0; j < dim_r; j++) {
+      // 尾块：有效数据之后的 lane 全部补 0；非尾块：每个 inner_r_align 分组的尾部以及 dim_r_current 之后的整行补 0
+      bool is_pad = is_tail_last != 0 ? (j >= inner_r) : (j >= dim_r_current || j % inner_r_align >= inner_r);
+      if (is_pad) {
+        expect[i * dim_r + j] = 0;
+      }
+    }
+  }
+
+  // 构造Api调用函数
+  auto kernel = [](uint64_t dim_a, uint64_t dim_r, uint64_t dim_r_current, uint64_t inner_r, uint64_t is_tail_last,
+                   float *x) {
+    // 1. 分配内存
+    TPipe tpipe;
+    TBuf<TPosition::VECCALC> xbuf;
+    tpipe.InitBuffer(xbuf, sizeof(float) * dim_a * dim_r);
+
+    auto x_tensor = xbuf.Get<float>();
+
+    GmToUb(x_tensor, x, dim_a * dim_r);
+
+    if (is_tail_last != 0) {
+      ReduceInit<float, 2, true>(x_tensor, dim_a, dim_r, dim_r_current, inner_r);
+    } else {
+      ReduceInit<float, 2, false>(x_tensor, dim_a, dim_r, dim_r_current, inner_r);
+    }
+
+    UbToGm(x, x_tensor, dim_a * dim_r);
+  };
+
+  // 调用kernel
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1, dim_a, dim_r, dim_r_current, inner_r, is_tail_last, x);
+
+  // 验证结果
+  int diff_count = 0;
+  for (int i = 0; i < dim_a; i++) {
+    for (int j = 0; j < dim_r; j++) {
+      auto diff = (double)(x[i * dim_r + j] - expect[i * dim_r + j]);
+      if (diff < -1e-5 || diff > 1e-5) {
+        diff_count++;
+      }
+    }
+  }
+
+  EXPECT_EQ(diff_count, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(CalcWithDifferentShape, TestApiReduceInit_DimAOverLimit,
+                         ::testing::Values(std::vector<int>{321, 24, 16, 9, 1}, std::vector<int>{600, 24, 16, 9, 1},
+                                           std::vector<int>{321, 96, 24, 24, 0}));
