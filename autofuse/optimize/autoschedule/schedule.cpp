@@ -19,6 +19,7 @@
 #include "node_cache_marker.h"
 #include "task_generator/simt_boundary_sync.h"
 #include "att/base/arch_param.h"
+#include "utils/axis_utils.h"
 
 namespace {
 bool CompareByOrderInTensorAxis(const int64_t &lhs, const int64_t &rhs, const std::vector<int64_t> &tensor_axes) {
@@ -539,33 +540,20 @@ bool HasShapeValidatingConsumer(const af::AscNodePtr &node) {
   return false;
 }
 
-// 判断节点全部输出视图按 original 轴组是否物理连续（与 graph 层 DoApplyTensorAxisMerge
-// 跳过不连续输出所用的判定同源：original 相邻轴满足 stride_i == repeat_{i+1} * stride_{i+1}）。
-// 只读查询，不修改任何视图；用公开的视图属性实现，避免在 AscGraph 接口上新增查询方法。
-bool IsOutputViewContinuousForMerge(const af::AscNodePtr &node, const std::vector<int64_t> &original) {
-  const std::set<int64_t> original_set(original.begin(), original.end());
+// 判断节点全部输出视图按 original 轴组是否物理连续。只读查询，不修改任何视图；判据与 graph 层
+// DoApplyTensorAxisMerge 跳过不连续输出所用的判定同源（AxisUtils::IsContinuousForMerge：调度轴
+// 尺寸为 1 的退化轴不参与，相邻有效轴满足 stride_i == repeat_j * stride_j）。用公开的视图属性实现，
+// 避免在 AscGraph 接口上新增查询方法。
+bool IsOutputViewContinuousForMerge(ascir::ImplGraph &graph, const af::AscNodePtr &node,
+                                    const std::vector<int64_t> &original) {
+  const auto unit_axes = af::AxisUtils::CollectUnitSizeAxes(graph, original);
   for (const auto &output : node->outputs()) {
     if (output == nullptr) {
       continue;
     }
-    std::vector<af::Expression> repeats;
-    std::vector<af::Expression> strides;
-    std::set<int64_t> merge_axis_set;
-    const auto &axis = output->attr.axis;
-    for (uint32_t axis_index = 0U; axis_index < axis.size(); axis_index++) {
-      if (original_set.find(axis[axis_index]) != original_set.end()) {
-        repeats.emplace_back(output->attr.repeats[axis_index]);
-        strides.emplace_back(output->attr.strides[axis_index]);
-        merge_axis_set.emplace(axis[axis_index]);
-      }
-    }
-    if (repeats.size() <= 1U) {
-      continue;
-    }
-    for (uint32_t i = 0U; i < repeats.size() - 1U; i++) {
-      if (af::SymbolicUtils::StaticCheckEq(strides[i], repeats[i + 1] * strides[i + 1]) != af::TriBool::kTrue) {
-        return false;
-      }
+    const auto &attr = output->attr;
+    if (!af::AxisUtils::IsContinuousForMerge({attr.axis, attr.repeats, attr.strides}, original, unit_axes)) {
+      return false;
     }
   }
   return true;
@@ -646,7 +634,7 @@ Status ApplyIndirectLoadTemplateMerge(ascir::ImplGraph &graph, const af::AscNode
       // 一致性的消费者，其输出被模板 merge 改写后将与本输入脱节，codegen 校验必然失败，
       // 返回 UNSUPPORTED 让调用方跳过该候选；消费者全部为豁免校验的节点时保持既有跳过
       // 行为（双方停留在旧轴空间仍自洽）。
-      if (!IsOutputViewContinuousForMerge(node, merged_from) && HasShapeValidatingConsumer(node)) {
+      if (!IsOutputViewContinuousForMerge(graph, node, merged_from) && HasShapeValidatingConsumer(node)) {
         GELOGW(
             "[IndirectLoad] Graph[%s] node[%s] output view is not continuous for merge axis[%ld], and it has "
             "shape validating consumer, the schedule is unsupported.",

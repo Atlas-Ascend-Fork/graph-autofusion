@@ -85,8 +85,8 @@ af::Status BuildAxisViewByAxisSubset(af::AscGraph &graph, const std::vector<af::
                                      const std::vector<af::AxisId> &outer_subset, af::AxisId &outer_axis,
                                      af::AxisId &inner_axis);
 
-// IndirectLoad 输出视图沿全部轴行主序连续（stride[i] == repeats[i+1] * strides[i+1]，与调度期
-// 张量合轴的连续性判定同口径）：只有连续视图才能合并到模板 outer 轴上。
+// IndirectLoad 输出视图沿全部轴行主序连续（stride[i] == repeats[i+1] * strides[i+1]；不豁免尺寸为 1
+// 的退化轴，比调度期张量合轴的连续性判定更保守）：只有连续视图才按输出 rank 合并到模板 outer 轴上。
 bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load);
 
 // IndirectLoad 的 index 逻辑视图（TemplateLogicalView）为纯标量广播：沿输出各轴 stride 静态全 0
