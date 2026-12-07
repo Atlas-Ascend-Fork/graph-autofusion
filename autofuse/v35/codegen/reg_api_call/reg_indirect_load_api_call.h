@@ -52,6 +52,9 @@ using SimtGraphNodeMap = std::unordered_map<std::string, af::AscNodePtr>;
 // 多输入节点（Select/Mul 等）出现在 value 链上时返回 nullptr（该形态无单一 GM 值表，
 // fused 单指针模型不支持，保持显式失败）。实现见 cpp 注释。
 const Tensor *ResolveFusedMemberInputTensor(const TPipe &tpipe, const af::AscNodePtr &member);
+namespace simt_vector_tail {
+struct SimtVectorTailPlan;
+}  // namespace simt_vector_tail
 
 class IndirectLoadRegApiCall final : public ApiCall {
  public:
@@ -128,6 +131,27 @@ class IndirectLoadRegApiCall final : public ApiCall {
   Status GenerateSimd(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                       const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                       const std::vector<std::reference_wrapper<const Tensor>> &outputs, std::string &result) const;
+  // 输出链只含稠密/轴局部 Load、取表值、常量与逐点二元运算时，
+  // 取表一次进 UB，输出链按 tile 用向量指令计算；不满足条件返回 false，由调用方走逐元素路径。
+  using SimtVectorTailPlan = ::codegen::simt_vector_tail::SimtVectorTailPlan;
+  bool IsSimtVectorTailApplicable(const TPipe &tpipe) const;
+  bool GenerateSimtVectorTail(const TPipe &tpipe, std::stringstream &ss, const std::string &input_dtype,
+                              const std::string &body_ref, const std::string &case_ref, const std::string &params_ref,
+                              const std::string &actual_size_expr, const std::string &output_offset_expr,
+                              const std::string &targets_fields, const std::string &indent) const;
+  bool PlanSimtVectorTail(const std::string &input_dtype, SimtVectorTailPlan &plan) const;
+  bool ClassifySimtVectorTailLoad(const af::AscNodePtr &node, const std::string &input_dtype,
+                                  const std::string &gm_name, std::map<ascir::TensorId, std::string> &names,
+                                  SimtVectorTailPlan &plan) const;
+  void EmitSimtVectorTailBuffers(std::stringstream &ss, const std::string &indent, const std::string &input_dtype,
+                                 const SimtVectorTailPlan &plan) const;
+  void EmitSimtVectorTailTile(std::stringstream &ss, const std::string &ind, const std::string &input_dtype,
+                              const SimtVectorTailPlan &plan) const;
+
+  bool PlanSimtVectorTailOp(const af::AscNodePtr &node, std::map<ascir::TensorId, std::string> &names,
+                            SimtVectorTailPlan &plan) const;
+  void EmitSimtVectorTailLocalLoad(std::stringstream &ss, const std::string &ind, const std::string &input_dtype,
+                                   const SimtVectorTailPlan &plan, size_t index) const;
   Status GenerateSimtInvocation(const TPipe &tpipe, const std::string &input_dtype, const std::string &outer_tb_var,
                                 const ascgen_utils::indirect_load::SimtIndexPrepassPlan *prepass_plan,
                                 std::stringstream &ss) const;
