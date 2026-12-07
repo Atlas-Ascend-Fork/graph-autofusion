@@ -83,12 +83,10 @@ inline __aicore__ void DoSelect(const AscendC::LocalTensor<T> &dst,
   uint32_t offset = params.calc_size;
   // Cast sel_mask.u8 -> sel_mask.half
   SafeCast(params.mask_cast_buf[0], sel_mask[offset], params.do_size);
-  AscendC::PipeBarrier<PIPE_V>();
   // Compare sel_mask.half -> mask.u8 by bit
   uint32_t cmp_size = (params.do_size + ONE_REPEAT_HALF_SIZE - 1) / ONE_REPEAT_HALF_SIZE * ONE_REPEAT_HALF_SIZE;
   LocalTensor<uint8_t> mask_tmp_bit_buf = params.mask_cast_buf.ReinterpretCast<uint8_t>();  // reuse this buffer
   CompareScalar(mask_tmp_bit_buf, params.mask_cast_buf[0], (half)1.0, CMPMODE::EQ, cmp_size);
-  AscendC::PipeBarrier<PIPE_V>();
 
   // Do Select
   if constexpr (std::is_same<T, float>::value) {
@@ -100,7 +98,6 @@ inline __aicore__ void DoSelect(const AscendC::LocalTensor<T> &dst,
            params.mask,                               // once repeat number count
            params.repeat_times,                       // repeat times
            params.rpt_params);
-    AscendC::PipeBarrier<PIPE_V>();
   } else {
     Select(params.sel_res_buf[0],                     // output
            mask_tmp_bit_buf,                          // condition
@@ -110,7 +107,6 @@ inline __aicore__ void DoSelect(const AscendC::LocalTensor<T> &dst,
            params.mask,                               // once repeat number count
            params.repeat_times,                       // repeat times
            params.rpt_params);
-    AscendC::PipeBarrier<PIPE_V>();
 
     SafeCast(dst[offset], params.sel_res_buf[0], params.do_size);
   }
@@ -567,13 +563,11 @@ inline __aicore__ void DoSelectNormal(const AscendC::LocalTensor<T> &dst,
   // Cast sel_mask.u8 -> sel_mask.half
   MaskSafeCastNormal(params.mask_cast_buf[0], sel_mask[params.mask_offset], params.mask, params.repeat_times,
                      params.mask_stride);
-  AscendC::PipeBarrier<PIPE_V>();
   // Compare sel_mask.half -> mask.u8 by bit
   uint32_t cmp_size = (KernelUtils::RptSize<float>() * params.repeat_times + ONE_REPEAT_HALF_SIZE - 1) /
                       ONE_REPEAT_HALF_SIZE * ONE_REPEAT_HALF_SIZE;
   LocalTensor<uint8_t> mask_tmp_bit_buf = params.mask_cast_buf.ReinterpretCast<uint8_t>();  // reuse this buffer
   CompareScalar(mask_tmp_bit_buf, params.mask_cast_buf[0], (half)1.0, CMPMODE::EQ, cmp_size);
-  AscendC::PipeBarrier<PIPE_V>();
   // Do Select
   if constexpr (std::is_same<T, float>::value) {
     Select(dst[params.dst_offset],                                // output
@@ -584,7 +578,6 @@ inline __aicore__ void DoSelectNormal(const AscendC::LocalTensor<T> &dst,
            params.mask,                                           // once repeat number count
            params.repeat_times,                                   // repeat times
            params.rpt_params);
-    AscendC::PipeBarrier<PIPE_V>();
   } else {
     params.rpt_params.dstRepStride = params.mask * sizeof(float) / ONE_BLK_SIZE;
     Select(params.sel_res_buf[0],                                 // output
@@ -595,7 +588,6 @@ inline __aicore__ void DoSelectNormal(const AscendC::LocalTensor<T> &dst,
            params.mask,                                           // once repeat number count
            params.repeat_times,                                   // repeat times
            params.rpt_params);
-    AscendC::PipeBarrier<PIPE_V>();
     SafeCastNormal<T, float, false>(dst[params.dst_offset], params.sel_res_buf[0], params.mask, params.repeat_times,
                                     params.output_stride);
   }
