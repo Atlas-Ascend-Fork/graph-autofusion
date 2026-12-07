@@ -1752,6 +1752,13 @@ mlir::FailureOr<TemplateInfo> ToTemplateInfo(const GraphT &graph, const ascir::S
   if (mlir::failed(AppendTemplateAxes(graph, info, loc))) {
     return mlir::failure();
   }
+  // Runtime guards and ATT caches can reference dimensions no longer used by this graph's axes.
+  for (const auto &var : group.runtime_shape_vars) {
+    const std::string name = ExprStr(var);
+    if (!llvm::is_contained(info.size_vars, name)) {
+      info.size_vars.push_back(name);
+    }
+  }
   mlir::FailureOr<std::map<int64_t, int64_t>> lifetimes = CollectTmpBufferLifetimes(graph, loc);
   if (mlir::failed(lifetimes)) {
     return mlir::failure();

@@ -162,6 +162,12 @@ bool AppendPlanFields(const ascir::ScheduledResult &scheduled_result, const Plan
     for (size_t template_id = 0U; template_id < groups[stage_id].impl_graphs.size(); ++template_id) {
       AppendTemplateFields(groups[stage_id].impl_graphs[template_id], field_scope, api_tiling_scope, template_id, sink);
     }
+    // Match legacy TilingData: retain group inputs used only by runtime guards and caches.
+    for (const auto &var : groups[stage_id].runtime_shape_vars) {
+      const auto name = ExprText(var);
+      AppendField(sink, name, field_scope,
+                  sink.dynamic_size_var_names.count(name) != 0U ? TilingFieldType::kInt64 : TilingFieldType::kUInt32);
+    }
   }
   return true;
 }
