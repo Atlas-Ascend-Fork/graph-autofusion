@@ -60,7 +60,7 @@ endforeach()
 add_library(model_specialization SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/feature_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_compile_features.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/kernel_name_pattern.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/string_pattern.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/acl_spec_optimizer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/compile_process_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/aclmodel_specialization.cpp

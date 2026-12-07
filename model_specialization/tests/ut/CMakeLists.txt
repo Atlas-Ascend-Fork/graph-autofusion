@@ -14,7 +14,7 @@ add_executable(model_specialization_utest
     ${CMAKE_CURRENT_SOURCE_DIR}/test_feature_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/feature_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/kernel_compile_features.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/kernel_name_pattern.cpp
+    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/string_pattern.cpp
 )
 
 target_include_directories(model_specialization_utest PRIVATE
@@ -53,7 +53,7 @@ add_executable(acl_spec_optimize_ut
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/spec_scope_launch.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/feature_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/kernel_compile_features.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/kernel_name_pattern.cpp
+    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/string_pattern.cpp
 )
 
 target_include_directories(acl_spec_optimize_ut PRIVATE

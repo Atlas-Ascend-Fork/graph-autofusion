@@ -11,7 +11,7 @@ get_filename_component(ASCENDSK_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE
 file(GLOB ASCENDSK_HOST_SOURCES CONFIGURE_DEPENDS
     "${ASCENDSK_ROOT_DIR}/src/aot/*.cpp"
 )
-list(APPEND ASCENDSK_HOST_SOURCES "${ASCENDSK_ROOT_DIR}/../common/kernel_name_pattern.cpp")
+list(APPEND ASCENDSK_HOST_SOURCES "${ASCENDSK_ROOT_DIR}/../common/string_pattern.cpp")
 
 function(configure_ascendsk_host target)
     target_compile_options(${target} PRIVATE

@@ -8,13 +8,13 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include "kernel_name_pattern.h"
+#include "string_pattern.h"
 
 #include <cctype>
 #include <cstddef>
 #include <vector>
 
-namespace kernel_name_pattern {
+namespace string_pattern {
 std::string TrimString(const std::string &pattern) {
   std::size_t start = 0;
   while (start < pattern.size() && std::isspace(static_cast<unsigned char>(pattern[start])) != 0) {
@@ -40,23 +40,23 @@ bool HasValidPatternCharacters(const std::string &pattern) {
 }
 }  // namespace
 
-KernelNamePatternStatus TrimAndValidateKernelNamePattern(const std::string &pattern, std::string &normalized) {
+PatternStatus TrimAndValidatePattern(const std::string &pattern, std::string &normalized) {
   normalized = TrimString(pattern);
   if (normalized.empty()) {
-    return KernelNamePatternStatus::Empty;
+    return PatternStatus::Empty;
   }
   if (!HasValidPatternCharacters(normalized)) {
-    return KernelNamePatternStatus::InvalidCharacter;
+    return PatternStatus::InvalidCharacter;
   }
   if (normalized.front() == '*') {
-    return KernelNamePatternStatus::LeadingWildcard;
+    return PatternStatus::LeadingWildcard;
   }
-  return KernelNamePatternStatus::Valid;
+  return PatternStatus::Valid;
 }
 
 namespace {
-bool MatchValidatedKernelNamePattern(const std::string &trimmedPattern, const std::string &opName) {
-  std::size_t m = opName.size();
+bool MatchValidatedPattern(const std::string &trimmedPattern, const std::string &text) {
+  std::size_t m = text.size();
   std::size_t n = trimmedPattern.size();
   constexpr std::size_t repeatPatternLen = 2;  // The repeated character and '*'.
 
@@ -67,7 +67,7 @@ bool MatchValidatedKernelNamePattern(const std::string &trimmedPattern, const st
     if (trimmedPattern[j - 1] == '.') {
       return true;
     }
-    return opName[i - 1] == trimmedPattern[j - 1];
+    return text[i - 1] == trimmedPattern[j - 1];
   };
 
   std::vector<std::vector<std::size_t>> matchFlag(m + 1, std::vector<std::size_t>(n + 1));
@@ -93,11 +93,10 @@ bool MatchValidatedKernelNamePattern(const std::string &trimmedPattern, const st
 }
 }  // namespace
 
-KernelNamePatternMatchResult MatchKernelNamePattern(const std::string &pattern, const std::string &opName) {
-  KernelNamePatternMatchResult result{};
-  result.status = TrimAndValidateKernelNamePattern(pattern, result.normalized);
-  result.matched =
-      result.status == KernelNamePatternStatus::Valid && MatchValidatedKernelNamePattern(result.normalized, opName);
+PatternMatchResult MatchPattern(const std::string &pattern, const std::string &text) {
+  PatternMatchResult result{};
+  result.status = TrimAndValidatePattern(pattern, result.normalized);
+  result.matched = result.status == PatternStatus::Valid && MatchValidatedPattern(result.normalized, text);
   return result;
 }
-}  // namespace kernel_name_pattern
+}  // namespace string_pattern

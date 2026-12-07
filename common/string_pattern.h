@@ -8,26 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef KERNEL_NAME_PATTERN_H
-#define KERNEL_NAME_PATTERN_H
+#ifndef STRING_PATTERN_H
+#define STRING_PATTERN_H
 
 #include <string>
 
-namespace kernel_name_pattern {
-enum class KernelNamePatternStatus { Valid, Empty, InvalidCharacter, LeadingWildcard };
+namespace string_pattern {
+enum class PatternStatus { Valid, Empty, InvalidCharacter, LeadingWildcard };
 
 std::string TrimString(const std::string &pattern);
-[[nodiscard]] KernelNamePatternStatus TrimAndValidateKernelNamePattern(const std::string &pattern,
-                                                                       std::string &normalized);
+[[nodiscard]] PatternStatus TrimAndValidatePattern(const std::string &pattern, std::string &normalized);
 
-struct KernelNamePatternMatchResult {
-  KernelNamePatternStatus status;
+struct PatternMatchResult {
+  PatternStatus status;
   bool matched;  // False for invalid patterns and valid patterns that do not match.
   std::string normalized;
 };
 
-[[nodiscard]] KernelNamePatternMatchResult MatchKernelNamePattern(const std::string &pattern,
-                                                                  const std::string &opName);
-}  // namespace kernel_name_pattern
+[[nodiscard]] PatternMatchResult MatchPattern(const std::string &pattern, const std::string &text);
+}  // namespace string_pattern
 
 #endif

@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include "../../../../common/kernel_name_pattern.h"
+#include "../../../../common/string_pattern.h"
 
 #include <gtest/gtest.h>
 #include "mockcpp/mockcpp.hpp"
@@ -988,22 +988,22 @@ TEST_F(SuperKernelOptionsManagerTest, ParseOptions_LargeNumberOptions) {
 //   *   - 匹配前一个字符0次或多次
 
 TEST_F(SuperKernelOptionsManagerTest, SharedPatternValidationReportsFailureReason) {
-  using kernel_name_pattern::KernelNamePatternStatus;
-  using kernel_name_pattern::TrimAndValidateKernelNamePattern;
+  using string_pattern::PatternStatus;
+  using string_pattern::TrimAndValidatePattern;
   std::string normalized;
-  EXPECT_EQ(TrimAndValidateKernelNamePattern("*add", normalized), KernelNamePatternStatus::LeadingWildcard);
-  EXPECT_EQ(TrimAndValidateKernelNamePattern("", normalized), KernelNamePatternStatus::Empty);
-  EXPECT_EQ(TrimAndValidateKernelNamePattern("add[0]", normalized), KernelNamePatternStatus::InvalidCharacter);
-  EXPECT_EQ(TrimAndValidateKernelNamePattern(" \tadd.*\n", normalized), KernelNamePatternStatus::Valid);
+  EXPECT_EQ(TrimAndValidatePattern("*add", normalized), PatternStatus::LeadingWildcard);
+  EXPECT_EQ(TrimAndValidatePattern("", normalized), PatternStatus::Empty);
+  EXPECT_EQ(TrimAndValidatePattern("add[0]", normalized), PatternStatus::InvalidCharacter);
+  EXPECT_EQ(TrimAndValidatePattern(" \tadd.*\n", normalized), PatternStatus::Valid);
   EXPECT_EQ(normalized, "add.*");
-  EXPECT_EQ(kernel_name_pattern::TrimString(" \tadd.*\n"), "add.*");
+  EXPECT_EQ(string_pattern::TrimString(" \tadd.*\n"), "add.*");
 
   EXPECT_FALSE(opts_test->MatchRegex("*add", "add"));
   EXPECT_TRUE(opts_test->MatchRegex(" \tadd.*\n", "addcustom"));
   EXPECT_FALSE(opts_test->MatchRegex(" \t ", "add"));
   EXPECT_FALSE(opts_test->MatchRegex("add[0]", "add0"));
-  const auto invalidMatch = kernel_name_pattern::MatchKernelNamePattern("add[0]", "add[0]");
-  EXPECT_EQ(invalidMatch.status, KernelNamePatternStatus::InvalidCharacter);
+  const auto invalidMatch = string_pattern::MatchPattern("add[0]", "add[0]");
+  EXPECT_EQ(invalidMatch.status, PatternStatus::InvalidCharacter);
   EXPECT_FALSE(invalidMatch.matched);
 }
 
