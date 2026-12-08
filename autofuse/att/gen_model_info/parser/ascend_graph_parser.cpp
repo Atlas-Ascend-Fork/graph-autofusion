@@ -24,6 +24,7 @@
 #include "ascir_node_param/ascir_node_param.h"
 #include "base_types_printer.h"
 #include "common_utils.h"
+#include "common/ub_expr/asc_graph_ub_expr_builder.h"
 #include "indirect_load_utils.h"
 #include "schedule_result.h"
 #include "specific_params_builder.h"
@@ -777,17 +778,27 @@ af::Status AscendGraphParser::GetNodeFromData(const af::AscNodePtr &ge_node, Nod
   return af::SUCCESS;
 }
 
+af::Status AscendGraphParser::ParseDirectGmPipelineOutputs(const af::AscNodePtr &ge_node, const af::AscGraph &graph) {
+  const auto &behavior = ascgen_utils::indirect_load::GetTemplateBehavior(ge_node);
+  const auto post_reduce_consumer = ascgen_utils::indirect_load::GetOnlyOutputConsumer(ge_node);
+  const bool is_reduce_input =
+      post_reduce_consumer != nullptr && post_reduce_consumer->attr.api.compute_type == af::ComputeType::kComputeReduce;
+  // SIMT IndirectLoad 自身发射 API，且输出可以落在 UB（融合发射把各路取数写入 TBuf），这类输出同样
+  // 占用容器，必须进入模型：否则只被它使用的 TBuf 没有尺寸，运行时 InitBuffer 得到 0 字节而与其它
+  // 缓冲重叠。不发射 API 的边界节点输出由 GM 直读，保持不登记。
+  const bool emits_ub_output = !behavior.skips_api_emit && ascir::HasUbOutput(ge_node);
+  if (is_reduce_input || emits_ub_output) {
+    NodeInfo output_tensor_info;
+    output_tensor_info.name = ge_node->GetName();
+    GE_ASSERT_SUCCESS(ParserNodeOutputInfos(ge_node, graph, output_tensor_info));
+  }
+  return af::SUCCESS;
+}
+
 af::Status AscendGraphParser::ConvertNodeInfos(const af::AscNodePtr &ge_node, const ScheduleAttr &attrs,
                                                const af::AscGraph &graph, const bool use_cache_flag) {
   if (ascgen_utils::indirect_load::GetTemplateBehavior(ge_node).uses_direct_gm_pipeline) {
-    const auto post_reduce_consumer = ascgen_utils::indirect_load::GetOnlyOutputConsumer(ge_node);
-    if (post_reduce_consumer != nullptr &&
-        post_reduce_consumer->attr.api.compute_type == af::ComputeType::kComputeReduce) {
-      NodeInfo reduce_input_tensor_info;
-      reduce_input_tensor_info.name = ge_node->GetName();
-      GE_ASSERT_SUCCESS(ParserNodeOutputInfos(ge_node, graph, reduce_input_tensor_info));
-    }
-    return af::SUCCESS;
+    return ParseDirectGmPipelineOutputs(ge_node, graph);
   }
   static const std::map<af::ComputeUnit, std::string> kUnitMap = {
       {af::ComputeUnit::kUnitNone, "UnitNone"},     {af::ComputeUnit::kUnitMTE1, "UnitMTE1"},
