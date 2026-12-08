@@ -49,6 +49,44 @@ static void CheckRowReduceOutput(const float *input0, const float *output, const
   }
 }
 
+// 二维：按输出形状选归约轴——`reduces_leading_axis` 为真时是 RA（`[R, A]`，沿列求和），
+// 否则是 AR（`[A, R]`，沿行求和）。
+static void CheckTwoAxisReduceOutput(const float *input0, const float *output, const std::vector<int64_t> &input_shape,
+                                     uint32_t input_element_count, uint32_t output_element_count,
+                                     bool reduces_leading_axis) {
+  const uint32_t rows = static_cast<uint32_t>(input_shape[0]);
+  const uint32_t columns = static_cast<uint32_t>(input_shape[1]);
+  ASSERT_EQ(rows * columns, input_element_count);
+  if (reduces_leading_axis) {
+    // RA：`[R, A]`，沿列求和。被归约维是 tile 的物理外维，每一列独立。
+    ASSERT_EQ(output_element_count, columns);
+    for (uint32_t column = 0; column < columns; ++column) {
+      float expected = 0.0F;
+      for (uint32_t row = 0; row < rows; ++row) {
+        expected += input0[row * columns + column];
+      }
+      EXPECT_FLOAT_EQ(output[column], expected) << "column=" << column;
+    }
+    return;
+  }
+  // AR：`[A, R]`，沿行求和。
+  ASSERT_EQ(output_element_count, rows);
+  for (uint32_t row = 0; row < rows; ++row) {
+    float expected = 0.0F;
+    for (uint32_t column = 0; column < columns; ++column) {
+      expected += input0[row * columns + column];
+    }
+#ifdef AF_SUM_MAX_TEST
+    float maximum = std::numeric_limits<float>::lowest();
+    for (uint32_t column = 0; column < columns; ++column) {
+      maximum = std::max(maximum, input0[row * columns + column]);
+    }
+    expected += maximum;
+#endif
+    EXPECT_FLOAT_EQ(output[row], expected) << "row=" << row;
+  }
+}
+
 static void CheckReduceOutput(const float *input0, const float *output, const std::vector<int64_t> &input_shape,
                               uint32_t input_element_count, uint32_t output_element_count, bool reduces_leading_axis) {
   if (input_shape.size() == 3U) {
@@ -71,38 +109,9 @@ static void CheckReduceOutput(const float *input0, const float *output, const st
       }
     }
   } else if (input_shape.size() == 2U) {
-    const uint32_t rows = static_cast<uint32_t>(input_shape[0]);
-    const uint32_t columns = static_cast<uint32_t>(input_shape[1]);
-    ASSERT_EQ(rows * columns, input_element_count);
     // 归约哪一维由注册的输出形状决定，与 `Case.cpp` 建图时用的是同一条判据。
-    if (reduces_leading_axis) {
-      // RA：`[R, A]`，沿列求和。被归约维是 tile 的物理外维，每一列独立。
-      ASSERT_EQ(output_element_count, columns);
-      for (uint32_t column = 0; column < columns; ++column) {
-        float expected = 0.0F;
-        for (uint32_t row = 0; row < rows; ++row) {
-          expected += input0[row * columns + column];
-        }
-        EXPECT_FLOAT_EQ(output[column], expected) << "column=" << column;
-      }
-    } else {
-      // AR：`[A, R]`，沿行求和。
-      ASSERT_EQ(output_element_count, rows);
-      for (uint32_t row = 0; row < rows; ++row) {
-        float expected = 0.0F;
-        for (uint32_t column = 0; column < columns; ++column) {
-          expected += input0[row * columns + column];
-        }
-#ifdef AF_SUM_MAX_TEST
-        float maximum = std::numeric_limits<float>::lowest();
-        for (uint32_t column = 0; column < columns; ++column) {
-          maximum = std::max(maximum, input0[row * columns + column]);
-        }
-        expected += maximum;
-#endif
-        EXPECT_FLOAT_EQ(output[row], expected) << "row=" << row;
-      }
-    }
+    CheckTwoAxisReduceOutput(input0, output, input_shape, input_element_count, output_element_count,
+                             reduces_leading_axis);
   } else {
     const auto [s0, s1, s2, s3] = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>{
         static_cast<uint32_t>(input_shape[0]), static_cast<uint32_t>(input_shape[1]),
