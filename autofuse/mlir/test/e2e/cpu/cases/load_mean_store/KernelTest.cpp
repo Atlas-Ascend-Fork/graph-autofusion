@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -69,6 +70,17 @@ TEST(MlirE2eCpu, LoadMeanStoreCalculatesCorrectResult) {
   for (uint32_t index = 0; index < input_element_count; ++index) {
     input0[index] = static_cast<float>(index % 7U) - 3.0F;
   }
+#ifdef AF_MEAN_RCORE_TEST
+  // Keep the mean away from zero so repeated normalization cannot hide inside
+  // the absolute tolerance. A large final element detects a lost R tail.
+  const uint32_t reduced_length = static_cast<uint32_t>(input_shape[1]);
+  for (uint32_t index = 0; index < input_element_count; ++index) {
+    input0[index] += 4.0F + static_cast<float>(index / reduced_length);
+    if (index % reduced_length == reduced_length - 1U) {
+      input0[index] += static_cast<float>(reduced_length) * 0.25F;
+    }
+  }
+#endif
   for (uint32_t index = 0; index < output_element_count; ++index) {
     output[index] = 0.0F;
   }
@@ -81,8 +93,15 @@ TEST(MlirE2eCpu, LoadMeanStoreCalculatesCorrectResult) {
     AscendC::GmFree(output);
     FAIL() << "ATT tiling failed";
   }
-#ifdef AF_REDUCE_PARTITION
+#if defined(AF_REDUCE_PARTITION) || defined(AF_MEAN_RCORE_TEST)
   ASSERT_GT(workspaceSize, 0U) << "partitioned reduction must use GM workspace";
+#endif
+#ifdef AF_MEAN_RCORE_TEST
+  const auto &second = tilingData.graph0_result1_g1_tiling_data;
+  ASSERT_GT(second.Rm_org_size, 1U) << "must execute a merge of multiple partials";
+  ASSERT_EQ(second.A_org_size, output_element_count);
+  std::cout << "Mean RCore: R=" << reduced_length << " partials=" << second.Rm_org_size << " blocks=" << blockDim
+            << " workspace=" << workspaceSize << std::endl;
 #endif
   void *workspace = nullptr;
   if (workspaceSize > 0U) {
