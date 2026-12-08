@@ -1043,9 +1043,9 @@ TEST(CodegenIndirectLoadSimtSt, EmbeddingDynamicDualEmitsDefinitionAndInvocation
   std::stringstream ss;
   ASSERT_EQ(call.GenerateFuncDefinition(tpipe, tiler, ss), af::SUCCESS);
   const std::string definition = ss.str();
-  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_u64"), std::string::npos)
+  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_gm_output_emb_u64"), std::string::npos)
       << "the definition must carry the uint64 body variant.";
-  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_gm_output_emb_u32"), std::string::npos)
       << "dynamic embedding must dual emit the uint32 body variant.";
 
   const auto outer_tb = FindStOuterTbAxis(g.graph);
@@ -1054,7 +1054,7 @@ TEST(CodegenIndirectLoadSimtSt, EmbeddingDynamicDualEmitsDefinitionAndInvocation
   ASSERT_EQ(call.Generate(tpipe, {outer_tb}, result), af::SUCCESS);
   EXPECT_NE(result.find("indirect_load_simt_use_u32"), std::string::npos)
       << "the invocation must pick the offset width at runtime.";
-  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_gm_output_emb_u32"), std::string::npos)
       << "the uint32 instance must be instantiated at the call site.";
   EXPECT_NE(result.find("<= 0x7FFFFFFFULL"), std::string::npos)
       << "the runtime guard must bound every view by INT32_MAX.";
@@ -1212,9 +1212,9 @@ TEST(CodegenIndirectLoadSimtSt, EmbeddingStaticKeepsSingleBody) {
   std::stringstream ss;
   ASSERT_EQ(call.GenerateFuncDefinition(tpipe, tiler, ss), af::SUCCESS);
   const std::string definition = ss.str();
-  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load"), std::string::npos)
+  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_gm_output_emb"), std::string::npos)
       << "the static path must keep a single body.";
-  EXPECT_EQ(definition.find("IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_EQ(definition.find("IndirectLoadSimtBody_indirect_load_gm_output_emb_u32"), std::string::npos)
       << "static shapes must not emit a dual body.";
   EXPECT_EQ(definition.find("use_u32"), std::string::npos) << "static shapes must not emit a runtime width switch.";
 }
@@ -1297,9 +1297,9 @@ TEST(CodegenIndirectLoadSimtSt, StridedDynamicKeepsSingleBody) {
   std::stringstream ss;
   ASSERT_EQ(call.GenerateFuncDefinition(tpipe, tiler, ss), af::SUCCESS);
   const std::string definition = ss.str();
-  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load"), std::string::npos)
+  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_gm_output_rec"), std::string::npos)
       << "the strided path must keep a single body.";
-  EXPECT_EQ(definition.find("IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_EQ(definition.find("IndirectLoadSimtBody_indirect_load_gm_output_rec_u32"), std::string::npos)
       << "rank2/axis1 strided must not dual emit.";
   EXPECT_EQ(definition.find("use_u32"), std::string::npos) << "strided must not emit a runtime width switch.";
 }
@@ -1331,7 +1331,7 @@ TEST(CodegenIndirectLoadSimtSt, TransposedStridedInputEmitsSingleBody) {
   std::stringstream ss;
   ASSERT_EQ(call.GenerateFuncDefinition(tpipe, tiler, ss), af::SUCCESS);
   const std::string definition = ss.str();
-  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load"), std::string::npos)
+  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_gm_output_str"), std::string::npos)
       << "the transposed strided path must keep a single body.";
   EXPECT_EQ(definition.find("use_u32"), std::string::npos)
       << "transposed strided must not emit a runtime width switch.";
@@ -1372,9 +1372,9 @@ TEST(CodegenIndirectLoadSimtSt, EmbeddingPostReduceStillDualEmits) {
       << "post-reduce must not affect the kEmbedding classification.";
   ASSERT_TRUE(semantic_meta.simt.has_post_reduce) << "the graph must lower as a post-reduce candidate.";
 
-  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_u64"), std::string::npos)
+  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_post_reduce_emb_u64"), std::string::npos)
       << "post-reduce candidates must keep the uint64 body.";
-  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(definition.find("struct IndirectLoadSimtBody_indirect_load_post_reduce_emb_u32"), std::string::npos)
       << "post-reduce candidates must dual emit (exclusion narrowed to prepass-active only).";
   // [P3-b 漂移分支] 本图 has_post_reduce=true 且无 prepass——定义已按首答（双发）落缓存；
   // 此处翻转 prepass_active 重求值走排除臂并触发漂移可见日志（GELOGW 属预期日志噪音），
