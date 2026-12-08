@@ -135,16 +135,24 @@ __aicore__ inline void IgammaCImplAsymptotic(__ubuf__ T *dstUb, __ubuf__ T *src0
   // 计算主项
   IgammacAsymptoticMainTerms<T, isIgam>(dstUb, src0Ub, src1Ub, workUb);
   AscendC::PipeBarrier<PIPE_V>();
-  // 计算修正项
-  IgammacAsymptoticCorrectionTerms<T, 0, 5>(src0Ub, workUb);
+  // 修正项区间包含两端，每个 VF 最多计算 3 项，限制栈用量。
+  IgammacAsymptoticCorrectionTerms<T, 0, 2>(src0Ub, workUb);
   AscendC::PipeBarrier<PIPE_V>();
-  IgammacAsymptoticCorrectionTerms<T, 6, 11>(src0Ub, workUb);
+  IgammacAsymptoticCorrectionTerms<T, 3, 5>(src0Ub, workUb);
   AscendC::PipeBarrier<PIPE_V>();
-  IgammacAsymptoticCorrectionTerms<T, 12, 17>(src0Ub, workUb);
+  IgammacAsymptoticCorrectionTerms<T, 6, 8>(src0Ub, workUb);
   AscendC::PipeBarrier<PIPE_V>();
-  IgammacAsymptoticCorrectionTerms<T, 17, 22>(src0Ub, workUb);
+  IgammacAsymptoticCorrectionTerms<T, 9, 11>(src0Ub, workUb);
   AscendC::PipeBarrier<PIPE_V>();
-  IgammacAsymptoticCorrectionTerms<T, 22, 24>(src0Ub, workUb);
+  IgammacAsymptoticCorrectionTerms<T, 12, 14>(src0Ub, workUb);
+  AscendC::PipeBarrier<PIPE_V>();
+  IgammacAsymptoticCorrectionTerms<T, 15, 17>(src0Ub, workUb);
+  AscendC::PipeBarrier<PIPE_V>();
+  IgammacAsymptoticCorrectionTerms<T, 18, 20>(src0Ub, workUb);
+  AscendC::PipeBarrier<PIPE_V>();
+  IgammacAsymptoticCorrectionTerms<T, 21, 23>(src0Ub, workUb);
+  AscendC::PipeBarrier<PIPE_V>();
+  IgammacAsymptoticCorrectionTerms<T, 24, 24>(src0Ub, workUb);
   AscendC::PipeBarrier<PIPE_V>();
   // 最终整合
   IgammacAsymptoticFinalProcess<T, isIgam>(dstUb, src0Ub, workUb);
