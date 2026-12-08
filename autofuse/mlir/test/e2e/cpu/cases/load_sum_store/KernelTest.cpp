@@ -234,7 +234,11 @@ static bool PrepareTiling(AutofuseTilingData &tilingData, void **workspace, uint
   ConfigureScratchRounds(tilingData, workspaceSize, *blockDim, scratchRounds);
 #endif
 #ifdef AF_REDUCE_PARTITION
-  ASSERT_GT(workspaceSize, 0U) << "partitioned reduction must use GM workspace";
+  // 本函数返回 bool，不能用 ASSERT_*（宏展开是 `return;`）。
+  if (workspaceSize == 0U) {
+    ADD_FAILURE() << "partitioned reduction must use GM workspace";
+    return false;
+  }
 #endif
   if (workspaceSize > 0U) {
     *workspace = AscendC::GmAlloc(workspaceSize);
