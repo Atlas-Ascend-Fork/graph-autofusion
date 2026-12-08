@@ -6,20 +6,22 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// R 组多于一根轴的 RA 必须被拒绝，而不是编译出一个会把垃圾行加进和里的 kernel。
+// R 组多轴的 RA 里，只要外维组有一根轴可能取尾块就必须拒绝，而不是编译出一个会把垃圾行
+// 加进和里的 kernel。
 //
 // 输入与 `afir-to-ascendc-reduce-sum-ra.mlir` 是同一份真实调度，唯一的差别是向量化轴由
 // `[5, 3]` 扩成 `[4, 5, 3]`：轴 4（z0T）在 descriptor 的完整 `strides` 里本来就是 `"0"`，
 // 所以把它并进向量化轴是自洽的，不是硬凑——归约侧两根轴 stride 全 0，R 组因此有两根。
-// 那一份能跑完整条流水线，所以这里失败只可能来自 R 组的轴数。
 //
 // 为什么必须拒绝：`srcShape` 的外维是一个扁平行数，API 按固定行距逐行走。多根外维轴
 // 时，只有除最外一根之外每一根都「actual == nominal」，这些行才真正连成一片；否则中间隔着
 // 尾块留下的空行，扁平行数会把空行也数成数据行。RA 的外维是 R，多数进去的那些行会被**加进
 // 有效和里**——不崩、不越界，数值悄悄是错的。
 //
-// 要放开它，得先让「这根轴在这个 op 处会不会取尾块」在编译期可判定（今天
-// `materializeScheduledAxisExtents` 只给 SSA `Value`，比不了）。见设计文档 3.3。
+// 判据因此落在「这根轴在这个 op 处会不会取尾块」，而不是 R 组的轴数：本例内层归约轴 z0T 的
+// extent 是 `Ceiling(16 / z0t_size)`，符号里有被切开的 TileInner 轴，尾块取不满，必须拒；
+// 内层归约轴是整根原轴（extent 为字面量、无 `ActualSize` 绑定）时行不会断开，可以放行，见
+// `afir-to-ascendc-reduce-min-ra-multi-axis.mlir`。
 
 // RUN: not af-opt --afir-kernel-body-signature --afir-to-ascendc-pipeline --target=Ascend910B1 %s 2>&1 \
 // RUN:   | FileCheck %s

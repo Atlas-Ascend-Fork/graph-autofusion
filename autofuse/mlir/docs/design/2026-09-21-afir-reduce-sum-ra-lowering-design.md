@@ -471,6 +471,19 @@ ReduceInit 写错地址）。
 行必然连续，`outerActual = R_actual` 无条件成立。RCore phase 2 的 `[Rm, A]` 正是一根 R 轴，
 覆盖了驱动场景。R 组多轴的 RA 返回 `UnsupportedShape`，并由一条 lit 负例钉住。
 
+**2026-12-08 追记：R 组多轴的 RA 已放行，判据换成「外维组能否拼成连续一片」。**
+
+「这根轴在这个 op 处会不会取尾块」**已经是编译期可判定的**：tiling 轴在 SSA 上带
+`afir.axis_binding<role = actual_size>`，能力查询据此逐轴判外维组除最外一根外是否都取满
+（`ReduceGeometry.cpp` 的 `effectivePhysicalAxes` / `checkFlattenedAxisTails`）。所以上面
+「本期处置」那条限制不再成立：R 组轴数不是判据，多轴 R 在能拼成连续一片时放行，拼不成时仍
+返回 `UnsupportedShape`——负例 `afir-to-ascendc-reduce-sum-ra-rejected.mlir` 改为钉「内层
+归约轴取尾块」，正例与数值证据见 `afir-to-ascendc-reduce-min-ra-multi-axis.mlir` 与
+`load_sum_store_ra_multi_axis_{3x8x5,22x8x88,334x8x88}`。
+
+本次**没有**直接语料覆盖的是「多轴 R × 多轴 A」这一组合：新用例的 A 组都是单轴，因此「RA 的
+内维组不再检查」这条放宽靠 3.4 已数值验证过的跨步槽位不变量（`load_sum_store_ra_agap_*`）。
+
 ### 3.4 A 组内层轴带尾块（本方案内只记录；2026-10-02 已单独修复）
 
 `emitAccumulation` 的 `count = align(Π A_actual)` 假设 A 的结果槽位在 destination 里**连续**。
@@ -539,7 +552,7 @@ RA 下 A 组单轴时求和的循环一次都不进，`resultSpan` 就是 `inner
 | `dialect/AFIR/Analysis/ReducePlan.h` | **仅注释**：`first`/`last` 上「RA 目前在能力查询处被拒」那段改写为物理/语义翻译规则的指引 |
 | `test/ut/dialect/ReducePlanTest.cpp` | 补「RA + 两根 R 轴」的计划形状断言，供门禁负例引用 |
 | `test/lit/conversion/afir-to-ascendc-reduce-sum-invalid.mlir` | 改造成 RA **正例**并改名为 `afir-to-ascendc-reduce-sum-ra.mlir` |
-| `test/lit/conversion/afir-to-ascendc-reduce-sum-ra-rejected.mlir` | 新增：R 组两根轴的 RA 仍被拒 |
+| `test/lit/conversion/afir-to-ascendc-reduce-sum-ra-rejected.mlir` | 新增：RA 的内层归约轴取尾块时仍被拒（R 组轴数不再是判据，见 3.3 追记）|
 | `test/e2e/cpu/cases/load_sum_store/` | 新增 RA 形状用例（**前提是 S0 探针确认调度器产得出 RA**） |
 | `docs/design/2026-09-20-two-dim-transfer-addressing-design.md` | S5 条目 7/8 的 RA 阻塞说明随本方案落地后销号 |
 | `docs/README.md` | 本文档状态由「待实施」改为「已完成」 |
@@ -557,7 +570,7 @@ RA 下 A 组单轴时求和的循环一次都不进，`resultSpan` 就是 `inner
 |---|---|
 | descriptor / plan 缺失 | `MissingInformation` |
 | `buildReducePlan` 失败（轴形状不对、scratch 不够） | `UnsupportedShape` |
-| RA 且 R 组多于一根轴 | `UnsupportedShape` |
+| RA 且外维组/内层归约轴拼不成连续一片（含多轴 R 取尾块）| `UnsupportedShape` |
 | 非 `f32` | `UnsupportedType` |
 | input / destination 不在 UB | `notifyMatchFailure`（现状不变） |
 | target feature unavailable / 未建模 | `TargetFeatureUnavailable` / `TargetFeatureNotModeled` |
@@ -1238,6 +1251,8 @@ AF_ENABLE_MLIR_CODEGEN=1 LD_LIBRARY_PATH=$LP \
 
 - [x] S0 探针有明确结论并记录在本文档（见 6.3）。
 - [x] 合法二维 f32 RA（R 组一根轴）在 capability 阶段返回 supported。
+- [x] R 组多轴的 RA 在「外维组能拼成连续一片」时放行：lit 正例钉住 `actual → ×8 → srcShape[0]`
+      整条链，三条 CPU E2E（含外维切尾块的 `[22,8,88]` / `[334,8,88]`）数值实测通过（见 3.3 追记）。
 - [x] RA lowering 发 `layout = RA`，且 `ReduceSum` 前没有 `ReduceInit` 及其 `PIPE_V` barrier。
 - [x] RA 的 `srcShape` 为 `{Π R_actual, align(A_inner_nominal) × Π A_outer_nominal}`，
       两项的 SSA 来源由 lit 钉住（本期 R 组限一根轴、语料 A 组也只有一根，所以公式里的
