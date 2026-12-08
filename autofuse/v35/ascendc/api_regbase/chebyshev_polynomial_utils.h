@@ -15,40 +15,49 @@
 
 namespace AscendC {
 
-template <typename T, int64_t N, int64_t curN = 2>
+template <typename T, bool fused>
+__simd_callee__ inline void ChebyshevRecurrenceStep(Reg::RegTensor<T> &res, Reg::RegTensor<T> &coef,
+                                                    Reg::RegTensor<T> &previous, Reg::RegTensor<T> &oldRes,
+                                                    Reg::MaskReg &mask) {
+  Reg::Move(oldRes, res);
+  if constexpr (fused) {
+    Reg::Neg(res, previous, mask);
+    Reg::MulAddDst(res, coef, oldRes, mask);
+  } else {
+    Reg::Mul(res, coef, res, mask);
+    Reg::Sub(res, res, previous, mask);
+  }
+  Reg::Move(previous, oldRes);
+}
+
+template <typename T, int64_t N, int64_t curN = 2, bool fused = false>
 __simd_callee__ inline void ChebyshevPolynomialCalByTemplateExpansion(Reg::RegTensor<T> &res, Reg::RegTensor<T> &coef,
                                                                       Reg::RegTensor<T> &temp1,
                                                                       Reg::RegTensor<T> &temp2, Reg::MaskReg &mask) {
-  Reg::Move(temp2, res);
-  Reg::Mul(res, coef, res, mask);
-  Reg::Sub(res, res, temp1, mask);
-  Reg::Move(temp1, temp2);
+  ChebyshevRecurrenceStep<T, fused>(res, coef, temp1, temp2, mask);
 
   if constexpr (curN < N) {
-    ChebyshevPolynomialCalByTemplateExpansion<T, N, curN + 1>(res, coef, temp1, temp2, mask);
+    ChebyshevPolynomialCalByTemplateExpansion<T, N, curN + 1, fused>(res, coef, temp1, temp2, mask);
   }
 }
 
-template <typename T, int64_t N>
+template <typename T, int64_t N, bool fused = false>
 __simd_callee__ inline void ChebyshevPolynomialCalByLoop(Reg::RegTensor<T> &res, Reg::RegTensor<T> &coef,
                                                          Reg::RegTensor<T> &temp1, Reg::RegTensor<T> &temp2,
                                                          Reg::MaskReg &mask) {
   for (int k = 2; k <= N; k++) {
-    Reg::Move(temp2, res);
-    Reg::Mul(res, coef, res, mask);
-    Reg::Sub(res, res, temp1, mask);
-    Reg::Move(temp1, temp2);
+    ChebyshevRecurrenceStep<T, fused>(res, coef, temp1, temp2, mask);
   }
 }
 
-template <typename T, int64_t N>
+template <typename T, int64_t N, bool fused = false>
 __simd_callee__ inline void ChebyshevPolynomialCal(Reg::RegTensor<T> &res, Reg::RegTensor<T> &coef,
                                                    Reg::RegTensor<T> &temp1, Reg::RegTensor<T> &temp2,
                                                    Reg::MaskReg &mask) {
   if constexpr (N <= 1000) {
-    ChebyshevPolynomialCalByTemplateExpansion<T, N>(res, coef, temp1, temp2, mask);
+    ChebyshevPolynomialCalByTemplateExpansion<T, N, 2, fused>(res, coef, temp1, temp2, mask);
   } else {
-    ChebyshevPolynomialCalByLoop<T, N>(res, coef, temp1, temp2, mask);
+    ChebyshevPolynomialCalByLoop<T, N, fused>(res, coef, temp1, temp2, mask);
   }
 }
 
