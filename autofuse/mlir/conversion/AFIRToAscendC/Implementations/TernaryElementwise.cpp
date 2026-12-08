@@ -214,7 +214,10 @@ class TernaryElementwiseCapabilityProvider final : public ascend::instruction::C
       }
     }
     elementwise::ElementwiseLocalView view;
-    auto compatibility = elementwise::prepareElementwiseLocalView(operation, scalars, false, view);
+    // 选择族的条件是 `ui8` 掩码：它与数据位宽不等时才允许 strided 视图退到逐元素，判据与理由见
+    // `elementwise::StridedElementPolicy`。
+    auto compatibility = elementwise::prepareElementwiseLocalView(operation, scalars, false, view,
+                                                                  elementwise::StridedElementPolicy::MixedWidthOnly);
     if (compatibility != elementwise::LocalViewCompatibility::Compatible) {
       return CapabilitySupport::unsupported(compatibility == elementwise::LocalViewCompatibility::MissingInformation
                                                 ? CapabilityReason::MissingInformation
@@ -375,7 +378,8 @@ FailureOr<TernaryOperandTiles> materializeOperandTiles(SourceOp op, OpAdaptor ad
     scalarIndices = *materialized;
   }
   elementwise::ElementwiseLocalView view;
-  if (elementwise::prepareElementwiseLocalView(op, scalarIndices, false, view) !=
+  if (elementwise::prepareElementwiseLocalView(op, scalarIndices, false, view,
+                                               elementwise::StridedElementPolicy::MixedWidthOnly) !=
       elementwise::LocalViewCompatibility::Compatible) {
     return failure();
   }
@@ -439,7 +443,9 @@ class TernaryElementwiseConversionPattern final : public OpConversionPattern<Sou
     if (failed(setExecutionSpec(targetOp, mapping_->executionSpec))) {
       return rewriter.notifyMatchFailure(op, "invalid AscendC execution spec mapping");
     }
-    rewriter.replaceOp(op, tiles->destination);
+    // `tiles->destination` 可能是逐元素 `scf.for` 里建的 tile，不支配循环外的使用者；op 的结果
+    // 是整块目的地。
+    rewriter.replaceOp(op, adaptor.getDestination());
     return success();
   }
 

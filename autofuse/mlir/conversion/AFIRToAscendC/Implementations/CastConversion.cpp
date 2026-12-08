@@ -100,7 +100,7 @@ FailureOr<CastWindow> materializeCastWindow(afir::CastOp op, afir::CastOp::Adapt
   tiles.source = adaptor.getInput();
   tiles.destination = adaptor.getDestination();
   elementwise::ElementwiseLocalView view;
-  if (elementwise::prepareElementwiseLocalView(op, {}, compactTail, view, /*allowStridedElements=*/true) !=
+  if (elementwise::prepareElementwiseLocalView(op, {}, compactTail, view, elementwise::StridedElementPolicy::Allow) !=
       elementwise::LocalViewCompatibility::Compatible) {
     return failure();
   }
@@ -152,7 +152,7 @@ class CastConversionPattern final : public OpConversionPattern<afir::CastOp> {
     if (!adaptor.getDestination() || (family_ == ApiFamily::MemBased && !adaptor.getTmpBuffer())) {
       return rewriter.notifyMatchFailure(op, "Cast requires destination and API-specific scratch operands");
     }
-    if (elementwise::checkElementwiseLocalViews(op, nullptr, /*allowStridedElements=*/true) !=
+    if (elementwise::checkElementwiseLocalViews(op, nullptr, elementwise::StridedElementPolicy::Allow) !=
         elementwise::LocalViewCompatibility::Compatible) {
       return rewriter.notifyMatchFailure(op, "incompatible Cast local views");
     }
@@ -164,7 +164,9 @@ class CastConversionPattern final : public OpConversionPattern<afir::CastOp> {
     if (failed(setExecutionSpec(target, executionSpec_))) {
       return rewriter.notifyMatchFailure(op, "invalid AscendC execution spec mapping");
     }
-    rewriter.replaceOp(op, window->destination);
+    // `window->destination` may be a tile built inside the per-element `scf.for`; it does not
+    // dominate users of the op outside that loop, so the op resolves to the whole destination.
+    rewriter.replaceOp(op, adaptor.getDestination());
     return success();
   }
 
