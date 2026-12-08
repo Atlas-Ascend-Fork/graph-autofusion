@@ -38,6 +38,16 @@ module {
       -> !ascendc.local_tensor<?xf32>
     return
   }
+  // No row batch applies to f16 -> i64: the per-element loop is taken, and its in-loop tile must
+  // not be handed to users of the op outside the loop.
+  func.func @used_result(%input: !ascendc.local_tensor<?xf16>,
+      %dst: !ascendc.local_tensor<?xi64>, %tmp: !ascendc.local_tensor<?xui8>) -> !ascendc.local_tensor<?xi64> {
+    %r = afir.cast %input outs(%dst) tmp(%tmp) {
+      afir.operand_descs = [#src], afir.destination_descs = [#dst], afir.result_descs = [#dst]
+    } : !ascendc.local_tensor<?xf16>, !ascendc.local_tensor<?xi64>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xi64>
+    return %r : !ascendc.local_tensor<?xi64>
+  }
 }
 // CHECK-LABEL: func.func @outer_loop
 // CHECK: scf.for
@@ -50,3 +60,6 @@ module {
 // CHECK-NOT: scf.for
 // CHECK: ascendc.cast_extend_contiguous{{(_reg_base)?}}
 // CHECK-NOT: ascendc.cast_extend_strided
+// CHECK-LABEL: func.func @used_result
+// CHECK-NOT: afir.cast
+// CHECK: return %{{[^:]+}} : !ascendc.local_tensor<?xi64>

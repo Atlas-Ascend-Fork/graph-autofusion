@@ -47,6 +47,20 @@ enum class LocalViewCompatibility {
   UnsupportedShape,
 };
 
+// Whether a view whose last vectorized segment is strided may fall back to the
+// one-element-per-call loop (`ElementwiseLocalView::apiWindowSize == 0`).
+enum class StridedElementPolicy {
+  // The strided view is an unsupported shape.
+  Reject,
+  // Only views mixing element bit widths fall back to the loop. A 32-byte padded
+  // row holds a different number of elements per width, so a mixed-width view can
+  // never match strides with the whole-window path and has no other way through.
+  // Equal-width views keep their layout contract unchanged.
+  MixedWidthOnly,
+  // Always fall back; the caller decides how strided rows are batched.
+  Allow,
+};
+
 FailureOr<afir::TensorDescAttr> getOperandDescriptor(Operation *op, unsigned index = 0);
 FailureOr<afir::TensorDescAttr> getDestinationDescriptor(Operation *op, unsigned index = 0);
 
@@ -69,15 +83,17 @@ LocalViewCompatibility analyzeElementwiseLocalView(Operation *op, ArrayRef<unsig
 // broadcastInline instead requires an outer broadcast with zero source strides,
 // keeping the innermost axis equal; the vector plan loops over broadcast axes.
 // Dynamic storage sufficiency remains the allocation/caller contract.
+// A strided last segment is accepted only under `stridedElements` (see `StridedElementPolicy`).
 LocalViewCompatibility prepareElementwiseLocalView(Operation *op, ArrayRef<unsigned> scalarInputs, bool compactTail,
-                                                   ElementwiseLocalView &view, bool allowStridedElements = false,
+                                                   ElementwiseLocalView &view,
+                                                   StridedElementPolicy stridedElements = StridedElementPolicy::Reject,
                                                    bool broadcastInline = false);
 LocalViewCompatibility checkLocalViewCompatibility(Operation *op, ArrayRef<afir::TensorDescAttr> descriptors,
                                                    bool *wholeTensor = nullptr);
 bool isSingletonTensorInput(Operation *op, unsigned index);
 bool hasSameLocalLayout(Operation *op, unsigned inputIndex);
 LocalViewCompatibility checkElementwiseLocalViews(Operation *op, bool *wholeTensor = nullptr,
-                                                  bool allowStridedElements = false);
+                                                  StridedElementPolicy stridedElements = StridedElementPolicy::Reject);
 
 // 广播源这个视图，在 op 所在的循环里是否每轮都被无条件重写。
 // 语义与边界见实现处注释：看 destination-style 写入者，要求写入的就是该视图、支配 op、
