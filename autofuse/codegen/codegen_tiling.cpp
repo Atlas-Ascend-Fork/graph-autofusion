@@ -1907,9 +1907,6 @@ std::string TilingLib::GenTilingFunc(const std::map<std::string, std::string> &s
   ss << pgo_shape_dim.tiling_set_shape_dim.str();
   ss << "  tiling->set_block_dim(aiv_num);" << std::endl;
   ss << "  tiling->set_ub_size(ub_size);" << std::endl;
-  if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
-    ss << "  set_g_basen_basem_align(basen_basem_align);" << std::endl;
-  }
 
   if (!ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
     ss << "  if (!optiling::GetTiling(*tiling, -1, nullptr)) {" << std::endl;
