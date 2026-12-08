@@ -101,10 +101,10 @@ LogicalResult proveReduceDestinationLayout(MLIRContext *context, afir::TensorDes
   return success();
 }
 
-// 输入侧证明：物理轴序列的最内 stride 与逐对连续性。RA 只用到这一半——它的 destination 镜像
-// 源的物理内维布局（有效槽位跨步），不要求紧凑。
-// 有效物理轴序列：按 pattern 取 [A…, R…] 或 [R…, A…]，并去掉跨度为 1 的轴（最内轴保留，
-// 用于校验行内 stride）。
+namespace {
+
+// 物理轴序列：AR 为 [A…, R…]，RA 为 [R…, A…]。extent 恒为 1 的轴不占位，跳过；
+// 最内一根即使为 1 也保留，行内 stride 要用它校验。
 FailureOr<SmallVector<int64_t>> effectivePhysicalAxes(const llvm::DenseMap<int64_t, afir::AxisAttr> &axesById,
                                                       const afir::ReducePlan &plan, std::string *diagnostic) {
   const bool isAR = plan.pattern == afir::ReducePattern::AR;
@@ -136,6 +136,8 @@ FailureOr<SmallVector<int64_t>> effectivePhysicalAxes(const llvm::DenseMap<int64
   return effective;
 }
 
+// 输入侧证明：最内轴 stride == 1，且相邻轴逐对满足 stride(外) == stride(内) × extent(内)。
+// RA 只跑这一段：它的 destination 是跨步写出的，不要求紧凑（见 checkReduceLayout）。
 LogicalResult proveReduceInputLayout(MLIRContext *context, afir::TensorDescAttr input,
                                      const llvm::DenseMap<int64_t, afir::AxisAttr> &axesById,
                                      const afir::ReducePlan &plan, int64_t alignNum, std::string *diagnostic) {
@@ -177,6 +179,8 @@ LogicalResult proveReduceInputLayout(MLIRContext *context, afir::TensorDescAttr 
 
   return success();
 }
+
+}  // namespace
 
 LogicalResult proveReduceLayout(MLIRContext *context, afir::TensorDescAttr input, afir::TensorDescAttr destination,
                                 const llvm::DenseMap<int64_t, afir::AxisAttr> &axesById, const afir::ReducePlan &plan,
@@ -257,19 +261,25 @@ LogicalResult checkReduceLayout(Operation *op, const afir::ReducePlan &plan, int
   for (afir::AxisAttr axis : graph.getAxes()) {
     axesById.try_emplace(axis.getId(), axis);
   }
-  // `srcShape` 的外维是**扁平行数**，API 按固定的内维行距逐行走。外维组里除最外一根之外，
-  // 任何一根取尾块都会在有效行之间留下空洞，而这个扁平行数会把空行也数成数据行——RA 侧是
-  // 被加进和里，不崩不越界但数值错。物理外/内维组按 pattern 取：AR 为 `[A, R]`，RA 为
-  // `[R, A]`。ReduceInit 只清最内 R 轴的 padding 后缀，管不到这些空洞，所以这里按轴判定
-  // 能否拼成连续的一片，而不是限制 R 组的轴数。
+  // `srcShape` 的外维是折叠后的行数，API 按固定行距逐行走。外维组（AR 取 A 组，RA 取 R 组）
+  // 里除最外一根外，任何一根在本 op 处取尾块都会在行与行之间留下空洞，而折叠后的行数不知道
+  // 空洞存在，会把空行当成数据行——RA 时这些行被累加进结果，不崩不越界但数值错。所以这里逐轴
+  // 判定外维组能否拼成连续一片，不再用「R 组只许一根轴」来近似。
   ArrayRef<int64_t> outerAxes = isAR ? ArrayRef<int64_t>(plan.first.axes) : ArrayRef<int64_t>(plan.last.axes);
-  ArrayRef<int64_t> innerAxes = isAR ? ArrayRef<int64_t>(plan.last.axes) : ArrayRef<int64_t>(plan.first.axes);
-  if (failed(checkFlattenedAxisTails(op, func, graph, axesById, outerAxes, diagnostic)) ||
-      failed(checkFlattenedAxisTails(op, func, graph, axesById, innerAxes.drop_back(), diagnostic))) {
+  if (failed(checkFlattenedAxisTails(op, func, graph, axesById, outerAxes, diagnostic))) {
     return failure();
   }
-  // RA 的 destination 镜像源的物理内维布局（有效槽位跨步，见 load_sum_store_ra_agap_* 回归
-  // 用例），因此只有 AR 需要证明目标侧紧凑。
+  // AR 的内维组是 R：`ReduceInit` 只清最内 R 轴的 padding 后缀，够不到更外层的 R 尾块，
+  // 所以还要查 R 组去掉最内轴后的前缀。RA 的内维组是 A：A 组取尾块只让行变短，不写回的槽位
+  // 不会进结果（Store 只写有效槽位），不需要额外约束。
+  if (isAR) {
+    ArrayRef<int64_t> innerAxes = plan.last.axes;
+    if (failed(checkFlattenedAxisTails(op, func, graph, axesById, innerAxes.drop_back(), diagnostic))) {
+      return failure();
+    }
+  }
+  // RA 的 destination 按源的内维布局跨步写出（有效槽位为 a_outer × align(A_inner) + a_inner，
+  // 见 load_sum_store_ra_agap_* 数值回归），因此只有 AR 需要证明目标侧紧凑。
   if (!isAR) {
     return proveReduceInputLayout(op->getContext(), input, axesById, plan, alignNum, diagnostic);
   }

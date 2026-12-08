@@ -19,9 +19,24 @@
 // 真实数据行数。反例见 `afir-to-ascendc-reduce-sum-ra-rejected.mlir`（内层归约轴带 tiling
 // 符号、可能取尾块）。
 // RUN: af-opt --afir-kernel-body-signature --afir-to-ascendc-pipeline --target=Ascend910_9362 %s | FileCheck %s
+// 同一份描述符在 910B1 上也要放行：这道闸门与 SoC 无关，两个平台都留语料（本模块的 target 是
+// 9362 的真实 dump，所以 9362 用完整断言，B1 只钉「仍然降到 RA 形态」）。
+// RUN: af-opt --afir-kernel-body-signature --afir-to-ascendc-pipeline --target=Ascend910B1 %s | FileCheck %s --check-prefix=B1
+// 模块里有两个模板：template0 是本次放行的两轴 R 组（RA 新路径），template1 是单轴 R 组
+// （老路径）。分开钉，避免新路径的断言被老路径的产物满足。
+// CHECK-LABEL: func.func private @stage0_template0
+// 外维行数必须由 actual(axis 6) 乘出来，不能回退到 nominal：这正是本次修复的要害。
+// CHECK: %[[ACT:.*]] = arith.select {{.*}}{afir.axis_binding = #afir.axis_binding<axis = 6, role = actual_size>}
+// CHECK: %[[INNER_A:.*]], %{{.*}} = arith.mulsi_extended %{{.*}}, %[[ACT]] : index
+// CHECK: %[[ROWS:.*]], %{{.*}} = arith.mulsi_extended %[[INNER_A]], %c8{{[_0-9]+}} : index
+// CHECK: %[[ROWS_I32:.*]] = arith.index_cast %[[ROWS]] : index to i32
+// CHECK: %[[LAST_I32:.*]] = arith.index_cast %{{.*}} : index to i32
+// CHECK: ascendc.reduce_min_2d_l2 {{.*}}, %[[ROWS_I32]], %[[LAST_I32]]
+// CHECK-SAME: layout = 1 : i32
+// CHECK-NOT: afir.min
+// CHECK-LABEL: func.func private @stage0_template1
 // CHECK: ascendc.reduce_min_2d_l2
 // CHECK-SAME: layout = 1 : i32
-// CHECK: ascendc.reduce_min_2d_l2
 // CHECK-NOT: afir.min
 
 #map = affine_map<(d0, d1, d2, d3, d4, d5) -> ()>
@@ -118,3 +133,7 @@ module @autofused_div_amin_d8faf8454dd94a35fce1c6b7538df101_subgraph0_plan0 attr
     return
   }
 }
+// B1-LABEL: func.func private @stage0_template0
+// B1: ascendc.reduce_min_2d_l2
+// B1-SAME: layout = 1 : i32
+// B1-NOT: afir.min

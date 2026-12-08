@@ -33,20 +33,33 @@ extern "C" int64_t AutofuseE2eInitTiling(AutofuseTilingData *tiling, uint64_t *w
 static void CheckReduceOutput(const float *input0, const float *output, const std::vector<int64_t> &input_shape,
                               uint32_t input_element_count, uint32_t output_element_count, bool reduces_leading_axis) {
   if (input_shape.size() == 3U) {
-    // ARA：`[A0, R, A1]`，沿中间维求和。保留维有两根，所以 `A` 侧是连乘出来的——这正是
-    // 这条注册存在的理由（见 `Case.cpp` 三维分支的注释）。
     const uint32_t leading = static_cast<uint32_t>(input_shape[0]);
     const uint32_t reduced = static_cast<uint32_t>(input_shape[1]);
     const uint32_t trailing = static_cast<uint32_t>(input_shape[2]);
     ASSERT_EQ(leading * reduced * trailing, input_element_count);
-    ASSERT_EQ(output_element_count, leading * trailing);
-    for (uint32_t outer = 0; outer < leading; ++outer) {
+    if (output_element_count == trailing) {
+      // 两根连续 R 轴：`[R, R, A]`，z0、z1 一起归约，结果只剩尾维。外维组在 `srcShape` 里被
+      // 折成一个行数，若按 nominal 而不是 actual 折，尾块空行会被当成数据行——本用例就是
+      // 这条判据的数值证据。
       for (uint32_t inner = 0; inner < trailing; ++inner) {
         float expected = 0.0F;
-        for (uint32_t index = 0; index < reduced; ++index) {
-          expected += input0[((outer * reduced) + index) * trailing + inner];
+        for (uint32_t outer = 0; outer < leading; ++outer) {
+          for (uint32_t index = 0; index < reduced; ++index) {
+            expected += input0[((outer * reduced) + index) * trailing + inner];
+          }
         }
-        EXPECT_FLOAT_EQ(output[(outer * trailing) + inner], expected) << "at [" << outer << ", " << inner << "]";
+        EXPECT_FLOAT_EQ(output[inner], expected) << "column=" << inner;
+      }
+    } else {
+      ASSERT_EQ(output_element_count, leading * trailing);
+      for (uint32_t outer = 0; outer < leading; ++outer) {
+        for (uint32_t inner = 0; inner < trailing; ++inner) {
+          float expected = 0.0F;
+          for (uint32_t index = 0; index < reduced; ++index) {
+            expected += input0[((outer * reduced) + index) * trailing + inner];
+          }
+          EXPECT_FLOAT_EQ(output[(outer * trailing) + inner], expected) << "at [" << outer << ", " << inner << "]";
+        }
       }
     }
   } else if (input_shape.size() == 2U) {

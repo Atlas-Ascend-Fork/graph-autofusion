@@ -66,13 +66,6 @@ afir::ExprAttr vectorizedStrideOf(afir::TensorDescAttr desc, int64_t axisId);
 
 LogicalResult failLayout(std::string *diagnostic, llvm::StringRef reason);
 
-// 按 plan.pattern 的物理次序证明布局。
-// 输入侧证明（最内 stride 与逐对连续性）。RA 只用这一半：它的 destination 镜像源的物理内维
-// 布局（有效槽位跨步），不要求紧凑。
-LogicalResult proveReduceInputLayout(MLIRContext *context, afir::TensorDescAttr input,
-                                     const llvm::DenseMap<int64_t, afir::AxisAttr> &axesById,
-                                     const afir::ReducePlan &plan, int64_t alignNum, std::string *diagnostic);
-
 // 输入侧证明 + AR 的目标侧紧凑证明。
 LogicalResult proveReduceLayout(MLIRContext *context, afir::TensorDescAttr input, afir::TensorDescAttr destination,
                                 const llvm::DenseMap<int64_t, afir::AxisAttr> &axesById, const afir::ReducePlan &plan,

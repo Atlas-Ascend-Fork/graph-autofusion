@@ -184,6 +184,39 @@ add_mlir_e2e_cpu_case(load_sum_store_allload_ara_4x32x8
 # 此时跨步与连续恰好等价，测不到东西。
 #
 # 不声明 TILE_ACCESSOR / COVERS：切分位随 UB 预算变，注册期填哪个都有一半时候在说假话。
+# 两根连续归约轴的 RA：z0、z1 一起归约，R 组不再是单根轴。
+#
+# `srcShape` 的外维是把外维组折叠后的行数，折叠必须用 actual（尾块只算真正装入的行）。用
+# nominal 会把尾块空行也数成数据行；RA 时这些空行被累加进和里，不崩不越界但数值错。
+# 这条用例把「两轴 R 组能拼成连续一片」从证明变成实测。
+# 同一判据的「尾块不满」对照：外维 22 不是 tile 块长的整数倍时，折叠行数若用 nominal 就会
+# 多算空行。形状与 MF5640 的真实输入同量级（尾维 88 = 32B 对齐）。
+# 与 MF5640 真实输入同形（334 行无法一次装进 UB，外维必然切出尾块），折叠行数用 nominal 就
+# 会把尾块空行算成数据行。这条是「尾块不满」的直接数值对照。
+add_mlir_e2e_cpu_case(load_sum_store_ra_multi_axis_334x8x88
+    ENVIRONMENT "AUTOFUSE_DFX_FLAGS=--force_schedule_result=0"
+    OUTPUT_SHAPE "[1, 1, 88]"
+    INPUT_SHAPES "[334, 8, 88]"
+    GENERATOR_SOURCES ${MLIR_CODE_ROOT_DIR}/test/e2e/cpu/cases/load_sum_store/Case.cpp
+    TEST_SOURCES ${MLIR_CODE_ROOT_DIR}/test/e2e/cpu/cases/load_sum_store/KernelTest.cpp
+)
+
+add_mlir_e2e_cpu_case(load_sum_store_ra_multi_axis_22x8x88
+    ENVIRONMENT "AUTOFUSE_DFX_FLAGS=--force_schedule_result=0"
+    OUTPUT_SHAPE "[1, 1, 88]"
+    INPUT_SHAPES "[22, 8, 88]"
+    GENERATOR_SOURCES ${MLIR_CODE_ROOT_DIR}/test/e2e/cpu/cases/load_sum_store/Case.cpp
+    TEST_SOURCES ${MLIR_CODE_ROOT_DIR}/test/e2e/cpu/cases/load_sum_store/KernelTest.cpp
+)
+
+add_mlir_e2e_cpu_case(load_sum_store_ra_multi_axis_3x8x5
+    ENVIRONMENT "AUTOFUSE_DFX_FLAGS=--force_schedule_result=0"
+    OUTPUT_SHAPE "[1, 1, 5]"
+    INPUT_SHAPES "[3, 8, 5]"
+    GENERATOR_SOURCES ${MLIR_CODE_ROOT_DIR}/test/e2e/cpu/cases/load_sum_store/Case.cpp
+    TEST_SOURCES ${MLIR_CODE_ROOT_DIR}/test/e2e/cpu/cases/load_sum_store/KernelTest.cpp
+)
+
 add_mlir_e2e_cpu_case(load_sum_store_ra_agap_64x32x5
     ENVIRONMENT "AUTOFUSE_DFX_FLAGS=--force_schedule_result=0"
     OUTPUT_SHAPE "[64, 1, 5]"
