@@ -4370,8 +4370,37 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
   }
   ss << "// IndirectLoad SIMT" << std::endl;
   ss << "{" << std::endl;
-  ss << "  __gm__ " << input_dtype << " *input_ptr = (__gm__ " << input_dtype << " *)" << input << ".GetPhyAddr();"
-     << std::endl;
+  // [SIMT gather 基址视图偏移透传] x1 生产链的 direct-GM 边界 Load 是 skips_api_emit
+  // 节点：接线层把 IL 输入穿透成 Data 裸张量，CompleteInputDataTensorAttrs 只拷视图
+  // 不拷 offset——前端编码在 Load.ir_attr.offset 的视图基址（如 index_select(split(x))
+  // 的行窗口偏移）被整体丢弃，gather 取错数据行。契约 = gather 物理地址 =
+  // data + offset + index×strides（offset 为线性元素偏移，与视图轴方向无关）。
+  // 此处沿 skips_api_emit 单输入链回溯（与 ResolveFusedMemberInputTensor 同法：Load
+  // 前的 Transpose/Broadcast 是纯视图变换，不影响基址语义）读回 offset 合成进
+  // input_ptr；缺省或为 0 时后缀为空，产物与现状逐字节一致。
+  std::string input_base_offset;
+  {
+    af::AscNodePtr producer = node == nullptr ? nullptr
+                                              : ascgen_utils::indirect_load::GetInputProducer(
+                                                    node, ascgen_utils::indirect_load::kInputTensorIndex);
+    while (producer != nullptr && !af::ops::IsOps<af::ascir_op::Load>(producer) &&
+           !af::ops::IsOps<af::ascir_op::Data>(producer) &&
+           ascgen_utils::indirect_load::GetTemplateBehavior(producer).skips_api_emit &&
+           producer->inputs().size() == 1UL) {
+      producer = ascgen_utils::indirect_load::GetInputProducer(producer, 0UL);
+    }
+    af::Expression load_offset = af::ops::Zero;
+    if (producer != nullptr && af::ops::IsOps<af::ascir_op::Load>(producer) && producer->attr.ir_attr != nullptr) {
+      (void)producer->attr.ir_attr->GetAttrValue("offset", load_offset);
+    }
+    const std::string load_offset_expr = tpipe.tiler.Size(load_offset);
+    if (af::SymbolicUtils::StaticCheckEq(load_offset, af::ops::Zero) != af::TriBool::kTrue &&
+        !load_offset_expr.empty()) {
+      input_base_offset = " + " + PromoteSizeExpr(load_offset_expr, "uint64_t");
+    }
+  }
+  ss << "  __gm__ " << input_dtype << " *input_ptr = (__gm__ " << input_dtype << " *)" << input << ".GetPhyAddr()"
+     << input_base_offset << ";" << std::endl;
   std::string output_inner_size_expr;
   std::string idx_table_expr;
   std::string idx_base_expr;
