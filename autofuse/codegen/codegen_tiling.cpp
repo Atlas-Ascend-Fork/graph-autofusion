@@ -864,7 +864,7 @@ std::map<std::string, std::string> TilingLib::GenerateCVFusion(const ascir::Fuse
     return {};
   }
   CommonOutputReusePlan::PreserveShapeVars(fused_schedule_result, elemwise_schedule_result);
-  if ((is_static || HasOnlyBmmNBroadcast(fused_schedule_result)) && UseCvNRowBatch(fused_schedule_result)) {
+  if (UseCvNRowBatch(fused_schedule_result)) {
     AlignCvNRowBatchTile(elemwise_schedule_result);
   }
   tiling_file_name_to_content = GetTilingHeaders(elemwise_schedule_result, false, true);
@@ -1482,9 +1482,9 @@ static void AppendCvUbRowSelectionCode(std::stringstream &ss, const std::string 
 )";
   }
   GenCvTilingDataReset(ss, "      ", "(non_db ? 0U : 1U)", "cv_width");
-  if (bmm_n_rows) {
-    // ATT is constrained by the per-row share of this full capacity. Use the
-    // same capacity for BMM callbacks instead of deriving rows from N width.
+  if (bmm_n_rows || full_n_retry) {
+    // The callback must use the same row count as the solver budget, including
+    // a reduced capacity selected by the full-N retry.
     ss << "      tiling->cube_m_stage_size = " << (full_n_retry ? "cv_selected_rows" : "cv_row_capacity") << ";\n";
   } else {
     ss << "      tiling->cube_m_stage_size = std::min(tiling->cube_m_stage_size, cv_row_capacity);\n";
@@ -2277,7 +2277,7 @@ static void AppendCubeFusionUbSelectionCode(std::stringstream &ss, const MatMulC
                                             bool reserve_cube_always, bool batch_n_rows, bool bmm_n_rows,
                                             const std::string &full_n) {
   const uint64_t ub_count = non_db_cases.size();
-  const bool full_n_retry = bmm_n_rows && reserve_cube_always && !full_n.empty();
+  const bool full_n_retry = batch_n_rows && reserve_cube_always && !full_n.empty();
   // Keep the optimizer candidate order and the corresponding buffer policy unchanged.
   ss << "    const bool non_db_cases[] = {";
   for (size_t i = 0; i < non_db_cases.size(); ++i) {
@@ -2353,7 +2353,7 @@ void TilingLib::AppendCubeFusionUbModeCode(std::stringstream &ss,
   ss << "    }" << std::endl;
   AppendCubeFusionUbSelectionCode(
       ss, cube_info, non_db_cases, count, "GetTiling", "", ascir::HasCvBroadcast(elemwise_schedule_result),
-      HasOnlyBmmNBroadcast(elemwise_schedule_result), HasOnlyBmmNBroadcast(elemwise_schedule_result),
+      UseCvNRowBatch(elemwise_schedule_result), HasOnlyBmmNBroadcast(elemwise_schedule_result),
       GetCvBroadcastFullNExpr(elemwise_schedule_result));
   ss << "    *blockDim = cube_block_dim;" << std::endl;
   ss << "    uint64_t vector_workspace_size = 0U;" << std::endl;

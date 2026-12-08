@@ -4972,7 +4972,7 @@ TEST_F(TestCodegenTiling, CvNBroadcastThreeAxisGraphGeneratesKernelAndTiling) {
     EXPECT_FALSE(generated.tiling.empty());
     EXPECT_FALSE(generated.tiling_data.empty());
     const auto helper = generated.tiling.find("static inline uint32_t GetCvUbStageSize(");
-    const auto selection = generated.tiling.find("const uint32_t cv_width = GetCvUbStageSize(");
+    const auto selection = generated.tiling.find("uint32_t cv_width = GetCvUbStageSize(");
     ASSERT_NE(helper, std::string::npos);
     ASSERT_NE(selection, std::string::npos);
     EXPECT_LT(helper, selection);
@@ -10593,4 +10593,115 @@ TEST_F(TestCodegenTiling, SingleMBlockTilingAppliesCachePolicyAndPreservesOtherT
   ASSERT_NE(end, std::string::npos);
   EXPECT_TRUE(CompileAndRunCode(kSingleMBlockKDeclarations + wrapper.substr(begin, end - begin) +
                                 kSingleMBlockTilingAdmissionChecks));
+}
+
+TEST_F(TestCodegenTiling, GeDynamicMmNBroadcastKeepsVectorWidthAndRowBudgetConsistent) {
+  for (const auto mode : {ascir::CvBroadcastShapeMode::kDynamicN, ascir::CvBroadcastShapeMode::kDynamic}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    af::AscGraph graph("ge_dynamic_mm_n_broadcast");
+    ascir::ShareGraph::CreateMatmulOutputBroadcastGraph(graph, mode);
+    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+    ascir::FusedScheduledResult fused;
+    ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+    ASSERT_TRUE(ascgen_utils::IsCubeUBFusedScheduled(fused));
+    ASSERT_TRUE(ascgen_utils::UseCvNRowBatch(fused));
+    ASSERT_FALSE(ascgen_utils::HasOnlyBmmNBroadcast(fused));
+    codegen::Codegen generator(codegen::CodegenOptions{});
+    codegen::CodegenResult generated;
+    const std::map<std::string, std::string> shape_info{{"m", "4640"}, {"n", "5555"}, {"k", "128"}};
+    ASSERT_EQ(generator.Generate(shape_info, fused, generated), af::SUCCESS);
+    EXPECT_NE(generated.tiling.find("uint32_t cv_selected_rows = cv_row_capacity;"), std::string::npos);
+    EXPECT_NE(generated.tiling.find("tiling->cube_m_stage_size = cv_selected_rows;"), std::string::npos);
+    // Queue storage and callback traversal must use the same rows x N-width contract.
+    EXPECT_NE(generated.tiling.find("uint32_t cv_width = GetCvUbStageSize("), std::string::npos);
+    EXPECT_NE(generated.tiling.find("tiling->stage_size_name = cv_width * tiling->cube_m_stage_size;"),
+              std::string::npos);
+    EXPECT_NE(generated.kernel.find("row += cv_m_size"), std::string::npos);
+    EXPECT_NE(generated.kernel.find("cv_m_size = KernelUtils::Max(int64_t{1}, stage_size_type);"), std::string::npos);
+    EXPECT_NE(generated.kernel.find("stage_size_type = static_cast<int64_t>(params.cube_m_stage_size);"),
+              std::string::npos);
+    EXPECT_EQ(generated.kernel.find("row += 1)"), std::string::npos);
+  }
+}
+
+namespace {
+std::string CreateFullNRetryCompileFixture() {
+  return R"(
+#include <algorithm>
+#include <cstdint>
+#include <climits>
+static int32_t alignment = 32;
+static bool reject_retry = false;
+static uint32_t calls = 0;
+void set_g_basen_basem_align(int32_t value) { alignment = value; }
+struct Data {
+  uint32_t width = 608;
+  uint32_t budget = 2551;
+  uint32_t marker = 7;
+  void set_ub_size(uint32_t value) { budget = value; }
+};
+struct Tiling { Data tiling_data; };
+uint32_t GetCvUbStageSize(const Data &data, uint32_t) { return data.width; }
+namespace optiling {
+bool GetTiling(Data &data, uint32_t) {
+  ++calls;
+  data.marker = 99;
+  if (reject_retry || static_cast<uint64_t>(alignment) * 4U > data.budget) { return false; }
+  data.width = static_cast<uint32_t>(alignment);
+  return true;
+}
+}
+
+)";
+}
+}  // namespace
+
+TEST_F(TestCodegenTiling, GeDynamicMmFullNRetryKeepsRowBudgetAndOriginalCandidate) {
+  af::AscGraph graph("ge_dynamic_mm_full_n_retry");
+  ascir::ShareGraph::CreateMatmulOutputBroadcastGraph(graph, ascir::CvBroadcastShapeMode::kDynamicN);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  const auto files = this->Generate(fused, {{"n", "5555"}}, "", "0");
+  const auto &host = files.at(codegen::kTilingDefAndConstIdentify);
+  const auto start = host.find("      uint32_t cv_width = GetCvUbStageSize(");
+  ASSERT_NE(start, std::string::npos);
+  const auto end = host.find("      tiling->stage_size_name = cv_width;", start);
+  ASSERT_NE(end, std::string::npos);
+  const auto selection = host.substr(start, end - start);
+  const std::string fixture = CreateFullNRetryCompileFixture() + R"(
+int main() {
+  for (int scenario = 0; scenario < 6; ++scenario) {
+    Tiling data;
+    auto tiling = &data;
+    const uint64_t cv_cube_reserve = 6208;
+    struct Limit { uint32_t ub_size = 254000; } resource;
+    auto limit = &resource;
+    const uint32_t cv_row_capacity = 97;
+    const int64_t n = scenario == 2 ? 0 : (scenario == 4 ? 257 : (scenario == 5 ? INT64_MAX : 5555));
+    if (scenario == 3) { data.tiling_data.width = 17; }
+    reject_retry = scenario == 1;
+    calls = 0;
+    bool selected = false;
+    for (uint32_t ub_case = 0; ub_case < 1; ++ub_case) {
+)";
+  const std::string check = R"(
+      selected = true;
+      if (scenario == 0) {
+        if (cv_selected_rows != 6 || cv_width != 5568 || data.tiling_data.marker != 99 ||
+            static_cast<uint64_t>(cv_selected_rows) * cv_width * 4U > limit->ub_size - 256U - cv_cube_reserve) {
+          return 1;
+        }
+      } else if (cv_selected_rows != cv_row_capacity || cv_width != 608 ||
+                 data.tiling_data.width != 608 || data.tiling_data.budget != 2551 || data.tiling_data.marker != 7) {
+        return 2;
+      }
+    }
+    if (alignment != 32 || selected != (scenario != 3) ||
+        (scenario >= 2 && calls != 0)) { return 3; }
+  }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(fixture + selection + check));
 }
