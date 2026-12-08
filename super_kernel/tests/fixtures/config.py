@@ -93,17 +93,16 @@ def tmp_dir(request):
         # 再判断是否保留临时文件
         if not keep_generated:
             shutil.rmtree(tmp_path, ignore_errors=True)
-            if not base_dir.exists():
-                return
-            try:
-                next(base_dir.iterdir())
-            except StopIteration:
+            if base_dir.exists():
                 try:
-                    base_dir.rmdir()
+                    next(base_dir.iterdir())
+                except StopIteration:
+                    try:
+                        base_dir.rmdir()
+                    except FileNotFoundError:
+                        pass
                 except FileNotFoundError:
-                    return
-            except FileNotFoundError:
-                return
+                    pass
         else:
             print(f"Kept temporary file directory: {tmp_path}")
 
