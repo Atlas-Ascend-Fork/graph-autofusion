@@ -398,6 +398,18 @@ TEST_F(UTestReduceMinMaxApiPerfV2, AscendCApiReduceSumMeanProdRejectUnsupportedD
   EXPECT_NE(ascendcapi_v2::ReduceProdPerf(uint64_context, uint64_prod_perf), af::SUCCESS);
 }
 
+TEST_F(UTestReduceMinMaxApiPerfV2, AscendCApiReduceUnsupportedDtypeSkipsWithoutAssertLog) {
+  auto float16_context = MakeRaContext(kFloat16, {CreateExpr(8), CreateExpr(64)}, true);
+  PerfOutputInfo sum_perf;
+
+  testing::internal::CaptureStdout();
+  const af::Status status = ascendcapi_v2::ReduceSumPerf(float16_context, sum_perf);
+  const std::string output = testing::internal::GetCapturedStdout();
+
+  EXPECT_NE(status, af::SUCCESS);
+  EXPECT_EQ(output.find("Assert"), std::string::npos) << output;
+}
+
 TEST_F(UTestReduceMinMaxApiPerfV2, AscendCApiReduceProdSupportsIntegerDtypes) {
   auto float_context = MakeArContext(kFloat32, {CreateExpr(8), CreateExpr(64)});
   PerfOutputInfo float_perf;
