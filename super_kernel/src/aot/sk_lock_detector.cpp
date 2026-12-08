@@ -1463,7 +1463,7 @@ const SuperKernelScopeInfo *ScopeDeadlockDetector::CheckParallelScopeResources(
     }
     for (const auto *scope : selected) {
       if (!concurrentRanges_.CanRunTogether(scope->GetScopeId(), candidate->GetScopeId(), ranges)) {
-        SK_LOGI("[ParallelResource] Skip scope %u with combination %s: cannot run with scope %u",
+        SK_LOGD("[ParallelResource] Skip scope %u with combination %s: cannot run with scope %u",
                 candidate->GetScopeId(), FormatScopeIds(selected).c_str(), scope->GetScopeId());
         return true;
       }
@@ -1565,7 +1565,7 @@ bool ScopeDeadlockDetector::CheckSelectedScopeResourceBranches(
       if (node->GetNodeType() != SkNodeType::NODE_WAIT || waitResources_.ShouldBypassValueWaitDeadlock(*node)) {
         continue;
       }
-      SK_LOGI("[ParallelResource] Checking scope combination %s: scope=%u, wait=%lu", FormatScopeIds(selected).c_str(),
+      SK_LOGD("[ParallelResource] Checking scope combination %s: scope=%u, wait=%lu", FormatScopeIds(selected).c_str(),
               scopeId, node->GetNodeId());
       if (!waitResources_.CheckWaitResourceBranches(*node, scopeId, rootDemand, scope->GetNodes(), residents, &ranges,
                                                     conflictInfo)) {

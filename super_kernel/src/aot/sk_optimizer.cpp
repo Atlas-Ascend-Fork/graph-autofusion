@@ -33,7 +33,7 @@ void PrintSKNodesDetail(std::string skFuncName, SuperKernelScopeInfo &scopeInfo)
   auto &nodes = scopeInfo.GetExtInfo().filteredNodes;
   SK_LOGI("  SK Function: %s, scope id: %u, Node Count: %zu", skFuncName.c_str(), scopeId, nodes.size());
   for (size_t i = 0; i < nodes.size(); ++i) {
-    SK_LOGI("    [%zu] %s", i, nodes[i]->Format().c_str());
+    SK_LOGD("    [%zu] %s", i, nodes[i]->Format().c_str());
   }
 }
 
@@ -45,7 +45,7 @@ void PrintSKNodesWithLaunchInfoDetail(std::string skFuncName, SuperKernelScopeIn
           skFuncName.c_str(), scopeId, nodes.size(), to_string(launchInfo.entryInfo.entryType),
           launchInfo.entryInfo.numBlocks, static_cast<int>(launchInfo.isScheModeOn));
   for (size_t i = 0; i < nodes.size(); ++i) {
-    SK_LOGI("    [%zu] %s", i, nodes[i]->Format().c_str());
+    SK_LOGD("    [%zu] %s", i, nodes[i]->Format().c_str());
   }
 }
 
@@ -196,7 +196,7 @@ std::vector<SuperKernelBaseNode *> SuperKernelOptimizer::ReorderWaitNodesForTask
     if (node->GetNodeType() == SkNodeType::NODE_WAIT) {
       uint32_t streamIdx = node->GetStreamIdxInGraph();
       if (waitTargetKernelIdx[idx] == invalidKernelIdx) {
-        SK_LOGI(
+        SK_LOGD(
             "task reorder: keep wait node in place, waitNodeId=%lu, "
             "streamIdx=%u, originalIdx=%zu, reason=no later kernel in same stream",
             node->GetNodeId(), streamIdx, idx);
@@ -206,7 +206,7 @@ std::vector<SuperKernelBaseNode *> SuperKernelOptimizer::ReorderWaitNodesForTask
       }
 
       SuperKernelBaseNode *targetKernelNode = taskNodes[waitTargetKernelIdx[idx]];
-      SK_LOGI(
+      SK_LOGD(
           "task reorder: defer wait node for same-stream kernel, waitNodeId=%lu, "
           "streamIdx=%u, originalIdx=%zu, targetKernelIdx=%zu, targetKernelNodeId=%lu",
           node->GetNodeId(), streamIdx, idx, waitTargetKernelIdx[idx],
@@ -298,7 +298,7 @@ bool SuperKernelOptimizer::Update(SuperKernelScopeInfo &scopeInfo, SuperKernelGr
   for (size_t streamIdx = 0; streamIdx < scopeStreamInfos.size(); ++streamIdx) {
     auto &streamInfo = scopeStreamInfos[streamIdx];
     auto &customParams = extInfo.customParamsList[streamIdx];
-    SK_LOGI(
+    SK_LOGD(
         "update stream begin: scopeName=%s, streamId=%u, headNodeId=%lu, tailNodeId=%lu, nodeSize=%lu, "
         "customParamSize=%zu",
         scopeName.c_str(), streamInfo.streamIdx, streamInfo.headNodeIdx, streamInfo.tailNodeIdx, streamInfo.nodeSize,
@@ -343,7 +343,7 @@ bool SuperKernelOptimizer::Update(SuperKernelScopeInfo &scopeInfo, SuperKernelGr
       }
       curNodeId = node->GetNextNodeId();
     }
-    SK_LOGI("update stream end: scopeName=%s, streamId=%u, visitedNodes=%zu", scopeName.c_str(), streamInfo.streamIdx,
+    SK_LOGD("update stream end: scopeName=%s, streamId=%u, visitedNodes=%zu", scopeName.c_str(), streamInfo.streamIdx,
             eventCnt);
   }
 
@@ -419,7 +419,7 @@ bool SuperKernelOptimizer::Schedule(SuperKernelScopeInfo &scopeInfo, SuperKernel
   PrintSKNodes(skFuncName, scopeInfo, launchInfo);
   SK_LOGI(
       "schedule scope: build finished, entryType=%s, entryFuncHandle=%p, skFuncName=%s, useSimtEntry=%d, "
-      "skMaxDcacheSize=%zu, isScheModeOn=%d",
+      "skMaxDcacheSize=%zu bytes, isScheModeOn=%d",
       to_string(launchInfo.entryInfo.entryType), launchInfo.entryInfo.skEntryFunc, launchInfo.skFuncName.c_str(),
       static_cast<int>(launchInfo.useSimtEntry), launchInfo.skMaxDcacheSize, launchInfo.isScheModeOn);
 

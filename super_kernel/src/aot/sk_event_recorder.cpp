@@ -50,10 +50,10 @@ static int32_t AscendProfilingCallBack(uint32_t type, void *data, uint32_t len) 
   (void)data;
   (void)len;
 
-  SK_LOGI("[sk time profiling] AscendProfilingCallBack triggered, type=%u\n", type);
+  SK_LOGI("[sk time profiling] AscendProfilingCallBack triggered, type=%u", type);
 
   uint32_t val = g_profSignal.fetch_add(1, std::memory_order_relaxed) + 1;
-  SK_LOGI("[sk time profiling] Prof signal updated to %u (even=%d)\n", val, (val % 2 == 0 && val != 0));
+  SK_LOGI("[sk time profiling] Prof signal updated to %u (even=%d)", val, (val % 2 == 0 && val != 0));
 
   return 0;
 }
@@ -85,7 +85,7 @@ bool SetupProfilingRuntime(const std::vector<SuperKernelBaseNode *> &taskNodes, 
   if (recorder.IsEnabled()) {
     const aclError ret = aclrtGetDevice(&deviceId);
     if (ret != ACL_SUCCESS) {
-      SK_LOGE("[sk time profiling] Failed to get device id, ret=%d\n", ret);
+      SK_LOGE("[sk time profiling] Failed to get device id, ret=%d", ret);
       return false;
     }
   }
@@ -611,8 +611,10 @@ bool SkEventRecorder::WriteNodeEventToJson(SkEventDeviceCtx *ctx, const SkKernel
                          timestamps.str().c_str(), escapedModelId.c_str(), record->skId, record->nodeId);
 
     if (len < 0 || !timestamps.good()) {
-      SK_LOGE("[sk time profiling] snprintf_s failed for JSON line, modelId=%s, skId=%u, nodeId=%u\n", modelId.c_str(),
-              record->skId, record->nodeId);
+      SK_LOGE(
+          "[sk time profiling] Failed to format JSON line: len=%d, expected 1..%zu bytes, "
+          "timestampsValid=%d, modelId=%s, skId=%u, nodeId=%u",
+          len, sizeof(jsonLine) - 1, timestamps.good(), modelId.c_str(), record->skId, record->nodeId);
       ctx->outputFp.Close();
       ReportError(ACL_ERROR_FAILURE);
       return false;
@@ -626,8 +628,10 @@ bool SkEventRecorder::WriteNodeEventToJson(SkEventDeviceCtx *ctx, const SkKernel
         return false;
       }
     } else {
-      SK_LOGW("[sk time profiling] JSON line too long or truncated, modelId=%s, skId=%u, nodeName=%s,len=%d\n",
-              modelId.c_str(), record->skId, nodeInfo.nodeName.c_str(), len);
+      SK_LOGW(
+          "[sk time profiling] Invalid profiling JSON line length: len=%d, expected 1..%zu bytes, "
+          "modelId=%s, skId=%u, nodeName=%s",
+          len, sizeof(jsonLine) - 1, modelId.c_str(), record->skId, nodeInfo.nodeName.c_str());
     }
   } else {
     SK_LOGW(
@@ -769,15 +773,16 @@ void SkEventRecorder::DumpDeviceData(SkEventDeviceCtx *ctx) {
     ctx->lastOffset[core] = lastOff;
     if (lastOff + sizeof(SkKernelEventRecord) > coreSize_) {
       // 缓冲区已满，后续不再打印
-      SK_LOGW(
-          "[sk time profiling]  device %u core %u buffer is full, stop dump the time of nodes on device %u core %u\n",
-          ctx->deviceId, core, ctx->deviceId, core);
+      SK_LOGW("[sk time profiling] Device %u core %u buffer is full. Stopping node timing dump for this core.",
+              ctx->deviceId, core);
     }
   }
 
   if (hasNewData && ctx->outputFp.IsValid()) {
     if (fflush(ctx->outputFp.Get()) != 0) {
-      SK_LOGE("[sk time profiling] Failed to flush profiling output, errno=%d", errno);
+      const int flushErrno = errno;
+      SK_LOGE("[sk time profiling] Failed to flush profiling output file %s, errno=%d",
+              GetProfilingFilePath(ctx->outputDir, ctx->deviceId).c_str(), flushErrno);
       ReportError(ACL_ERROR_FAILURE);
     }
   }

@@ -71,11 +71,11 @@ def first_initial_pass(path: Path) -> list[dict]:
                 "trigger_node_ids": [],
             }
             scopes.append(current)
-            continue
-        node = NODE.search(line)
-        if node and current is not None:
-            current["node_ids"].append(int(node.group(1)))
-        trigger = TRIGGER.search(line)
+        else:
+            node = NODE.search(line)
+            if node and current is not None:
+                current["node_ids"].append(int(node.group(1)))
+        trigger = TRIGGER.search(line, header.end() if header else 0)
         if trigger and current is not None:
             current["trigger_node_ids"].append(int(trigger.group(1)))
     if not scopes:

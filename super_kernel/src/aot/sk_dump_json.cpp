@@ -727,7 +727,9 @@ bool DumpAllTaskQueuesToJson(const SuperKernelGraph &graph,
 
   std::string metaDir = CreateSkMetaDirectory(graph.GetModelId());
   if (metaDir.empty()) {
-    SK_LOGE("Failed to create sk_meta directory for task queue JSON dump");
+    const auto &modelId = graph.GetModelId();
+    SK_LOGE("Failed to create sk_meta directory for task queue JSON dump: path=%s, modelId=%s",
+            GetSkMetaPath(modelId).c_str(), modelId.c_str());
     return false;
   }
   std::string jsonPath = metaDir + "/sk_task_queue.json";

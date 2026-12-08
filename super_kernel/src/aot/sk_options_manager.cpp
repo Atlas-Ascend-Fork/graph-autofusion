@@ -319,7 +319,7 @@ void StringListOptOption::SetValue(const std::vector<std::string> &value) {
     return;
   }
   for (size_t i = 0; i < value.size(); i++) {
-    SK_LOGI("OptionName:%s, value[%zu]: %s", optionName.c_str(), i, value[i].c_str());
+    SK_LOGD("OptionName:%s, value[%zu]: %s", optionName.c_str(), i, value[i].c_str());
   }
   optValue = value;
 }
@@ -336,9 +336,9 @@ void MapOptOption::SetValue(const std::unordered_map<std::string, std::vector<st
   for (const auto &pair : value) {
     const std::string &key = pair.first;
     const std::vector<std::string> &valList = pair.second;
-    SK_LOGI("OptionName:%s, key: %s, values:", optionName.c_str(), key.c_str());
+    SK_LOGD("OptionName:%s, key: %s, values:", optionName.c_str(), key.c_str());
     for (const auto &val : valList) {
-      SK_LOGI("  %s", val.c_str());
+      SK_LOGD("  %s", val.c_str());
     }
   }
   optValue = value;

@@ -60,7 +60,8 @@ _FUSED_MODEL_COMPONENT = re.compile(r"^model_(?P<model>[0-9]+)(?:_1)?$")
 _FUSED_DEVICE_COMPONENT = re.compile(r"^device_(?P<device>[0-9]+)$")
 _FUSED_HEADER = re.compile(
     r"SK Function: (?P<name>[^,\r\n]+), scope id: (?P<scope>[0-9]+), "
-    r"Node Count: (?P<count>[0-9]+)$"
+    r"Node Count: (?P<count>[0-9]+)"
+    r"(?:, kernelType: [A-Za-z0-9_]+, numBlocks: [0-9]+, batchMode: [01])?$"
 )
 _FUSED_LOCAL_ORIGIN = re.compile(
     r"\[(?P<local>[0-9]+)\]\s+\[nodeId:(?P<origin>[0-9]+),"
@@ -68,8 +69,8 @@ _FUSED_LOCAL_ORIGIN = re.compile(
 _FUSED_CANN_LOG_LINE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2} "
     r"[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} "
-    r"\[[0-9]+:[0-9]+\] \[INFO\] "
-    r"\[sk_optimizer\.cpp:[0-9]+\] \[PrintSKNodesDetail\] +"
+    r"\[[0-9]+:[0-9]+\] \[(?:TRACE|DEBUG|INFO|WARN|ERROR)\] "
+    r"\[sk_optimizer\.cpp:[0-9]+\] \[PrintSKNodes(?:Detail|WithLaunchInfoDetail)\] +"
     r"(?P<payload>[^\r\n]+)$"
 )
 _FUSED_KERNEL_TYPES = frozenset(("AIC_ONLY", "AIV_ONLY", "MIX_1_1", "MIX_1_2"))

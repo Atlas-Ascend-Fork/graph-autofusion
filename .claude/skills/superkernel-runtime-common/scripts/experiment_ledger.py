@@ -2290,7 +2290,7 @@ def main(argv=None):
         }
         print(json.dumps(failure, ensure_ascii=False, indent=2, sort_keys=True))
         return 1
-    print(f"已合并实验交接: {args.output}")
+    print(f"Merged experiment handoff: {args.output}")
     return 0
 
 

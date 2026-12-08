@@ -194,7 +194,7 @@ SK-off fragment 的映射，也不改变性能 classification。
 独立可选输入传给 analyzer；不得要求它与 `kernel_details` 建立绝对时钟 offset，也不得
 用它替代 profile-process 自有 origin graph、fused metadata 或完整 step kernel projection。
 `ASCEND_PROF_SK_ON` 的正整数值是每核 KB 容量，不是布尔开关。若可选调度 trace 的
-`super_kernel.log` 出现 `buffer is full, stop dump the time of nodes`，只否决该 trace 的
+`super_kernel.log` 出现 `buffer is full`，只否决该 trace 的
 Cube/Vector/DCCI 调度归因；不得据此否决独立的 kernel projection 映射和 interval 分类。
 
 ## 4. 两阶段状态机

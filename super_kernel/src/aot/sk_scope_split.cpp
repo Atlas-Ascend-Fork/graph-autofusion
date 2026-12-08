@@ -216,7 +216,7 @@ uint32_t EventOnlyStreamRemovePass::ProcessScope(SuperKernelScopeInfo &scope) {
                   streamIdx);
         }
       }
-      SK_LOGI("[EventOnlyStreamRemove] Stream %u in scope has all event nodes (%zu nodes), marked as non-fusible",
+      SK_LOGD("[EventOnlyStreamRemove] Stream %u in scope has all event nodes (%zu nodes), marked as non-fusible",
               streamIdx, nodes.size());
     }
   }
@@ -235,7 +235,7 @@ bool EventOnlyStreamRemovePass::Run(std::vector<SuperKernelScopeInfo> &scopes) {
     uint32_t scopeMarked = ProcessScope(scopes[i]);
     markedCount_ += scopeMarked;
 
-    SK_LOGI("[EventOnlyStreamRemove] Scope %zu: after processing, %zu nodes, %zu streams, marked %u nodes", i,
+    SK_LOGD("[EventOnlyStreamRemove] Scope %zu: after processing, %zu nodes, %zu streams, marked %u nodes", i,
             scopes[i].GetNodes().size(), scopes[i].GetScopeStreamInfos().size(), scopeMarked);
   }
 
@@ -463,10 +463,10 @@ void ScopeSplitPass::PrintScopeDetails(const std::vector<SuperKernelScopeInfo> &
   for (size_t i = 0; i < scopes.size(); ++i) {
     const auto &scope = scopes[i];
     std::string scopeNames = GetScopeNamesFromBitFlags(scope.GetScopeBitFlags(), graph);
-    SK_LOGI("Scope %zu (scopeId=%u): %zu nodes, %zu streams, scopeBitFlags=%s, scopeNames=[%s]", i, scope.GetScopeId(),
-            scope.GetNodes().size(), scope.GetScopeStreamInfos().size(),
-            graph.BitsetToString(scope.GetScopeBitFlags()).c_str(), scopeNames.c_str());
-    SK_LOGI("  BreakInfo: %s", scope.GetBreakInfo().Format().c_str());
+    SK_LOGD("Scope %zu (scopeId=%u): %zu nodes, %zu streams, scopeBitFlags=%s, scopeNames=[%s], BreakInfo: %s", i,
+            scope.GetScopeId(), scope.GetNodes().size(), scope.GetScopeStreamInfos().size(),
+            graph.BitsetToString(scope.GetScopeBitFlags()).c_str(), scopeNames.c_str(),
+            scope.GetBreakInfo().Format().c_str());
     PrintScopeNodes(i, scope);
     PrintScopeStreamInfos(i, scope);
   }
@@ -507,7 +507,7 @@ void ScopeSplitPass::PrintScopeStreamInfos(size_t scopeIdx, const SuperKernelSco
   const auto &scopeStreamInfos = scope.GetScopeStreamInfos();
   for (size_t j = 0; j < scopeStreamInfos.size(); ++j) {
     const auto &streamInfo = scopeStreamInfos[j];
-    SK_LOGI("  Scope %zu StreamInfo[%zu]: streamIdx=%u, headNode=%lu, tailNode=%lu, nodeSize=%lu", scopeIdx, j,
+    SK_LOGD("  Scope %zu StreamInfo[%zu]: streamIdx=%u, headNode=%lu, tailNode=%lu, nodeSize=%lu", scopeIdx, j,
             streamInfo.streamIdx, streamInfo.headNodeIdx, streamInfo.tailNodeIdx, streamInfo.nodeSize);
   }
 }
@@ -573,7 +573,7 @@ void InitialScopeSplitPass::InitStreamStates() {
   for (size_t i = 0; i < streams.size(); ++i) {
     streamStates_[i] = StreamState();
     streamStates_[i].currentNodeId = headNodes[i];
-    SK_LOGI("  Stream %u: initialized with head node %lu", static_cast<uint32_t>(i), headNodes[i]);
+    SK_LOGD("  Stream %u: initialized with head node %lu", static_cast<uint32_t>(i), headNodes[i]);
   }
   SK_LOGI("[SplitScope] completed initializing %zu streams", streamStates_.size());
 }
@@ -594,7 +594,7 @@ bool InitialScopeSplitPass::ResetStreamStates() {
     pair.second.isTerminated = false;
     pair.second.isSuspended = false;
     pair.second.waitingForNotify = INVALID_TASK_ID;
-    SK_LOGI("  Stream %u: reset, currentNodeId=%lu", streamIdx, pair.second.currentNodeId);
+    SK_LOGD("  Stream %u: reset, currentNodeId=%lu", streamIdx, pair.second.currentNodeId);
   }
   SK_LOGI("[SplitScope] starting to skip unfusible nodes");
   if (!SkipUnfusibleNodes()) {
@@ -700,7 +700,7 @@ bool InitialScopeSplitPass::ProcessUnfusibleNodeForSkip(uint32_t streamIdx, Supe
       SK_LOGI("Stream %u: Suspended on unfusible wait node %s", streamIdx, node->Format().c_str());
       return false;
     }
-    SK_LOGI("Stream %u: Skipping unfusible wait node %s", streamIdx, node->Format().c_str());
+    SK_LOGD("Stream %u: Skipping unfusible wait node %s", streamIdx, node->Format().c_str());
   } else if (nodeType == SkNodeType::NODE_NOTIFY) {
     if (!HandleUnfusibleNotifyNode(node, streamIdx)) {
       SK_LOGE("Stream %u: Failed to handle unfusible notify node %s, abort processing", streamIdx,
@@ -779,7 +779,7 @@ bool InitialScopeSplitPass::DetermineCurrentScopeBitFlags() {
         if (node != nullptr && node->IsFusible()) {
           minNodeIdx = pair.second.currentNodeId;
           minNode = node;
-          SK_LOGI("Stream %u: candidate min node %s (nodeIdx=%lu)", streamIdx, node->Format().c_str(), minNodeIdx);
+          SK_LOGD("Stream %u: candidate min node %s (nodeIdx=%lu)", streamIdx, node->Format().c_str(), minNodeIdx);
         }
       }
     }
@@ -812,6 +812,30 @@ void InitialScopeSplitPass::InitNodeHeap() {
   SK_LOGI("[SplitScope] node heap initialized with %zu nodes", nodeHeap_.size());
 }
 
+bool InitialScopeSplitPass::MatchesCurrentScope(const SuperKernelBaseNode &node, uint32_t streamIdx) const {
+  if (recommendation_ != nullptr) {
+    const uint64_t nodeCandidateId = recommendation_->GetCandidateId(node.GetNodeId());
+    if (nodeCandidateId != currentCandidateId_) {
+      SK_LOGI(
+          "Stream %u: node %s belongs to a different recommended range, terminating current scope, "
+          "nodeCandidateId=%lu, currentCandidateId=%lu",
+          streamIdx, node.Format().c_str(), nodeCandidateId, currentCandidateId_);
+      return false;
+    }
+  }
+
+  const auto &nodeScopeBitFlags = node.GetScopeBitFlags();
+  if (nodeScopeBitFlags != currentScopeBitFlags_) {
+    SK_LOGI(
+        "Stream %u: node %s scopeBitFlags mismatch, terminating stream, nodeScopeBitFlags=%s, "
+        "currentScopeBitFlags=%s",
+        streamIdx, node.Format().c_str(), graph_.BitsetToString(nodeScopeBitFlags).c_str(),
+        graph_.BitsetToString(currentScopeBitFlags_).c_str());
+    return false;
+  }
+  return true;
+}
+
 void InitialScopeSplitPass::TryAddNodeToHeap(uint32_t streamIdx) {
   StreamState &state = streamStates_[streamIdx];
 
@@ -836,16 +860,7 @@ void InitialScopeSplitPass::TryAddNodeToHeap(uint32_t streamIdx) {
     return;
   }
 
-  if (recommendation_ != nullptr && recommendation_->GetCandidateId(node->GetNodeId()) != currentCandidateId_) {
-    SK_LOGI("Stream %u: node %s belongs to a different recommended range, terminating current scope", streamIdx,
-            node->Format().c_str());
-    state.isTerminated = true;
-    return;
-  }
-
-  // Check scopeBitFlags match
-  if (node->GetScopeBitFlags() != currentScopeBitFlags_) {
-    SK_LOGI("Stream %u: node %s scopeBitFlags mismatch, terminating stream", streamIdx, node->Format().c_str());
+  if (!MatchesCurrentScope(*node, streamIdx)) {
     state.isTerminated = true;
     return;
   }
@@ -977,7 +992,7 @@ void InitialScopeSplitPass::ProcessResetNode(SuperKernelBaseNode *resetNode) {
       streamStates_[streamIdx].waitingForNotify = INVALID_TASK_ID;
       streamStates_[streamIdx].isSuspended = true;
       suspendedCount++;
-      SK_LOGI("Suspended stream %u for wait node %s (eventId=0x%lx)", streamIdx, waitNode->Format().c_str(), eventId);
+      SK_LOGD("Suspended stream %u for wait node %s (eventId=0x%lx)", streamIdx, waitNode->Format().c_str(), eventId);
     }
   }
   SK_LOGI("Suspended %u streams due to reset", suspendedCount);
@@ -1014,7 +1029,7 @@ bool InitialScopeSplitPass::ResumeSuspendedWaitStreams(SuperKernelBaseNode *noti
       // The wait stream was suspended because this notify wasn't visited.
       // Now that we've visited the notify, we need to skip the unfusible wait node
       // and continue processing that stream.
-      SK_LOGI("Stream %u: Notify node %s visited, processing suspended wait stream %u (wait node %s)", notifyStreamIdx,
+      SK_LOGD("Stream %u: Notify node %s visited, processing suspended wait stream %u (wait node %s)", notifyStreamIdx,
               notifyNode->Format().c_str(), waitStreamIdx, waitNode->Format().c_str());
 
       // Resume the stream (clear suspend state)
@@ -1177,14 +1192,14 @@ bool InitialScopeSplitPass::Run(std::vector<SuperKernelScopeInfo> &scopes) {
     if (BuildCurrentScope(scopeInfo)) {
       if (!scopeInfo.GetNodes().empty()) {
         std::string scopeNames = ScopeSplitPass::GetScopeNamesFromBitFlags(scopeInfo.GetScopeBitFlags(), graph_);
-        SK_LOGI("%s: Built scope %zu with %zu nodes, %zu streams, scopeNames=[%s], breakReason=[%s]", GetName().c_str(),
+        SK_LOGD("%s: Built scope %zu with %zu nodes, %zu streams, scopeNames=[%s], breakReason=[%s]", GetName().c_str(),
                 scopeCount, scopeInfo.GetNodes().size(), scopeInfo.GetScopeStreamInfos().size(), scopeNames.c_str(),
                 scopeInfo.GetBreakInfo().Format().c_str());
         scopes.push_back(std::move(scopeInfo));
       } else {
         // Empty scope: skip it and continue to next iteration
         std::string scopeNames = ScopeSplitPass::GetScopeNamesFromBitFlags(scopeInfo.GetScopeBitFlags(), graph_);
-        SK_LOGI("%s: Empty scope %zu skipped, scopeNames=[%s], continuing", GetName().c_str(), scopeCount,
+        SK_LOGD("%s: Empty scope %zu skipped, scopeNames=[%s], continuing", GetName().c_str(), scopeCount,
                 scopeNames.c_str());
       }
       scopeCount++;
@@ -1194,7 +1209,7 @@ bool InitialScopeSplitPass::Run(std::vector<SuperKernelScopeInfo> &scopes) {
       return false;
     }
 
-    SK_LOGI("%s: Resetting stream states for next scope", GetName().c_str());
+    SK_LOGD("%s: Resetting stream states for next scope", GetName().c_str());
     if (!ResetStreamStates()) {
       SK_LOGE("%s: Failed to reset stream states (graph integrity error), stopping scope split", GetName().c_str());
       return false;
@@ -2265,7 +2280,7 @@ void SuperKernelScopeSplitter::PrintAllScopesDetail(const std::vector<SuperKerne
     const auto &scope = scopeInfos[i];
     std::string nodeIdsStr = FormatNodeIds(scope);
     std::string kernelIdsStr = FormatKernelIds(ScopeSplitPass::GetKernelNodeIds(scope));
-    SK_LOGI("  [%zu] scopeId=%u, allNodeIds=[%s], kernelIds=[%s], breakReason=[%s]", i, scope.GetScopeId(),
+    SK_LOGD("  [%zu] scopeId=%u, allNodeIds=[%s], kernelIds=[%s], breakReason=[%s]", i, scope.GetScopeId(),
             nodeIdsStr.c_str(), kernelIdsStr.c_str(), scope.GetBreakInfo().Format().c_str());
   }
 }
@@ -2287,11 +2302,11 @@ void SuperKernelScopeSplitter::PrintScopeBreakReasonReport() {
     const auto &extInfo = scope.GetExtInfo();
 
     PrintScopeSummary(scope, i);
-    SK_LOGI("  BreakInfo: %s", breakInfo.Format().c_str());
+    SK_LOGD("  BreakInfo: %s", breakInfo.Format().c_str());
 
     if (breakInfo.GetParentScopeId() != INVALID_SCOPE_ID) {
       ScopeBreakInfo rootInfo = FindRootBreakInfo(scope, scopeIdToIdx, scopeInfos_);
-      SK_LOGI("  Root BreakInfo: %s", rootInfo.Format().c_str());
+      SK_LOGD("  Root BreakInfo: %s", rootInfo.Format().c_str());
     }
 
     PrintTriggerNode(breakInfo, graph_);

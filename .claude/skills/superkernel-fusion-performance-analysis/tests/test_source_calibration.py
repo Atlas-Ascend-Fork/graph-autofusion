@@ -211,7 +211,7 @@ class SourceCalibrationTest(unittest.TestCase):
                 "\n".join(
                     [
                         "Scope split results begin: pass=InitialScopeSplitPass",
-                        "Scope 7 (scopeId=7): 4 nodes, 1 streams, scopeNames=[skcal.block.2_skcal.unit.2.attn.quant]",
+                        "Scope 7 (scopeId=7): 4 nodes, 1 streams, scopeNames=[skcal.block.2_skcal.unit.2.attn.quant], "
                         'BreakInfo: breakReason=UNFUSIBLE_NODE, triggerNode=11, triggerStream=6, detail="break"',
                         "[0] [nodeId:8, streamId:94] - KernelInfos{funcName:sk_scope_kernel_begin}",
                         "[1] [nodeId:10, streamId:94] - KernelInfos{funcName:DynamicQuant}",

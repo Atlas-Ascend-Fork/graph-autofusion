@@ -64,7 +64,11 @@ The source also contains DCCI, execution trace, cross-core check, aggressive str
 
 ### Profiling
 
-`ASCEND_PROF_SK_ON` enables child-kernel event recording and creates `sk_meta/<pid>` output. The value is interpreted as per-core buffer size in KB in this source. The buffer is finite and non-wrapping: once `super_kernel.log` reports `buffer is full, stop dump the time of nodes`, later events on that core are absent and the capture must be reprofiled with a shorter diagnostic window or a sufficiently larger value. This instrumentation changes the run and must not be included in performance samples.
+`ASCEND_PROF_SK_ON` enables child-kernel event recording and creates `sk_meta/<pid>` output. The value is interpreted
+as per-core buffer size in KB in this source. The buffer is finite and non-wrapping: once `super_kernel.log` reports
+`buffer is full`, later events on that core are absent and the capture must be reprofiled with a shorter diagnostic
+window or a sufficiently larger value. This instrumentation changes the run and must not be included in performance
+samples.
 
 ## Experiment-Derived Guidance
 

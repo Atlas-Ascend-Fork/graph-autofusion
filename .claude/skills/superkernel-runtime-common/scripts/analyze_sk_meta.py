@@ -51,12 +51,15 @@ FAIL_NODE = re.compile(
 )
 SCOPE_LINE = re.compile(
     r"Scope \d+ \(scopeId=(?P<scope_id>\d+)\): (?P<node_count>\d+) nodes, "
-    r"(?P<stream_count>\d+) streams.*scopeNames=\[(?P<scope_names>[^\]]*)\]"
+    r"(?P<stream_count>\d+) streams.*?scopeNames=\[(?P<scope_names>[^\]]*)\]"
 )
 BREAK_LINE = re.compile(
     r"BreakInfo: breakReason=(?P<break_reason>.*?), triggerNode=(?P<trigger_node>\d+), "
-    r"triggerStream=(?P<trigger_stream>\d+), fusionFailReason=(?P<fusion_fail_reason>.*?), "
-    r"detail=\"(?P<detail>.*)\""
+    r"triggerStream=(?P<trigger_stream>\d+)"
+    r"(?:, parentScope=\d+)?"
+    r"(?:, syncAllNodes=\[[^\]]*\])?"
+    r"(?:, fusionFailReason=(?P<fusion_fail_reason>.*?)(?=, detail=|$))?"
+    r"(?:, detail=\"(?P<detail>.*)\")?"
 )
 LAYER_PATTERNS = (
     re.compile(r"(?:decoder\.layer|layers?|blocks?)\.?[_-]?(?P<layer>\d+)"),
@@ -374,8 +377,8 @@ def _parse_failures(log_paths, root):
 
 def _parse_scope_breaks(log_paths, root):
     breaks = []
-    current_scope = None
     for path in log_paths:
+        current_scope = None
         for line in path.read_text(errors="replace").splitlines():
             scope = SCOPE_LINE.search(line)
             if scope:
@@ -393,10 +396,9 @@ def _parse_scope_breaks(log_paths, root):
                 layer, segments = _scope_dimensions(current_scope["scope_names"])
                 current_scope["layer"] = layer
                 current_scope["segments"] = segments
-                continue
-            match = BREAK_LINE.search(line)
+            match = BREAK_LINE.search(line, scope.end() if scope else 0)
             if current_scope and match:
-                fail_text = match.group("fusion_fail_reason").strip()
+                fail_text = (match.group("fusion_fail_reason") or "").strip()
                 breaks.append(
                     {
                         **current_scope,
@@ -406,7 +408,7 @@ def _parse_scope_breaks(log_paths, root):
                         "break_detail": match.group("break_reason").strip(),
                         "fusion_fail_reason": _classify_reason(fail_text),
                         "fusion_fail_detail": fail_text,
-                        "detail": match.group("detail"),
+                        "detail": match.group("detail") or "",
                     }
                 )
     return breaks
