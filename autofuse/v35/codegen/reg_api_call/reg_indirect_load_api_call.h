@@ -66,6 +66,11 @@ class IndirectLoadRegApiCall final : public ApiCall {
                   const std::vector<std::reference_wrapper<const Tensor>> &outputs, std::string &result) const override;
   Status Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                   std::string &result) const override;
+  // [循环不变前导段] fused 组 UB 中转形态的 policy 区（TBuf / InitBuffer / MakePolicy /
+  // StorePolicyUb）：tile 不变量，由 Loop 在循环嵌套之外每 kernel 发射一次；调用体只回填
+  // 指向该区对象的 __ubuf__ 指针。其余形态返回空。
+  Status GenerateHoistedPreamble(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                 std::string &result) const override;
   // [双发判定唯一入口·结果缓存] 定义侧（GenerateFuncDefinition 决定发几套 body）
   // 与调用侧（GenerateSimtInvocation 决定调用点形状）必须同答案，否则生成代码
   // "定义一套、调用另一套"直接编译失败。prepass_active 依赖 CanUseSimtIndexPrepass
@@ -74,6 +79,8 @@ class IndirectLoadRegApiCall final : public ApiCall {
   // 漂移最坏退化为 body 多发一套（白定义，无编译失败），自洽优先。缓存按
   // ApiCall 对象生命周期有效（工厂每任务新建实例，无跨任务残留；重解析随
   // ResolveSimtMetadata 重置）。public 供 UT 直接钉死首答生效语义（P3-c）。
+  // 范围：仅单 gather 路径（GenerateFuncDefinition + GenerateSimtInvocation）。fused 组的
+  // u64/u32 变体由 GenerateSimt 内 fused_dual_eligible 同时驱动定义与调用点，不经本入口。
   bool DecideDualOffsetBody(bool prepass_active) const;
 
  protected:
@@ -155,8 +162,12 @@ class IndirectLoadRegApiCall final : public ApiCall {
   Status GenerateSimtInvocation(const TPipe &tpipe, const std::string &input_dtype, const std::string &outer_tb_var,
                                 const ascgen_utils::indirect_load::SimtIndexPrepassPlan *prepass_plan,
                                 std::stringstream &ss) const;
+  // SIMT 值表输入张量（inputs[值表] 在 tpipe 中的注册项）；Generate 与 GenerateHoistedPreamble 共用。
+  const Tensor *SimtInputTensor(const TPipe &tpipe) const;
+  // hoisted_policy：fused UB 中转形态的 policy 区前导段（kernel 作用域文本，非中转时为空），
+  // 不并入 result——由 GenerateHoistedPreamble 取走、经 Loop 在循环嵌套之外发射。
   Status GenerateSimt(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &input,
-                      std::string &result) const;
+                      std::string &result, std::string &hoisted_policy) const;
 
   int64_t axis_ = 0;
   ascir::AxisId outer_axis_ = af::kIdNone;

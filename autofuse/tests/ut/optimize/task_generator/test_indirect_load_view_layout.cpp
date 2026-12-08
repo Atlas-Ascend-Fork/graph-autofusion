@@ -498,13 +498,15 @@ static void BuildBroadcastWindowGatherOutputChain(af::AscGraph &graph, af::ascir
   set_view(output, out_repeats, out_strides);
 }
 
+// row_axis_size 控制 a0 的轴尺寸（默认 3；传 1 构造尺寸为 1 的退化首轴）。
 af::AscGraph BuildBroadcastWindowGraph(BroadcastWindowGraphHandle &handle, int64_t src_row_stride,
-                                       af::ComputeType add_consumer_type, int64_t tile = 5L) {
+                                       af::ComputeType add_consumer_type, int64_t tile = 5L,
+                                       const af::Expression &row_axis_size = af::Symbol(3)) {
   af::AscGraph graph("broadcast_window_split_ut");
-  const af::Symbol r(3);             // a0: 输出行数
-  const af::Symbol blocks(2);        // a1T: 列块数
-  const af::Symbol cols(2 * tile);   // 整列宽 = blocks * tile
-  const af::Symbol tile_size(tile);  // a1t: 列块宽
+  const af::Expression r = row_axis_size;  // a0: 输出行数
+  const af::Symbol blocks(2);              // a1T: 列块数
+  const af::Symbol cols(2 * tile);         // 整列宽 = blocks * tile
+  const af::Symbol tile_size(tile);        // a1t: 列块宽
   const af::Axis a0 = graph.CreateAxis("a0", r);
   handle.a0 = a0.id;
   handle.a1_tile_outer = graph.CreateAxis("a1T", ascir::Axis::Type::kAxisTypeTileOuter, blocks, {}, af::kIdNone).id;
@@ -531,7 +533,11 @@ af::AscGraph BuildBroadcastWindowGraph(BroadcastWindowGraphHandle &handle, int64
   // 广播源视图：a0 零步长时源张量在该维只有 1 个元素（真实形态 load2
   // (1, 2, 5125)/(0, 5125, 1)，repeat==1 + stride==0），由 Broadcast 消费者展开；
   // 非零步长为稠密（r 行）或跨维切片形态，a0 承载真实行数。
-  const std::vector<af::Expression> src_repeats{af::Symbol(src_row_stride == 0 ? 1 : 3), blocks, tile_size};
+  af::Expression src_rows = r;
+  if (src_row_stride == 0) {
+    src_rows = af::Symbol(1);
+  }
+  const std::vector<af::Expression> src_repeats{src_rows, blocks, tile_size};
   set_view(src_load, src_repeats, {af::Symbol(src_row_stride), tile_size, af::sym::kSymbolOne});
   af::ascir_op::Broadcast src_brc("src_brc");
   src_brc.x = src_load.y;
@@ -556,6 +562,21 @@ TEST_F(IndirectLoadViewLayoutTest, TryExcludeBroadcastProjectionAxes_ShouldExclu
   // 广播投影轴 a0 被剔除，outer 只保留列块轴 a1T。
   ASSERT_EQ(outer_subset.size(), 1UL);
   EXPECT_EQ(outer_subset.front(), handle.a1_tile_outer);
+}
+
+// [dy_023 回归] 前缀组内的不连续仅来自尺寸为 1 的退化轴（调度轴尺寸 1、视图 repeat==1/stride==0，
+// 前端对 size=1 轴的约定）时：调度期可把该轴合并到模板 outer 轴（AxisUtils::IsContinuousForMerge 豁免
+// 单位尺寸轴），预判与调度同口径——不触发挽救式切分；该轴在 IL 输出上亦非稠密，无广播投影轴可剔。
+TEST_F(IndirectLoadViewLayoutTest, TryExcludeBroadcastProjectionAxes_ShouldKeepPrefix_WhenOnlyUnitSizeAxisIsBroadcast) {
+  BroadcastWindowGraphHandle handle;
+  auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 5L, af::sym::kSymbolOne);
+  ASSERT_NE(handle.indirect_load, nullptr);
+  const auto *a0 = graph.FindAxis(handle.a0);
+  ASSERT_NE(a0, nullptr);
+  EXPECT_TRUE(af::SymbolicUtils::StaticCheckEq(a0->size, af::sym::kSymbolOne) == af::TriBool::kTrue);
+  std::vector<af::AxisId> outer_subset;
+  EXPECT_FALSE(TryExcludeBroadcastProjectionAxes(graph, handle.indirect_load, outer_subset));
+  EXPECT_TRUE(outer_subset.empty());
 }
 
 // [R5 触发硬约束] 源视图连续（无广播）时前缀切分可折叠，不启用轴子集切分（零改动路径）。

@@ -222,6 +222,10 @@ class TilingLib {
   void GenCallCubeTilingCacheWrite(std::stringstream &ss, const std::vector<std::string> &dynamic_shape_vars) const;
   std::string GenPlainInductorTilingTail(const ::ascir::FusedScheduledResult &elemwise_schedule_result,
                                          codegen::PgoShapeStringStream &pgo_shape_dim, const std::string &tiling) const;
+  // [P1-2] fused 组 policy TBuf 的 UB 预留：只在 torch（inductor）路径的 tiling UB 上限上扣减，GE 路径产物不变。
+  uint32_t ComputeFusedPolicyReserveBytes(const ::ascir::FusedScheduledResult &fused_schedule_result) const;
+  std::string GenInductorPolicyReserveDeduct(const ::ascir::FusedScheduledResult &fused_schedule_result,
+                                             const std::string &indent) const;
   // codegen_tiling_inductor_topn.cpp: candidate protocol, selection and multi-group performance aggregation.
   std::string GenGetTopnSolutionsFuncForInductor(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                                  const std::string &tiling, bool use_measured_perf = false,
@@ -288,7 +292,8 @@ class TilingLib {
   void GenPgoAutofuseTilingSignature(std::stringstream &ss, codegen::PgoShapeStringStream &pgo_shape_dim,
                                      const std::string &tiling) const;
   void GenPgoAutofuseTilingLimits(std::stringstream &ss, codegen::PgoShapeStringStream &pgo_shape_dim,
-                                  bool is_inductor_scene, bool track_config) const;
+                                  bool is_inductor_scene, bool track_config,
+                                  const std::string &policy_reserve_deduct) const;
   void GenPgoAutofuseTilingPgoWorkspace(std::stringstream &ss, bool track_config) const;
   void GenPgoAutofuseTilingPgoSelect(const ::ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss,
                                      bool track_config) const;

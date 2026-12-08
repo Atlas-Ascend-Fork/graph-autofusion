@@ -1053,12 +1053,12 @@ static bool HasShapeValidatingConsumerForTensorMerge(const af::AscNodePtr &node)
   return false;
 }
 
-// [R5 同源镜像] 节点全部输出视图在给定轴组上的物理连续性（子序列相邻轴满足
-// stride_i == repeat_{i+1} * stride_{i+1}，子序列成员 <= 1 视为连续）。镜像
-// schedule.cpp IsOutputViewContinuousForMerge（修改需两处同步）。归一化期预判与
-// 调度期拒绝判定共用同一口径，保证枚举范围内"预判必败 <=> 调度拒绝"成立。
-static bool IsOutputViewContinuousOnAxes(const af::AscNodePtr &node, const std::vector<af::AxisId> &axes) {
-  const std::set<af::AxisId> axis_set(axes.begin(), axes.end());
+// [R5 同源镜像] 节点全部输出视图在给定轴组上的物理连续性。与 schedule.cpp IsOutputViewContinuousForMerge
+// 共用 AxisUtils::IsContinuousForMerge（调度轴尺寸为 1 的退化轴不参与；轴尺寸大于 1 的广播轴仍为
+// 有效轴，零步长与正跨度不相等即不连续），本包装器额外校验视图成员等长。归一化期预判与调度期拒绝
+// 判定共用同一口径，保证枚举范围内"预判必败 <=> 调度拒绝"成立。
+static bool IsOutputViewContinuousOnAxes(const af::AscNodePtr &node, const std::vector<af::AxisId> &axes,
+                                         const std::set<int64_t> &unit_axes) {
   for (const auto &output : node->outputs()) {
     if (output == nullptr) {
       continue;
@@ -1067,21 +1067,8 @@ static bool IsOutputViewContinuousOnAxes(const af::AscNodePtr &node, const std::
     if (attr.axis.size() != attr.repeats.size() || attr.axis.size() != attr.strides.size()) {
       return false;
     }
-    std::vector<af::Expression> repeats;
-    std::vector<af::Expression> strides;
-    for (size_t axis_index = 0UL; axis_index < attr.axis.size(); ++axis_index) {
-      if (axis_set.count(attr.axis[axis_index]) != 0UL) {
-        repeats.emplace_back(attr.repeats[axis_index]);
-        strides.emplace_back(attr.strides[axis_index]);
-      }
-    }
-    if (repeats.size() <= 1UL) {
-      continue;
-    }
-    for (size_t i = 0UL; i + 1UL < repeats.size(); ++i) {
-      if (af::SymbolicUtils::StaticCheckEq(strides[i], repeats[i + 1UL] * strides[i + 1UL]) != af::TriBool::kTrue) {
-        return false;
-      }
+    if (!af::AxisUtils::IsContinuousForMerge({attr.axis, attr.repeats, attr.strides}, axes, unit_axes)) {
+      return false;
     }
   }
   return true;
@@ -1199,9 +1186,10 @@ bool TryExcludeBroadcastProjectionAxes(af::AscGraph &graph, const af::AscNodePtr
     return false;
   }
   // 步骤 1：前缀组折叠可行性（与调度拒绝判定同源）。全部节点可折叠 → 零改动退出。
+  const auto unit_axes = af::AxisUtils::CollectUnitSizeAxes(graph, prefix_axes);
   bool prefix_fatal = false;
   for (const auto &node : merge_check_nodes) {
-    if (!IsOutputViewContinuousOnAxes(node, prefix_axes) && HasShapeValidatingConsumerForTensorMerge(node)) {
+    if (!IsOutputViewContinuousOnAxes(node, prefix_axes, unit_axes) && HasShapeValidatingConsumerForTensorMerge(node)) {
       prefix_fatal = true;
       break;
     }
@@ -1294,9 +1282,10 @@ size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_in
   // axis=0 时轴前缀为空，boundary=0 会让 BuildAxisViewByBoundary 生成合成单轴（size=1），
   // IL 的输入/输出整体落入 inner 全量视图，静态全量驻留估算超平台 UB，SK 被
   // StaticUbTemplateFilter 淘汰；输出视图连续时改用输出 rank，outer 为完整输出视图。
-  // 不连续视图（如尺寸为 1 的首轴 stride 为 0）在调度期无法合并到模板 outer 轴，输出张量
-  // 停留在原轴空间：actual_size 恒为整行宽，而 outer 逐元素枚举输出，单次调用的驻留与写入
-  // 都会越出 tile，此时保持 boundary=axis_index。
+  // 不连续视图在调度期无法合并到模板 outer 轴，输出张量停留在原轴空间：actual_size 恒为整行宽，
+  // 而 outer 逐元素枚举输出，单次调用的驻留与写入都会越出 tile，此时保持 boundary=axis_index。
+  // 尺寸为 1 的首轴 stride 为 0 的视图在此同样判为不连续（IsOutputViewContinuous 不豁免退化轴）：
+  // 调度期该轴已可合并，但 SK boundary 的取值保持既有保守行为。
   // 输出 rank 作 boundary 时 SK 的固定 tile 切分使 outer 逐元素枚举（每次 IndirectLoadSk
   // 调用 actual_size=1），而 IndirectLoadSk 要求 index 在 UB 按 gather 轴完整驻留、以
   // axis_coord 直接寻址（index.GetValue(axis_coord * stride)）。index 逻辑视图非标量广播（多行

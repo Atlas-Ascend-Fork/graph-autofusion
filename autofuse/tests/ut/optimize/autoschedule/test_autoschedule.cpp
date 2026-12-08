@@ -2204,6 +2204,57 @@ static bool InsertStridedIndexElement(af::AscGraph &graph) {
          af::GraphUtils::AddEdge(index_abs_node->GetOutDataAnchor(0), indirect_in) == ge::GRAPH_SUCCESS;
 }
 
+// [dy_023 回归] 输出链各节点视图前补一根退化首轴（调度轴尺寸 1、视图 repeat=1、stride=0，对齐前端对
+// size=1 轴的 stride 约定，如 index 长度为 1 的 gather 输出首轴），gather 轴下标随之后移；表输入链
+// 同位补一根真实首轴（IL 校验要求表/index/输出 rank 相等）；归约后节点（Sum/Store/Output）保留行距为 1。
+static void PrependViewAxis(const af::AscNodePtr &node, const af::AxisId axis_id, const af::Expression &repeat,
+                            const af::Expression &stride) {
+  auto &attr = node->outputs()[0]->attr;
+  attr.axis.insert(attr.axis.begin(), axis_id);
+  attr.repeats.insert(attr.repeats.begin(), repeat);
+  attr.strides.insert(attr.strides.begin(), stride);
+  node->attr.sched.axis.insert(node->attr.sched.axis.begin(), axis_id);
+}
+
+static bool IsViewMissing(const af::AscNodePtr &node) {
+  return node == nullptr || node->outputs().empty();
+}
+
+static bool InsertDegenerateLeadingAxis(af::AscGraph &graph) {
+  const std::vector<af::AscNodePtr> nodes = {
+      graph.FindNode("dual_index"),          graph.FindNode("dual_index_load"), graph.FindNode("dual_indirect_load0"),
+      graph.FindNode("dual_indirect_load1"), graph.FindNode("dual_merge_add"),  graph.FindNode("dual_sum"),
+      graph.FindNode("dual_store"),          graph.FindNode("dual_output")};
+  const std::vector<af::AscNodePtr> table_nodes = {graph.FindNode("dual_x0"), graph.FindNode("dual_input_load0"),
+                                                   graph.FindNode("dual_x1"), graph.FindNode("dual_input_load1")};
+  if (std::any_of(nodes.begin(), nodes.end(), IsViewMissing) ||
+      std::any_of(table_nodes.begin(), table_nodes.end(), IsViewMissing)) {
+    return false;
+  }
+  const auto zg = graph.CreateAxis("zg", One);
+  for (const auto &node : nodes) {
+    PrependViewAxis(node, zg.id, One, Zero);
+  }
+  const af::Expression table_rows = table_nodes.front()->outputs()[0]->attr.repeats[0];
+  const auto zt = graph.CreateAxis("zt", table_rows);
+  for (const auto &node : table_nodes) {
+    const auto &attr = node->outputs()[0]->attr;
+    const af::Expression repeat = attr.repeats[0];
+    PrependViewAxis(node, zt.id, repeat, repeat * attr.strides[0]);
+  }
+  for (const auto *name : {"dual_indirect_load0", "dual_indirect_load1"}) {
+    const auto node = graph.FindNode(name);
+    if (node == nullptr || node->attr.ir_attr == nullptr) {
+      return false;
+    }
+    auto *ir_attr = node->attr.ir_attr->DownCastTo<af::ascir_op::IndirectLoad::AscIndirectLoadIrAttrDef>();
+    if (ir_attr == nullptr || ir_attr->SetAxis(2L) != af::SUCCESS) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool SetStridedInputPrePath(af::AscGraph &graph) {
   const std::vector<af::AscNodePtr> input_path = {graph.FindNode("x"), graph.FindNode("input_load"),
                                                   graph.FindNode("input_abs")};
@@ -2294,6 +2345,26 @@ static std::vector<af::AxisId> GetAxisOrigins(af::AscGraph &graph, af::AxisId ax
   return origins;
 }
 
+// [dy_023 回归] 调度后节点的 tensor 视图不再直接包含被合并的两根原轴（退化首轴 + 行轴；内轴可保留），
+// 且二者合并出的模板轴（含其切分轴）至少出现一次。
+static void ExpectLeadingAxesMerged(af::AscGraph &scheduled_graph, const char *name,
+                                    const std::vector<af::AxisId> &original_axis) {
+  const auto node = scheduled_graph.FindNode(name);
+  ASSERT_NE(node, nullptr);
+  ASSERT_EQ(node->outputs().size(), 1UL);
+  std::vector<af::AxisId> merged_origins = {original_axis[0U], original_axis[1U]};
+  std::sort(merged_origins.begin(), merged_origins.end());
+  size_t merged_axis_count = 0UL;
+  for (const auto axis_id : node->outputs()[0]->attr.axis) {
+    EXPECT_EQ(std::find(merged_origins.begin(), merged_origins.end(), axis_id), merged_origins.end())
+        << name << " merged axes must leave the unmerged axis space";
+    if (GetAxisOrigins(scheduled_graph, axis_id) == merged_origins) {
+      ++merged_axis_count;
+    }
+  }
+  EXPECT_GT(merged_axis_count, 0UL) << name << " degenerate leading axis must merge into the row axis";
+}
+
 namespace optimize {
 class AutoSchedulerUT : public ::testing::Test {
  protected:
@@ -2366,6 +2437,44 @@ TEST_F(AutoSchedulerUT, DualGatherAliasPostReduceGroupSimtSchedulesWithoutVector
   }
   EXPECT_TRUE(chain_view_has_tile_inner) << "chain vectorized view must carry the tile-inner axis (k).";
   ASSERT_EQ(chain_view.vectorized_axis.size(), chain_view.vectorized_strides.size());
+}
+
+TEST_F(AutoSchedulerUT, DualGatherLeadingDegenerateAxisGroupSimtMergesTensorView) {
+  // [dy_023 回归] 前端约定 size=1 的轴 stride 记 0（index 长度为 1 时 gather 输出首轴即退化轴）。
+  // 组 SIMT 候选的 outer=[退化首轴, 行轴] 做 tensor merge 时，逐对字面的连续性判据
+  // （strides[i] == repeats[i+1] * strides[i+1]）把 0 == rows * width 判为不连续，IL 输出与
+  // 归并链节点（带 shape 校验消费者）全部 UNSUPPORTED，候选在调度期被丢弃。退化轴不贡献物理
+  // 位置、不参与判定：调度成功，且 IL 与归并链的 tensor 视图合并进模板轴空间。
+  auto graph = BuildDualGatherAutoScheduleGraph(false, true);
+  ASSERT_TRUE(InsertDegenerateLeadingAxis(graph));
+  IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> candidates;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, candidates, score_functions), af::SUCCESS);
+  const auto simt = std::find_if(candidates.begin(), candidates.end(), [](const af::AscGraph &candidate) {
+    const auto il0 = candidate.FindNode("dual_indirect_load0");
+    return il0 != nullptr && ascir::GetTemplateIdOrDefault(*il0) == ascir::TemplateId::kIndirectLoadSimt;
+  });
+  ASSERT_NE(simt, candidates.end());
+  std::map<std::string, std::vector<af::AxisId>> original_views;
+  for (const auto *name : {"dual_indirect_load0", "dual_merge_add"}) {
+    const auto node = simt->FindNode(name);
+    ASSERT_NE(node, nullptr);
+    ASSERT_EQ(node->outputs().size(), 1UL);
+    const auto &attr = node->outputs()[0]->attr;
+    ASSERT_EQ(attr.axis.size(), 3UL);
+    ASSERT_EQ(af::SymbolicUtils::StaticCheckEq(attr.repeats[0], One), af::TriBool::kTrue);
+    ASSERT_EQ(af::SymbolicUtils::StaticCheckEq(attr.strides[0], Zero), af::TriBool::kTrue);
+    original_views.emplace(name, attr.axis);
+  }
+
+  std::vector<autoschedule::AutoScheduleOutput> results;
+  AutoSchedule autoschedule(*simt, results);
+  ASSERT_EQ(autoschedule.DoAutoSchedule(), af::SUCCESS);
+  ASSERT_EQ(results.size(), 1UL);
+  for (const auto &[name, original_axis] : original_views) {
+    ExpectLeadingAxesMerged(results[0].scheduled_graph, name.c_str(), original_axis);
+  }
 }
 
 TEST_F(AutoSchedulerUT, IndirectLoadSolvedTileTilingGeneratesOnlyTemplateOuterCase) {

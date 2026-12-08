@@ -1038,6 +1038,34 @@ Status Loop::GenerateCachedCall(ApiCall &call, const TPipe &tpipe, const TPipe &
   return af::SUCCESS;
 }
 
+Status Loop::GenerateHoistedPreambles(const TPipe &tpipe, std::vector<ascir::AxisId> &current_axis,
+                                      const ComputeStage stage, std::stringstream &ss) const {
+  if (this->axis_id != af::kIdNone) {
+    current_axis.push_back(this->axis_id);
+  }
+  for (const auto &body : this->bodys) {
+    if (body.type == LoopType::LOOP) {
+      GE_CHK_STATUS_RET(body.loop->GenerateHoistedPreambles(tpipe, current_axis, stage, ss),
+                        "Generate hoisted call preambles of nested loop failed");
+      continue;
+    }
+    // 与 GenerateBody / GenerateCallBody 的发射条件同口径：本 stage 不发射的调用不出前导段。
+    const ApiCall *call = body.call;
+    if (call == nullptr || call->unit == af::ComputeUnit::kUnitNone || call->skip_api_emit ||
+        call->api_call_context.scene == ApiScene::kCVFuseUBLoad || call->api_call_context.stage != stage) {
+      continue;
+    }
+    std::string preamble;
+    GE_CHK_STATUS_RET(call->GenerateHoistedPreamble(tpipe, current_axis, preamble),
+                      "Generate hoisted call preamble failed, node: %s", call->node_name.c_str());
+    ss << preamble;
+  }
+  if (this->axis_id != af::kIdNone) {
+    current_axis.pop_back();
+  }
+  return af::SUCCESS;
+}
+
 Status Loop::GenerateCallBody(const TPipe &tpipe, const TPipe *mm_queue_pipe, size_t body_index,
                               std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
                               CacheContext &cache_context) {
@@ -1584,6 +1612,9 @@ Status Loop::Generate(const Tiler &tiler, const TPipe &tpipe, std::string &resul
     ss << "uint32_t reduce_dim_a;" << std::endl;
     ss << "float dimr_recip;" << std::endl;
   }
+  // [循环不变前导段] 调用的 tile 不变量初始化（如 fused policy TBuf 的 InitBuffer）在循环嵌套
+  // 之外发射：逐 tile 调用形态的调用体位于 tile 循环内，InitBuffer 会按迭代重复消耗 UB 预算。
+  GE_CHK_STATUS_RET(GenerateHoistedPreambles(tpipe, current_axis, stage, ss), "Generate hoisted call preambles failed");
   GE_CHK_STATUS_RET(this->GenerateLoop(tiler, tpipe, current_axis, ss, cache_context), "Generate loop failed");
   result = ss.str();
   return af::SUCCESS;
@@ -1785,6 +1816,14 @@ Status ApiCall::GenerateFuncDefinition(const TPipe &tpipe, const Tiler &tiler, s
   (void)tpipe;
   (void)tiler;
   (void)ss;
+  return af::SUCCESS;
+}
+
+Status ApiCall::GenerateHoistedPreamble(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                        std::string &result) const {
+  (void)tpipe;
+  (void)current_axis;
+  result.clear();
   return af::SUCCESS;
 }
 

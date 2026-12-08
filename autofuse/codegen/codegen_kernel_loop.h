@@ -103,6 +103,12 @@ class ApiCall {
                              std::string &result) const;
   virtual Status Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                           std::string &result) const;
+  // [循环不变前导段] 调用的 tile 不变量附属代码：由 Loop 在循环嵌套之外（kernel 作用域）每
+  // kernel 发射一次，Generate 的调用体只引用前导段定义的名字。逐 tile 调用形态下调用体位于
+  // tile 循环内，只允许执行一次的初始化（如 TBuf InitBuffer）不能随调用体进循环。current_axis
+  // 取调用所在循环链（与调用点同序）。默认无前导段。
+  virtual Status GenerateHoistedPreamble(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                         std::string &result) const;
   virtual Status GenerateMacro(std::string &result) const {
     (void)result;
     return af::SUCCESS;
@@ -206,6 +212,10 @@ struct Loop {
   Status GenerateCachedCall(ApiCall &call, const TPipe &tpipe, const TPipe &call_tpipe,
                             std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
                             CacheContext &cache_context) const;
+  // [循环不变前导段] 按循环树 DFS 收集本 stage 将发射的调用并发射其前导段（current_axis 取
+  // 调用所在循环链）。
+  Status GenerateHoistedPreambles(const TPipe &tpipe, std::vector<ascir::AxisId> &current_axis, ComputeStage stage,
+                                  std::stringstream &ss) const;
   void GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, const Axis &axis, std::stringstream &ss,
                                 CacheContext &cache_context) const;
   bool IsFindInUsedCalls(const ApiCall *call) const;

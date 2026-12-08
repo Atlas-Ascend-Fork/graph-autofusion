@@ -674,6 +674,104 @@ TEST(Ascir_AxisOperations, ApplyMerge_OnNode_WillMergeNodeAxis) {
   EXPECT_EQ(result_op.outputs[0].strides[0], 1);
 }
 
+TEST(Ascir_AxisOperations, ApplyTensorAxisMerge_WithDegenerateAxis_WillMergeEffectiveAxes) {
+  // 退化轴（调度轴尺寸为 1、repeat=1，如前端对其记 stride 0）索引恒 0、不贡献物理位置：首/中/尾
+  // 位置的退化轴不参与连续性判定，merged repeat 为全组乘积、stride 取最后一个非退化轴。
+  auto graph = CreateTestGraph();
+
+  auto s1 = graph.CreateSizeVar("s1");
+  auto s2 = graph.CreateSizeVar("s2");
+  auto z0 = graph.CreateAxis("z0", 1);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", 1);
+  auto z3 = graph.CreateAxis("z3", s2);
+  auto z4 = graph.CreateAxis("z4", 1);
+
+  Data data("test_op");
+
+  data.attr.sched.axis = {z0.id, z1.id, z2.id, z3.id, z4.id};
+  data.y.axis = {z0.id, z1.id, z2.id, z3.id, z4.id};
+  data.y.repeats = {1, s1, 1, s2, 1};
+  data.y.strides = {0, s2, 0, 1, 0};
+  graph.SetInputs({data});
+
+  auto result_op = graph.Find("test_op");
+
+  auto z_new = graph.MergeAxis({z0.id, z1.id, z2.id, z3.id, z4.id});
+  graph.ApplySchedAxisMerge(result_op, z_new.id, {z0.id, z1.id, z2.id, z3.id, z4.id});
+  graph.ApplyTensorAxisMerge(result_op, z_new.id, {z0.id, z1.id, z2.id, z3.id, z4.id});
+
+  EXPECT_EQ(result_op.attr.sched.axis[0], z_new.id);
+  EXPECT_EQ(result_op.outputs[0].axis[0], z_new.id);
+  EXPECT_EQ(result_op.outputs[0].repeats[0], z1.size * z3.size);
+  EXPECT_EQ(result_op.outputs[0].strides[0], 1);
+}
+
+TEST(Ascir_AxisOperations, ApplyTensorAxisMerge_EffectiveAxesNotContinuous_WillKeepTensorView) {
+  // 退化轴不参与判定，但相邻有效轴行距（s1 与 s2）无法静态证明相等（TriBool::kUnknown，按不连续
+  // 保守处理）时仍跳过 tensor 合并，视图保持原轴空间。
+  auto graph = CreateTestGraph();
+
+  auto s1 = graph.CreateSizeVar("s1");
+  auto s2 = graph.CreateSizeVar("s2");
+  auto z0 = graph.CreateAxis("z0", 1);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+
+  Data data("test_op");
+
+  data.attr.sched.axis = {z0.id, z1.id, z2.id};
+  data.y.axis = {z0.id, z1.id, z2.id};
+  data.y.repeats = {1, s1, s2};
+  data.y.strides = {0, s1, 1};
+  graph.SetInputs({data});
+
+  auto result_op = graph.Find("test_op");
+
+  auto z_new = graph.MergeAxis({z0.id, z1.id, z2.id});
+  graph.ApplySchedAxisMerge(result_op, z_new.id, {z0.id, z1.id, z2.id});
+  graph.ApplyTensorAxisMerge(result_op, z_new.id, {z0.id, z1.id, z2.id});
+
+  EXPECT_EQ(result_op.attr.sched.axis[0], z_new.id);
+  EXPECT_EQ(result_op.outputs[0].axis.size(), 3U);
+  EXPECT_EQ(result_op.outputs[0].axis[0], z0.id);
+  EXPECT_EQ(result_op.outputs[0].axis[1], z1.id);
+  EXPECT_EQ(result_op.outputs[0].axis[2], z2.id);
+  EXPECT_EQ(result_op.outputs[0].repeats[1], z1.size);
+  EXPECT_EQ(result_op.outputs[0].strides[1], z1.size);
+}
+
+TEST(Ascir_AxisOperations, ApplyTensorAxisMerge_ViewBroadcastOnNonUnitAxis_WillKeepTensorView) {
+  // 视图 repeat=1、stride=0 但调度轴尺寸不为 1（广播源，窗口内重读同一份）：merged 单轴的线性寻址
+  // 装不下其读取模式，退化轴豁免不适用，仍按不连续跳过 tensor 合并。
+  auto graph = CreateTestGraph();
+
+  auto s0 = graph.CreateSizeVar("s0");
+  auto s1 = graph.CreateSizeVar("s1");
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+
+  Data data("test_op");
+
+  data.attr.sched.axis = {z0.id, z1.id};
+  data.y.axis = {z0.id, z1.id};
+  data.y.repeats = {1, s1};
+  data.y.strides = {0, 1};
+  graph.SetInputs({data});
+
+  auto result_op = graph.Find("test_op");
+
+  auto z_new = graph.MergeAxis({z0.id, z1.id});
+  graph.ApplySchedAxisMerge(result_op, z_new.id, {z0.id, z1.id});
+  graph.ApplyTensorAxisMerge(result_op, z_new.id, {z0.id, z1.id});
+
+  EXPECT_EQ(result_op.attr.sched.axis[0], z_new.id);
+  EXPECT_EQ(result_op.outputs[0].axis.size(), 2U);
+  EXPECT_EQ(result_op.outputs[0].axis[0], z0.id);
+  EXPECT_EQ(result_op.outputs[0].axis[1], z1.id);
+  EXPECT_EQ(result_op.outputs[0].repeats[0], 1);
+}
+
 TEST(Ascir_AxisOperations, ApplyMergeWithoutOriginal_OnNode_WillMergeNodeAxis) {
   auto graph = CreateTestGraph();
 

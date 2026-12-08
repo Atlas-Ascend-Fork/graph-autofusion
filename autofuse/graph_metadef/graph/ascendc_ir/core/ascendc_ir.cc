@@ -24,6 +24,7 @@
 #include "graph/attribute_group/attr_group_shape_env.h"
 #include "graph/symbolizer/symbolic_utils.h"
 #include "graph/attribute_group/attr_group_symbolic_desc.h"
+#include "utils/axis_utils.h"
 
 namespace af {
 namespace {
@@ -671,43 +672,34 @@ bool AscGraphImpl::DoCopyAscNodeTensorAttr(const AscNodePtr &src_node, AscNodePt
   return true;
 }
 
-// original中的轴不连续时没法做合轴
-// 判断轴是否连续 stride_i == repeat_{i+1} * stride_{i+1}
+// original中的轴不连续时没法做合轴；连续性判据与 MergeView 同源（AxisUtils::IsContinuousForMerge，
+// 调度轴尺寸为 1 的退化轴不参与）
 bool AscGraphImpl::CheckContinuous(const AscNodePtr &node, const uint32_t tensor_index,
-                                   const std::vector<int64_t> &original) {
-  std::vector<Expression> repeats;
-  std::vector<Expression> strides;
-  std::set<int64_t> original_set(original.begin(), original.end());
+                                   const std::vector<int64_t> &original, const std::set<int64_t> &unit_axes) {
+  const std::set<int64_t> original_set(original.begin(), original.end());
   std::set<int64_t> merge_axis_set;
-  auto axis = node->outputs[tensor_index].attr.axis;
-  for (uint32_t axis_index = 0U; axis_index < axis.size(); axis_index++) {
-    if (original_set.find(axis[axis_index]) != original_set.end()) {
-      repeats.emplace_back(node->outputs[tensor_index].attr.repeats[axis_index]);
-      strides.emplace_back(node->outputs[tensor_index].attr.strides[axis_index]);
-      merge_axis_set.emplace(axis[axis_index]);
+  for (const auto axis_id : node->outputs[tensor_index].attr.axis) {
+    if (original_set.count(axis_id) != 0U) {
+      merge_axis_set.emplace(axis_id);
     }
   }
   GE_ASSERT_TRUE(merge_axis_set.size() == original_set.size() || merge_axis_set.empty(),
                  "node {%s}'s output[%u] has axis %s but origin is %s", node->GetNamePtr(), tensor_index,
-                 ViewMemberToString(axis).c_str(), ViewMemberToString(original).c_str());
-  if (repeats.size() <= 1U) {
-    return true;
-  }
-  for (uint32_t i = 0U; i < repeats.size() - 1; i++) {
-    auto post_stride = repeats[i + 1] * strides[i + 1];
-    if (SymbolicUtils::StaticCheckEq(strides[i], post_stride) != TriBool::kTrue) {
-      GELOGD("strides of %u is %s but {repeats * strides} of %u is %s", i, strides[i].Str().get(), i + 1,
-             post_stride.Str().get());
-      return false;
-    }
-  }
-  return true;
+                 ViewMemberToString(node->outputs[tensor_index].attr.axis).c_str(),
+                 ViewMemberToString(original).c_str());
+  return AxisUtils::IsContinuousForMerge(
+      {node->outputs[tensor_index].attr.axis, node->outputs[tensor_index].attr.repeats,
+       node->outputs[tensor_index].attr.strides},
+      original, unit_axes);
 }
 
 bool AscGraphImpl::DoApplyTensorAxisMerge(const AscNodePtr &node, const int64_t merged_axis_id,
                                           const std::vector<int64_t> &original) {
+  const auto graph_attr_group_ptr = GetOrCreateGraphAttrsGroup();
+  GE_ASSERT_NOTNULL(graph_attr_group_ptr);
+  const auto unit_axes = AxisUtils::CollectUnitSizeAxes(graph_attr_group_ptr->axis, original);
   for (uint32_t i = 0; i < node->GetAllOutDataAnchorsSize(); i++) {
-    if (!CheckContinuous(node, i, original)) {
+    if (!CheckContinuous(node, i, original, unit_axes)) {
       GELOGW("%s's [%u]th output's view is not continuous.", node->GetNamePtr(), i);
       continue;
     }

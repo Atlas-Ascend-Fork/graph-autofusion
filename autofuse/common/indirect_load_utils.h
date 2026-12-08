@@ -635,6 +635,10 @@ struct SimtFusedMergeInfo {
   uint32_t member_count = 0U;
   uint32_t side_load_count = 0U;
   uint32_t chain_node_count = 0U;
+  // [P1-2] policy TBuf 的 UB 预留上界（见 SimtFusedPolicyUbReserveBytes）：torch（inductor）
+  // 路径的 tiling 在 UB 上限上扣减它（GE 路径不扣），codegen 发射侧断言实配不超过它。
+  // 成员 lowering metadata 终态后由 UpdateSimtFusedPolicyUbReserve 写入；0 = 不做 fused 发射（不分配 TBuf）。
+  uint32_t policy_ub_reserve_bytes = 0U;
   // [发射计划组件] 形态判定输入与单一真值源输出：l2_structural 为压力无关的结构性
   // L2 资格（终端/可发射性/side 约束）；forward_node_count 为归并链节点数（观测/
   // 日志）；forward_chain_width 为链 DAG 宽度（峰值模型 L2 瞬时项）；demand 为
@@ -651,6 +655,30 @@ struct SimtFusedMergeInfo {
 };
 af::Status SetSimtFusedMergeInfo(const af::AscNodePtr &node, const SimtFusedMergeInfo &info);
 SimtFusedMergeInfo GetSimtFusedMergeInfo(const af::AscNodePtr &node);
+// [P1-2] fused 成员的策略布局（policy case / 偏移位宽 / rank / gather 轴）：fused 双发资格判定
+// （codegen 同发射 u64/u32 两套 body）与 policy TBuf 的 UB 预留上界的共同输入。
+struct SimtFusedMemberPolicy {
+  SimtAddressPolicy policy = SimtAddressPolicy::kRecursive;
+  SimtOffsetWidth offset_width = SimtOffsetWidth::kUint64;
+  uint32_t rank = 0U;
+  int64_t axis = -1L;
+};
+// [fused 组双发资格] 非全员 u32 偏移且全员 kEmbedding R2/A0。仅供 fused 组发射使用：
+// GenerateSimt 用同一个判定驱动 FusedBody/FusedCtx 的变体定义与调用点，调度侧用它估
+// policy UB 预留上界。与单 gather 的 SimtSupportsDualOffsetBody / DecideDualOffsetBody
+// 是两套独立发射器各自的判据（后者多出 EmbeddingBag/边界化/prepass 等排除项），
+// fused 组调用不经 GenerateSimtInvocation，二者无需同答案。
+bool SimtFusedEmitsDualOffsetBody(const std::vector<SimtFusedMemberPolicy> &members);
+// 逐 case 的 Policy/Params 布局字节数（runtime header 各 case 的字段和，不含 padding；生成侧
+// static_assert 兜底公式漂移）。offset_size 为偏移体宽度（4/8）。
+size_t SimtFusedPolicyBytes(SimtAddressPolicy policy_case, size_t rank, size_t offset_size);
+size_t SimtFusedParamsBytes(SimtAddressPolicy policy_case, size_t rank, size_t offset_size);
+// [P1-2] policy TBuf 的 UB 预留上界：内核实配 = Σ变体 Σ组 sizeof(Policy)，同组成员 Policy 类型
+// 相同（组数 ≤ 成员数）；变体只有单宽度（全员 u32 → 4B，否则 8B）与双发（u64 + u32 两套）两种，
+// 故上界 = Σ成员 bytes(主体宽度) + [双发] Σ成员 bytes(4B)。
+uint32_t SimtFusedPolicyUbReserveBytes(const std::vector<SimtFusedMemberPolicy> &members);
+// 按成员 lowering metadata（须已终态）落定 fused primary 的 policy UB 预留，写回其 merge_info。
+af::Status UpdateSimtFusedPolicyUbReserve(const af::AscGraph &graph, const af::AscNodePtr &fused_primary);
 // 归并树 side GM load 的判定与寻址元数据构建（调用方在各自当前图上执行——调度期门控与
 // codegen 期重建各调一次，分类/视图取自当前节点，防两份图副本间的视图漂移）。
 // IsSimtDirectGmLoadNode：Load 或 direct-gm Nddma（evaluator 可直读的 GM 边界节点）。
