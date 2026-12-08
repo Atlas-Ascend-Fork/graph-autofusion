@@ -253,6 +253,10 @@ bool IsNodeFirstInputScalar(const AscNode &node) {
   return IsScalarInputType(node.GetInDataNodes().at(0)->GetType());
 }
 
+bool IsNodeSecondInputScalar(const AscNode &node) {
+  return node.GetInDataNodes().size() > 1UL && IsScalarInputType(node.GetInDataNodes().at(1)->GetType());
+}
+
 bool IsScalarInput(const std::vector<af::Expression> &repeats) {
   return std::all_of(repeats.begin(), repeats.end(), [](const af::Expression &repeat) {
     return SymbolicUtils::StaticCheckEq(repeat, af::Symbol(1)) == TriBool::kTrue;

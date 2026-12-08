@@ -87,13 +87,43 @@ Status BinaryApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
          << tpipe.tiler.TensorVectorizedOffset(current_axis, y) << "], " << x1 << "["
          << tpipe.tiler.TensorVectorizedOffset(current_axis, x1) << "], "
          << "(" << dtype_name << ")" << x2.GetScalarValue() << ", " << x1.actual_size << ");" << std::endl;
-    } else {
+    } else if (scalar_api_dtype_supported_) {
       ss << this->api_name_ << "s(";
       ss << y << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, y) << "], ";
       ss << x1 << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, x1) << "], ";
       ss << "(" << dtype_name << ")" << x2.GetScalarValue() << ", ";
       ss << x1.actual_size;
       ss << ");" << std::endl;
+    } else {
+      // 标量版接口不支持该 dtype：先把标量 Duplicate 到临时缓冲，再调用张量版接口
+      GE_ASSERT_TRUE(id != -1L, "BinaryApiCall cannot find tmp buffer id to use.");
+      GE_CHK_STATUS_RET(this->SetSemanticFeature(ascgen_utils::template_semantic::kScalarExpand),
+                        "Set semantic feature for node[%s] failed", this->node_name.c_str());
+      const std::string tmp_tensor =
+          tpipe.tmp_buf.name + "_" + std::to_string(id) + ".template ReinterpretCast<" + dtype_name + ">()";
+      const std::string scalar_value = "(" + dtype_name + ")" + x2.GetScalarValue();
+      if (IsCVFusionStage(this->api_call_context) || tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse) {
+        // CV UBFuse 下 y.actual_size 是按输出 dtype 对齐的物理长度，临时缓冲却按逻辑元素数申请；
+        // 标量只展开一行(curAivN 个元素)，再按物理行距逐行调用张量版接口
+        const std::string output_stride = GenBlockAlignNExpr(y, "curAivN");
+        const std::string input_stride =
+            (tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse && x1.id == tpipe.cube_output_tensor_id)
+                ? std::string("curAlignN")
+                : GenBlockAlignNExpr(x1, "curAivN");
+        ss << y.actual_size << " = curAivM * " << output_stride << ";" << std::endl;
+        ss << "AscendC::Duplicate(" << tmp_tensor << ", " << scalar_value << ", ConvertToUint32(curAivN));"
+           << std::endl;
+        ss << "for (uint32_t cv_row = 0; cv_row < ConvertToUint32(curAivM); cv_row++) {" << std::endl;
+        ss << "  " << this->api_name_ << "(" << y << "[cv_row * ConvertToUint32(" << output_stride << ")], " << x1
+           << "[cv_row * ConvertToUint32(" << input_stride << ")], " << tmp_tensor << ", ConvertToUint32(curAivN));"
+           << std::endl;
+        ss << "}" << std::endl;
+      } else {
+        ss << "AscendC::Duplicate(" << tmp_tensor << ", " << scalar_value << ", " << y.actual_size << ");" << std::endl;
+        ss << this->api_name_ << "(" << y << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, y) << "], " << x1
+           << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, x1) << "], " << tmp_tensor << ", "
+           << y.actual_size << ");" << std::endl;
+      }
     }
   } else {  // 两个输入都不是Scalar
     if (IsCVFusionStage(this->api_call_context) || tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse) {
@@ -217,6 +247,9 @@ Status BinaryApiCall::BrcInlineGenerate(const TPipe &tpipe, const std::vector<as
 Status BinaryApiCall::Init(const ascir::NodeView &node) {
   GE_CHK_STATUS_RET(ApiCall::Init(node));
   generalized_brc_inline_scene = IsGeneralizeBrcInlineScene(node, input_idx_2_brc_inline);
+  // 取不到算子实现时保持原有的生成方式
+  const auto &impl = ascgen_utils::GetAscIrCodegenImpl(node->GetType());
+  scalar_api_dtype_supported_ = impl == nullptr || impl->IsScalarInputDtypeSupported(*node);
   return af::SUCCESS;
 }
 
