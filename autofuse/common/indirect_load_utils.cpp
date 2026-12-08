@@ -1397,17 +1397,16 @@ bool TryAccumulateStaticOffset(const af::Expression &size_expr, const af::Expres
          !ge::AddOverflow(offset, dim_offset, offset);
 }
 
+// [span 坐标系] policy span 必须与 kernel 侧 Index()/output_offset 的全局输出坐标
+// 分解同构：列分块只改变单次调用的循环范围与段基址，不改变坐标分解的 span 语义。
+// span 若换用 tile 内列块值，GetAddress 的 outer = y / output_axis_span 会得出非零
+// 组号，input_base = outer × input_axis_span 越过输入张量边界（aivec 334）。
 bool TryGetStaticSpans(const LogicalTensorView &input, const LogicalTensorView &output, size_t axis,
-                       int64_t column_tile_inner, SimtPolicyMetadata &policy) {
+                       SimtPolicyMetadata &policy) {
   uint64_t inner = 1U;
-  if (column_tile_inner > 0L) {
-    // [列分块] 边界化列分块：单次调用 inner 跨度是 tile 内列块而非整行维乘积。
-    inner = static_cast<uint64_t>(column_tile_inner);
-  } else {
-    for (size_t i = axis + 1U; i < output.sizes.size(); ++i) {
-      if (!TryBuildStaticSpan(output.sizes[i], inner, inner)) {
-        return false;
-      }
+  for (size_t i = axis + 1U; i < output.sizes.size(); ++i) {
+    if (!TryBuildStaticSpan(output.sizes[i], inner, inner)) {
+      return false;
     }
   }
   int64_t input_stride = 0L;
@@ -1589,12 +1588,10 @@ void AppendRuntimeParams(std::vector<af::Expression> &target, const std::vector<
   target.insert(target.end(), source.begin(), source.end());
 }
 
-// [列分块] 单次 SIMT 调用的 inner 跨度：列分块场景为 tile 内列块（column_tile_inner），
-// 否则为 gather 轴之后各维尺寸的乘积。
-af::Expression BuildSimtInnerSpan(const LogicalTensorView &output, size_t axis, int64_t column_tile_inner) {
-  if (column_tile_inner > 0L) {
-    return af::Symbol(column_tile_inner);
-  }
+// [span 坐标系] 单次 SIMT 调用的 inner 跨度恒为 gather 轴之后各维尺寸的乘积（全局
+// 语义，与 TryGetStaticSpans 一致）：列分块不在此改写，否则 policy span 与 kernel
+// 侧全局坐标分解不一致（GetAddress 越界）。
+af::Expression BuildSimtInnerSpan(const LogicalTensorView &output, size_t axis) {
   af::Expression inner_span = af::sym::kSymbolOne;
   for (size_t i = axis + 1U; i < output.sizes.size(); ++i) {
     inner_span = af::sym::Mul(inner_span, output.sizes[i]);
@@ -1695,8 +1692,7 @@ void AppendSimtRuntimeParams(const LogicalTensorView &input, const LogicalTensor
 
 af::Status BuildSimtPolicyMetadata(const TemplateLogicalView &logical_view, const NodePath &index_nodes, size_t axis,
                                    bool embedding_structured, bool &mixed_index_views, bool store_targets_fit_uint32,
-                                   int64_t column_tile_inner, SimtPolicyMetadata &metadata,
-                                   LogicalTensorView &policy_index_view) {
+                                   SimtPolicyMetadata &metadata, LogicalTensorView &policy_index_view) {
   const size_t rank = logical_view.input.sizes.size();
   GE_ASSERT_TRUE(rank < 64UL, "IndirectLoad SIMT rank must be smaller than 64.");
   LogicalTensorView input = logical_view.input;
@@ -1706,12 +1702,12 @@ af::Status BuildSimtPolicyMetadata(const TemplateLogicalView &logical_view, cons
   policy_index_view = index;
   const bool strided = logical_view.input.kind != IndirectLoadLayoutKind::kDense ||
                        logical_view.index.kind != IndirectLoadLayoutKind::kDense || index_broadcast_strided;
-  af::Expression inner_span = BuildSimtInnerSpan(output, axis, column_tile_inner);
+  af::Expression inner_span = BuildSimtInnerSpan(output, axis);
   const af::Expression output_axis_span = af::sym::Mul(output.sizes[axis], inner_span);
   const af::Expression input_axis_stride = input.strides[axis];
   const af::Expression input_axis_span = af::sym::Mul(input.sizes[axis], input_axis_stride);
   const bool structured = IsStructuredSimt(input, index, output, axis);
-  const bool static_spans = TryGetStaticSpans(input, output, axis, column_tile_inner, metadata);
+  const bool static_spans = TryGetStaticSpans(input, output, axis, metadata);
   SelectSimtAddressPolicy(embedding_structured, strided, structured, static_spans, rank, axis, input, index, metadata);
   SelectSimtOffsetWidth(input, index, output, store_targets_fit_uint32, static_spans, metadata);
   AppendSimtRuntimeParams(input, index, output, inner_span, output_axis_span, input_axis_stride, input_axis_span,
@@ -1995,11 +1991,9 @@ af::Status BuildSimtLoweringMetadata(const af::AscNodePtr &indirect_load, Indire
   bool mixed_index_views = false;
   const bool store_targets_fit_uint32 = StoreTargetsFitUint32(simt.output_chains, metadata.logical_view.output);
   LogicalTensorView policy_index_view;
-  const int64_t column_tile_inner = GetSimtColumnTileInner(indirect_load);
   GE_ASSERT_SUCCESS(BuildSimtPolicyMetadata(metadata.logical_view, sets.index_nodes, static_cast<size_t>(metadata.axis),
                                             metadata.access_info.can_use_simt_structured, mixed_index_views,
-                                            store_targets_fit_uint32, column_tile_inner, simt.policy,
-                                            policy_index_view));
+                                            store_targets_fit_uint32, simt.policy, policy_index_view));
   AppendSimtLoadMetadata(simt, index_load_nodes, sets.output_load_nodes, output_sources, policy_index_view,
                          metadata.logical_view.output, mixed_index_views);
   return af::SUCCESS;
@@ -2122,6 +2116,38 @@ bool PredictSimdAlignmentPadding(const af::AscNodePtr &node) {
          PredictTensorTailPadding(node->inputs()[kIndexTensorIndex]->attr);
 }
 
+namespace {
+
+// [SIMT index 闭包预计算] 调度期判定并 stash scratch 需求：CalcTmpBufSize（impl
+// 注册库）只读 ext attr，不跨库回调本库符号；codegen 期用同一 builder 再判一次
+// 决定是否发射（两处图副本结构漂移时以 tmp 缺失/白分配为安全方向）。
+// [列分块 × prepass scratch] 边界化列分块把执行行宽切成 col（< 逻辑尾轴 inner）时，
+// prepass 的整行对齐前置（CanUseSimtIndexPrepass 按 plan.inner_size 整行判定
+// row_aligned）静态不可证，codegen 期必回退 Index() 标量折叠——调度期 stash 的
+// 整行宽 scratch 是纯白分配，且以常数项顶爆 b0=Max(列块, demand) 的 UB 下界（大
+// 行宽形态 6×Align(inner×4,32) 超 UB 误杀边界化模板）。此形态不 stash：-1 tmp
+// 缺失使发射侧 find(-1L) 即拒（tmp 缺失为安全方向，与上方漂移防护同哲学）；
+// col==0（无列分块）或 col>=inner（未切小）时保持 stash 行为不变。inner_size 在
+// eligible 前置下必为正常量，GetConstValue 失败时保守走 stash（与既有行为一致）。
+af::Status FinalizeSimtIndexPrepassDemand(const af::AscNodePtr &node) {
+  SimtIndexPrepassPlan prepass_plan;
+  GE_ASSERT_SUCCESS(BuildSimtIndexPrepassPlan(*node, prepass_plan));
+  const int64_t column_tile_inner = GetSimtColumnTileInner(node);
+  int64_t prepass_inner = 0L;
+  if (prepass_plan.eligible && column_tile_inner > 0L && prepass_plan.inner_size.GetConstValue(prepass_inner) &&
+      prepass_inner > column_tile_inner) {
+    GELOGI(
+        "[IndirectLoad] Skip SIMT prepass tmp demand stash: column tile[%d] < inner[%d], "
+        "prepass row alignment is statically unprovable, node[%s].",
+        static_cast<int32_t>(column_tile_inner), static_cast<int32_t>(prepass_inner), node->GetNamePtr());
+  } else {
+    GE_ASSERT_SUCCESS(SetSimtIndexPrepassTmpDemand(node, prepass_plan));
+  }
+  return af::SUCCESS;
+}
+
+}  // namespace
+
 af::Status FinalizeLoweringMetadata(const af::AscNodePtr &node, bool &is_supported) {
   is_supported = false;
   GE_ASSERT_NOTNULL(node);
@@ -2176,12 +2202,9 @@ af::Status FinalizeLoweringMetadata(const af::AscNodePtr &node, bool &is_support
     }
     GE_ASSERT_SUCCESS(BuildSimtLoweringMetadata(node, metadata));
     GE_ASSERT_SUCCESS(ValidateSimtOutputPlan(metadata.simt));
-    // [SIMT index 闭包预计算] 调度期判定并 stash scratch 需求：CalcTmpBufSize（impl
-    // 注册库）只读 ext attr，不跨库回调本库符号；codegen 期用同一 builder 再判一次
-    // 决定是否发射（两处图副本结构漂移时以 tmp 缺失/白分配为安全方向）。
-    SimtIndexPrepassPlan prepass_plan;
-    GE_ASSERT_SUCCESS(BuildSimtIndexPrepassPlan(*node, prepass_plan));
-    GE_ASSERT_SUCCESS(SetSimtIndexPrepassTmpDemand(node, prepass_plan));
+    // [SIMT index 闭包预计算] 调度期 stash prepass scratch 需求（判定与列分块跳过
+    // 逻辑见 FinalizeSimtIndexPrepassDemand）。
+    GE_ASSERT_SUCCESS(FinalizeSimtIndexPrepassDemand(node));
   }
   GE_ASSERT_SUCCESS(SetIndirectLoadAccessInfo(node, metadata.access_info));
   GE_ASSERT_SUCCESS(SetLoweringMetadata(node, metadata));
@@ -2714,6 +2737,97 @@ SimtFusedMergeInfo GetSimtFusedMergeInfo(const af::AscNodePtr &node) {
     return {};
   }
   return node->GetOpDesc()->TryGetExtAttr(kSimtFusedMergeInfoAttr, SimtFusedMergeInfo{});
+}
+
+// 逐 case 布局（与 runtime header 各 case 的字段一一对应，生成侧 static_assert 兜底漂移）：
+//   kStaticPowerOfTwo: params 空（1）+ policy 空（1，全 constexpr 静态成员无存储）
+//   kStaticInner:      params 1×S + policy 2×S（input_axis_stride 为 constexpr 无存储）
+//   kStructuredMagic:  params 4×S + policy 7×S
+//   kEmbedding:        params shape[3R]×S + policy (shape[3R]+magic[R]+shift[R]+stride)×S
+//   kRecursive:        params shape[2R]×S + policy (shape[2R]+magic[R]+shift[R]+stride)×S
+//   kStrided:          params shape[3R]×S + policy (shape[3R]+magic/shift/magic32/shift32[4R]+stride)×S
+size_t SimtFusedPolicyBytes(const SimtAddressPolicy policy_case, const size_t rank, const size_t offset_size) {
+  switch (policy_case) {
+    case SimtAddressPolicy::kStaticPowerOfTwo:
+      return 1UL;
+    case SimtAddressPolicy::kStaticInner:
+      return 2UL * offset_size;
+    case SimtAddressPolicy::kStructuredMagic:
+      return 7UL * offset_size;
+    case SimtAddressPolicy::kEmbedding:
+      return (5UL * rank + 1UL) * offset_size;
+    case SimtAddressPolicy::kRecursive:
+      return (4UL * rank + 1UL) * offset_size;
+    default:
+      GE_ASSERT_TRUE(policy_case == SimtAddressPolicy::kStrided, "Unknown policy case %d in fused policy bytes.",
+                     static_cast<int64_t>(policy_case));
+      return (7UL * rank + 1UL) * offset_size;
+  }
+}
+
+size_t SimtFusedParamsBytes(const SimtAddressPolicy policy_case, const size_t rank, const size_t offset_size) {
+  switch (policy_case) {
+    case SimtAddressPolicy::kStaticPowerOfTwo:
+      return 1UL;
+    case SimtAddressPolicy::kStaticInner:
+      return offset_size;
+    case SimtAddressPolicy::kStructuredMagic:
+      return 4UL * offset_size;
+    case SimtAddressPolicy::kRecursive:
+      return 2UL * rank * offset_size;
+    default:
+      GE_ASSERT_TRUE(policy_case == SimtAddressPolicy::kEmbedding || policy_case == SimtAddressPolicy::kStrided,
+                     "Unknown policy case %d in fused params bytes.", static_cast<int64_t>(policy_case));
+      return 3UL * rank * offset_size;
+  }
+}
+
+bool SimtFusedEmitsDualOffsetBody(const std::vector<SimtFusedMemberPolicy> &members) {
+  bool has_uint64_offset = false;
+  for (const SimtFusedMemberPolicy &member : members) {
+    if (member.policy != SimtAddressPolicy::kEmbedding || member.rank != 2UL || member.axis != 0L) {
+      return false;
+    }
+    has_uint64_offset = has_uint64_offset || member.offset_width != SimtOffsetWidth::kUint32;
+  }
+  return has_uint64_offset;
+}
+
+uint32_t SimtFusedPolicyUbReserveBytes(const std::vector<SimtFusedMemberPolicy> &members) {
+  bool all_offset_uint32 = true;
+  for (const SimtFusedMemberPolicy &member : members) {
+    all_offset_uint32 = all_offset_uint32 && member.offset_width == SimtOffsetWidth::kUint32;
+  }
+  const size_t body_offset_size = all_offset_uint32 ? 4UL : 8UL;
+  const bool dual_offset_body = SimtFusedEmitsDualOffsetBody(members);
+  size_t bytes = 0UL;
+  for (const SimtFusedMemberPolicy &member : members) {
+    bytes += SimtFusedPolicyBytes(member.policy, member.rank, body_offset_size);
+    if (dual_offset_body) {
+      bytes += SimtFusedPolicyBytes(member.policy, member.rank, 4UL);
+    }
+  }
+  return static_cast<uint32_t>(bytes);
+}
+
+af::Status UpdateSimtFusedPolicyUbReserve(const af::AscGraph &graph, const af::AscNodePtr &fused_primary) {
+  std::vector<SimtFusedMemberPolicy> member_policies;
+  for (const std::string &member_name : GetSimtFusedMemberNames(fused_primary)) {
+    const af::AscNodePtr member = graph.FindNode(member_name.c_str());
+    GE_ASSERT_NOTNULL(member, "SIMT fused group member[%s] of primary[%s] is missing in graph[%s].",
+                      member_name.c_str(), fused_primary->GetNamePtr(), graph.GetName().c_str());
+    IndirectLoadLoweringMetadata metadata;
+    GE_ASSERT_SUCCESS(GetLoweringMetadata(member, metadata));
+    SimtFusedMemberPolicy member_policy;
+    member_policy.policy = metadata.simt.policy.policy;
+    member_policy.offset_width = metadata.simt.policy.offset_width;
+    member_policy.rank = static_cast<uint32_t>(metadata.logical_view.input.sizes.size());
+    member_policy.axis = metadata.axis;
+    member_policies.emplace_back(member_policy);
+  }
+  SimtFusedMergeInfo merge_info = GetSimtFusedMergeInfo(fused_primary);
+  merge_info.policy_ub_reserve_bytes = SimtFusedPolicyUbReserveBytes(member_policies);
+  return SetSimtFusedMergeInfo(fused_primary, merge_info);
 }
 
 constexpr char kSimtFusedMemberEmittedAttr[] = "af.internal.indirect_load.simt_fused_member_emitted";

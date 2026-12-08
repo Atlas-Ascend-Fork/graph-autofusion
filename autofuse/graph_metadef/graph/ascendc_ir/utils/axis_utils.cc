@@ -331,6 +331,56 @@ View AxisUtils::MergeView(const View &src_view, const int64_t merged_axis_id, co
   return new_view;
 }
 
+bool AxisUtils::IsContinuousForMerge(const View &src_view, const std::vector<int64_t> &original,
+                                     const std::set<int64_t> &unit_axes) {
+  const auto &axis_ids = src_view.axis_ids;
+  const auto &repeats = src_view.repeats;
+  const auto &strides = src_view.strides;
+  GE_ASSERT_EQ(axis_ids.size(), repeats.size());
+  GE_ASSERT_EQ(axis_ids.size(), strides.size());
+  const std::set<int64_t> original_set(original.begin(), original.end());
+  bool has_prev = false;
+  Expression prev_stride;
+  for (uint32_t axis_index = 0U; axis_index < axis_ids.size(); axis_index++) {
+    const auto axis_id = axis_ids[axis_index];
+    if (original_set.find(axis_id) == original_set.end()) {
+      continue;
+    }
+    // 退化轴（repeat==1 且调度轴尺寸为 1）索引恒 0，不贡献物理位置，其 stride 不参与连续性判定
+    if (unit_axes.find(axis_id) != unit_axes.end() &&
+        SymbolicUtils::StaticCheckEq(repeats[axis_index], sym::kSymbolOne) == TriBool::kTrue) {
+      continue;
+    }
+    const auto post_stride = repeats[axis_index] * strides[axis_index];
+    if (has_prev && SymbolicUtils::StaticCheckEq(prev_stride, post_stride) != TriBool::kTrue) {
+      GELOGD("stride of previous effective axis is %s but {repeats * strides} of axis[%ld] is %s",
+             prev_stride.Str().get(), static_cast<int64_t>(axis_id), post_stride.Str().get());
+      return false;
+    }
+    prev_stride = strides[axis_index];
+    has_prev = true;
+  }
+  return true;
+}
+
+std::set<int64_t> AxisUtils::CollectUnitSizeAxes(const std::vector<AxisPtr> &all_axes,
+                                                 const std::vector<int64_t> &axes) {
+  std::set<int64_t> unit_axes;
+  for (const auto axis_id : axes) {
+    if (axis_id < 0 || static_cast<size_t>(axis_id) >= all_axes.size() || all_axes[axis_id] == nullptr) {
+      continue;
+    }
+    if (SymbolicUtils::StaticCheckEq(all_axes[axis_id]->size, sym::kSymbolOne) == TriBool::kTrue) {
+      unit_axes.emplace(axis_id);
+    }
+  }
+  return unit_axes;
+}
+
+std::set<int64_t> AxisUtils::CollectUnitSizeAxes(AscGraph &graph, const std::vector<int64_t> &axes) {
+  return CollectUnitSizeAxes(graph.GetAllAxis(), axes);
+}
+
 std::pair<bool, View> AxisUtils::UpdateViewIfCrossLoop(const TransInfoRoadOfGraph &trans_info_road_of_graph,
                                                        const vector<int64_t> &input_api_sched_axes,
                                                        const vector<int64_t> &my_api_sched_axes,

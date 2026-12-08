@@ -686,6 +686,13 @@ af::Status FinalizeGroupedGraphLoweringMetadata(std::vector<ascir::ImplGraph> &g
                      "IndirectLoad lowering metadata is unsupported in grouped graph[%s], node[%s].",
                      graph.GetName().c_str(), indirect_load->GetNamePtr());
     }
+    // [P1-2] 组内全部成员的 lowering metadata 已终态：落定 fused primary 的 policy TBuf UB 预留
+    // 上界（torch 路径的 tiling 从 UB 上限扣减它，codegen 发射侧断言实配不超过它）。
+    for (const af::AscNodePtr &indirect_load : ascgen_utils::indirect_load::GetAllIndirectLoadNodes(graph)) {
+      if (ascgen_utils::indirect_load::IsSimtFusedPrimary(indirect_load)) {
+        GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::UpdateSimtFusedPolicyUbReserve(graph, indirect_load));
+      }
+    }
   }
   return af::SUCCESS;
 }

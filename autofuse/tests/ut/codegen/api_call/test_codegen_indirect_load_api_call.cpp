@@ -3085,6 +3085,149 @@ TEST(IndirectLoadApiCallTest, SimtIndexPrepassPlanFitsTmpDemandGuardsDrift) {
   EXPECT_FALSE(SimtIndexPrepassPlanFitsTmpDemand(plan, reserved));
 }
 
+// 构造 index 链可预计算（尾轴 ramp Arange + 常量加法链）的 SIMT post-reduce 图：
+// BuildSimtIndexPrepassPlan 在该图上 eligible，是列分块 stash 判定用例的公共前置。
+void BuildSimtPrepassEligibleGraph(ILTestGraph &g) {
+  BuildSimtPostReduceGraph(g);
+
+  Arange col("prepass_col");
+  col.ir_attr.SetBase(af::Symbol(0));
+  col.ir_attr.SetStep(af::Symbol(1));
+  col.attr.sched.axis = {g.z2.id, g.z3.id};
+  col.y.dtype = af::DT_INT64;
+  *col.y.axis = {g.z2.id, g.z3.id};
+  *col.y.repeats = {af::Symbol(1), g.s3};
+  *col.y.strides = {af::sym::kSymbolZero, af::sym::kSymbolOne};
+  ASSERT_NE(g.graph.AddNode(col), nullptr);
+
+  Scalar offset("prepass_offset", g.graph);
+  offset.ir_attr.SetValue("16");
+  offset.y.dtype = af::DT_INT64;
+  ASSERT_NE(g.graph.FindNode("prepass_offset"), nullptr);
+
+  Add idx_add("prepass_index_add");
+  g.graph.AddNode(idx_add);
+  idx_add.attr.sched.axis = {g.z2.id, g.z3.id};
+  *idx_add.y.axis = {g.z2.id, g.z3.id};
+  *idx_add.y.repeats = {g.s2, g.s3};
+  *idx_add.y.strides = {g.s3, af::sym::kSymbolOne};
+  idx_add.x1 = col.y;
+  idx_add.x2 = offset.y;
+  auto add_node = g.graph.FindNode("prepass_index_add");
+  ASSERT_NE(add_node, nullptr);
+  // index 链计算节点按生产侧 AnnotateSimtTemplateRoles 对 index_region 的标注补角色
+  // （非 Load/Store 一律 kSimtInlineTransform），否则 FinalizeLoweringMetadata 的
+  // ValidateSimtLoweringNode 报 no scalar evaluator role；Arange/Scalar 天然豁免。
+  ASSERT_EQ(SetTemplateRole(add_node, TemplateRole::kSimtInlineTransform), af::SUCCESS);
+
+  auto il = g.graph.FindNode("indirect_load");
+  auto idx_load = g.graph.FindNode("idx_load");
+  auto x_load = g.graph.FindNode("x_load");
+  ASSERT_NE(il, nullptr);
+  ASSERT_NE(idx_load, nullptr);
+  ASSERT_NE(x_load, nullptr);
+  // 索引表复用 value tensor 存储：值 dtype 至少 4B（fp16 图需提升为 fp32）。
+  x_load->outputs[0].attr.dtype = af::DT_FLOAT;
+  ASSERT_EQ(af::GraphUtils::ReplaceEdgeSrc(idx_load->GetOutDataAnchor(0), il->GetInDataAnchor(1),
+                                           add_node->GetOutDataAnchor(0)),
+            af::SUCCESS);
+  ASSERT_EQ(af::AscGraphUtils::GetComputeGraph(g.graph)->TopologicalSorting(), af::SUCCESS);
+  AnnotateSimtTemplate(g.graph);
+  // post-Reduce 输入链生产节点补 scalar evaluator 角色（与 InitSimtPostReduceSucceeds
+  // 的既有补法一致）：FinalizeLoweringMetadata 的 ClassifySimtLoweringNodes 校验
+  // post-Reduce 生产链闭包内的计算节点，生产侧由 AnnotateSimtTemplateRoles 标注。
+  const auto output_transform = g.graph.FindNode("output_transform");
+  ASSERT_NE(output_transform, nullptr);
+  ASSERT_EQ(SetTemplateRole(output_transform, TemplateRole::kSimtInlineTransform), af::SUCCESS);
+}
+
+// [列分块 × prepass scratch] 边界化列分块把执行行宽切成 col（< 逻辑尾轴 inner）时，
+// prepass 的整行对齐前置（CanUseSimtIndexPrepass 按 plan.inner_size 判定 row_aligned）
+// 静态不可证，codegen 期必回退 Index() 标量折叠：FinalizeLoweringMetadata 不 stash
+// scratch demand——-1 tmp 缺失使发射侧 find(-1L) 即拒（tmp 缺失为安全方向）。
+TEST(IndirectLoadApiCallTest, FinalizeLoweringMetadataSkipsPrepassDemandOnShrunkColumnTile) {
+  ILTestGraph g("prepass_coltile_shrunk", 4, 8, 2, 16);
+  BuildSimtPrepassEligibleGraph(g);
+  auto il = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il, nullptr);
+
+  // 前置自检：index 链本身可预计算（否则“未 stash”无法归因于列分块判定）。
+  SimtIndexPrepassPlan plan;
+  ASSERT_EQ(BuildSimtIndexPrepassPlan(*il, plan), af::SUCCESS);
+  ASSERT_TRUE(plan.eligible);
+
+  // 列分块切小（col=4 < 逻辑尾轴 inner=16）：不 stash（tmp 缺失为安全方向）。
+  ASSERT_TRUE(af::AttrUtils::SetInt(il->GetOpDesc(), "af.internal.indirect_load.column_tile_inner", 4));
+  bool metadata_supported = false;
+  ASSERT_EQ(FinalizeLoweringMetadata(il, metadata_supported), af::SUCCESS);
+  EXPECT_TRUE(metadata_supported);
+  const auto demand = GetSimtIndexPrepassTmpDemand(*il);
+  EXPECT_FALSE(demand.eligible);
+}
+
+// 列块未切小（col == inner）：整行对齐仍可成立，保持 stash。
+TEST(IndirectLoadApiCallTest, FinalizeLoweringMetadataStashesPrepassDemandOnUnshrunkColumnTile) {
+  ILTestGraph g("prepass_coltile_unshrunk", 4, 8, 2, 16);
+  BuildSimtPrepassEligibleGraph(g);
+  auto il = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il, nullptr);
+
+  ASSERT_TRUE(af::AttrUtils::SetInt(il->GetOpDesc(), "af.internal.indirect_load.column_tile_inner", 16));
+  bool metadata_supported = false;
+  ASSERT_EQ(FinalizeLoweringMetadata(il, metadata_supported), af::SUCCESS);
+  EXPECT_TRUE(metadata_supported);
+  const auto demand = GetSimtIndexPrepassTmpDemand(*il);
+  EXPECT_TRUE(demand.eligible);
+}
+
+// 未标记列分块（普通 SIMT / 整行形态）：stash 行为与修复前一致。
+TEST(IndirectLoadApiCallTest, FinalizeLoweringMetadataStashesPrepassDemandWithoutColumnTile) {
+  ILTestGraph g("prepass_coltile_absent", 4, 8, 2, 16);
+  BuildSimtPrepassEligibleGraph(g);
+  auto il = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il, nullptr);
+
+  bool metadata_supported = false;
+  ASSERT_EQ(FinalizeLoweringMetadata(il, metadata_supported), af::SUCCESS);
+  EXPECT_TRUE(metadata_supported);
+  const auto demand = GetSimtIndexPrepassTmpDemand(*il);
+  EXPECT_TRUE(demand.eligible);
+}
+
+// [span 坐标系] 列分块标记不得改写 policy span：span 必须与 kernel 侧 Index()/
+// output_offset 的全局输出坐标分解同构（gather 轴公式值）。span 换用 tile 内列块值
+// 时，GetAddress 的 outer = y / output_axis_span 得出非零组号，input_base =
+// outer × input_axis_span 越过输入张量边界（aivec 334，rand_fuzz 0002 实测）。
+TEST(IndirectLoadApiCallTest, FinalizeLoweringMetadataKeepsGlobalPolicySpansOnColumnTile) {
+  ILTestGraph g("policy_coltile_global_span", 4, 8, 2, 16);
+  BuildSimtPrepassEligibleGraph(g);
+  auto il = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il, nullptr);
+
+  IndirectLoadLoweringMetadata plain;
+  bool metadata_supported = false;
+  ASSERT_EQ(FinalizeLoweringMetadata(il, metadata_supported), af::SUCCESS);
+  ASSERT_TRUE(metadata_supported);
+  ASSERT_EQ(GetLoweringMetadata(il, plain), af::SUCCESS);
+  ASSERT_NE(plain.simt.policy.inner_span, 0ULL);
+
+  // 列分块切小（col=4 < 逻辑尾轴 16）：span 与无列分块逐字段一致（全局语义）。
+  ASSERT_TRUE(af::AttrUtils::SetInt(il->GetOpDesc(), "af.internal.indirect_load.column_tile_inner", 4));
+  ASSERT_EQ(FinalizeLoweringMetadata(il, metadata_supported), af::SUCCESS);
+  EXPECT_TRUE(metadata_supported);
+  IndirectLoadLoweringMetadata tiled;
+  ASSERT_EQ(GetLoweringMetadata(il, tiled), af::SUCCESS);
+  EXPECT_EQ(tiled.simt.policy.inner_span, plain.simt.policy.inner_span);
+  EXPECT_EQ(tiled.simt.policy.output_axis_span, plain.simt.policy.output_axis_span);
+  EXPECT_EQ(tiled.simt.policy.input_axis_stride, plain.simt.policy.input_axis_stride);
+  EXPECT_EQ(tiled.simt.policy.input_axis_span, plain.simt.policy.input_axis_span);
+  // 全局公式值（axis=1 尾轴：inner=1、output_axis_span=16、input_axis_span=8）。
+  EXPECT_EQ(tiled.simt.policy.inner_span, 1ULL);
+  EXPECT_EQ(tiled.simt.policy.output_axis_span, 16ULL);
+  EXPECT_EQ(tiled.simt.policy.input_axis_stride, 1ULL);
+  EXPECT_EQ(tiled.simt.policy.input_axis_span, 8ULL);
+}
+
 TEST(IndirectLoadApiCallTest, InitSimtPostReduceSucceeds) {
   ILTestGraph g("simt_post");
   BuildSimtPostReduceGraph(g);
@@ -4875,6 +5018,27 @@ TEST_F(IndirectLoadConstructFromNodesTest, GeneratesSimtMultiOutputCall) {
   EXPECT_NE(generated.find("OutputTargets"), std::string::npos);
   EXPECT_NE(generated.find("global_2.GetPhyAddr()"), std::string::npos);
   EXPECT_NE(generated.find("global_10.GetPhyAddr()"), std::string::npos);
+}
+
+// x1 生产链的 direct-GM 边界 Load 携带 ir_attr.offset（index_select(split(x)) 的
+// 行窗口基址形态）：边界 Load 被 skips_api_emit 旁路后，offset 必须合成回 gather
+// 基址，否则 kernel 取错数据行（Baize 0002 根因）。
+TEST_F(IndirectLoadConstructFromNodesTest, GeneratesSimtInputPtrWithViewOffsetFromBoundaryLoad) {
+  ILTestGraph g("simt_input_view_offset");
+  BuildSimtGraph(g);
+  AnnotateSimtTemplate(g.graph);
+  auto il = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il, nullptr);
+  ASSERT_EQ(SetTemplateRole(il, TemplateRole::kSimtOp), af::SUCCESS);
+  auto x_load = g.graph.FindNode("x_load");
+  ASSERT_NE(x_load, nullptr);
+  ASSERT_EQ(dynamic_cast<Load::AscLoadIrAttrDef &>(*x_load->attr.ir_attr).SetOffset(af::Symbol(64L)), af::SUCCESS);
+
+  Kernel kernel("simt_input_view_offset");
+  std::string generated;
+  ASSERT_EQ(ParseGraphAndGenerateLoop(g, {"x", "idx"}, kernel, generated), af::SUCCESS);
+  EXPECT_NE(generated.find("AscendC::IndirectLoadSimt<"), std::string::npos);
+  EXPECT_NE(generated.find(".GetPhyAddr() + static_cast<uint64_t>(64)"), std::string::npos) << generated;
 }
 
 TEST_F(IndirectLoadConstructFromNodesTest, GeneratesStaticPowerOfTwoPolicyWithUint32Offsets) {

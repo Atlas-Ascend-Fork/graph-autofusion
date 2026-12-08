@@ -108,11 +108,17 @@ void TilingLib::GenPgoAutofuseTilingSignature(std::stringstream &ss, codegen::Pg
 }
 
 void TilingLib::GenPgoAutofuseTilingLimits(std::stringstream &ss, codegen::PgoShapeStringStream &pgo_shape_dim,
-                                           bool is_inductor_scene, bool track_config) const {
+                                           bool is_inductor_scene, bool track_config,
+                                           const std::string &policy_reserve_deduct) const {
   if (track_config) {
     ss << "  g_pgo_config_applied = false;" << std::endl;
   }
-  ss << " const ResLimit effective_res_limit = GetResLimit(res_limit);" << std::endl;
+  // [P1-2] 仅 torch（inductor）场景扣 fused policy UB 预留：需扣减时 effective_res_limit 去掉 const；
+  // 非 inductor 场景（GE 的 PGO）policy_reserve_deduct 恒空，产物不变。
+  ss << (policy_reserve_deduct.empty() ? " const ResLimit effective_res_limit = GetResLimit(res_limit);"
+                                       : " ResLimit effective_res_limit = GetResLimit(res_limit);")
+     << std::endl;
+  ss << policy_reserve_deduct;
   ss << " const ResLimit *limit = &effective_res_limit;" << std::endl;
   ss << pgo_shape_dim.tiling_set_shape_dim.str();
   ss << "  tiling->set_block_dim(limit->aiv_num);" << std::endl;
@@ -236,7 +242,8 @@ std::string TilingLib::GenPgoAutofuseTiling(const ascir::FusedScheduledResult &f
   GenPgoAutofuseTilingConfig(ss, track_config);
   GenPgoAutofuseTilingSignature(ss, pgo_shape_dim, tiling);
   ss << std::endl;
-  GenPgoAutofuseTilingLimits(ss, pgo_shape_dim, is_inductor_scene, track_config);
+  GenPgoAutofuseTilingLimits(ss, pgo_shape_dim, is_inductor_scene, track_config,
+                             is_inductor_scene ? GenInductorPolicyReserveDeduct(fused_schedule_result, " ") : "");
   GenPgoAutofuseTilingSelection(fused_schedule_result, ss, track_config);
   GenPgoAutofuseTilingWorkspace(ss, track_config, is_inductor_scene);
   return ss.str();

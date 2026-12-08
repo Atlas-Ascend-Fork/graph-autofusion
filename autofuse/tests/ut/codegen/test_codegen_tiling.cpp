@@ -6345,6 +6345,54 @@ TEST_F(TestCodegenTiling, HostAbiRejectsZeroBlockDimExport) {
   EXPECT_LT(direct_code.find("*blockDim = tiling->get_block_dim();"), direct_code.find(guard));
 }
 
+namespace {
+const std::string kGeCvVectorTilingScopeFixture = R"(
+#include <cstdint>
+#define OP_LOGE(name, fmt, ...) ((void)0)
+#define OP_NAME "Autofuse"
+int32_t runtime_alignment = 0;
+void set_g_basen_basem_align(int32_t value) { runtime_alignment = value; }
+struct AutofuseTilingData {
+  uint32_t block_dim = 0U;
+  void set_block_dim(uint32_t value) { block_dim = value; }
+  void set_ub_size(uint32_t) {}
+  uint32_t get_block_dim() const { return block_dim; }
+};
+namespace optiling {
+bool GetTiling(AutofuseTilingData &, int32_t, double *) { return runtime_alignment > 0; }
+}
+bool GetWorkspaceSize(const AutofuseTilingData &, uint64_t &size) { size = 8U; return true; }
+bool CheckedWorkspaceAdd(uint64_t lhs, uint64_t rhs, uint64_t &sum) { sum = lhs + rhs; return true; }
+)";
+}  // namespace
+
+TEST_F(TestCodegenTiling, GeCvVectorTilingCompilesAndPreservesCallerAlignment) {
+  for (const auto cube_type : {ascir::CubeTemplateType::kUBFuse, ascir::CubeTemplateType::kCommon}) {
+    auto fused = this->GenBasicFusedScheduleResult();
+    fused.node_idx_to_scheduled_results[0][0].cube_type = cube_type;
+    const auto code = this->GenTilingFunc({}, fused, "AutofuseTiling", "AutofuseTilingData", "56");
+    const auto begin = code.find("extern \"C\" int64_t AutofuseTiling(");
+    ASSERT_NE(begin, std::string::npos);
+    const auto end = code.find("\n}\n", begin);
+    ASSERT_NE(end, std::string::npos);
+    const auto function = code.substr(begin, end + 3U - begin);
+    const std::string main = R"(
+int main() {
+  AutofuseTilingData tiling;
+  uint64_t workspace = 0U;
+  uint32_t blocks = 0U;
+  for (const int32_t alignment : {1, 32, 4096}) {
+    runtime_alignment = alignment;
+    if (AutofuseTiling(&tiling, &workspace, &blocks, 56U, 262144U) != 0 ||
+        runtime_alignment != alignment || blocks != 56U || workspace != 16U * 1024U * 1024U + 8U) { return 1; }
+  }
+  return 0;
+}
+)";
+    EXPECT_TRUE(CompileAndRunCode("#include <initializer_list>\n" + kGeCvVectorTilingScopeFixture + function + main));
+  }
+}
+
 TEST_F(TestCodegenTiling, HostAbiExecutesZeroBlockDimFailFast) {
   auto fused_schedule_result = this->GenBasicFusedScheduleResult({af::Symbol("s0"), af::Symbol("s1")});
   const auto inductor_code = this->GenTilingFuncForInductor(fused_schedule_result, fused_schedule_result,
@@ -10342,4 +10390,207 @@ int main() {
   if constexpr (false) {
 )";
   EXPECT_TRUE(CompileAndRunCode(fixture + branch + "\n}\nreturn called ? 0 : 1;\n}\n"));
+}
+
+namespace {
+constexpr char kSingleMBlockKDeclarations[] = R"(#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include <cassert>
+#include <iostream>
+namespace ge {enum {DT_FLOAT, DT_FLOAT16, FORMAT_ND, FORMAT_NZ};}
+namespace fe {enum class LocalMemType {L2,L1}; struct PlatFormInfos {uint64_t l2=134217728,l1=524288;};}
+enum class L2CacheMode:uint32_t {L2_CACHE_DEFAULT=0,A_L2_CACHE_DISABLE=1,B_L2_CACHE_DISABLE=2,ALL_L2_CACHE_DISABLE=3};
+struct MatMulV3BasicTilingData {
+  uint32_t m=128,n=6144,k=12920,mL1=128,nL1=192,mTailCnt=1,mBaseTailSplitCnt=1;
+  uint32_t baseM=128,baseN=192,baseK=32,kL1=128,nTailCnt=1,nBaseTailSplitCnt=1,rowStride=1,innerBatch=1;
+  uint8_t l1BufferNum=2,l0cDB=2,mmadParam=1;
+  L2CacheMode l2CacheDisable=L2CacheMode::L2_CACHE_DEFAULT;
+};
+struct MatMulAttrs {bool enable_hf32=true,transpose_x1=false,transpose_x2=true;};
+struct TensorInfo {std::vector<int64_t> strides;};
+struct TilingRequest {
+  bool is_batch=false;int data_type=ge::DT_FLOAT,format=ge::FORMAT_ND;MatMulAttrs matmul_attrs;
+  std::vector<TensorInfo> inputs=std::vector<TensorInfo>(2);
+};
+struct TilingResult {int64_t tiling_key=0x42;std::vector<uint8_t> tiling_data;};
+template<class T>bool CopyExactTilingData(const TilingResult &r,size_t len,T &v){if(len!=sizeof(T))return false;std::memcpy(&v,r.tiling_data.data(),len);return true;}
+uint64_t GetLocalMemSize(fe::PlatFormInfos &p,fe::LocalMemType type,const char *,const char *){return type==fe::LocalMemType::L2?p.l2:p.l1;}
+)";
+
+constexpr char kSingleMBlockKCapacityChecks[] = R"(
+int main() {
+  constexpr uint64_t kKiB=1024;
+  // Two FP32 stages, each holding A[128,K], B[192,K] and a 192-element Bias.
+  constexpr uint64_t kL1ForK160=((128+192)*160+192)*sizeof(float)*2;
+  const uint64_t capacities[]={0,256*kKiB,kL1ForK160-1,kL1ForK160,512*kKiB,768*kKiB};
+  const uint32_t expected[]={128,128,128,160,192,288};
+  for (size_t i=0; i<6; ++i) {
+    TilingRequest q;fe::PlatFormInfos p;MatMulV3BasicTilingData t;
+    p.l1=capacities[i];t.nL1=t.baseN=192;t.baseM=128;
+    auto wanted=t;wanted.kL1=expected[i];
+    GrowSingleMBlockK(q,p,t);
+    if (std::memcmp(&t,&wanted,sizeof(t))!=0) return i+1;
+    GrowSingleMBlockK(q,p,t);
+    if (std::memcmp(&t,&wanted,sizeof(t))!=0) return i+101;
+  }
+  return 0;
+}
+)";
+
+constexpr char kSingleMBlockKLayoutChecks[] = R"(
+enum class LayoutCase {
+  kNative,kSingleL1Buffer,kSingleL0CBuffer,kHf32Disabled,kDifferentBaseM,kDifferentBaseN,
+  kZeroBaseK,kZeroL1K,kUnalignedL1K,kSplitNTail,kSplitNBaseTail,kStridedRows,kInnerBatch,
+  kPaddedA,kStridedB,kInvalidStrideRank,kInsufficientL1,kShortK,kUnchangedRounds,
+  kExplicitContiguous,kNativeDenseMetadata,kNativeFullTransfers,kBothFullTransfers,kCount
+};
+int main() {
+  // floor((512KiB/2 - 192*4) / ((128+192)*4) / 32)*32 = 192.
+  constexpr uint32_t kExpectedKL1=192;
+  for (int index=0; index<static_cast<int>(LayoutCase::kCount); ++index) {
+    const auto scenario=static_cast<LayoutCase>(index);
+    TilingRequest q;fe::PlatFormInfos p;MatMulV3BasicTilingData t;
+    t.nL1=t.baseN=192;t.baseM=128;
+    switch (scenario) {
+      case LayoutCase::kSingleL1Buffer:t.l1BufferNum=1;break;
+      case LayoutCase::kSingleL0CBuffer:t.l0cDB=1;break;
+      case LayoutCase::kHf32Disabled:t.mmadParam=0;break;
+      case LayoutCase::kDifferentBaseM:t.baseM=64;break;
+      case LayoutCase::kDifferentBaseN:t.baseN=96;break;
+      case LayoutCase::kZeroBaseK:t.baseK=0;break;
+      case LayoutCase::kZeroL1K:t.kL1=0;break;
+      case LayoutCase::kUnalignedL1K:t.kL1=127;break;
+      case LayoutCase::kSplitNTail:t.nTailCnt=2;break;
+      case LayoutCase::kSplitNBaseTail:t.nBaseTailSplitCnt=2;break;
+      case LayoutCase::kStridedRows:t.rowStride=2;break;
+      case LayoutCase::kInnerBatch:t.innerBatch=2;break;
+      case LayoutCase::kPaddedA:q.inputs[0].strides={12921,1};break;
+      case LayoutCase::kStridedB:q.inputs[1].strides={12920,2};break;
+      case LayoutCase::kInvalidStrideRank:q.inputs[1].strides={1};break;
+      case LayoutCase::kInsufficientL1:p.l1=1535;break;
+      case LayoutCase::kShortK:t.k=64;break;
+      case LayoutCase::kUnchangedRounds:t.k=193;t.kL1=192;break;
+      case LayoutCase::kExplicitContiguous:q.inputs[0].strides=q.inputs[1].strides={12920,1};break;
+      case LayoutCase::kNativeDenseMetadata:t.rowStride=t.k;t.innerBatch=0;break;
+      case LayoutCase::kNativeFullTransfers:t.k=12928;break;
+      case LayoutCase::kBothFullTransfers:t.k=12288;break;
+      default:break;
+    }
+    auto expected=t;
+    if (scenario==LayoutCase::kNative || scenario==LayoutCase::kExplicitContiguous ||
+        scenario==LayoutCase::kNativeDenseMetadata) expected.kL1=kExpectedKL1;
+    GrowSingleMBlockK(q,p,t);
+    if (std::memcmp(&t,&expected,sizeof(t))!=0) return index+1;
+  }
+  return 0;
+}
+)";
+}  // namespace
+
+TEST_F(TestCodegenTiling, SingleMBlockKUsesPlatformL1Capacity) {
+  const auto &wrapper = kCubeKernelTilingWrapperCppValue;
+  const auto begin = wrapper.find("bool CanGrowSingleMBlockK(");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = wrapper.find("\nvoid OptimizeSingleMBlockTiling(", begin);
+  ASSERT_NE(end, std::string::npos);
+  EXPECT_TRUE(CompileAndRunCode(kSingleMBlockKDeclarations + wrapper.substr(begin, end - begin) +
+                                kSingleMBlockKCapacityChecks));
+}
+
+TEST_F(TestCodegenTiling, SingleMBlockKPreservesNativeBufferLayoutAndAccumulation) {
+  const auto &wrapper = kCubeKernelTilingWrapperCppValue;
+  const auto begin = wrapper.find("bool CanGrowSingleMBlockK(");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = wrapper.find("\nvoid OptimizeSingleMBlockTiling(", begin);
+  ASSERT_NE(end, std::string::npos);
+  EXPECT_TRUE(
+      CompileAndRunCode(kSingleMBlockKDeclarations + wrapper.substr(begin, end - begin) + kSingleMBlockKLayoutChecks));
+}
+
+namespace {
+constexpr char kSingleMBlockTilingAdmissionChecks[] = R"(
+enum class AdmissionCase {
+  kNative,kBmm,kFp16,kNz,kHf32Off,kATransposed,kBNotTransposed,kOtherKey,kMultipleMBlocks,
+  kSplitMTail,kSplitMBaseTail,kSingleNBlock,kSmallB,kUnknownL2,kZeroM,kZeroK,kALargerThanL2,
+  kAL2Disabled,kBL2Disabled,kAllL2Disabled,kMalformedTiling,kZeroML1,kShortK,
+  kBJustBelowL2,kBExactlyL2,kBJustAboveL2,kAExactlyL2,kAJustAboveL2,kOverflowK,
+  kBasicKey,kMOne,kMLessThanBlock,kUnknownL1,kFullyTransferredK,kAL2DisabledFullK,
+  kBL2DisabledFullK,kAllL2DisabledFullK,kPaddedInput,kSingleL1Buffer,kCount
+};
+int main() {
+  for (int index=0; index<static_cast<int>(AdmissionCase::kCount); ++index) {
+    const auto scenario=static_cast<AdmissionCase>(index);
+    TilingRequest q;fe::PlatFormInfos p;MatMulV3BasicTilingData t;TilingResult r;
+    bool grow=false,cache=false;
+    switch (scenario) {
+      case AdmissionCase::kNative:grow=cache=true;break;
+      case AdmissionCase::kBmm:q.is_batch=true;break;
+      case AdmissionCase::kFp16:q.data_type=ge::DT_FLOAT16;break;
+      case AdmissionCase::kNz:q.format=ge::FORMAT_NZ;break;
+      case AdmissionCase::kHf32Off:q.matmul_attrs.enable_hf32=false;break;
+      case AdmissionCase::kATransposed:q.matmul_attrs.transpose_x1=true;break;
+      case AdmissionCase::kBNotTransposed:q.matmul_attrs.transpose_x2=false;break;
+      case AdmissionCase::kOtherKey:r.tiling_key=0x7042;break;
+      case AdmissionCase::kMultipleMBlocks:t.m=t.mL1+1;break;
+      case AdmissionCase::kSplitMTail:t.mTailCnt=2;break;
+      case AdmissionCase::kSplitMBaseTail:t.mBaseTailSplitCnt=2;break;
+      case AdmissionCase::kSingleNBlock:t.n=t.nL1;break;
+      case AdmissionCase::kSmallB:t.n=2048;break;
+      case AdmissionCase::kUnknownL2:p.l2=0;break;
+      case AdmissionCase::kZeroM:t.m=0;break;
+      case AdmissionCase::kZeroK:t.k=0;break;
+      case AdmissionCase::kALargerThanL2:t.m=t.mL1=4096;break;
+      case AdmissionCase::kAL2Disabled:t.l2CacheDisable=L2CacheMode::A_L2_CACHE_DISABLE;grow=cache=true;break;
+      case AdmissionCase::kBL2Disabled:t.l2CacheDisable=L2CacheMode::B_L2_CACHE_DISABLE;grow=cache=true;break;
+      case AdmissionCase::kAllL2Disabled:t.l2CacheDisable=L2CacheMode::ALL_L2_CACHE_DISABLE;grow=cache=true;break;
+      case AdmissionCase::kZeroML1:t.mL1=0;break;
+      case AdmissionCase::kShortK:t.k=128;break;
+      case AdmissionCase::kBJustBelowL2:t.k=8192;t.n=4095;break;
+      case AdmissionCase::kBExactlyL2:t.k=8192;t.n=4096;break;
+      case AdmissionCase::kBJustAboveL2:t.k=8192;t.n=4097;cache=true;break;
+      case AdmissionCase::kAExactlyL2:t.m=t.mL1=4096;t.n=8192;t.k=8192;cache=true;break;
+      case AdmissionCase::kAJustAboveL2:t.m=t.mL1=4097;t.n=8192;t.k=8192;break;
+      case AdmissionCase::kOverflowK:t.k=UINT32_MAX;break;
+      case AdmissionCase::kBasicKey:r.tiling_key=1;break;
+      case AdmissionCase::kMOne:t.m=1;grow=cache=true;break;
+      case AdmissionCase::kMLessThanBlock:t.m=127;grow=cache=true;break;
+      case AdmissionCase::kUnknownL1:p.l1=0;cache=true;break;
+      case AdmissionCase::kFullyTransferredK:t.k=12928;cache=true;break;
+      case AdmissionCase::kAL2DisabledFullK:t.k=12928;t.l2CacheDisable=L2CacheMode::A_L2_CACHE_DISABLE;cache=true;break;
+      case AdmissionCase::kBL2DisabledFullK:t.k=12928;t.l2CacheDisable=L2CacheMode::B_L2_CACHE_DISABLE;cache=true;break;
+      case AdmissionCase::kAllL2DisabledFullK:t.k=12928;t.l2CacheDisable=L2CacheMode::ALL_L2_CACHE_DISABLE;cache=true;break;
+      case AdmissionCase::kPaddedInput:q.inputs[0].strides={12921,1};cache=true;break;
+      case AdmissionCase::kSingleL1Buffer:t.l1BufferNum=1;cache=true;break;
+      default:break;
+    }
+    r.tiling_data.resize(sizeof(t));std::memcpy(r.tiling_data.data(),&t,sizeof(t));
+    if (scenario==AdmissionCase::kMalformedTiling) r.tiling_data.pop_back();
+    auto expected=r;
+    if (grow) t.kL1=192;
+    if (cache && t.l2CacheDisable==L2CacheMode::L2_CACHE_DEFAULT) {
+      t.l2CacheDisable=L2CacheMode::B_L2_CACHE_DISABLE;
+    } else if (cache && t.l2CacheDisable==L2CacheMode::A_L2_CACHE_DISABLE) {
+      t.l2CacheDisable=L2CacheMode::ALL_L2_CACHE_DISABLE;
+    }
+    if (grow || cache) std::memcpy(expected.tiling_data.data(),&t,sizeof(t));
+    OptimizeSingleMBlockTiling(q,p,r);
+    if (r.tiling_data!=expected.tiling_data || r.tiling_key!=expected.tiling_key) return index+1;
+    OptimizeSingleMBlockTiling(q,p,r);
+    if (r.tiling_data!=expected.tiling_data) return index+101;
+  }
+  return 0;
+}
+)";
+}  // namespace
+
+TEST_F(TestCodegenTiling, SingleMBlockTilingAppliesCachePolicyAndPreservesOtherTemplates) {
+  const auto &wrapper = kCubeKernelTilingWrapperCppValue;
+  const auto begin = wrapper.find("bool CanGrowSingleMBlockK(");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = wrapper.find("\nvoid AlignStreamKSlice(", begin);
+  ASSERT_NE(end, std::string::npos);
+  EXPECT_TRUE(CompileAndRunCode(kSingleMBlockKDeclarations + wrapper.substr(begin, end - begin) +
+                                kSingleMBlockTilingAdmissionChecks));
 }

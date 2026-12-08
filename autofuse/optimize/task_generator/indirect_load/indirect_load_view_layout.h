@@ -85,8 +85,8 @@ af::Status BuildAxisViewByAxisSubset(af::AscGraph &graph, const std::vector<af::
                                      const std::vector<af::AxisId> &outer_subset, af::AxisId &outer_axis,
                                      af::AxisId &inner_axis);
 
-// IndirectLoad 输出视图沿全部轴行主序连续（stride[i] == repeats[i+1] * strides[i+1]，与调度期
-// 张量合轴的连续性判定同口径）：只有连续视图才能合并到模板 outer 轴上。
+// IndirectLoad 输出视图沿全部轴行主序连续（stride[i] == repeats[i+1] * strides[i+1]；不豁免尺寸为 1
+// 的退化轴，比调度期张量合轴的连续性判定更保守）：只有连续视图才按输出 rank 合并到模板 outer 轴上。
 bool IsOutputViewContinuous(const af::AscNodePtr &indirect_load);
 
 // IndirectLoad 的 index 逻辑视图（TemplateLogicalView）为纯标量广播：沿输出各轴 stride 静态全 0
@@ -103,7 +103,8 @@ bool CanEmitSimtScalar(const af::AscNodePtr &node);
 af::AscNodePtr FindUnemittableSimtEvaluatorNode(const af::AscGraph &graph, const NodeSet &evaluator_nodes);
 
 // [边界化列分块] 把 IL 输出最内层连续轴拆成固定列块，并同步输出链/index 链/输入链
-// 闭包的视图与 sched.axis；同时标记 column_tile_inner 供 lowering 使用列块内跨度。
+// 闭包的视图与 sched.axis；同时标记 column_tile_inner 供 lowering 判定列分块形态
+// （prepass scratch 跳过 stash；policy span 不受影响，恒为全局语义）。
 af::Status SplitBoundaryFusionColumnTile(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                          const af::AscNodePtr &output_store,
                                          const std::vector<af::AscNodePtr> &index_region);

@@ -79,6 +79,15 @@ class ConcatApiCall : public ApiCall {
                     ConcatTiling &tiling) const;
   static Status CalcTilingForInputs(const std::vector<std::reference_wrapper<const Tensor>> &inputs, size_t block_size,
                                     ConcatTiling &concat_tiling);
+  // 小尾 API 按输出行距占用临时缓冲，判断临时缓冲能否放下至少一次 repeat；动态场景保持原路径，返回 true
+  bool IsSmallTailTmpBufSufficient(const ConcatTiling &tiling) const;
+  // 小尾不可行（tmp 放不下一次 repeat）时的回退：要求各列已按块对齐，退回逐列整块搬运
+  Status GenerateSmallTailFallback(const vector<std::reference_wrapper<const Tensor>> &inputs, const Tensor &y,
+                                   ConcatApiCall::ConcatTiling &tiling, const Tiler &tiler,
+                                   std::stringstream &ss) const;
+  Status GenerateSmallTail(size_t concat_dim, int64_t tmp_buf_id, const std::string &dtype_name,
+                           const vector<std::reference_wrapper<const Tensor>> &inputs, const Tensor &y,
+                           ConcatTiling &tiling, const TPipe &tpipe, std::stringstream &ss) const;
   static void DefineConcatTiling(const ConcatTiling &tiling, std::stringstream &ss);
   static void DefineConcatShape(const ConcatTiling &tiling, const Tiler &tiler, std::stringstream &ss);
   static Status DefineConcatContext(const ConcatTiling &tiling, const std::string &dtype_name, const Tiler &tiler,

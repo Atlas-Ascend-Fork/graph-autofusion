@@ -38,6 +38,7 @@
 #include "task_generator/indirect_load/indirect_load_view_layout.h"
 #include "task_generator/indirect_load/indirect_load_output_analysis.h"
 #include "task_generator/indirect_load/indirect_load_ub_feasibility.h"
+#include "utils/axis_utils.h"
 
 namespace {
 constexpr int64_t kSimtDcacheSize = 32 * 1024;
@@ -2975,6 +2976,49 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkBoundaryFollowsOutputViewContinuit
   // 稠密 index（[rows, width]/[width, 1]）同理。
   set_index_strides({width, af::ops::One});
   EXPECT_FALSE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
+  EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
+}
+
+// [dy_023 回归] 首轴尺寸为 1、stride 为 0（前端对 size=1 轴的约定）且 index 为纯标量广播：调度期已可把
+// 该视图合并到模板 outer 轴（AxisUtils::IsContinuousForMerge 豁免单位尺寸轴），但 SK boundary 判定保持
+// 既有保守行为——IsOutputViewContinuous 不豁免退化轴，boundary 取 gather 轴位置（合成单轴、单次调用
+// 覆盖整输出）。本用例钉住两条口径的分歧；SK 改用新判据属后续独立需求，需 SK 路径上板验证。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkBoundaryKeepsGatherAxis_WhenLeadingAxisIsUnitSizeStrideZero) {
+  af::AscGraph graph("sk_boundary_unit_axis_ut_graph");
+  const auto width = graph.CreateSizeVar(64L);
+  const auto out_axis0 = graph.CreateAxis("out0", af::ops::One);
+  const auto out_axis1 = graph.CreateAxis("out1", width);
+  const std::vector<af::AxisId> out_axes = {out_axis0.id, out_axis1.id};
+  const std::vector<af::Expression> out_repeats = {af::ops::One, width};
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  const auto il_node = graph.AddNode(indirect_load);
+  ASSERT_NE(il_node, nullptr);
+  SetNodeView(indirect_load, af::DT_FLOAT, out_axes, out_repeats, {af::ops::Zero, af::ops::One});
+  ASSERT_EQ(il_node->outputs().size(), 1UL);
+
+  // index 逻辑视图为纯标量广播（各轴 stride 全 0）；input/output 取 dense 连续布局。
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  view.input.axis_ids = out_axes;
+  view.input.sizes = out_repeats;
+  view.input.strides = {width, af::ops::One};
+  view.index.axis_ids = out_axes;
+  view.index.sizes = out_repeats;
+  view.index.strides = {af::ops::Zero, af::ops::Zero};
+  view.output.axis_ids = out_axes;
+  view.output.sizes = out_repeats;
+  view.output.strides = {width, af::ops::One};
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view.input, view.input), af::SUCCESS);
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view.index, view.index), af::SUCCESS);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateLogicalView(il_node, view), af::SUCCESS);
+
+  // 调度期口径：首轴尺寸为 1 ⇒ 退化轴豁免，输出视图可合并到模板 outer 轴。
+  const std::vector<int64_t> out_axis_ids = {out_axis0.id, out_axis1.id};
+  const auto &out_attr = il_node->outputs()[0]->attr;
+  EXPECT_TRUE(af::AxisUtils::IsContinuousForMerge({out_attr.axis, out_attr.repeats, out_attr.strides}, out_axis_ids,
+                                                  af::AxisUtils::CollectUnitSizeAxes(graph, out_axis_ids)));
+  // SK boundary 口径保持保守：不豁免退化轴，取 gather 轴位置。
+  EXPECT_FALSE(optimize::indirect_load_detail::IsOutputViewContinuous(il_node));
+  EXPECT_TRUE(optimize::indirect_load_detail::IsIndexScalarBroadcast(il_node));
   EXPECT_EQ(optimize::indirect_load_detail::GetSkTemplateBoundary(il_node, 0UL), 0UL);
 }
 

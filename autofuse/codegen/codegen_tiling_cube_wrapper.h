@@ -1083,6 +1083,72 @@ uint32_t SelectStreamKSlice(const MatMulV3BasicTilingData &tiling) {
   return tiling.skSingleCoreK;
 }
 
+bool CanGrowSingleMBlockK(const MatMulV3BasicTilingData &tiling) {
+  constexpr uint32_t kDoubleBuffer = 2U;
+  constexpr uint8_t kHf32Mmad = 1U;
+  // Keep native tiling when K already consists entirely of full L1 transfers.
+  return tiling.l1BufferNum == kDoubleBuffer && tiling.l0cDB == kDoubleBuffer && tiling.mmadParam == kHf32Mmad &&
+         tiling.baseM == tiling.mL1 && tiling.baseN == tiling.nL1 && tiling.baseK != 0U && tiling.kL1 != 0U &&
+         tiling.kL1 % tiling.baseK == 0U && tiling.k % tiling.kL1 != 0U && tiling.nTailCnt <= 1U &&
+         tiling.nBaseTailSplitCnt <= 1U && (tiling.rowStride == 1U || tiling.rowStride == tiling.k) &&
+         tiling.innerBatch <= 1U;
+}
+
+void GrowSingleMBlockK(const TilingRequest &request, fe::PlatFormInfos &platform_info, MatMulV3BasicTilingData &tiling) {
+  // Keep L0 tiles, accumulation order, buffer counts and MN task assignment unchanged.
+  if (!CanGrowSingleMBlockK(tiling)) {
+    return;
+  }
+  for (size_t i = 0U; i < 2U; ++i) {
+    const auto &strides = request.inputs[i].strides;
+    if (!strides.empty() && (strides.size() != 2U || strides[0] != tiling.k || strides[1] != 1)) {
+      return;
+    }
+  }
+  const uint64_t l1_size = GetLocalMemSize(platform_info, fe::LocalMemType::L1, "AICoreSpec", "l1_size");
+  const uint64_t stage_size = l1_size / tiling.l1BufferNum;
+  const uint64_t bias_size = static_cast<uint64_t>(tiling.nL1) * sizeof(float);
+  const uint64_t k_row_size = (static_cast<uint64_t>(tiling.mL1) + tiling.nL1) * sizeof(float);
+  if (stage_size <= bias_size || k_row_size == 0U) {
+    return;
+  }
+  const uint64_t max_k = std::min<uint64_t>((stage_size - bias_size) / k_row_size, tiling.k);
+  const uint32_t candidate = static_cast<uint32_t>(max_k / tiling.baseK * tiling.baseK);
+  if (candidate > tiling.kL1 && (static_cast<uint64_t>(tiling.k) + candidate - 1U) / candidate <
+          (static_cast<uint64_t>(tiling.k) + tiling.kL1 - 1U) / tiling.kL1) {
+    tiling.kL1 = candidate;
+  }
+}
+
+void OptimizeSingleMBlockTiling(const TilingRequest &request, const fe::PlatFormInfos &platform_info, TilingResult &result) {
+  // Tensor BASIC, no full load, non-transposed A and transposed B.
+  constexpr int64_t kTensorBasicTransposedB = 0x42;
+  if (request.is_batch || request.data_type != ge::DT_FLOAT || request.format != ge::FORMAT_ND ||
+      !request.matmul_attrs.enable_hf32 || request.matmul_attrs.transpose_x1 || !request.matmul_attrs.transpose_x2 ||
+      result.tiling_key != kTensorBasicTransposedB) {
+    return;
+  }
+  MatMulV3BasicTilingData tiling = {};
+  if (!CopyExactTilingData(result, result.tiling_data.size(), tiling) || tiling.m == 0U || tiling.m > tiling.mL1 ||
+      tiling.n <= tiling.nL1 || tiling.k == 0U || tiling.mTailCnt > 1U || tiling.mBaseTailSplitCnt > 1U) {
+    return;
+  }
+  const uint64_t l2_size =
+      GetLocalMemSize(const_cast<fe::PlatFormInfos &>(platform_info), fe::LocalMemType::L2, "SoCInfo", "l2_size");
+  // Keep the reused A in L2; B has no cross-M-block reuse and exceeds L2 capacity.
+  if (l2_size == 0U || tiling.m > l2_size / sizeof(float) / tiling.k ||
+      tiling.n <= l2_size / sizeof(float) / tiling.k) {
+    return;
+  }
+  if (tiling.l2CacheDisable == L2CacheMode::L2_CACHE_DEFAULT) {
+    tiling.l2CacheDisable = L2CacheMode::B_L2_CACHE_DISABLE;
+  } else if (tiling.l2CacheDisable == L2CacheMode::A_L2_CACHE_DISABLE) {
+    tiling.l2CacheDisable = L2CacheMode::ALL_L2_CACHE_DISABLE;
+  }
+  GrowSingleMBlockK(request, const_cast<fe::PlatFormInfos &>(platform_info), tiling);
+  std::memcpy(result.tiling_data.data(), &tiling, sizeof(tiling));
+}
+
 void AlignStreamKSlice(const TilingRequest &request, TilingResult &result) {
   // Tensor API, non-transposed A, transposed B, SK_SPLIT_K, 1:2 aligned Fixpipe output.
   constexpr int64_t kTensorSkSplitKTransposedBAlignedFixpipe = 0x7042;
@@ -1100,6 +1166,16 @@ void AlignStreamKSlice(const TilingRequest &request, TilingResult &result) {
   if (selected != tiling.skSingleCoreK) {
     tiling.skSingleCoreK = selected;
     std::memcpy(result.tiling_data.data(), &tiling, sizeof(tiling));
+  }
+}
+
+// Adapt the native result before caching so static and runtime tiling use the same policies.
+// Keep API/template selection and native error handling in the operator tiler.
+void AdaptCubeTilingResult(const TilingRequest &request, const fe::PlatFormInfos &platform_info,
+                          bool allow_stream_k_alignment, TilingResult &result) {
+  OptimizeSingleMBlockTiling(request, platform_info, result);
+  if (allow_stream_k_alignment) {
+    AlignStreamKSlice(request, result);
   }
 }
 
@@ -1194,9 +1270,7 @@ bool RunSharedCubeTiling(const TilingRequest &request, TilingResult &result) {
           return false;
         }
         FillTilingResultFromContext(tiling_ctx, result);
-        if (tiling_ctx->GetDeterministicLevel() == 0) {
-          AlignStreamKSlice(request, result);
-        }
+        AdaptCubeTilingResult(request, compile_state->platform_info, tiling_ctx->GetDeterministicLevel() == 0, result);
         return true;
       });
   if (!tiling_ok) {

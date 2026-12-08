@@ -11,6 +11,7 @@
 #ifndef GRAPH_ASCENDC_IR_IMPL_H
 #define GRAPH_ASCENDC_IR_IMPL_H
 
+#include <set>
 #include <string>
 #include "attr_store.h"
 #include "graph/compute_graph.h"
@@ -72,8 +73,7 @@ class AscGraphImpl {
 
   bool ApplyMerge(const AscNodePtr &node, const int64_t merged_axis_id);
 
-  static bool ApplyTensorAxisMerge(const AscNodePtr &node, const int64_t merged_axis_id,
-                                   const std::vector<int64_t> &original);
+  bool ApplyTensorAxisMerge(const AscNodePtr &node, const int64_t merged_axis_id, const std::vector<int64_t> &original);
 
   bool ApplyTensorAxisMerge(const AscNodePtr &node, const int64_t merged_axis_id);
 
@@ -120,10 +120,10 @@ class AscGraphImpl {
 
   bool DoApplySplit(const AscNodePtr &node, const int64_t outter_id, const int64_t inner_id, const int64_t original_id);
 
-  static bool DoApplyMerge(const AscNodePtr &node, const int64_t merged_axis_id, const std::vector<int64_t> &original);
+  bool DoApplyMerge(const AscNodePtr &node, const int64_t merged_axis_id, const std::vector<int64_t> &original);
 
-  static bool DoApplyTensorAxisMerge(const AscNodePtr &node, const int64_t merged_axis_id,
-                                     const std::vector<int64_t> &original);
+  bool DoApplyTensorAxisMerge(const AscNodePtr &node, const int64_t merged_axis_id,
+                              const std::vector<int64_t> &original);
 
   bool DoApplyTensorAxisSplit(const AscNodePtr &node, const int64_t outter_id, const int64_t inner_id,
                               const int64_t original_id);
@@ -148,8 +148,8 @@ class AscGraphImpl {
 
   AscGraphAttr *GetOrCreateGraphAttrsGroup();
   AscGraphAttr *GetGraphAttrsGroup() const;
-  static bool CheckContinuous(const AscNodePtr &node, const uint32_t tensor_index,
-                              const std::vector<int64_t> &original);
+  static bool CheckContinuous(const AscNodePtr &node, const uint32_t tensor_index, const std::vector<int64_t> &original,
+                              const std::set<int64_t> &unit_axes);
   Status AddSubGraph(const ComputeGraphPtr &sub_graph) const;
   Status FindSubGraph(const std::string &name, std::shared_ptr<AscGraphImpl> &graph_impl) const;
 
