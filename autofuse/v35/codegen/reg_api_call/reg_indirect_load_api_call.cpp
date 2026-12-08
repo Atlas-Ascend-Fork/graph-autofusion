@@ -494,6 +494,28 @@ void FlattenSimtStridedView(ascgen_utils::indirect_load::LogicalTensorView &view
   view.strides = std::move(strides);
 }
 
+// 旁路 Load 可先经 Transpose 重排轴序再参与逐元素计算（Load→Transpose→Broadcast→Mul）：
+// 求值器统一按输出轴序分解 output_index，Load 的尺寸与步长须按轴 id 对齐到输出轴，按位置
+// 配对会把不同轴的尺寸与步长错配。两侧 axis_ids 齐备且为同一组轴时，把视图的各项重排到输出
+// 轴序；其余形态（调度期轴 split/merge 后轴空间不同）原样返回，保持按位置配对。
+ascgen_utils::indirect_load::LogicalTensorView ReorderSimtViewToOutput(
+    const ascgen_utils::indirect_load::LogicalTensorView &view,
+    const ascgen_utils::indirect_load::LogicalTensorView &output) {
+  if (view.axis_ids.size() != output.sizes.size() || output.axis_ids.size() != output.sizes.size() ||
+      !std::is_permutation(view.axis_ids.begin(), view.axis_ids.end(), output.axis_ids.begin())) {
+    return view;
+  }
+  ascgen_utils::indirect_load::LogicalTensorView reordered;
+  for (const auto axis : output.axis_ids) {
+    const auto found = std::find(view.axis_ids.begin(), view.axis_ids.end(), axis);
+    const size_t pos = static_cast<size_t>(found - view.axis_ids.begin());
+    reordered.axis_ids.emplace_back(axis);
+    reordered.sizes.emplace_back(view.sizes[pos]);
+    reordered.strides.emplace_back(view.strides[pos]);
+  }
+  return reordered;
+}
+
 af::Status BuildSimtPerLoadIndexOffsetExpressions(const ascgen_utils::indirect_load::TemplateLogicalView &logical_view,
                                                   const std::vector<af::AscNodePtr> &nodes,
                                                   const SimtLoadMetadataMap &load_metadata, const TPipe &tpipe,
@@ -541,7 +563,7 @@ af::Status BuildSimtPerLoadIndexOffsetExpressions(const ascgen_utils::indirect_l
       }
       continue;
     }
-    ascgen_utils::indirect_load::LogicalTensorView view = load->second.physical_view;
+    auto view = ReorderSimtViewToOutput(load->second.physical_view, logical_view.output);
     // 调度会把普通节点的 tensor view merge/split 到模板轴空间（如 a0 拆为
     // [64/a0Tb, a0Tb]），视图 rank 可与输出逻辑视图不同但语义 dense 同构：等价时
     // 直接使用 output_index，避免在 SIMT 静态成员函数（无 tiling data 参数）内生成
