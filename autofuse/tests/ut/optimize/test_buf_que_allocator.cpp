@@ -413,6 +413,39 @@ TEST_F(BufQueAllocatorUT, AllocBufQueKeepsSimtDirectGmLoadAsNormalQueue) {
             ascgen_utils::indirect_load::TemplateRole::kSimtDirectGmBoundary);
 }
 
+TEST_F(BufQueAllocatorUT, QueueOverflowFallsBackToSingleBuffer) {
+  auto graph = MakeStaticLoadStoreGraph("queue_overflow_single_buffer", 16);
+
+  ASSERT_EQ(BufQueAllocator().AllocBufQueForSingleImplGraph(graph, 0UL), af::SUCCESS);
+
+  size_t queue_num = 0UL;
+  for (const auto &node : graph.GetAllNodes()) {
+    for (const auto &output : node->outputs()) {
+      if (output->attr.mem.alloc_type == af::AllocType::kAllocTypeQueue) {
+        ++queue_num;
+        EXPECT_EQ(output->attr.que.buf_num, 1);
+      }
+    }
+  }
+  EXPECT_GT(queue_num, 0UL);
+}
+
+TEST_F(BufQueAllocatorUT, QueueWithinLimitKeepsDoubleBuffer) {
+  auto graph = MakeStaticLoadStoreGraph("queue_within_limit_double_buffer", 16);
+
+  ASSERT_EQ(BufQueAllocator().AllocBufQueForSingleImplGraph(graph, 4UL), af::SUCCESS);
+
+  bool has_double_buffer = false;
+  for (const auto &node : graph.GetAllNodes()) {
+    for (const auto &output : node->outputs()) {
+      if (output->attr.mem.alloc_type == af::AllocType::kAllocTypeQueue) {
+        has_double_buffer = has_double_buffer || output->attr.que.buf_num == kDbBufNum;
+      }
+    }
+  }
+  EXPECT_TRUE(has_double_buffer);
+}
+
 TEST_F(BufQueAllocatorUT, PrepareImplGraphMemoryPlanDoesNotPopulateFusedIoNodes) {
   auto fused_result = MakeFusedScheduledResultWithGraphs({MakeStaticLoadStoreGraph("prepared", 16)});
 
