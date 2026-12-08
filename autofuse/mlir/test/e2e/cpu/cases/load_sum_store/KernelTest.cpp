@@ -32,8 +32,7 @@ extern "C" int64_t AutofuseE2eInitTiling(AutofuseTilingData *tiling, uint64_t *w
 
 // `[R, R, A]`：z0、z1 一起归约，结果只剩尾维。外维组在 `srcShape` 里被折成一个行数，若按
 // nominal 而不是 actual 折，尾块空行会被当成数据行——这条期望值就是该判据的数值对照。
-static void CheckRowReduceOutput(const float *input0, const float *output,
-                                 const std::vector<int64_t> &input_shape) {
+static void CheckRowReduceOutput(const float *input0, const float *output, const std::vector<int64_t> &input_shape) {
   const uint32_t leading = static_cast<uint32_t>(input_shape[0]);
   const uint32_t reduced = static_cast<uint32_t>(input_shape[1]);
   const uint32_t trailing = static_cast<uint32_t>(input_shape.back());
@@ -193,6 +192,60 @@ static void ConfigureScratchRounds(AutofuseTilingData &tilingData, uint64_t &wor
 }
 #endif
 
+// 分配 GM 输入/输出并按小整数填初值（保证部分和精确可表示）；失败时释放并返回 false。
+static bool PrepareGmBuffers(const std::vector<int64_t> &input_shape, uint32_t input_element_count,
+                             uint32_t output_element_count, float **input0, float **output) {
+  *input0 = static_cast<float *>(AscendC::GmAlloc(input_element_count * sizeof(float)));
+  *output = static_cast<float *>(AscendC::GmAlloc(output_element_count * sizeof(float)));
+  if (*input0 == nullptr || *output == nullptr) {
+    if (*input0 != nullptr) {
+      AscendC::GmFree(*input0);
+    }
+    if (*output != nullptr) {
+      AscendC::GmFree(*output);
+    }
+    ADD_FAILURE() << "input/output allocation failed";
+    return false;
+  }
+  for (uint32_t index = 0; index < input_element_count; ++index) {
+    (*input0)[index] = static_cast<float>(index % 7U) - 3.0F;
+#ifdef AF_SUM_MAX_TEST
+    (*input0)[index] -= static_cast<float>(index / input_shape[1]);
+#endif
+  }
+  for (uint32_t index = 0; index < output_element_count; ++index) {
+    (*output)[index] = 0.0F;
+  }
+  return true;
+}
+
+// 初始化 ATT tiling 与 workspace 分配；失败时返回 false。
+static bool PrepareTiling(AutofuseTilingData &tilingData, void **workspace, uint32_t *blockDim,
+                          uint32_t scratchRounds) {
+  uint64_t workspaceSize = 0;
+  if (AutofuseE2eInitTiling(&tilingData, &workspaceSize, blockDim) != 0) {
+    ADD_FAILURE() << "ATT tiling failed";
+    return false;
+  }
+#ifdef AF_SUM_MAX_TEST
+  EXPECT_EQ(workspaceSize, 0U) << "the fused single-stage plan needs no GM workspace";
+#endif
+#ifdef AF_RCORE_SCRATCH_TEST
+  ConfigureScratchRounds(tilingData, workspaceSize, *blockDim, scratchRounds);
+#endif
+#ifdef AF_REDUCE_PARTITION
+  ASSERT_GT(workspaceSize, 0U) << "partitioned reduction must use GM workspace";
+#endif
+  if (workspaceSize > 0U) {
+    *workspace = AscendC::GmAlloc(workspaceSize);
+    if (*workspace == nullptr) {
+      ADD_FAILURE() << "workspace allocation failed";
+      return false;
+    }
+  }
+  return true;
+}
+
 static void CheckLoadSumStoreResult(uint32_t scratchRounds = 0) {
   const auto &input_config = GetShapeConfig(kInputShapes, 0);
   const uint32_t input_element_count = input_config.element_count;
@@ -202,57 +255,23 @@ static void CheckLoadSumStoreResult(uint32_t scratchRounds = 0) {
   ASSERT_TRUE(input_shape.size() == 2U || input_shape.size() == 3U || input_shape.size() == 4U);
   const bool reduces_leading_axis = input_shape.size() == 2U && output_shape[0] == 1;
   // 三维的两种注册同样按输出形状区分，与 `Case.cpp` 三维分支用同一个式子。
-  const bool reduces_leading_pair = input_shape.size() == 3U && output_shape.size() == 3U &&
-                                    output_shape[0] == 1 && output_shape[1] == 1;
+  const bool reduces_leading_pair =
+      input_shape.size() == 3U && output_shape.size() == 3U && output_shape[0] == 1 && output_shape[1] == 1;
 
-  float *input0 = static_cast<float *>(AscendC::GmAlloc(input_element_count * sizeof(float)));
-  float *output = static_cast<float *>(AscendC::GmAlloc(output_element_count * sizeof(float)));
-  if (input0 == nullptr || output == nullptr) {
-    if (input0 != nullptr) {
-      AscendC::GmFree(input0);
-    }
-    if (output != nullptr) {
-      AscendC::GmFree(output);
-    }
-    FAIL() << "input/output allocation failed";
-  }
-
-  // Small integers keep every partial sum exactly representable in float.
-  for (uint32_t index = 0; index < input_element_count; ++index) {
-    input0[index] = static_cast<float>(index % 7U) - 3.0F;
-#ifdef AF_SUM_MAX_TEST
-    input0[index] -= static_cast<float>(index / input_shape[1]);
-#endif
-  }
-  for (uint32_t index = 0; index < output_element_count; ++index) {
-    output[index] = 0.0F;
-  }
+  float *input0 = nullptr;
+  float *output = nullptr;
+  ASSERT_TRUE(PrepareGmBuffers(input_shape, input_element_count, output_element_count, &input0, &output));
 
   AutofuseTilingData tilingData{};
-  uint64_t workspaceSize = 0;
+  void *workspace = nullptr;
   uint32_t blockDim = 0;
-  if (AutofuseE2eInitTiling(&tilingData, &workspaceSize, &blockDim) != 0) {
+  if (!PrepareTiling(tilingData, &workspace, &blockDim, scratchRounds)) {
     AscendC::GmFree(input0);
     AscendC::GmFree(output);
-    FAIL() << "ATT tiling failed";
-  }
-#ifdef AF_SUM_MAX_TEST
-  EXPECT_EQ(workspaceSize, 0U) << "the fused single-stage plan needs no GM workspace";
-#endif
-#ifdef AF_RCORE_SCRATCH_TEST
-  ConfigureScratchRounds(tilingData, workspaceSize, blockDim, scratchRounds);
-#endif
-#ifdef AF_REDUCE_PARTITION
-  ASSERT_GT(workspaceSize, 0U) << "partitioned reduction must use GM workspace";
-#endif
-  void *workspace = nullptr;
-  if (workspaceSize > 0U) {
-    workspace = AscendC::GmAlloc(workspaceSize);
-    if (workspace == nullptr) {
-      AscendC::GmFree(input0);
-      AscendC::GmFree(output);
-      FAIL() << "workspace allocation failed";
+    if (workspace != nullptr) {
+      AscendC::GmFree(workspace);
     }
+    return;
   }
 
   AscendC::SetKernelMode(KernelMode::AIV_MODE);
