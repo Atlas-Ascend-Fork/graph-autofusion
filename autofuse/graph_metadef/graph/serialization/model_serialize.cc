@@ -116,10 +116,10 @@ int64_t ModelSerializeImp::GenCtrlInputInfo(const OutControlAnchorPtr &src_ancho
 
 bool ModelSerializeImp::SerializeEdge(const NodePtr &node, proto::OpDef *const op_def_proto,
                                       const bool is_dump_graph) const {
-  GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+  GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
                    return false, "[Check][Param] node is null.");
   GE_CHK_BOOL_EXEC(op_def_proto != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "param op_def_proto is null, check invalid.");
+                   REPORT_INNER_ERR_MSG("E19999", "param op_def_proto is null, check invalid.");
                    return false, "[Check][Param] op_def_proto is null.");
 
   op_def_proto->clear_input();
@@ -167,13 +167,13 @@ void ModelSerializeImp::FixOpDefSubgraphInstanceName(const ConstOpDescPtr &op_de
 
 bool ModelSerializeImp::SerializeOpDesc(const ConstOpDescPtr &op_desc, proto::OpDef *const op_def_proto,
                                         const bool not_dump_all) const {
-  GE_CHK_BOOL_EXEC(op_desc != nullptr, REPORT_INNER_ERR_MSG("E18888", "param op_desc is nullptr. check invalid.");
+  GE_CHK_BOOL_EXEC(op_desc != nullptr, REPORT_INNER_ERR_MSG("E19999", "param op_desc is nullptr. check invalid.");
                    return false, "[Check][Param] op_desc is null.");
   GE_CHK_BOOL_EXEC(op_def_proto != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "param op_def_proto is null, check invalid.");
+                   REPORT_INNER_ERR_MSG("E19999", "param op_def_proto is null, check invalid.");
                    return false, "[Check][Param] op_def_proto is null.");
   GE_CHK_BOOL_EXEC(op_desc->impl_ != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "param op_desc impl is null, check invalid.");
+                   REPORT_INNER_ERR_MSG("E19999", "param op_desc impl is null, check invalid.");
                    return false, "[Check][Param] op_desc impl is null.");
 
   FixOpDefSubgraphInstanceName(op_desc);
@@ -304,7 +304,7 @@ bool ModelSerializeImp::SerializeNode(const NodePtr &node, proto::OpDef *const o
 bool ModelSerializeImp::SerializeNode(const NodePtr &node, const bool is_dump_graph, proto::OpDef *const op_def_proto,
                                       const bool not_dump_all) const {
   if ((node == nullptr) || (op_def_proto == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param node or op_def_proto is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param node or op_def_proto is nullptr, check invalid.");
     GELOGE(GRAPH_FAILED, "[Check][Param] param node or op_def_proto is nullptr, check invalid.");
     return false;
   }
@@ -324,7 +324,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool ModelSerializeImp::Serialize
     const ConstComputeGraphPtr &graph, const bool is_dump_graph, proto::GraphDef *const graph_proto,
     const bool not_dump_all) const {
   if ((graph == nullptr) || (graph_proto == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param graph or graph_proto is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param graph or graph_proto is nullptr, check invalid.");
     GELOGE(GRAPH_FAILED, "[Check][Param] param graph or graph_proto is nullptr, check invalid.");
     return false;
   }
@@ -370,7 +370,7 @@ bool ModelSerializeImp::SerializeModel(const Model &model, proto::ModelDef *cons
 bool ModelSerializeImp::SerializeModel(const Model &model, const bool is_dump_graph, proto::ModelDef *const model_proto,
                                        const bool not_dump_all) const {
   if (model_proto == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param model_proto is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param model_proto is nullptr, check invalid.");
     GELOGE(GRAPH_FAILED, "[Check][Param] param model_proto is nullptr, check Invalid");
     return false;
   }
@@ -392,7 +392,7 @@ bool ModelSerializeImp::SerializeModel(const Model &model, const bool is_dump_gr
 
   const auto compute_graph = model.graph_;
   if (compute_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "get compute graph from graph failed as graph is invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "get compute graph from graph failed as graph is invalid.");
     GELOGE(GRAPH_FAILED, "[Get][ComputeGraph] return nullptr");
     return false;
   }
@@ -543,21 +543,21 @@ bool ModelSerializeImp::UnserializeOpDesc(OpDescPtr &op_desc, proto::OpDef &op_d
   ExtractMetaDataAttr(op_def_proto, key_out, value_out);
 
   op_desc = ComGraphMakeShared<OpDesc>(op_def_proto);
-  GE_CHK_BOOL_EXEC(op_desc != nullptr, REPORT_INNER_ERR_MSG("E18888", "create OpDesc failed.");
+  GE_CHK_BOOL_EXEC(op_desc != nullptr, REPORT_INNER_ERR_MSG("E19999", "create OpDesc failed.");
                    return false, "[Create][OpDesc] op_desc is nullptr.");
-  GE_CHK_BOOL_EXEC(op_desc->impl_ != nullptr, REPORT_INNER_ERR_MSG("E18888", "create OpDesc impl failed.");
+  GE_CHK_BOOL_EXEC(op_desc->impl_ != nullptr, REPORT_INNER_ERR_MSG("E19999", "create OpDesc impl failed.");
                    return false, "[Create][OpDesc] op_desc impl is nullptr.");
   // Input tensor
   for (auto &input_desc : *op_def_proto.mutable_input_desc()) {
     const std::shared_ptr<GeTensorDesc> temp_value = ComGraphMakeShared<GeTensorDesc>(&input_desc);
-    GE_CHK_BOOL_EXEC(temp_value != nullptr, REPORT_INNER_ERR_MSG("E18888", "create GeTensorDesc failed.");
+    GE_CHK_BOOL_EXEC(temp_value != nullptr, REPORT_INNER_ERR_MSG("E19999", "create GeTensorDesc failed.");
                      return false, "[Create][GeTensorDesc] temp_value is nullptr.");
     op_desc->impl_->inputs_desc_.push_back(temp_value);
   }
   // Output tensor
   for (auto &output_desc : *op_def_proto.mutable_output_desc()) {
     const std::shared_ptr<GeTensorDesc> temp_value = ComGraphMakeShared<GeTensorDesc>(&output_desc);
-    GE_CHK_BOOL_EXEC(temp_value != nullptr, REPORT_INNER_ERR_MSG("E18888", "create GeTensorDesc failed.");
+    GE_CHK_BOOL_EXEC(temp_value != nullptr, REPORT_INNER_ERR_MSG("E19999", "create GeTensorDesc failed.");
                      return false, "[Create][GeTensorDesc] temp_value is nullptr.");
     op_desc->impl_->outputs_desc_.push_back(temp_value);
   }
@@ -636,7 +636,7 @@ bool ModelSerializeImp::UnserializeNode(ComputeGraphPtr &graph, proto::OpDef &op
 
   const NodePtr node = graph->AddNode(op_desc, op_desc->GetId());
   GE_CHK_BOOL_EXEC(node != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "add node to graph:%s failed", graph->GetName().c_str());
+                   REPORT_INNER_ERR_MSG("E19999", "add node to graph:%s failed", graph->GetName().c_str());
                    return false, "[Add][Node] to graph:%s failed.", graph->GetName().c_str());
 
   std::vector<int32_t> src_out_peer_index;
@@ -757,7 +757,7 @@ bool ModelSerializeImp::RebuildOwnership(ComputeGraphPtr &compute_graph,
         }
         const auto it = subgraphs.find(name);
         if (it == subgraphs.end()) {
-          REPORT_INNER_ERR_MSG("E18888", "Node:%s, Subgraph:%s not found, num:%zu.", op_desc->GetName().c_str(),
+          REPORT_INNER_ERR_MSG("E19999", "Node:%s, Subgraph:%s not found, num:%zu.", op_desc->GetName().c_str(),
                                name.c_str(), subgraphs.size());
           GELOGE(GRAPH_FAILED, "[Check][Param] Node:%s, Subgraph:%s not found, num:%zu.", op_desc->GetName().c_str(),
                  name.c_str(), subgraphs.size());
@@ -826,7 +826,7 @@ bool ModelSerializeImp::UnserializeModel(Model &model, proto::ModelDef &model_pr
 bool ModelSerializeImp::UnserializeGraphWithoutEdge(ComputeGraphPtr &graph, proto::GraphDef &graph_proto) {
   graph = ComGraphMakeShared<ComputeGraph>(graph_proto.name());
   if ((graph == nullptr) || (graph->impl_ == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "create ComputeGraph failed.");
+    REPORT_INNER_ERR_MSG("E19999", "create ComputeGraph failed.");
     GELOGE(GRAPH_FAILED, "[Create][ComputeGraph] ComputeGraph make shared failed");
     return false;
   }
@@ -887,16 +887,16 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool ModelSerializeImp::Unseriali
 
 static bool ReadProtoFromBinaryFile(const uint8_t *const data, const size_t len,
                                     google::protobuf::Message *const proto) {
-  GE_CHK_BOOL_EXEC(data != nullptr, REPORT_INNER_ERR_MSG("E18888", "param data is nullptr, check invalid.");
+  GE_CHK_BOOL_EXEC(data != nullptr, REPORT_INNER_ERR_MSG("E19999", "param data is nullptr, check invalid.");
                    return false, "[Check][Param] data is null.");
-  GE_CHK_BOOL_EXEC(proto != nullptr, REPORT_INNER_ERR_MSG("E18888", "param proto is nullptr, check invalid.");
+  GE_CHK_BOOL_EXEC(proto != nullptr, REPORT_INNER_ERR_MSG("E19999", "param proto is nullptr, check invalid.");
                    return false, "[Check][Param] proto is null.");
 
   google::protobuf::io::CodedInputStream coded_stream(data, static_cast<int32_t>(len));
   // 2048M -1
   coded_stream.SetTotalBytesLimit(INT32_MAX);
   if (!proto->ParseFromCodedStream(&coded_stream)) {
-    REPORT_INNER_ERR_MSG("E18888", "Read proto from BinaryFile failed, len %zu bytes", len);
+    REPORT_INNER_ERR_MSG("E19999", "Read proto from BinaryFile failed, len %zu bytes", len);
     GELOGE(GRAPH_FAILED, "[Read][Proto] from BinaryFile failed, len %zu bytes", len);
     return false;
   }
@@ -1139,7 +1139,7 @@ bool ModelSerialize::UnserializeModel(const uint8_t *const data, const size_t le
   // 保留参数以兼容已有调用方；当前统一使用串行反序列化，避免并发写入图表导致数据竞争。
   (void)is_enable_multi_thread;
   if (data == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param data is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param data is nullptr, check invalid.");
     GELOGE(GRAPH_FAILED, "[Check][Param] data is nullptr");
     return false;
   }
@@ -1147,7 +1147,7 @@ bool ModelSerialize::UnserializeModel(const uint8_t *const data, const size_t le
   std::shared_ptr<proto::ModelDef> model_proto_ptr;
   model_proto_ptr = ComGraphMakeShared<proto::ModelDef>();
   if (model_proto_ptr == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "create ModelDef failed.");
+    REPORT_INNER_ERR_MSG("E19999", "create ModelDef failed.");
     GELOGE(GRAPH_FAILED, "[Create][ModelDef] proto::ModelDef make shared failed");
     return false;
   }
@@ -1173,7 +1173,7 @@ bool ModelSerialize::UnserializeModel(af::proto::ModelDef &model_def, Model &mod
 
 bool ModelSerialize::UnserializeModel(af::proto::ModelDef &model_def, Model &model, const std::string &path) const {
   const std::shared_ptr<proto::ModelDef> model_def_ptr = ComGraphMakeShared<proto::ModelDef>(model_def);
-  GE_CHK_BOOL_EXEC(model_def_ptr != nullptr, REPORT_INNER_ERR_MSG("E18888", "create ModelDef failed.");
+  GE_CHK_BOOL_EXEC(model_def_ptr != nullptr, REPORT_INNER_ERR_MSG("E19999", "create ModelDef failed.");
                    return false, "[Create][ModelDef] model_def make shared failed");
 
   ModelSerializeImp model_imp;

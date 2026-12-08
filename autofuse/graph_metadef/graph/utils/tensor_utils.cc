@@ -77,7 +77,7 @@ static graphStatus CalcElementCntByDims(const std::vector<int64_t> &dims, int64_
   element_cnt = 1;
   for (const int64_t dim : dims) {
     if (CheckMultiplyOverflowInt64(element_cnt, dim)) {
-      REPORT_INNER_ERR_MSG("E18888", "result will overflow when multiplying %" PRId64 " and %" PRId64 ".", element_cnt,
+      REPORT_INNER_ERR_MSG("E19999", "result will overflow when multiplying %" PRId64 " and %" PRId64 ".", element_cnt,
                            dim);
       GELOGE(GRAPH_FAILED,
              "[Check][Overflow] CalcElementCntByDims failed, when multiplying %" PRId64 " and %" PRId64 ".",
@@ -118,7 +118,7 @@ static graphStatus GetMaxShapeDimsFromNoTilingTensor(const GeTensorDesc &tensor_
       output_dims = std::move(max_shape_list);
       return GRAPH_SUCCESS;
     }
-    REPORT_INNER_ERR_MSG("E18888", "invalid input shape range, max_shape_list size[%zu], dim size[%zu].",
+    REPORT_INNER_ERR_MSG("E19999", "invalid input shape range, max_shape_list size[%zu], dim size[%zu].",
                          max_shape_list.size(), dims.size());
     GELOGE(PARAM_INVALID, "[Check][Param]tensor invalid max_shape_list size[%zu], dim size[%zu].",
            max_shape_list.size(), dims.size());
@@ -128,12 +128,12 @@ static graphStatus GetMaxShapeDimsFromNoTilingTensor(const GeTensorDesc &tensor_
   std::vector<std::pair<int64_t, int64_t>> range;
   const graphStatus graph_status = tensor_desc.GetShapeRange(range);
   if (graph_status != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Get shape range failed.");
+    REPORT_INNER_ERR_MSG("E19999", "Get shape range failed.");
     GELOGE(PARAM_INVALID, "[Check][Param] GetShapeRange failed.");
     return graph_status;
   }
   if (dims.size() != range.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "shape range size[%zu] does not match dims size[%zu].", range.size(), dims.size());
+    REPORT_INNER_ERR_MSG("E19999", "shape range size[%zu] does not match dims size[%zu].", range.size(), dims.size());
     GELOGE(PARAM_INVALID, "[Check][Param] size not matched dims_size[%zu] range_size[%zu].", dims.size(), range.size());
     return PARAM_INVALID;
   }
@@ -218,7 +218,7 @@ static graphStatus CalcTensorElementCnt(const std::vector<int64_t> &dims, const 
       graph_status = CalcElementCntByDims(dims, element_cnt);
       break;
     default:
-      REPORT_INNER_ERR_MSG("E18888", "unsupported format, format=%d(%s).", format, format_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "unsupported format, format=%d(%s).", format, format_str.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] unsupported format, format=%d(%s).", format, format_str.c_str());
       graph_status = GRAPH_FAILED;
       break;
@@ -229,7 +229,7 @@ static graphStatus CalcTensorElementCnt(const std::vector<int64_t> &dims, const 
     GELOGD("CalcTensorElementCnt end, format=%d(%s), data_type=%d(%s), element_cnt=%" PRId64 ".", format,
            format_str.c_str(), data_type, type_str.c_str(), element_cnt);
   } else {
-    REPORT_INNER_ERR_MSG("E18888", "CalcTensorElementCnt failed, format=%d(%s), data_type=%d(%s).", format,
+    REPORT_INNER_ERR_MSG("E19999", "CalcTensorElementCnt failed, format=%d(%s), data_type=%d(%s).", format,
                          format_str.c_str(), data_type, type_str.c_str());
     GELOGE(GRAPH_FAILED, "[Calc][TensorElementCnt] failed, format=%d(%s), data_type=%d(%s).", format,
            format_str.c_str(), data_type, type_str.c_str());
@@ -272,7 +272,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus TensorUtils::CalcTens
     uint32_t type_size = 0U;
     const bool result = TypeUtils::GetDataTypeLength(data_type, type_size);
     if (!result) {
-      REPORT_INNER_ERR_MSG("E18888", "GetDataTypeLength failed, data_type=%d(%s).", data_type, type_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "GetDataTypeLength failed, data_type=%d(%s).", data_type, type_str.c_str());
       GELOGE(GRAPH_FAILED, "[Get][DataTypeLength] failed, data_type=%d(%s).", data_type, type_str.c_str());
       return GRAPH_FAILED;
     }
@@ -339,7 +339,7 @@ TensorUtils::GetTensorSizeInBytes(const GeTensorDesc &desc_temp, int64_t &size_t
   }
 
   if (output_mem_size < 0) {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "After calc concat tensor memory size, output_mem_size = %" PRId64
                          ","
                          " out of data range [0, %" PRId64 "]",

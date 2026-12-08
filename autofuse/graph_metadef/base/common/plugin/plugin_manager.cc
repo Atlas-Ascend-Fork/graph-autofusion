@@ -1158,7 +1158,7 @@ void PluginManager::GetFileListWithSuffix(const std::string &path, const std::st
     return;
   }
   if (path.size() >= static_cast<size_t>(MMPA_MAX_PATH)) {
-    REPORT_INNER_ERR_MSG("E18888", "param path size:%zu bytes >= max path:%d bytes", path.size(), MMPA_MAX_PATH);
+    REPORT_INNER_ERR_MSG("E19999", "param path size:%zu bytes >= max path:%d bytes", path.size(), MMPA_MAX_PATH);
     GELOGE(FAILED, "param path size:%zu bytes >= max path:%d bytes", path.size(), MMPA_MAX_PATH);
     return;
   }

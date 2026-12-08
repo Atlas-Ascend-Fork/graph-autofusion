@@ -343,7 +343,7 @@ graphStatus OtherAttrs::SetAttr(const std::string &attr, const AnyValue &value) 
     keys_to_attrs_[attr] = value;
     return GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "Failed to set the %s.", attr.c_str());
+  REPORT_INNER_ERR_MSG("E19999", "Failed to set the %s.", attr.c_str());
   GELOGE(ge::GRAPH_FAILED, "Failed to set the %s.", attr.c_str());
   return ge::GRAPH_FAILED;
 }
@@ -354,7 +354,7 @@ graphStatus OtherAttrs::GetAttr(const std::string &attr, AnyValue &value) const 
     value = iter->second;
     return GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "Failed to find the %s.", attr.c_str());
+  REPORT_INNER_ERR_MSG("E19999", "Failed to find the %s.", attr.c_str());
   GELOGE(ge::GRAPH_FAILED, "Failed to find the %s.", attr.c_str());
   return ge::GRAPH_FAILED;
 }

@@ -102,7 +102,7 @@ std::string TypeUtilsInner::ImplyTypeToSerialString(const domi::ImplyType imply_
   if (it != kImplyTypeToString.end()) {
     return it->second;
   } else {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "ImplyTypeToSerialString: imply_type %u is not supported, valid types are: "
                          "BUILDIN, TVM, CUSTOM, AI_CPU, CCE, GELOCAL, INVALID",
                          static_cast<uint32_t>(imply_type));

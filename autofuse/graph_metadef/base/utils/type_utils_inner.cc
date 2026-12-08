@@ -130,7 +130,7 @@ const std::map<std::string, DataType> kStringTodataTypeMap = {
 bool TypeUtilsInner::IsDataTypeValid(const DataType dt) {
   const uint32_t num = static_cast<uint32_t>(dt);
   GE_CHK_BOOL_EXEC((num < DT_MAX),
-                   REPORT_INNER_ERR_MSG("E18888", "param dt:%u >= DT_MAX:%d, check invalid", num, DT_MAX);
+                   REPORT_INNER_ERR_MSG("E19999", "param dt:%u >= DT_MAX:%d, check invalid", num, DT_MAX);
                    return false, "[Check][Param] The DataType is invalid, dt:%u >= DT_MAX:%d", num, DT_MAX);
   return true;
 }
@@ -139,7 +139,7 @@ bool TypeUtilsInner::IsFormatValid(const Format format) {
   const uint32_t num = static_cast<uint32_t>(GetPrimaryFormat(format));
   GE_CHK_BOOL_EXEC(
       (num <= FORMAT_RESERVED),
-      REPORT_INNER_ERR_MSG("E18888", "The Format is invalid, num:%u > FORMAT_RESERVED:%d", num, FORMAT_RESERVED);
+      REPORT_INNER_ERR_MSG("E19999", "The Format is invalid, num:%u > FORMAT_RESERVED:%d", num, FORMAT_RESERVED);
       return false, "[Check][Param] The Format is invalid, num:%u > FORMAT_RESERVED:%d", num, FORMAT_RESERVED);
   return true;
 }
@@ -172,26 +172,26 @@ graphStatus TypeUtilsInner::SplitFormatFromStr(const std::string &str, std::stri
       primary_format_str = str.substr(0U, split_pos);
       if (std::any_of(sub_format_str.cbegin(), sub_format_str.cend(),
                       [](const char_t c) { return !static_cast<bool>(isdigit(static_cast<unsigned char>(c))); })) {
-        REPORT_INNER_ERR_MSG("E18888", "sub_format: %s is not a number.", sub_format_str.c_str());
+        REPORT_INNER_ERR_MSG("E19999", "sub_format: %s is not a number.", sub_format_str.c_str());
         GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s is not a number.", sub_format_str.c_str());
         return GRAPH_FAILED;
       }
       sub_format = std::stoi(sub_format_str);
     } catch (std::invalid_argument &) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %s is invalid.", sub_format_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %s is invalid.", sub_format_str.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s is invalid.", sub_format_str.c_str());
       return GRAPH_FAILED;
     } catch (std::out_of_range &) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %s is out of int range.", sub_format_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %s is out of int range.", sub_format_str.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s is out of int range.", sub_format_str.c_str());
       return GRAPH_FAILED;
     } catch (...) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %s cannot change to int.", sub_format_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %s cannot change to int.", sub_format_str.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s cannot change to int.", sub_format_str.c_str());
       return GRAPH_FAILED;
     }
     if (sub_format > 0xFFFF) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %d is out of range [0, 0xffff].", sub_format);
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %d is out of range [0, 0xffff].", sub_format);
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %d is out of range [0, 0xffff].", sub_format);
       return GRAPH_FAILED;
     }

@@ -851,8 +851,9 @@ graphStatus GeTensorDesc::GetValueRange(std::vector<std::pair<int64_t, int64_t>>
   for (const auto &ele : value_range) {
     // here must be only two elements because pair
     if (ele.size() != PAIR_ELEMENT_SIZE) {
-      REPORT_INNER_ERR_MSG("E18888", "value_range must contain only 2 values but really is %zu", ele.size());
-      GELOGE(GRAPH_FAILED, "[Check][Param] value_range must contain only 2 values but really is %zu", ele.size());
+      REPORT_INNER_ERR_MSG("E19999", "value_range must contain exactly 2 values but contains %zu values", ele.size());
+      GELOGE(GRAPH_FAILED, "[Check][Param] value_range must contain exactly 2 values but contains %zu values",
+             ele.size());
       return GRAPH_FAILED;
     }
     range.emplace_back(std::make_pair(ele[PAIR_ELEMENT_KEY], ele[PAIR_ELEMENT_VALUE]));
@@ -886,8 +887,9 @@ graphStatus GeTensorDesc::GetShapeRange(std::vector<std::pair<int64_t, int64_t>>
   for (const auto &ele : shape_range) {
     // here must be only two elements because pair
     if (ele.size() != PAIR_ELEMENT_SIZE) {
-      REPORT_INNER_ERR_MSG("E18888", "shape_range must contain only 2 values but really is %zu", ele.size());
-      GELOGE(GRAPH_FAILED, "[Check][Param] shape_range must contain only 2 values but really is %zu", ele.size());
+      REPORT_INNER_ERR_MSG("E19999", "shape_range must contain exactly 2 values but contains %zu values", ele.size());
+      GELOGE(GRAPH_FAILED, "[Check][Param] shape_range must contain exactly 2 values but contains %zu values",
+             ele.size());
       return GRAPH_FAILED;
     }
     std::pair<int64_t, int64_t> pair({ele[PAIR_ELEMENT_KEY], ele[PAIR_ELEMENT_VALUE]});
@@ -904,8 +906,9 @@ graphStatus GeTensorDesc::GetOriginShapeRange(std::vector<std::pair<int64_t, int
   for (const auto &ele : origin_shape_range) {
     // here must be only two elements because pair
     if (ele.size() != PAIR_ELEMENT_SIZE) {
-      REPORT_INNER_ERR_MSG("E18888", "origin_shape_range must contain only 2 values but really is %zu", ele.size());
-      GELOGE(GRAPH_FAILED, "[Check][Param] origin_shape_range must contain only 2 values but really is %zu",
+      REPORT_INNER_ERR_MSG("E19999", "origin_shape_range must contain exactly 2 values but contains %zu values",
+                           ele.size());
+      GELOGE(GRAPH_FAILED, "[Check][Param] origin_shape_range must contain exactly 2 values but contains %zu values",
              ele.size());
       return GRAPH_FAILED;
     }
@@ -1067,7 +1070,7 @@ graphStatus TensorDataImpl::SetData(const uint8_t *const data, const size_t size
   auto src_addr = ge::PtrToValue(data);
   while (remain_size > SECUREC_MEM_MAX_LEN) {
     if (memcpy_s(ge::ValueToPtr(dst_addr), SECUREC_MEM_MAX_LEN, ge::ValueToPtr(src_addr), SECUREC_MEM_MAX_LEN) != EOK) {
-      REPORT_INNER_ERR_MSG("E18888", "memcpy failed, size = %lu bytes", SECUREC_MEM_MAX_LEN);
+      REPORT_INNER_ERR_MSG("E19999", "memcpy failed, size = %lu bytes", SECUREC_MEM_MAX_LEN);
       GELOGE(INTERNAL_ERROR, "[Memcpy][Data] failed, size = %lu bytes", SECUREC_MEM_MAX_LEN);
       return GRAPH_FAILED;
     }
@@ -1076,7 +1079,7 @@ graphStatus TensorDataImpl::SetData(const uint8_t *const data, const size_t size
     src_addr += SECUREC_MEM_MAX_LEN;
   }
   if (memcpy_s(ge::ValueToPtr(dst_addr), remain_size, ge::ValueToPtr(src_addr), remain_size) != EOK) {
-    REPORT_INNER_ERR_MSG("E18888", "memcpy failed, size=%zu bytes", remain_size);
+    REPORT_INNER_ERR_MSG("E19999", "memcpy failed, size=%zu bytes", remain_size);
     GELOGE(INTERNAL_ERROR, "[Memcpy][Data] failed, size=%zu bytes", remain_size);
     return GRAPH_FAILED;
   }
@@ -1095,7 +1098,7 @@ graphStatus TensorDataImpl::SetData(uint8_t *const data, const size_t size, cons
     return GRAPH_SUCCESS;
   }
   if (data == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "data is nullptr");
+    REPORT_INNER_ERR_MSG("E19999", "data is nullptr");
     GELOGE(GRAPH_FAILED, "[Check][Param] data is nullptr");
     return GRAPH_FAILED;
   }
@@ -1132,7 +1135,7 @@ const uint8_t *TensorDataImpl::MallocAlignedPtr(const size_t size) {
   if (aligned_ptr_ == nullptr) {
     aligned_ptr_ = MakeShared<AlignedPtr>(length_);
     if (aligned_ptr_ == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "create AlignedPtr failed.");
+      REPORT_INNER_ERR_MSG("E19999", "create AlignedPtr failed.");
       GELOGE(INTERNAL_ERROR, "[Create][AlignedPtr] failed.");
       return nullptr;
     }
@@ -1656,7 +1659,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY int64_t TensorUtils::GetWeightSiz
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY uint8_t *TensorUtils::GetWeightAddr(const ConstGeTensorPtr &tensor_ptr,
                                                                                    const uint8_t *const base) {
   if (tensor_ptr == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param tensor_ptr is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param tensor_ptr is nullptr, check invalid.");
     GELOGE(GRAPH_FAILED, "[Check][Param] tensor_ptr is null.");
     return nullptr;
   }
@@ -1665,7 +1668,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY uint8_t *TensorUtils::GetWeightAd
 
 uint8_t *TensorUtils::GetWeightAddr(const GeTensor &tensor, const uint8_t *const base) {
   if (base == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param base is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param base is nullptr, check invalid.");
     GELOGE(GRAPH_FAILED, "[Check][Param] base is null.");
     return nullptr;
   }

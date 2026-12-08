@@ -50,7 +50,7 @@ graphStatus FastNode::Reset() {
   } else {
     extend_info_ = ComGraphMakeUnique<ExtendInfo>();
     GE_CHK_BOOL_EXEC(extend_info_ != nullptr,
-                     REPORT_INNER_ERR_MSG("E18888", "Failed to allocate memory for extend information");
+                     REPORT_INNER_ERR_MSG("E19999", "Failed to allocate memory for extend information");
                      return GRAPH_FAILED, "[Check][Param] Failed to allocate memory for extend information");
   }
 
@@ -78,25 +78,25 @@ OpDesc *FastNode::GetOpDescBarePtr() const {
 }
 
 std::string FastNode::GetType() const {
-  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E18888", "original OpDesc is nullptr");
+  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E19999", "original OpDesc is nullptr");
                    return std::string(), "[Check][Param] original OpDesc is nullptr");
   return opdesc_->GetType();
 }
 
 std::string FastNode::GetName() const {
-  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E18888", "original OpDesc is nullptr");
+  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E19999", "original OpDesc is nullptr");
                    return std::string(), "[Check][Param] original OpDesc is nullptr");
   return opdesc_->GetName();
 }
 
 const char *FastNode::GetNamePtr() const {
-  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E18888", "original OpDesc is nullptr");
+  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E19999", "original OpDesc is nullptr");
                    return nullptr, "[Check][Param] original OpDesc is nullptr");
   return opdesc_->GetNamePtr();
 }
 
 const char *FastNode::GetTypePtr() const {
-  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E18888", "original OpDesc is nullptr");
+  GE_CHK_BOOL_EXEC(opdesc_ != nullptr, REPORT_INNER_ERR_MSG("E19999", "original OpDesc is nullptr");
                    return nullptr, "[Check][Param] original OpDesc is nullptr");
   return opdesc_->GetTypePtr();
 }
@@ -134,14 +134,14 @@ graphStatus FastNode::RecordOutControlEdge(FastEdge *const edge) {
 
 graphStatus FastNode::RecordInDataEdge(FastEdge *const edge, int32_t index) {
   if (!CheckDataIndexIsValid(index, DirectionType::kDirectionInType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
     return GRAPH_FAILED;
   }
 
   if (in_data_edges_[index] != nullptr) {
     // if index > 0 ,it is data edge. the input edges must be empty.
-    REPORT_INNER_ERR_MSG("E18888", "Failed to record edge in node [%s] for multiple input.", GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Failed to record edge in node [%s] for multiple input.", GetName().c_str());
     GELOGE(GRAPH_FAILED, "[Record][Edge] Failed to record edge in node [%s] for multiple input.", GetName().c_str());
     return GRAPH_FAILED;
   }
@@ -153,7 +153,7 @@ graphStatus FastNode::RecordInDataEdge(FastEdge *const edge, int32_t index) {
 
 graphStatus FastNode::RecordOutDataEdge(FastEdge *const edge, int32_t index) {
   if (!CheckDataIndexIsValid(index, DirectionType::kDirectionOutType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
     return GRAPH_FAILED;
   }
@@ -203,7 +203,7 @@ graphStatus FastNode::EraseInDataEdge(const FastEdge *const edge) {
   GE_ASSERT_NOTNULL(edge);
   const int32_t index = edge->dst_input;
   if (!CheckDataIndexIsValid(index, DirectionType::kDirectionInType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of in edge.", index, data_in_num_);
     return GRAPH_FAILED;
   }
@@ -215,7 +215,7 @@ graphStatus FastNode::EraseInDataEdge(const FastEdge *const edge) {
 
 graphStatus FastNode::EraseOutDataEdge(const FastEdge *const edge, int32_t index) {
   if (!CheckDataIndexIsValid(index, DirectionType::kDirectionOutType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
     return GRAPH_FAILED;
   }
@@ -248,7 +248,7 @@ graphStatus FastNode::EraseEdge(const FastEdge *const edge, DirectionType type) 
 graphStatus FastNode::CheckAllInputParamter(DirectionType type, int32_t io_idx, int32_t cur_array_index,
                                             int32_t replace_array_index) const {
   if (io_idx < -1) {
-    REPORT_INNER_ERR_MSG("E18888", "The idx[%d] is out of range of in_edges, idx must be >= -1.", io_idx);
+    REPORT_INNER_ERR_MSG("E19999", "The idx[%d] is out of range of in_edges, idx must be >= -1.", io_idx);
     GELOGE(GRAPH_FAILED, "[Check][Param] The idx[%d] is out of range of in_edges, idx must be >= -1.", io_idx);
     return GRAPH_FAILED;
   }
@@ -264,7 +264,7 @@ graphStatus FastNode::CheckAllInputParamter(DirectionType type, int32_t io_idx, 
     }
 
     if (io_size <= static_cast<size_t>(io_idx)) {
-      REPORT_INNER_ERR_MSG("E18888", "The idx [%d] exceeds the max capacity [%zu] of in_edges.", io_idx, io_size);
+      REPORT_INNER_ERR_MSG("E19999", "The idx [%d] exceeds the max capacity [%zu] of in_edges.", io_idx, io_size);
       GELOGE(GRAPH_FAILED, "[Check][Param] The idx [%d] exceeds the max capacity [%zu] of in_edges.", io_idx, io_size);
       return GRAPH_FAILED;
     }
@@ -285,7 +285,7 @@ graphStatus FastNode::CheckAllInputParamter(DirectionType type, int32_t io_idx, 
   }
 
   if ((edge_size <= static_cast<size_t>(replace_array_index)) || (edge_size <= static_cast<size_t>(cur_array_index))) {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "The replace index [%d] or current index [%d] exceeds the max capacity [%zu] of in_edges.",
                          replace_array_index, cur_array_index, edge_size);
     GELOGE(GRAPH_FAILED,
@@ -499,7 +499,7 @@ std::vector<FastNode *> FastNode::GetOutDataNodesByIndex(int32_t index) const {
   std::vector<FastNode *> out_data_nodes;
 
   if (!CheckDataIndexIsValid(index, DirectionType::kDirectionOutType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", index, data_out_num_);
     return out_data_nodes;
   }
@@ -565,8 +565,8 @@ size_t FastNode::GetInEdgesSizeByIndex(int32_t idx) const {
   }
 
   if (!CheckDataIndexIsValid(idx, DirectionType::kDirectionInType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", idx, data_in_num_);
-    GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", idx, data_in_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of in edge.", idx, data_in_num_);
+    GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of in edge.", idx, data_in_num_);
     return 0UL;
   }
 
@@ -583,8 +583,8 @@ size_t FastNode::GetOutEdgesSizeByIndex(int32_t idx) const {
   }
 
   if (!CheckDataIndexIsValid(idx, DirectionType::kDirectionOutType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", idx + 1, data_in_num_);
-    GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", idx + 1, data_in_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
+    GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
     return 0UL;
   }
 
@@ -597,7 +597,7 @@ size_t FastNode::GetOutEdgesSizeByIndex(int32_t idx) const {
 
 Edge<FastNode> *FastNode::GetInDataEdgeByIndex(int32_t idx) const {
   if (!CheckDataIndexIsValid(idx, DirectionType::kDirectionInType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of in edge.", idx, data_in_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of in edge.", idx, data_in_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of in edge.", idx, data_in_num_);
     return nullptr;
   }
@@ -619,7 +619,7 @@ std::vector<Edge<FastNode> *> FastNode::GetOutEdgesByIndex(int32_t idx) const {
   }
 
   if (!CheckDataIndexIsValid(idx, DirectionType::kDirectionOutType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
     return std::vector<Edge<FastNode> *>{};
   }
@@ -643,7 +643,7 @@ const std::vector<Edge<FastNode> *> &FastNode::GetOutEdgesRefByIndex(int32_t idx
   }
 
   if (!CheckDataIndexIsValid(idx, DirectionType::kDirectionOutType)) {
-    REPORT_INNER_ERR_MSG("E18888", "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
+    REPORT_INNER_ERR_MSG("E19999", "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
     GELOGE(GRAPH_FAILED, "The index [%d] exceeds the size [%zu] of out edge.", idx, data_out_num_);
     return kEmpty;
   }

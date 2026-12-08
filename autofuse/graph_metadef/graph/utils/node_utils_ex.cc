@@ -133,7 +133,7 @@ graphStatus NodeUtilsEx::Verify(const NodePtr &node) {
       GELOGD("get op from OperatorFactory success. opType: %s", node->GetType().c_str());
       const auto temp_op_desc = af::OpDescUtils::GetOpDescFromOperator(node_op);
       if (temp_op_desc == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "GetOpDescFromOperator failed, as return nullptr, type:%s",
+        REPORT_INNER_ERR_MSG("E19999", "GetOpDescFromOperator failed, as it returned nullptr, type:%s",
                              node->GetType().c_str());
         GELOGE(GRAPH_FAILED, "[Get][OpDesc] temp op desc is null, type:%s", node->GetType().c_str());
         return GRAPH_FAILED;
@@ -163,7 +163,7 @@ graphStatus NodeUtilsEx::Verify(const NodePtr &node) {
     }
     return GRAPH_SUCCESS;
   } else {
-    REPORT_INNER_ERR_MSG("E18888", "%s(%s) Verify failed.", node->GetName().c_str(), node->GetType().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "%s(%s) Verify failed.", node->GetName().c_str(), node->GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Call][CommonVerify] %s(%s) failed.", node->GetName().c_str(), node->GetType().c_str());
     return GRAPH_FAILED;
   }

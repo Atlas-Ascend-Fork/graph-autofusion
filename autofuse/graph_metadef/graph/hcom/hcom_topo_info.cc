@@ -14,7 +14,7 @@
 namespace af {
 Status HcomTopoInfo::SetGroupTopoInfo(const char_t *group, const HcomTopoInfo::TopoInfo &info) {
   if (group == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Group key is nullptr,set failed.");
+    REPORT_INNER_ERR_MSG("E19999", "Group key is nullptr,set failed.");
     GELOGE(ge::GRAPH_FAILED, "[Check][Param] Group key is nullptr,set failed.");
     return ge::GRAPH_FAILED;
   }
@@ -28,7 +28,7 @@ Status HcomTopoInfo::SetGroupTopoInfo(const char_t *group, const HcomTopoInfo::T
 
 Status HcomTopoInfo::GetGroupRankSize(const char_t *group, int64_t &rank_size) {
   if (group == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Group pointer is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "Group pointer is nullptr.");
     GELOGE(ge::GRAPH_FAILED, "[Check][Param] group is nullptr.");
     return ge::GRAPH_FAILED;
   }
@@ -36,7 +36,7 @@ Status HcomTopoInfo::GetGroupRankSize(const char_t *group, int64_t &rank_size) {
     const std::lock_guard<std::mutex> lock(mutex_);
     const auto &iter_info = rank_info_.find(group);
     if (iter_info == rank_info_.end()) {
-      REPORT_INNER_ERR_MSG("E18888", "Group key [%s] has not been added, get failed.", group);
+      REPORT_INNER_ERR_MSG("E19999", "Group key [%s] has not been added, get failed.", group);
       GELOGE(ge::GRAPH_FAILED, "[Check][Param] group key [%s] has not been added, get failed.", group);
       return ge::GRAPH_FAILED;
     }
@@ -47,7 +47,7 @@ Status HcomTopoInfo::GetGroupRankSize(const char_t *group, int64_t &rank_size) {
 
 Status HcomTopoInfo::SetGroupOrderedStream(const int32_t device_id, const char_t *group, void *stream) {
   if (group == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Group is nullptr,set failed.");
+    REPORT_INNER_ERR_MSG("E19999", "Group is nullptr,set failed.");
     GELOGE(ge::GRAPH_FAILED, "[Check][Param] group is nullptr,set failed.");
     return ge::GRAPH_FAILED;
   }
@@ -94,7 +94,7 @@ HcomTopoInfo::TopoDescs *HcomTopoInfo::GetGroupTopoDesc(const char_t *group) {
   const std::lock_guard<std::mutex> lock(mutex_);
   const auto &iter_info = rank_info_.find(group);
   if (iter_info == rank_info_.end()) {
-    REPORT_INNER_ERR_MSG("E18888", "Group key [%s] has not been added, get failed.", group);
+    REPORT_INNER_ERR_MSG("E19999", "Group key [%s] has not been added, get failed.", group);
     GELOGE(ge::GRAPH_FAILED, "[Check][Param] group key [%s] has not been added, get failed.", group);
     return nullptr;
   }
@@ -106,7 +106,7 @@ Status HcomTopoInfo::GetGroupNotifyHandle(const char_t *group, void *&notify_han
     const std::lock_guard<std::mutex> lock(mutex_);
     const auto &iter_info = rank_info_.find(group);
     if (iter_info == rank_info_.end()) {
-      REPORT_INNER_ERR_MSG("E18888", "Group key [%s] has not been added, get failed.", group);
+      REPORT_INNER_ERR_MSG("E19999", "Group key [%s] has not been added, get failed.", group);
       GELOGE(ge::GRAPH_FAILED, "[Check][Param] group key [%s] has not been added, get failed.", group);
       return ge::GRAPH_FAILED;
     }
@@ -143,7 +143,7 @@ Status HcomTopoInfo::GetGroupLocalWindowSize(const char_t *group, uint64_t &loca
     const std::lock_guard<std::mutex> lock(mutex_);
     const auto &iter_info = rank_info_.find(group);
     if (iter_info == rank_info_.end()) {
-      REPORT_INNER_ERR_MSG("E18888", "Group key [%s] has not been added, get failed.", group);
+      REPORT_INNER_ERR_MSG("E19999", "Group key [%s] has not been added, get failed.", group);
       GELOGE(ge::GRAPH_FAILED, "[Check][Param] group key [%s] has not been added, get failed.", group);
       return ge::GRAPH_FAILED;
     }

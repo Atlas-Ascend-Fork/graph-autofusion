@@ -265,14 +265,14 @@ graphStatus OpDescUtilsEx::CallInferValueRangeFunc(const OpDescPtr &op_desc, Ope
 
   const InferValueRangePara infer_value_range_param = OperatorFactoryImpl::GetInferValueRangePara(op_desc->GetType());
   if (!infer_value_range_param.is_initialized) {
-    REPORT_INNER_ERR_MSG("E18888", "Node %s does not register func to infer value range.", op_desc->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Node %s does not register func to infer value range.", op_desc->GetName().c_str());
     GELOGE(GRAPH_PARAM_INVALID, "Node %s does not register func to infer value range.", op_desc->GetName().c_str());
     return GRAPH_PARAM_INVALID;
   }
 
   infer_value_range_func = infer_value_range_param.infer_value_func;
   if (infer_value_range_func == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Value range infer func of node %s has been registered, but infer func is nullptr.",
+    REPORT_INNER_ERR_MSG("E19999", "Value range infer func of node %s has been registered, but infer func is nullptr.",
                          op_desc->GetName().c_str());
     GELOGE(GRAPH_PARAM_INVALID, "Value range infer func of node %s has been registered, but infer func is nullptr.",
            op_desc->GetName().c_str());

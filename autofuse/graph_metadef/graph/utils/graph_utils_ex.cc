@@ -42,7 +42,7 @@ graphStatus GraphUtilsEx::InferShapeInNeed(const ComputeGraphPtr &graph) {
     (void)AttrUtils::GetBool(op_desc, NEED_INFER, is_need_infer);
     if (is_need_infer) {
       if (NodeUtilsEx::Verify(node_ptr) != GRAPH_SUCCESS) {
-        REPORT_INNER_ERR_MSG("E18888", "Verifying %s failed.", node_ptr->GetName().c_str());
+        REPORT_INNER_ERR_MSG("E19999", "Verifying %s failed.", node_ptr->GetName().c_str());
         GELOGE(FAILED, "[Call][Verify] Verifying %s failed.", node_ptr->GetName().c_str());
         return GRAPH_FAILED;
       }
@@ -56,7 +56,7 @@ graphStatus GraphUtilsEx::InferShapeInNeed(const ComputeGraphPtr &graph) {
         break;
       }
       if (status != GRAPH_SUCCESS) {
-        REPORT_INNER_ERR_MSG("E18888", "Inferring %s failed.", node_ptr->GetName().c_str());
+        REPORT_INNER_ERR_MSG("E19999", "Inferring %s failed.", node_ptr->GetName().c_str());
         GELOGE(FAILED, "[Call][InferShapeAndType] Inferring %s failed.", node_ptr->GetName().c_str());
         return GRAPH_FAILED;
       }

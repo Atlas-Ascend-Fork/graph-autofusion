@@ -276,26 +276,26 @@ graphStatus SplitFormatFromStr(const std::string &str, std::string &primary_form
       primary_format_str = str.substr(0U, split_pos);
       if (std::any_of(sub_format_str.cbegin(), sub_format_str.cend(),
                       [](const char_t c) { return !(isdigit(static_cast<char_t>(c)) != 0); })) {
-        REPORT_INNER_ERR_MSG("E18888", "sub_format: %s is not digital.", sub_format_str.c_str());
+        REPORT_INNER_ERR_MSG("E19999", "sub_format: %s is not digital.", sub_format_str.c_str());
         GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s is not digital.", sub_format_str.c_str());
         return GRAPH_FAILED;
       }
       sub_format = std::stoi(sub_format_str);
     } catch (std::invalid_argument &) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %s is invalid.", sub_format_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %s is invalid.", sub_format_str.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s is invalid.", sub_format_str.c_str());
       return GRAPH_FAILED;
     } catch (std::out_of_range &) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %s is out of range [0, 0xffff].", sub_format_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %s is out of range [0, 0xffff].", sub_format_str.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s is out of range [0, 0xffff].", sub_format_str.c_str());
       return GRAPH_FAILED;
     } catch (...) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %s cannot change to int.", sub_format_str.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %s cannot change to int.", sub_format_str.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %s cannot change to int.", sub_format_str.c_str());
       return GRAPH_FAILED;
     }
     if (sub_format > 0xFFFF) {
-      REPORT_INNER_ERR_MSG("E18888", "sub_format: %d is out of range [0, 0xffff].", sub_format);
+      REPORT_INNER_ERR_MSG("E19999", "sub_format: %d is out of range [0, 0xffff].", sub_format);
       GELOGE(GRAPH_FAILED, "[Check][Param] sub_format: %d is out of range [0, 0xffff].", sub_format);
       return GRAPH_FAILED;
     }
@@ -371,7 +371,7 @@ bool TypeUtilsImpl::GetDataTypeLength(const ge::DataType data_type, uint32_t &le
     length = static_cast<uint32_t>(size);
     return true;
   } else {
-    REPORT_INNER_ERR_MSG("E18888", "data_type is not supported [%s]", DataTypeToAscendString(data_type).GetString());
+    REPORT_INNER_ERR_MSG("E19999", "data_type is not supported [%s]", DataTypeToAscendString(data_type).GetString());
     GELOGE(GRAPH_FAILED, "[Check][Param] data_type is not supported [%s]",
            DataTypeToAscendString(data_type).GetString());
     return false;

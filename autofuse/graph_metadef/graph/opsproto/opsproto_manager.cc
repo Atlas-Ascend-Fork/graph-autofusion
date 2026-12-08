@@ -129,7 +129,7 @@ static void GetOpsProtoSoFileList(const std::string &path, std::vector<std::stri
 
 void OpsProtoManager::LoadOpsProtoPluginSo(const std::string &path) {
   if (path.empty()) {
-    REPORT_INNER_ERR_MSG("E18888", "filePath is empty. please check your text file.");
+    REPORT_INNER_ERR_MSG("E19999", "filePath is empty. please check your text file.");
     GELOGE(GRAPH_FAILED, "[Check][Param] filePath is empty. please check your text file.");
     return;
   }
@@ -152,7 +152,7 @@ void OpsProtoManager::LoadOpsProtoPluginSo(const std::string &path) {
 
 void OpsProtoManager::LoadBuiltinOpsPluginSo(const std::string &path_list) {
   if (path_list.empty()) {
-    REPORT_INNER_ERR_MSG("E18888", "filePath is empty. please check your text file.");
+    REPORT_INNER_ERR_MSG("E19999", "filePath is empty. please check your text file.");
     GELOGE(GRAPH_FAILED, "[Check][Param] filePath is empty. please check your text file.");
     return;
   }

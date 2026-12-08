@@ -173,7 +173,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AddEdge(c
   if ((src != nullptr) && (src->LinkTo(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "addedge failed because param src is nullptr or LinkTo failed.");
+  REPORT_INNER_ERR_MSG("E19999", "AddEdge failed because param src is nullptr or LinkTo failed.");
   GELOGE(af::GRAPH_FAILED, "[Add][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -196,7 +196,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AddEdge(c
   if ((src_control != nullptr) && (dst_data != nullptr) && (src_control->LinkTo(dst_data) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "AddEdge failed because src or dst is nullptr or LinkTo failed.");
+  REPORT_INNER_ERR_MSG("E19999", "AddEdge failed because src or dst is nullptr or LinkTo failed.");
   GELOGE(af::GRAPH_FAILED, "[Add][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -206,7 +206,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AddEdge(c
   if ((src != nullptr) && (src->LinkTo(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "AddEdge failed because src is nullptr or LinkTo failed.");
+  REPORT_INNER_ERR_MSG("E19999", "AddEdge failed because src is nullptr or LinkTo failed.");
   GELOGE(af::GRAPH_FAILED, "[Add][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -216,7 +216,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AddEdge(c
   if ((src != nullptr) && (src->LinkTo(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "AddEdge failed because src is nullptr or run LinkTo failed.");
+  REPORT_INNER_ERR_MSG("E19999", "AddEdge failed because src is nullptr or LinkTo failed.");
   GELOGE(af::GRAPH_FAILED, "[Add][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -226,7 +226,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RemoveEdg
   if ((src != nullptr) && (src->Unlink(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "RemoveEdge failed because src is nullptr or run Unlink failed.");
+  REPORT_INNER_ERR_MSG("E19999", "RemoveEdge failed because src is nullptr or Unlink failed.");
   GELOGE(af::GRAPH_FAILED, "[Remove][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -236,7 +236,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RemoveEdg
   if ((src != nullptr) && (src->Unlink(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "RemoveEdge failed because src is nullptr or run Unlink failed.");
+  REPORT_INNER_ERR_MSG("E19999", "RemoveEdge failed because src is nullptr or Unlink failed.");
   GELOGE(af::GRAPH_FAILED, "[Remove][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -246,7 +246,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RemoveEdg
   if ((src != nullptr) && (src->Unlink(dst) == af::GRAPH_SUCCESS)) {
     return af::GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "RemoveEdge failed because src is nullptr or run Unlink failed.");
+  REPORT_INNER_ERR_MSG("E19999", "RemoveEdge failed because src is nullptr or Unlink failed.");
   GELOGE(af::GRAPH_FAILED, "[Remove][Edge] Failed.");
   return af::GRAPH_FAILED;
 }
@@ -363,7 +363,7 @@ GraphUtils::RemoveSubgraphRecursively(const ComputeGraphPtr &compute_graph, cons
   // Remove all subgraph
   for (const auto &remove_graph : subgraphs) {
     if (root_graph->RemoveSubGraph(remove_graph) != af::GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "RemoveSubGraph failed, sub graph name is %s, compute graph is %s.",
+      REPORT_INNER_ERR_MSG("E19999", "RemoveSubGraph failed, sub graph name is %s, compute graph is %s.",
                            remove_node->GetName().c_str(), compute_graph->GetName().c_str());
       GELOGE(af::GRAPH_FAILED, "[Remove][SubGraph] failed, sub graph name is %s, compute graph is %s.",
              remove_node->GetName().c_str(), compute_graph->GetName().c_str());
@@ -418,7 +418,7 @@ GraphUtils::RemoveNodeWithoutRelink(const ComputeGraphPtr &compute_graph, const 
   GE_CHECK_NOTNULL(compute_graph);
   GE_CHECK_NOTNULL(compute_graph->impl_);
   if (node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] The node ptr should not be null.");
     return af::GRAPH_FAILED;
   }
@@ -489,12 +489,12 @@ GraphUtils::RemoveNodesWithoutRelink(const ComputeGraphPtr &compute_graph, const
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RemoveJustNode(ComputeGraph &compute_graph,
                                                                                       const NodePtr &node) {
   if (node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] The node ptr should be not null.");
     return af::GRAPH_FAILED;
   }
   if (compute_graph.impl_ == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The compute graph impl should be not null, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "The compute graph impl should be not null, check invalid");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] The compute graph impl should be not null.");
     return af::GRAPH_FAILED;
   }
@@ -516,7 +516,7 @@ GraphUtils::RemoveJustNode(const ComputeGraphPtr compute_graph, const NodePtr &n
 }
 
 void GraphUtils::RecordOriginalNames(const std::vector<af::NodePtr> original_nodes, const af::NodePtr &node) {
-  GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+  GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
                    return, "[Check][Param] node is null.");
   std::vector<std::string> original_names;
   std::vector<std::string> original_types;
@@ -546,16 +546,16 @@ void GraphUtils::RecordOriginalNames(const std::vector<af::NodePtr> original_nod
     }
   }
   GE_CHK_BOOL_EXEC(af::AttrUtils::SetListStr(node->GetOpDesc(), ATTR_NAME_DATA_DUMP_ORIGIN_OP_NAMES, original_names),
-                   REPORT_INNER_ERR_MSG("E18888", "Set original_op_names to node:%s fail.", node->GetName().c_str());
+                   REPORT_INNER_ERR_MSG("E19999", "Set original_op_names to node:%s fail.", node->GetName().c_str());
                    return, "[Invoke][SetListStr] Set original_op_names to node:%s fail.", node->GetName().c_str());
   GE_CHK_BOOL_EXEC(af::AttrUtils::SetListStr(node->GetOpDesc(), ATTR_NAME_DATA_DUMP_ORIGIN_OP_TYPES, original_types),
-                   REPORT_INNER_ERR_MSG("E18888", "Set original_op_types to node:%s fail.", node->GetName().c_str());
+                   REPORT_INNER_ERR_MSG("E19999", "Set original_op_types to node:%s fail.", node->GetName().c_str());
                    return, "[Invoke][SetListStr] Set original_op_types to node:%s fail.", node->GetName().c_str());
 }
 
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::RecordOriginalNames(std::vector<std::string> names_tmp,
                                                                                     const af::NodePtr &node) {
-  GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+  GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
                    return, "[Check][Param] node is null.");
   std::vector<std::string> original_names;
   if (names_tmp.size() != 0UL) {
@@ -565,7 +565,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::RecordOriginalNa
     original_names.push_back(tmp);
   }
   GE_CHK_BOOL_EXEC(af::AttrUtils::SetListStr(node->GetOpDesc(), ATTR_NAME_DATA_DUMP_ORIGIN_OP_NAMES, original_names),
-                   REPORT_INNER_ERR_MSG("E18888", "Set original_op_names to node %s fail.", node->GetName().c_str());
+                   REPORT_INNER_ERR_MSG("E19999", "Set original_op_names to node %s fail.", node->GetName().c_str());
                    return, "[Invoke][SetListStr] Set original_op_names to node %s fail.", node->GetName().c_str());
 }
 
@@ -970,7 +970,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool GraphUtils::LoadGEGraph(cons
   // Get Model object from ModelDef by deserialize ModelDef
   GE_ASSERT_SUCCESS(model.Load(model_def), "[Get][Model] failed from ModelDef:%s", file);
   GE_CHK_BOOL_EXEC(model.GetGraph() != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "Get compute graph is nullptr, model file:%s.", file);
+                   REPORT_INNER_ERR_MSG("E19999", "Get compute graph is nullptr, model file:%s.", file);
                    return false, "[Get][ComputeGraph] is nullptr");
   compute_graph = *model.GetGraph();
   return true;
@@ -986,18 +986,18 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool GraphUtils::LoadGEGraph(cons
   // Get Model object from ModelDef by deserialize ModelDef
   GE_ASSERT_SUCCESS(model.Load(model_def), "[Get][Model] failed from ModelDef:%s", file);
   GE_CHK_BOOL_EXEC(model.GetGraph() != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "Get compute graph is nullptr, model file:%s.", file);
+                   REPORT_INNER_ERR_MSG("E19999", "Get compute graph is nullptr, model file:%s.", file);
                    return false, "[Get][ComputeGraph] is nullptr");
   compute_graph = model.GetGraph();
   for (const auto &node : compute_graph->GetDirectNode()) {
     if (node == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "ModelDef %s has nullptr node.", file);
+      REPORT_INNER_ERR_MSG("E19999", "ModelDef %s has nullptr node.", file);
       GELOGE(af::GRAPH_FAILED, "[Get][Node]Nullptr node in graph:%s, model:%s", compute_graph->GetName().c_str(), file);
       return false;
     }
     GELOGD("Node %s set owner graph", node->GetName().c_str());
     if (node->SetOwnerComputeGraph(compute_graph) != af::GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "SetOwnerComputeGraph failed for node:%s", node->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "SetOwnerComputeGraph failed for node:%s", node->GetName().c_str());
       GELOGE(af::GRAPH_FAILED, "[Invoke][SetGraph]Node %s set owner graph failed", node->GetName().c_str());
       return false;
     }
@@ -1081,13 +1081,13 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 GraphUtils::WriteProtoToOStream(const ascend_private::protobuf::Message &proto, std::ostream &o_stream) {
   auto output = ComGraphMakeUnique<google::protobuf::io::OstreamOutputStream>(&o_stream);
   if (output == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "create OstreamOutputStream failed.");
+    REPORT_INNER_ERR_MSG("E19999", "create OstreamOutputStream failed.");
     GELOGE(af::GRAPH_FAILED, "[Create][OstreamOutputStream] Output is nullptr");
     return af::GRAPH_FAILED;
   }
   const bool ret = google::protobuf::TextFormat::Print(proto, output.get());
   if (!ret) {
-    REPORT_INNER_ERR_MSG("E18888", "write ostream failed.");
+    REPORT_INNER_ERR_MSG("E19999", "write ostream failed.");
     GELOGE(af::GRAPH_FAILED, "[Invoke][Print] Fail to write the ostream");
     return af::GRAPH_FAILED;
   }
@@ -1113,38 +1113,38 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::WriteProtoToText
                                                   static_cast<uint32_t>(O_TRUNC)),
                              FILE_AUTHORITY);
   if (fd < 0) {
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, errormessage:%s", real_path, strerror(errno));
+    REPORT_INNER_ERR_MSG("E19999", "open file:%s failed, error message:%s", real_path, strerror(errno));
     GELOGE(af::GRAPH_FAILED, "[Open][File] failed for %s, reason:%s", real_path, strerror(errno));
     return;
   }
 
   auto output = ComGraphMakeUnique<google::protobuf::io::FileOutputStream>(fd);
   if (output == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "create FileOutputStream failed.");
+    REPORT_INNER_ERR_MSG("E19999", "create FileOutputStream failed.");
     GELOGE(af::GRAPH_FAILED, "[Create][FileOutputStream] Output is nullptr");
     if (mmClose(fd) != 0) {
-      REPORT_INNER_ERR_MSG("E18888", "close FileOutputStream failed, reason:%s.", strerror(errno));
+      REPORT_INNER_ERR_MSG("E19999", "close FileOutputStream failed, reason:%s.", strerror(errno));
       GELOGE(af::GRAPH_FAILED, "[Close][FileOutputStream] failed, reason:%s", strerror(errno));
     }
     return;
   }
   const bool ret = google::protobuf::TextFormat::Print(proto, output.get());
   if (!ret) {
-    REPORT_INNER_ERR_MSG("E18888", "write file:%s failed.", real_path);
+    REPORT_INNER_ERR_MSG("E19999", "write file:%s failed.", real_path);
     GELOGE(af::GRAPH_FAILED, "[Invoke][Print] Fail to write the file: %s", real_path);
     GE_CHK_BOOL_EXEC(mmClose(fd) == 0,
-                     REPORT_INNER_ERR_MSG("E18888", "close FileOutputStream failed, reason:%s.", strerror(errno));
+                     REPORT_INNER_ERR_MSG("E19999", "close FileOutputStream failed, reason:%s.", strerror(errno));
                      return, "[Close][FileOutputStream] failed, reason:%s", strerror(errno));
     return;
   }
   output.reset();
   GE_CHK_BOOL_EXEC(mmClose(fd) == 0,
-                   REPORT_INNER_ERR_MSG("E18888", "close FileOutputStream failed, reason:%s.", strerror(errno));
+                   REPORT_INNER_ERR_MSG("E19999", "close FileOutputStream failed, reason:%s.", strerror(errno));
                    return, "[Close][FileOutputStream] failed, reason:%s.", strerror(errno));
 
   FILE *const file = fopen(real_path, "rb");
   if (file == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, errormessage:%s", real_path, strerror(errno));
+    REPORT_INNER_ERR_MSG("E19999", "open file:%s failed, error message:%s", real_path, strerror(errno));
     GELOGE(af::GRAPH_FAILED, "[Invoke][FOpen] fail to open the file: %s, %s", real_path, strerror(errno));
     return;
   }
@@ -1164,14 +1164,14 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::WriteProtoToText
              fileSize, max_dump_file_size);
       GE_IF_BOOL_EXEC(remove(real_path) != 0, GELOGW("[WriteProto][RemovePath] Remove path %s failed", real_path));
       GE_CHK_BOOL_EXEC(fclose(file) == 0,
-                       REPORT_INNER_ERR_MSG("E18888", "close file:%s failed, error:%s", real_path, strerror(errno));
-                       return, "[FClose][File] %s failed error:%s", real_path, strerror(errno));
+                       REPORT_INNER_ERR_MSG("E19999", "close file:%s failed, error:%s", real_path, strerror(errno));
+                       return, "[FClose][File] %s failed, error:%s", real_path, strerror(errno));
       return;
     }
   }
   GE_CHK_BOOL_EXEC(fclose(file) == 0,
-                   REPORT_INNER_ERR_MSG("E18888", "close file:%s failed error:%s", real_path, strerror(errno));
-                   return, "[FClose][File] %s failed error:%s", real_path, strerror(errno));
+                   REPORT_INNER_ERR_MSG("E19999", "close file:%s failed, error:%s", real_path, strerror(errno));
+                   return, "[FClose][File] %s failed, error:%s", real_path, strerror(errno));
 #else
   (void)proto;
   (void)real_path;
@@ -1188,7 +1188,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::WriteReadableDum
                                                   static_cast<uint32_t>(O_TRUNC)),
                              FILE_AUTHORITY);
   if (fd < 0) {
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, error message:%s", real_path, strerror(errno));
+    REPORT_INNER_ERR_MSG("E19999", "open file:%s failed, error message:%s", real_path, strerror(errno));
     GELOGE(af::GRAPH_FAILED, "[Open][File] failed for %s, reason:%s", real_path, strerror(errno));
     return;
   }
@@ -1196,12 +1196,12 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::WriteReadableDum
   // Write data to file
   const mmSsize_t mmpa_ret = mmWrite(fd, const_cast<char_t *>(readable_ss.str().c_str()), len);
   if ((mmpa_ret == EN_ERROR) || (mmpa_ret == EN_INVALID_PARAM)) {
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, error message:%s", real_path, strerror(errno));
+    REPORT_INNER_ERR_MSG("E19999", "open file:%s failed, error message:%s", real_path, strerror(errno));
     GELOGE(af::GRAPH_FAILED, "[Write][File] failed for %s, reason:%s", real_path, strerror(errno));
     return;
   }
   GE_CHK_BOOL_EXEC(mmClose(fd) == 0,
-                   REPORT_INNER_ERR_MSG("E18888", "close FileOutputStream failed, reason:%s.", strerror(errno));
+                   REPORT_INNER_ERR_MSG("E19999", "close FileOutputStream failed, reason:%s.", strerror(errno));
                    return, "[Close][FileOutputStream] failed, reason:%s.", strerror(errno));
 #else
   (void)real_path;
@@ -1213,20 +1213,20 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::WriteReadableDum
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool GraphUtils::ReadProtoFromTextFile(
     const char_t *const file, google::protobuf::Message *const proto) {
   if ((file == nullptr) || (proto == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param file or proto is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param file or proto is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] incorrect parameter. file path or message is invalid");
     return false;
   }
   std::ifstream fs(file, std::ifstream::in);
   if (!fs.is_open()) {
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed.", file);
+    REPORT_INNER_ERR_MSG("E19999", "open file:%s failed.", file);
     GELOGE(af::GRAPH_FAILED, "[Invoke][OpenFile]proto file '%s' open fail.", file);
     return false;
   }
   google::protobuf::io::IstreamInputStream input(&fs);
   const bool ret = google::protobuf::TextFormat::Parse(&input, proto);
   if (!ret) {
-    REPORT_INNER_ERR_MSG("E18888", "parse proto from text ret fail, please check your text file '%s'.", file);
+    REPORT_INNER_ERR_MSG("E19999", "parse proto from text ret fail, please check your text file '%s'.", file);
     GELOGE(af::GRAPH_FAILED, "[Parse][Proto] from text ret fail, please check your text file '%s'.", file);
   }
   fs.close();
@@ -1358,7 +1358,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void GraphUtils::DumpGEGraphToRea
   // Create Readable Dump
   std::stringstream readable_ss;
   if (ReadableDump::GenReadableDump(readable_ss, graph) != SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Dump readable graph %s failed", graph.get()->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Dump readable graph %s failed", graph.get()->GetName().c_str());
     GELOGE(af::GRAPH_FAILED, "Dump readable graph %s failed", graph.get()->GetName().c_str());
   }
   WriteReadableDumpToTextFile(readable_ss, real_path_name.c_str());
@@ -1377,7 +1377,7 @@ using OutNodesToIn = InNodesToOut;
 
 inline std::string GetNodeNameByAnchor(const Anchor *const anchor) {
   if (anchor == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param anchor is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param anchor is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Anchor is nullptr");
     return "Null";
   }
@@ -1389,7 +1389,7 @@ graphStatus ReplaceOutDataAnchor(const OutDataAnchorPtr &new_anchor, const OutDa
                                  InNodesToOut *const in_nodes_to_out = nullptr,
                                  OutNodesToIn *const out_nodes_to_in = nullptr) {
   if ((new_anchor == nullptr) || (old_anchor == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param new_anchor or old_anchor is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param new_anchor or old_anchor is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] new_anchor or old_anchor is nullptr");
     return GRAPH_PARAM_INVALID;
   }
@@ -1397,7 +1397,7 @@ graphStatus ReplaceOutDataAnchor(const OutDataAnchorPtr &new_anchor, const OutDa
   for (const auto &peer_in_anchor : old_anchor->GetPeerInDataAnchors()) {
     auto ret = peer_in_anchor->Unlink(old_anchor);
     if (ret != af::GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to unlink old anchor link from %s(%d) to %s(%d)",
+      REPORT_INNER_ERR_MSG("E19999", "Failed to unlink old anchor link from %s(%d) to %s(%d)",
                            GetNodeNameByAnchor(old_anchor.get()).c_str(), old_anchor->GetIdx(),
                            GetNodeNameByAnchor(peer_in_anchor.get()).c_str(), peer_in_anchor->GetIdx());
       GELOGE(af::GRAPH_FAILED, "[Remove][Link] Failed to unlink old anchor link from %s(%d) to %s(%d)",
@@ -1407,7 +1407,7 @@ graphStatus ReplaceOutDataAnchor(const OutDataAnchorPtr &new_anchor, const OutDa
     }
     ret = peer_in_anchor->LinkFrom(new_anchor);
     if (ret != af::GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "[Create][Link] Failed to relink new anchors from %s(%d) to %s(%d)",
+      REPORT_INNER_ERR_MSG("E19999", "[Create][Link] Failed to relink new anchors from %s(%d) to %s(%d)",
                            GetNodeNameByAnchor(new_anchor.get()).c_str(), new_anchor->GetIdx(),
                            GetNodeNameByAnchor(peer_in_anchor.get()).c_str(), peer_in_anchor->GetIdx());
       GELOGE(af::GRAPH_FAILED, "[Create][Link] Failed to relink new anchors from %s(%d) to %s(%d)",
@@ -1433,7 +1433,7 @@ graphStatus RelinkDataIO(const NodePtr &node, const std::vector<int> &io_map, In
   auto out_data_anchors = node->GetAllOutDataAnchors();
   const size_t out_data_anchors_size = out_data_anchors.size();
   if (out_data_anchors_size < io_map.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "param io_map size:%zu > the actual size:%zu, node:%s type:%s", io_map.size(),
+    REPORT_INNER_ERR_MSG("E19999", "param io_map size:%zu > the actual size:%zu, node:%s type:%s", io_map.size(),
                          out_data_anchors.size(), node->GetName().c_str(), node->GetType().c_str());
     GELOGE(af::GRAPH_FAILED,
            "[Check][Param] The io_map specified for node %s type %s is larger %zu than "
@@ -1445,7 +1445,7 @@ graphStatus RelinkDataIO(const NodePtr &node, const std::vector<int> &io_map, In
   for (size_t i = 0U; i < out_data_anchors_size; ++i) {
     const auto out_data_anchor = out_data_anchors.at(i);
     if (out_data_anchor == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "Failed to relink for node %s type %s, the out data anchor "
                            "at index %zu is null",
                            node->GetName().c_str(), node->GetType().c_str(), i);
@@ -1464,7 +1464,7 @@ graphStatus RelinkDataIO(const NodePtr &node, const std::vector<int> &io_map, In
       out_data_anchor->UnlinkAll();
     } else {
       if (in_index >= static_cast<int32_t>(in_data_anchors.size())) {
-        REPORT_INNER_ERR_MSG("E18888",
+        REPORT_INNER_ERR_MSG("E19999",
                              "Failed to relink for node %s type %s, invalid index %d specified for input(%zu)",
                              node->GetName().c_str(), node->GetType().c_str(), in_index, in_data_anchors.size());
         GELOGE(GRAPH_PARAM_INVALID,
@@ -1502,7 +1502,7 @@ InNodesToOut GetFullConnectIONodes(const NodePtr &node, std::set<NodePtr> &in_no
                                    std::set<NodePtr> &out_nodes_set) {
   InNodesToOut in_nodes_to_out;
   if (node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Node is nullptr");
     return in_nodes_to_out;
   }
@@ -1543,7 +1543,7 @@ graphStatus RelinkControlNodeIfNeed(const NodePtr &node, const InNodesToOut &in_
         }
         const auto ret = GraphUtils::AddEdge(in_node->GetOutControlAnchor(), out_node->GetInControlAnchor());
         if (ret != af::GRAPH_SUCCESS) {
-          REPORT_INNER_ERR_MSG("E18888", "Add ControlEdge from %s to %s failed, when isolating node %s type %s",
+          REPORT_INNER_ERR_MSG("E19999", "Add ControlEdge from %s to %s failed, when isolating node %s type %s",
                                in_node->GetName().c_str(), out_node->GetName().c_str(), node->GetName().c_str(),
                                node->GetType().c_str());
           GELOGE(af::GRAPH_FAILED, "[Add][ControlEdge] from %s to %s failed, when isolating node %s type %s",
@@ -1561,7 +1561,7 @@ graphStatus ReplaceOutDataAnchors(const OutDataAnchorVisitor &new_outs, const Ou
                                   const std::vector<int32_t> &outputs_map) {
   const auto new_out_size = new_outs.size();
   if (new_out_size < outputs_map.size()) {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "Failed to replace out data anchors, the actual size %zu is less than "
                          "the mapping size %zu",
                          new_out_size, outputs_map.size());
@@ -1574,7 +1574,7 @@ graphStatus ReplaceOutDataAnchors(const OutDataAnchorVisitor &new_outs, const Ou
   for (size_t i = 0U; i < new_out_size; ++i) {
     auto &new_out_anchor = new_outs.at(i);
     if (new_out_anchor == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "Failed to replace out data anchors, "
                            "the out data anchor on new node is null, index %zu",
                            i);
@@ -1594,7 +1594,7 @@ graphStatus ReplaceOutDataAnchors(const OutDataAnchorVisitor &new_outs, const Ou
 
     const OutDataAnchorPtr &old_out_anchor = old_outs.at(static_cast<size_t>(old_index));
     if (old_out_anchor == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "Failed to replace out data anchors, "
                            "the out data anchor on old node is null, index %d",
                            old_index);
@@ -1617,7 +1617,7 @@ graphStatus DoReplaceInDataAnchors(const InDataAnchorVisitor &new_ins, const InD
                                    const std::vector<int32_t> &inputs_map, bool need_keep_origin = false) {
   const auto new_in_size = new_ins.size();
   if (new_in_size < inputs_map.size()) {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "Failed to replace in data anchors, "
                          "the actual size %zu is less than the mapping size %zu",
                          new_in_size, inputs_map.size());
@@ -1631,7 +1631,7 @@ graphStatus DoReplaceInDataAnchors(const InDataAnchorVisitor &new_ins, const InD
   for (size_t i = 0U; i < new_in_size; ++i) {
     auto &new_in_anchor = new_ins.at(i);
     if (new_in_anchor == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "Failed to replace in data anchors, "
                            "the out data anchor on new node is null, index %zu",
                            i);
@@ -1650,7 +1650,7 @@ graphStatus DoReplaceInDataAnchors(const InDataAnchorVisitor &new_ins, const InD
     }
     const InDataAnchorPtr &old_in_anchor = old_ins.at(static_cast<size_t>(old_index));
     if (old_in_anchor == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "Failed to replace in data anchors, "
                            "the out data anchor on old node is null, index %d",
                            old_index);
@@ -1669,7 +1669,7 @@ graphStatus DoReplaceInDataAnchors(const InDataAnchorVisitor &new_ins, const InD
     if (!need_keep_origin) {
       ret = peer_out_anchor->Unlink(old_in_anchor);
       if (ret != af::GRAPH_SUCCESS) {
-        REPORT_INNER_ERR_MSG("E18888", "Failed to unlink old anchors, unlink from %s(%d) to %s(%d)",
+        REPORT_INNER_ERR_MSG("E19999", "Failed to unlink old anchors, unlink from %s(%d) to %s(%d)",
                              GetNodeNameByAnchor(peer_out_anchor.get()).c_str(), peer_out_anchor->GetIdx(),
                              GetNodeNameByAnchor(old_in_anchor.get()).c_str(), old_in_anchor->GetIdx());
         GELOGE(af::GRAPH_FAILED, "[Remove][Link] Failed to unlink old anchors, unlink from %s(%d) to %s(%d)",
@@ -1680,7 +1680,7 @@ graphStatus DoReplaceInDataAnchors(const InDataAnchorVisitor &new_ins, const InD
     }
     ret = peer_out_anchor->LinkTo(new_in_anchor);
     if (ret != af::GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to link new anchors, link from %s(%d) to %s(%d)",
+      REPORT_INNER_ERR_MSG("E19999", "Failed to link new anchors, link from %s(%d) to %s(%d)",
                            GetNodeNameByAnchor(peer_out_anchor.get()).c_str(), peer_out_anchor->GetIdx(),
                            GetNodeNameByAnchor(old_in_anchor.get()).c_str(), old_in_anchor->GetIdx());
       GELOGE(af::GRAPH_FAILED, "[Create][Link] Failed to link new anchors, link from %s(%d) to %s(%d)",
@@ -1710,7 +1710,7 @@ graphStatus ReplaceControlAnchors(const NodePtr &new_node, const NodePtr &old_no
     }
     const auto ret = GraphUtils::AddEdge(peer_out_anchor, new_in_control_anchor);
     if (ret != af::GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Add edge from %s to %s failed, ret:%u",
+      REPORT_INNER_ERR_MSG("E19999", "Add edge from %s to %s failed, ret:%u",
                            peer_out_anchor->GetOwnerNode()->GetName().c_str(),
                            new_in_control_anchor->GetOwnerNode()->GetName().c_str(), ret);
       GELOGE(af::GRAPH_FAILED, "[Add][Edge] from %s to %s failed, ret:%d",
@@ -1735,7 +1735,7 @@ graphStatus ReplaceControlAnchors(const NodePtr &new_node, const NodePtr &old_no
     }
     const auto ret = GraphUtils::AddEdge(new_out_control_anchor, peer_in_anchor);
     if (ret != af::GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "AddEdge from %s to %s failed, ret:%u",
+      REPORT_INNER_ERR_MSG("E19999", "AddEdge from %s to %s failed, ret:%u",
                            new_out_control_anchor->GetOwnerNode()->GetName().c_str(),
                            peer_in_anchor->GetOwnerNode()->GetName().c_str(), ret);
       GELOGE(af::GRAPH_FAILED, "[Add][Edge] from %s to %s failed, ret:%d",
@@ -1867,7 +1867,7 @@ graphStatus RelinkControlNodeWithNoOpOptimize(const NodePtr &node, const std::se
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::IsolateNode(const NodePtr &node,
                                                                                    const std::vector<int32_t> &io_map) {
   if (node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
     GELOGE(GRAPH_PARAM_INVALID, "[Check][Param] Failed to isolate node(null)");
     return GRAPH_PARAM_INVALID;
   }
@@ -1907,7 +1907,7 @@ GraphUtils::IsolateNode(const NodePtr &node, const std::initializer_list<int32_t
 
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::IsolateNodeOneIO(const NodePtr &node) {
   if (node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param node is nullptr, check invalid.");
     GELOGE(GRAPH_PARAM_INVALID, "[Check][Param] incorrect parameter. node is invalid");
     return GRAPH_PARAM_INVALID;
   }
@@ -1924,7 +1924,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 GraphUtils::ReplaceNodeAnchors(const NodePtr &new_node, const NodePtr &old_node, const std::vector<int32_t> &inputs_map,
                                const std::vector<int32_t> &outputs_map) {
   if ((new_node == nullptr) || (old_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param new_node or old_node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param new_node or old_node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Parameter is nullptr");
     return GRAPH_PARAM_INVALID;
   }
@@ -1962,7 +1962,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 GraphUtils::ReplaceNodeDataAnchors(const NodePtr &new_node, const NodePtr &old_node,
                                    const std::vector<int32_t> &inputs_map, const std::vector<int32_t> &outputs_map) {
   if ((new_node == nullptr) || (old_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param new_node or old_node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param new_node or old_node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Parameter is nullptr");
     return GRAPH_PARAM_INVALID;
   }
@@ -2156,7 +2156,7 @@ graphStatus AddCtrlEdges(const vector<std::shared_ptr<Node>> &src_nodes,
       }
       const auto ret = GraphUtils::AddEdge(in_node->GetOutControlAnchor(), dst_ctrl);
       if (ret != af::GRAPH_SUCCESS) {
-        REPORT_INNER_ERR_MSG("E18888", "Add ControlEdge from %s to %s failed", in_node->GetName().c_str(),
+        REPORT_INNER_ERR_MSG("E19999", "Add ControlEdge from %s to %s failed", in_node->GetName().c_str(),
                              dst_node->GetName().c_str());
         GELOGE(af::GRAPH_FAILED, "[Add][ControlEdge] from %s to %s failed", in_node->GetName().c_str(),
                dst_node->GetName().c_str());
@@ -2171,7 +2171,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::CopyInCtr
                                                                                        const NodePtr &dst_node,
                                                                                        const NodeFilter &node_filter) {
   if ((src_node == nullptr) || (dst_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node or dst_node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param src_node or dst_node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Parameter is nullptr");
     return GRAPH_PARAM_INVALID;
   }
@@ -2185,7 +2185,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::CopyInCtr
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::MoveInCtrlEdges(const NodePtr &src_node,
                                                                                        const NodePtr &dst_node) {
   if ((src_node == nullptr) || (dst_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node or dst_node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param src_node or dst_node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Parameter is nullptr");
     return af::GRAPH_FAILED;
   }
@@ -2209,7 +2209,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::CopyOutCt
                                                                                         const NodePtr &dst_node,
                                                                                         const NodeFilter &node_filter) {
   if ((src_node == nullptr) || (dst_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node or dst_node is nullptr, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "param src_node or dst_node is nullptr, check invalid");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Parameter is nullptr");
     return af::GRAPH_FAILED;
   }
@@ -2223,7 +2223,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::CopyOutCt
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::MoveOutCtrlEdges(NodePtr &src_node,
                                                                                         NodePtr &dst_node) {
   if ((src_node == nullptr) || (dst_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node or dst_node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param src_node or dst_node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Parameter is nullptr");
     return af::GRAPH_FAILED;
   }
@@ -2239,7 +2239,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::MoveOutCt
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::ConvertInDataEdgesToInCtrlEdges(
     const NodePtr &src_node, const NodePtr &dst_node, const NodeFilter &node_filter) {
   if ((src_node == nullptr) || (dst_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node or dst_node is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param src_node or dst_node is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Parameter is nullptr");
     return GRAPH_PARAM_INVALID;
   }
@@ -2253,7 +2253,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::ConvertIn
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::ConvertOutDataEdgesToOutCtrlEdges(
     const NodePtr &src_node, const NodePtr &dst_node, const NodeFilter &node_filter) {
   if ((src_node == nullptr) || (dst_node == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node or dst_node is nullptr, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "param src_node or dst_node is nullptr, check invalid");
     GELOGE(GRAPH_PARAM_INVALID, "[Check][Param] Parameter is nullptr");
     return GRAPH_PARAM_INVALID;
   }
@@ -2351,7 +2351,7 @@ GraphUtils::ExpandNodeWithGraph(const NodePtr &target_node, const ComputeGraphPt
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::AppendInputNode(const ComputeGraphPtr &graph,
                                                                                        const NodePtr &node) {
   if (graph->AddInputNode(node) == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "AddInputNode %s(%s) failed, graph:%s", node->GetName().c_str(),
+    REPORT_INNER_ERR_MSG("E19999", "AddInputNode %s(%s) failed, graph:%s", node->GetName().c_str(),
                          node->GetType().c_str(), graph->GetName().c_str());
     GELOGE(af::GRAPH_FAILED, "[Add][InputNode] %s(%s) failed, graph:%s", node->GetName().c_str(),
            node->GetType().c_str(), graph->GetName().c_str());
@@ -2408,7 +2408,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY OpDescPtr GraphUtils::CloneOpDesc
 
   imp.SetProtobufOwner(op_def);
   OpDescPtr op_desc = nullptr;
-  GE_CHK_BOOL_EXEC(imp.UnserializeOpDesc(op_desc, *op_def), REPORT_INNER_ERR_MSG("E18888", "UnserializeOpDesc failed");
+  GE_CHK_BOOL_EXEC(imp.UnserializeOpDesc(op_desc, *op_def), REPORT_INNER_ERR_MSG("E19999", "UnserializeOpDesc failed");
                    return op_desc, "[Call][UnserializeOpDesc] op_desc unserialize failed");
 
   GE_CHECK_NOTNULL_EXEC(op_desc->impl_, return nullptr);
@@ -2509,7 +2509,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::CopyOpAnd
 
     const NodePtr node = dst_compute_graph->AddNode(op_desc, n->GetOpDesc()->GetId());
     if (node == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "AddNode %s to graph:%s failed", op_desc->GetName().c_str(),
+      REPORT_INNER_ERR_MSG("E19999", "AddNode %s to graph:%s failed", op_desc->GetName().c_str(),
                            dst_compute_graph->GetName().c_str());
       GELOGE(af::GRAPH_FAILED, "[Add][Node][%s] to graph:%s failed", op_desc->GetName().c_str(),
              dst_compute_graph->GetName().c_str());
@@ -2564,7 +2564,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::CopyCompu
   GE_CHECK_NOTNULL(src_compute_graph);
 
   if (depth >= kCopyGraphMaxRecursionDepth) {
-    REPORT_INNER_ERR_MSG("E18888", "param depth:%d >= %d(allow max subgraphs)", depth, kCopyGraphMaxRecursionDepth);
+    REPORT_INNER_ERR_MSG("E19999", "param depth:%d >= %d(allow max subgraphs)", depth, kCopyGraphMaxRecursionDepth);
     GELOGE(af::GRAPH_FAILED, "[Check][Param] too many subgraphs exist: %d > %d (allow max subgraphs)", depth,
            kCopyGraphMaxRecursionDepth);
     return af::GRAPH_FAILED;
@@ -2619,12 +2619,12 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 GraphUtils::CopyMembers(const ComputeGraphPtr &src_compute_graph, ComputeGraphPtr &dst_compute_graph,
                         const std::unordered_map<std::string, NodePtr> &all_new_nodes) {
   if ((src_compute_graph == nullptr) || (src_compute_graph->impl_ == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "Param src_compute_graph is nullptr, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "Param src_compute_graph is nullptr, check invalid");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Src compute graph is nullptr.");
     return af::GRAPH_FAILED;
   }
   if ((dst_compute_graph == nullptr) || (dst_compute_graph->impl_ == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "Param dst_compute_graph is nullptr, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "Param dst_compute_graph is nullptr, check invalid");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Dst compute graph is nullptr.");
     return af::GRAPH_FAILED;
   }
@@ -2691,18 +2691,18 @@ GraphUtils::CopyMembers(const ComputeGraphPtr &src_compute_graph, ComputeGraphPt
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY ComputeGraphPtr
 GraphUtils::CloneGraph(const ComputeGraphPtr &graph, const std::string &suffix, std::vector<NodePtr> &input_nodes,
                        std::vector<NodePtr> &output_nodes) {
-  GE_CHK_BOOL_EXEC(graph != nullptr, REPORT_INNER_ERR_MSG("E18888", "param graph is nullptr, check invalid.");
+  GE_CHK_BOOL_EXEC(graph != nullptr, REPORT_INNER_ERR_MSG("E19999", "param graph is nullptr, check invalid.");
                    return nullptr, "[Check][Param] Original graph is null");
   ComputeGraphPtr new_graph = ComGraphMakeShared<ComputeGraph>(graph->GetName());
   GE_CHK_BOOL_EXEC(new_graph != nullptr,
-                   REPORT_INNER_ERR_MSG("E18888", "create computegraph %s failed.", graph->GetName().c_str());
+                   REPORT_INNER_ERR_MSG("E19999", "create computegraph %s failed.", graph->GetName().c_str());
                    return nullptr, "[Create][ComputeGraph] %s failed", graph->GetName().c_str());
 
   std::unordered_map<std::string, NodePtr> all_new_nodes;
   for (const auto &n : graph->GetDirectNode()) {
     const OpDescPtr op_desc = GraphUtils::CopyOpDesc(n->GetOpDesc());
     GE_CHK_BOOL_EXEC(op_desc != nullptr,
-                     REPORT_INNER_ERR_MSG("E18888", "Create node:%s failed.", n->GetOpDesc()->GetName().c_str());
+                     REPORT_INNER_ERR_MSG("E19999", "Create node:%s failed.", n->GetOpDesc()->GetName().c_str());
                      return nullptr, "[Create][Node] %s failed", n->GetOpDesc()->GetName().c_str());
 
     if (CopyTensorAttrs(op_desc, n) != af::GRAPH_SUCCESS) {
@@ -2718,7 +2718,7 @@ GraphUtils::CloneGraph(const ComputeGraphPtr &graph, const std::string &suffix, 
       }
       const GeTensor copy_weight = weight->Clone();
       if (!AttrUtils::SetTensor(op_desc, ATTR_NAME_WEIGHTS, copy_weight)) {
-        REPORT_INNER_ERR_MSG("E18888", "Clone ATTR_NAME_WEIGHTS for node:%s failed.", op_desc->GetName().c_str());
+        REPORT_INNER_ERR_MSG("E19999", "Clone ATTR_NAME_WEIGHTS for node:%s failed.", op_desc->GetName().c_str());
         GELOGE(INTERNAL_ERROR, "[Set][Tensor] Clone ATTR_NAME_WEIGHTS for node:%s failed.", op_desc->GetName().c_str());
         return nullptr;
       }
@@ -2727,7 +2727,7 @@ GraphUtils::CloneGraph(const ComputeGraphPtr &graph, const std::string &suffix, 
 
     op_desc->SetName(n->GetName() + suffix);
     NodePtr node = new_graph->AddNode(op_desc);
-    GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E18888", "add node %s to graph:%s failed",
+    GE_CHK_BOOL_EXEC(node != nullptr, REPORT_INNER_ERR_MSG("E19999", "add node %s to graph:%s failed",
                                                            op_desc->GetName().c_str(), new_graph->GetName().c_str());
                      return nullptr, "[Add][Node] [%s] to graph:%s failed", op_desc->GetName().c_str(),
                             new_graph->GetName().c_str());
@@ -2770,12 +2770,12 @@ GraphUtils::CloneGraph(const ComputeGraphPtr &graph, const std::string &suffix, 
 /// @return success: GRAPH_SUCCESS
 graphStatus GraphUtils::CopyTensorAttrs(const OpDescPtr &dst_desc, const NodePtr &src_node) {
   if (dst_desc == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param dst_desc is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param dst_desc is nullptr, check invalid.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Input param dst node not valid");
     return af::GRAPH_FAILED;
   }
   if ((src_node == nullptr) || (src_node->GetOpDesc() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param src_node is nullptr or its op_desc is nullptr, please check the input.");
+    REPORT_INNER_ERR_MSG("E19999", "param src_node is nullptr or its op_desc is nullptr, please check the input.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Input param src node not valid");
     return af::GRAPH_FAILED;
   }
@@ -2794,7 +2794,7 @@ graphStatus GraphUtils::CopyTensorAttrs(const OpDescPtr &dst_desc, const NodePtr
   for (uint32_t i = 0U; i < src_node->GetAllOutDataAnchorsSize(); ++i) {
     const auto output_desc = dst_desc->MutableOutputDesc(i);
     if (output_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Param dst node:%s not valid, output_desc[%u] is nullptr",
+      REPORT_INNER_ERR_MSG("E19999", "Param dst node:%s not valid, output_desc[%u] is nullptr",
                            dst_desc->GetName().c_str(), i);
       GELOGE(af::GRAPH_FAILED, "[Check][Param] Param dst node:%s not valid", dst_desc->GetName().c_str());
       return af::GRAPH_FAILED;
@@ -2808,18 +2808,18 @@ graphStatus GraphUtils::CopyTensorAttrs(const OpDescPtr &dst_desc, const NodePtr
 graphStatus RelinkClonedDataEdges(const NodePtr &node, const NodePtr &new_node, const NodeCloneMap &node_clone_map) {
   for (const auto &out_anchor : node->GetAllOutDataAnchors()) {
     GE_CHK_BOOL_EXEC(out_anchor != nullptr,
-                     REPORT_INNER_ERR_MSG("E18888", "out data anchor is null, node:%s.", node->GetName().c_str());
+                     REPORT_INNER_ERR_MSG("E19999", "out data anchor is null, node:%s.", node->GetName().c_str());
                      return af::GRAPH_FAILED, "[Check][Param] Out data anchor is null, node:%s",
                             node->GetName().c_str());
     for (const auto &peer_in_anchor : out_anchor->GetPeerInDataAnchors()) {
       GE_CHECK_NOTNULL(peer_in_anchor);
       const auto *peer_node = peer_in_anchor->GetOwnerNodeBarePtr();
       GE_CHK_BOOL_EXEC(peer_node != nullptr,
-                       REPORT_INNER_ERR_MSG("E18888", "Peer in node:%s is null", node->GetName().c_str());
+                       REPORT_INNER_ERR_MSG("E19999", "Peer in node:%s is null", node->GetName().c_str());
                        return af::GRAPH_FAILED, "Peer in node:%s is null", node->GetName().c_str());
       const auto peer_it = node_clone_map.find(peer_node);
       if (peer_it == node_clone_map.end()) {
-        REPORT_INNER_ERR_MSG("E18888", "node_clone_map does not contain peer node:%s.",
+        REPORT_INNER_ERR_MSG("E19999", "node_clone_map does not contain peer node:%s.",
                              peer_in_anchor->GetOwnerNode()->GetName().c_str());
         GELOGE(af::GRAPH_FAILED, "[Check][Param] peer node[%s] not found",
                peer_in_anchor->GetOwnerNode()->GetName().c_str());
@@ -2828,7 +2828,7 @@ graphStatus RelinkClonedDataEdges(const NodePtr &node, const NodePtr &new_node, 
       const auto ret = GraphUtils::AddEdge(new_node->GetOutAnchor(out_anchor->GetIdx()),
                                            peer_it->second->GetInAnchor(peer_in_anchor->GetIdx()));
       GE_CHK_BOOL_EXEC(ret == af::GRAPH_SUCCESS,
-                       REPORT_INNER_ERR_MSG("E18888", "add data edge from %s to %s failed", new_node->GetName().c_str(),
+                       REPORT_INNER_ERR_MSG("E19999", "add data edge from %s to %s failed", new_node->GetName().c_str(),
                                             peer_it->second->GetName().c_str());
                        return af::GRAPH_FAILED, "[Invoke][AddEdge] link data edge failed[%s to %s]",
                               new_node->GetName().c_str(), peer_it->second->GetName().c_str());
@@ -2842,11 +2842,11 @@ graphStatus RelinkClonedControlEdges(const NodePtr &node, const NodePtr &new_nod
     for (const auto peer_in_control_anchor : node->GetOutControlAnchor()->GetPeerAnchorsPtr()) {
       GE_CHECK_NOTNULL(peer_in_control_anchor);
       const auto *peer_node = peer_in_control_anchor->GetOwnerNodeBarePtr();
-      GE_CHK_BOOL_EXEC(peer_node != nullptr, REPORT_INNER_ERR_MSG("E18888", "Peer out node is null");
+      GE_CHK_BOOL_EXEC(peer_node != nullptr, REPORT_INNER_ERR_MSG("E19999", "Peer out node is null");
                        return af::GRAPH_FAILED, "[Invoke][GetOwnerNode] Peer out node is null");
       const auto peer_it = node_clone_map.find(peer_node);
       if (peer_it == node_clone_map.end()) {
-        REPORT_INNER_ERR_MSG("E18888", "node_clone_map does not contain peer node:%s.",
+        REPORT_INNER_ERR_MSG("E19999", "node_clone_map does not contain peer node:%s.",
                              peer_in_control_anchor->GetOwnerNode()->GetName().c_str());
         GELOGE(af::GRAPH_FAILED, "[Check][Param] peer node[%s] not found",
                peer_in_control_anchor->GetOwnerNode()->GetName().c_str());
@@ -2855,7 +2855,7 @@ graphStatus RelinkClonedControlEdges(const NodePtr &node, const NodePtr &new_nod
       const auto ret = GraphUtils::AddEdge(new_node->GetOutControlAnchor(),
                                            peer_it->second->GetInAnchor(peer_in_control_anchor->GetIdx()));
       GE_CHK_BOOL_EXEC(ret == af::GRAPH_SUCCESS,
-                       REPORT_INNER_ERR_MSG("E18888", "add control edge from %s to %s failed.",
+                       REPORT_INNER_ERR_MSG("E19999", "add control edge from %s to %s failed.",
                                             new_node->GetName().c_str(), peer_it->second->GetName().c_str());
                        return af::GRAPH_FAILED, "[Invoke][AddEdge] link control edge failed[%s to %s]",
                               new_node->GetName().c_str(), peer_it->second->GetName().c_str());
@@ -2871,13 +2871,13 @@ graphStatus RelinkClonedControlEdges(const NodePtr &node, const NodePtr &new_nod
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 GraphUtils::RelinkGraphEdges(const NodePtr &node, const NodeCloneMap &node_clone_map) {
   if ((node == nullptr) || (node->GetOpDesc() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr or its op_desc is nullptr, please check the input.");
+    REPORT_INNER_ERR_MSG("E19999", "param node is nullptr or its op_desc is nullptr, please check the input.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Input node not valid");
     return af::GRAPH_FAILED;
   }
   const auto node_it = node_clone_map.find(node.get());
   if (node_it == node_clone_map.end()) {
-    REPORT_INNER_ERR_MSG("E18888", "node_clone_map does not contain node:%s.", node->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "node_clone_map does not contain node:%s.", node->GetName().c_str());
     GELOGE(af::GRAPH_FAILED, "[Check][Param] node[%s] not found", node->GetName().c_str());
     return af::GRAPH_FAILED;
   }
@@ -2893,14 +2893,14 @@ GraphUtils::RelinkGraphEdges(const NodePtr &node, const NodeCloneMap &node_clone
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RelinkGraphEdges(
     const NodePtr &node, const std::string &suffix, const std::unordered_map<std::string, NodePtr> &all_nodes) {
   if ((node == nullptr) || (node->GetOpDesc() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "param node is nullptr or its op_desc is nullptr, please check the input.");
+    REPORT_INNER_ERR_MSG("E19999", "param node is nullptr or its op_desc is nullptr, please check the input.");
     GELOGE(af::GRAPH_FAILED, "[Check][Param] Input node not valid");
     return af::GRAPH_FAILED;
   }
 
   auto it = all_nodes.find(node->GetName() + suffix);
   if (it == all_nodes.end()) {
-    REPORT_INNER_ERR_MSG("E18888", "all_nodes does not contain node:%s.", node->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "all_nodes does not contain node:%s.", node->GetName().c_str());
     GELOGE(af::GRAPH_FAILED, "[Check][Param] node[%s] not found", node->GetName().c_str());
     return af::GRAPH_FAILED;
   }
@@ -2909,13 +2909,13 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RelinkGra
   // traversing from the parent node can be completely restored in the original one-to-many order.
   for (const auto &out_anchor : node->GetAllOutDataAnchors()) {
     GE_CHK_BOOL_EXEC(out_anchor != nullptr,
-                     REPORT_INNER_ERR_MSG("E18888", "out data anchor is null, node:%s.", node->GetName().c_str());
+                     REPORT_INNER_ERR_MSG("E19999", "out data anchor is null, node:%s.", node->GetName().c_str());
                      return af::GRAPH_FAILED, "[Check][Param] Out data anchor is null, node:%s",
                             node->GetName().c_str());
     for (const auto &peer_in_anchor : out_anchor->GetPeerInDataAnchors()) {
       GE_CHECK_NOTNULL(peer_in_anchor);
       GE_CHK_BOOL_EXEC(peer_in_anchor->GetOwnerNodeBarePtr() != nullptr,
-                       REPORT_INNER_ERR_MSG("E18888", "Peer in node:%s is null", node->GetName().c_str());
+                       REPORT_INNER_ERR_MSG("E19999", "Peer in node:%s is null", node->GetName().c_str());
                        return af::GRAPH_FAILED, "Peer in node:%s is null", node->GetName().c_str());
       it = all_nodes.find(peer_in_anchor->GetOwnerNodeBarePtr()->GetName() + suffix);
       if (it == all_nodes.end()) {
@@ -2926,7 +2926,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RelinkGra
       const auto ret = GraphUtils::AddEdge(new_node->GetOutAnchor(out_anchor->GetIdx()),
                                            new_peer_in_node->GetInAnchor(peer_in_anchor->GetIdx()));
       GE_CHK_BOOL_EXEC(ret == af::GRAPH_SUCCESS,
-                       REPORT_INNER_ERR_MSG("E18888", "add data edge from %s to %s failed", new_node->GetName().c_str(),
+                       REPORT_INNER_ERR_MSG("E19999", "add data edge from %s to %s failed", new_node->GetName().c_str(),
                                             new_peer_in_node->GetName().c_str());
                        return af::GRAPH_FAILED, "[Invoke][AddEdge] link data edge failed[%s to %s]",
                               new_node->GetName().c_str(), new_peer_in_node->GetName().c_str());
@@ -2937,7 +2937,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RelinkGra
     for (const auto peer_in_control_anchor : node->GetOutControlAnchor()->GetPeerAnchorsPtr()) {
       GE_CHECK_NOTNULL(peer_in_control_anchor);
       GE_CHK_BOOL_EXEC(peer_in_control_anchor->GetOwnerNodeBarePtr() != nullptr,
-                       REPORT_INNER_ERR_MSG("E18888", "Peer out node is null");
+                       REPORT_INNER_ERR_MSG("E19999", "Peer out node is null");
                        return af::GRAPH_FAILED, "[Invoke][GetOwnerNode] Peer out node is null");
       it = all_nodes.find(peer_in_control_anchor->GetOwnerNodeBarePtr()->GetName() + suffix);
       if (it == all_nodes.end()) {
@@ -2948,7 +2948,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus GraphUtils::RelinkGra
       const auto ret = GraphUtils::AddEdge(new_node->GetOutControlAnchor(),
                                            new_peer_in_node->GetInAnchor(peer_in_control_anchor->GetIdx()));
       GE_CHK_BOOL_EXEC(ret == af::GRAPH_SUCCESS,
-                       REPORT_INNER_ERR_MSG("E18888", "add control edge from %s to %s failed.",
+                       REPORT_INNER_ERR_MSG("E19999", "add control edge from %s to %s failed.",
                                             new_node->GetName().c_str(), new_peer_in_node->GetName().c_str());
                        return af::GRAPH_FAILED, "[Invoke][AddEdge] link control edge failed[%s to %s]",
                               new_node->GetName().c_str(), new_peer_in_node->GetName().c_str());
@@ -3061,7 +3061,7 @@ graphStatus GraphUtils::HandleSubgraphInput(const NodePtr &node, SymbolToAnchors
   // Data in subgraph
   uint32_t index = 0U;
   if (!af::AttrUtils::GetInt(node->GetOpDesc(), ATTR_NAME_PARENT_NODE_INDEX, index)) {
-    REPORT_INNER_ERR_MSG("E18888", "Get Attr ATTR_NAME_PARENT_NODE_INDEX failed, node:%s.", node->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Get Attr ATTR_NAME_PARENT_NODE_INDEX failed, node:%s.", node->GetName().c_str());
     GE_LOGE("[Get][Attr] ATTR_NAME_PARENT_NODE_INDEX failed, node:%s.", node->GetName().c_str());
     return af::GRAPH_FAILED;
   }
@@ -3203,7 +3203,7 @@ graphStatus GraphUtils::UnionSymbolMapping(const NodeIndexIO &exist_node_info1, 
   const auto iter1 = symbol_to_anchors.find(symbol1);
   const auto iter2 = symbol_to_anchors.find(symbol2);
   if ((iter1 == symbol_to_anchors.end()) || (iter2 == symbol_to_anchors.end())) {
-    REPORT_INNER_ERR_MSG("E18888", "symbol %s or %s does not exist.", symbol1.c_str(), symbol2.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "symbol %s or %s does not exist.", symbol1.c_str(), symbol2.c_str());
     GE_LOGE("[Check][Param] symbol %s or %s does not exist.", symbol1.c_str(), symbol2.c_str());
     return af::GRAPH_FAILED;
   }
@@ -3234,7 +3234,7 @@ graphStatus GraphUtils::UpdateRefMapping(const NodeIndexIO &cur_node_info, const
                                          SymbolToAnchors &symbol_to_anchors, AnchorToSymbol &anchor_to_symbol) {
   const auto iter1 = anchor_to_symbol.find(exist_node_info.ToString());
   if (iter1 == anchor_to_symbol.end()) {
-    REPORT_INNER_ERR_MSG("E18888", "data_anchor %s is not visible before data_anchor %s, maybe TopoSorting is missing.",
+    REPORT_INNER_ERR_MSG("E19999", "data_anchor %s is not visible before data_anchor %s, maybe TopoSorting is missing.",
                          exist_node_info.ToString().c_str(), cur_node_info.ToString().c_str());
     GE_LOGE("[Check][Param] data_anchor %s is not visible before data_anchor %s, maybe TopoSorting is missing.",
             exist_node_info.ToString().c_str(), cur_node_info.ToString().c_str());
@@ -3244,7 +3244,7 @@ graphStatus GraphUtils::UpdateRefMapping(const NodeIndexIO &cur_node_info, const
   const std::string &symbol = iter1->second;
   const auto iter2 = symbol_to_anchors.find(symbol);
   if (iter2 == symbol_to_anchors.end()) {
-    REPORT_INNER_ERR_MSG("E18888", "symbol %s does not exist in symbol_to_anchors.", symbol.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "symbol %s does not exist in symbol_to_anchors.", symbol.c_str());
     GE_LOGE("[Check][Param] symbol %s not found.", symbol.c_str());
     return af::GRAPH_FAILED;
   }
@@ -3263,7 +3263,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY NodePtr GraphUtils::FindNodeFromA
                                                                                         const std::string &name) {
   const auto root_graph = FindRootGraph(graph);
   if (root_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param graph is nullptr,check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param graph is nullptr,check invalid.");
     GE_LOGE("[Check][Param] param graph is nullptr, check invalid");
     return nullptr;
   }
@@ -3301,7 +3301,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<NodePtr> GraphUtils::
   std::vector<NodePtr> nodes;
   const auto &root_graph = FindRootGraph(graph);
   if (root_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "param graph is nullptr,check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "param graph is nullptr,check invalid.");
     GE_LOGE("[Check][Param] param graph is nullptr, check invalid");
     return nodes;
   }
@@ -3335,7 +3335,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<Node *> GraphUtils::F
 graphStatus GraphUtils::GetSubgraphsRecursively(const ComputeGraphPtr &graph, std::vector<ComputeGraphPtr> &subgraphs) {
   const auto root_graph = GraphUtils::FindRootGraph(graph);
   if (root_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Failed to find root graph");
+    REPORT_INNER_ERR_MSG("E19999", "Failed to find root graph");
     GELOGE(af::GRAPH_FAILED, "[Get][Graph] Failed to find root graph");
     return af::GRAPH_FAILED;
   }
@@ -3504,7 +3504,7 @@ bool GraphUtils::IsUnknownShapeGraph(const ComputeGraphPtr &graph) {
 ComputeGraphPtr GraphUtils::BuildSubgraphWithNodes(const ComputeGraphPtr &graph, const std::set<NodePtr> &nodes,
                                                    const std::string &subgraph_name) {
   if (graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Graph is null");
+    REPORT_INNER_ERR_MSG("E19999", "Graph is null");
     GELOGE(FAILED, "[Check][Param] graph is null");
     return nullptr;
   }
@@ -3523,25 +3523,25 @@ ComputeGraphPtr GraphUtils::BuildSubgraphWithNodes(ComputeGraph &graph, const st
 
   const NodePtr graph_node = BuildSubgraphNode(graph, subgraph_name, graph_info);
   if (graph_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Build SubgraphNode failed, subgraph_name:%s.", subgraph_name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Build SubgraphNode failed, subgraph_name:%s.", subgraph_name.c_str());
     GELOGE(FAILED, "[Build][SubgraphNode] failed, subgraph_name:%s.", subgraph_name.c_str());
     return nullptr;
   }
 
   const ComputeGraphPtr subgraph = BuildSubgraph(graph_node, graph_info, subgraph_name);
   if (subgraph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Build Subgraph %s failed", subgraph_name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Build Subgraph %s failed", subgraph_name.c_str());
     GELOGE(FAILED, "[Build][Subgraph] %s failed", subgraph_name.c_str());
     return nullptr;
   }
   const auto &root_graph = GraphUtils::FindRootGraph(graph_node->GetOwnerComputeGraph());
   if (root_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Find root graph failed, graph:%s", graph.GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Find root graph failed, graph:%s", graph.GetName().c_str());
     GELOGE(FAILED, "[Find][RootGraph] failed, graph:%s", graph.GetName().c_str());
     return nullptr;
   }
   if (root_graph->AddSubgraph(subgraph) != af::GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Add subgraph %s failed, root graph:%s", subgraph->GetName().c_str(),
+    REPORT_INNER_ERR_MSG("E19999", "Add subgraph %s failed, root graph:%s", subgraph->GetName().c_str(),
                          root_graph->GetName().c_str());
     GELOGE(FAILED, "[Add][SubGraph] %s failed, root graph:%s", subgraph->GetName().c_str(),
            root_graph->GetName().c_str());
@@ -3550,7 +3550,7 @@ ComputeGraphPtr GraphUtils::BuildSubgraphWithNodes(ComputeGraph &graph, const st
 
   if ((RelinkDataEdges(graph_node, graph_info) != af::GRAPH_SUCCESS) ||
       (RelinkCtrlEdges(graph_node, graph_info) != af::GRAPH_SUCCESS)) {
-    REPORT_INNER_ERR_MSG("E18888", "ReLink edges for graph %s failed, graph_node:%s", graph.GetName().c_str(),
+    REPORT_INNER_ERR_MSG("E19999", "ReLink edges for graph %s failed, graph_node:%s", graph.GetName().c_str(),
                          graph_node->GetName().c_str());
     GELOGE(FAILED, "[ReLink][Edges] for graph %s failed, graph_node:%s", graph.GetName().c_str(),
            graph_node->GetName().c_str());
@@ -3648,7 +3648,7 @@ NodePtr GraphUtils::BuildSubgraphNode(ComputeGraph &graph, const std::string &gr
     for (const auto &in_data_anchor : item.second.second) {
       const auto input_desc = in_data_anchor->GetOwnerNodeBarePtr()->GetOpDesc();
       if (input_desc == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "op_desc is null, node:%s", in_data_anchor->GetOwnerNode()->GetName().c_str());
+        REPORT_INNER_ERR_MSG("E19999", "op_desc is null, node:%s", in_data_anchor->GetOwnerNode()->GetName().c_str());
         GELOGE(PARAM_INVALID, "[Check][Param] op_desc is null, node:%s",
                in_data_anchor->GetOwnerNode()->GetName().c_str());
         return nullptr;
@@ -3661,7 +3661,7 @@ NodePtr GraphUtils::BuildSubgraphNode(ComputeGraph &graph, const std::string &gr
   for (const auto &item : graph_info.data_outputs_) {
     const auto output_desc = item.second.first->GetOwnerNodeBarePtr()->GetOpDesc();
     if (output_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "op_desc is null, node:%s", item.second.first->GetOwnerNode()->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "op_desc is null, node:%s", item.second.first->GetOwnerNode()->GetName().c_str());
       GELOGE(PARAM_INVALID, "[Check][Param] op_desc is null, node:%s",
              item.second.first->GetOwnerNode()->GetName().c_str());
       return nullptr;
@@ -3672,7 +3672,7 @@ NodePtr GraphUtils::BuildSubgraphNode(ComputeGraph &graph, const std::string &gr
 
   const OpDescPtr op_desc = op_desc_builder.Build();
   if (op_desc == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Create op_desc for subgraph node failed, name:%s.", graph_name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Create op_desc for subgraph node failed, name:%s.", graph_name.c_str());
     GELOGE(FAILED, "[Create][OpDesc] for subgraph node failed, name:%s.", graph_name.c_str());
     return nullptr;
   }
@@ -3765,7 +3765,7 @@ graphStatus GraphUtils::UnfoldGraph(const ComputeGraphPtr &graph, const ComputeG
                                     const NodePtr &target_node, const function<bool(const ComputeGraphPtr &)> &filter,
                                     int32_t depth) {
   if (depth >= kCopyGraphMaxRecursionDepth) {
-    REPORT_INNER_ERR_MSG("E18888", "param depth:%d >= %d(allow max subgraphs)", depth, kCopyGraphMaxRecursionDepth);
+    REPORT_INNER_ERR_MSG("E19999", "param depth:%d >= %d(allow max subgraphs)", depth, kCopyGraphMaxRecursionDepth);
     GELOGE(af::GRAPH_FAILED, "[Check][Param] too many subgraphs exist: %d > %d (allow max subgraphs)", depth,
            kCopyGraphMaxRecursionDepth);
     return af::GRAPH_FAILED;
@@ -3840,7 +3840,7 @@ graphStatus GraphUtils::MergeInputNodes(const ComputeGraphPtr &graph, const Node
     uint32_t parent_index = 0U;
     if ((!AttrUtils::GetInt(node->GetOpDesc(), ATTR_NAME_PARENT_NODE_INDEX, parent_index)) &&
         (!AttrUtils::GetInt(node->GetOpDesc(), "index", parent_index))) {
-      REPORT_INNER_ERR_MSG("E18888", "Get attr {%s} or {index} failed, node:%s", ATTR_NAME_PARENT_NODE_INDEX.c_str(),
+      REPORT_INNER_ERR_MSG("E19999", "Get attr {%s} or {index} failed, node:%s", ATTR_NAME_PARENT_NODE_INDEX.c_str(),
                            node->GetName().c_str());
       GELOGE(FAILED, "[Get][Attr] {%s} or {index} failed, node:%s", ATTR_NAME_PARENT_NODE_INDEX.c_str(),
              node->GetName().c_str());
@@ -4163,7 +4163,7 @@ void ComputeGraphBuilder::BuildCtrlLinks(graphStatus &error_code, std::string &e
 NodePtr ComputeGraphBuilder::GetNode(const std::string &name) {
   const auto iter = node_names_.find(name);
   if (iter == node_names_.end()) {
-    REPORT_INNER_ERR_MSG("E18888", "node %s does not exist.", name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "node %s does not exist.", name.c_str());
     GE_LOGE("[Check][Param] node %s does not exist.", name.c_str());
     return nullptr;
   }
@@ -5001,7 +5001,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY ComputeGraphPtr GraphUtils::Build
   std::string error_msg;
   auto graph = graph_builder.Build(error_code, error_msg);
   if (graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Build graph %s failed:%s.", name.c_str(), error_msg.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Build graph %s failed:%s.", name.c_str(), error_msg.c_str());
     GELOGE(error_code, "[Build][Graph] %s failed:%s.", name.c_str(), error_msg.c_str());
   }
   return graph;

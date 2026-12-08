@@ -26,7 +26,7 @@ void AscendStringImpl::Construct(AscendString &obj, const char_t *const name) {
     obj.name_ = std::shared_ptr<std::string>(new (std::nothrow) std::string(name),
                                              [](const std::string *const ptr) { Destroy(ptr); });
     if (obj.name_ == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "new string [%s] failed.", name);
+      REPORT_INNER_ERR_MSG("E19999", "new string [%s] failed.", name);
       GELOGE(FAILED, "[New][String]AscendStringImpl[%s] make shared failed.", name);
     }
   }
@@ -37,7 +37,7 @@ void AscendStringImpl::Construct(AscendString &obj, const char_t *const name, si
     obj.name_ = std::shared_ptr<std::string>(new (std::nothrow) std::string(name, length),
                                              [](const std::string *const ptr) { Destroy(ptr); });
     if (obj.name_ == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "new string [%s] with length %zu failed.", name, length);
+      REPORT_INNER_ERR_MSG("E19999", "new string [%s] with length %zu failed.", name, length);
       GELOGE(FAILED, "[New][String]AscendStringImpl make shared failed, length=%zu.", length);
     }
   }
