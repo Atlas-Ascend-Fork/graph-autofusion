@@ -29,6 +29,23 @@ std::vector<std::string> splitString(const std::string &input, char delimiter) {
 
 class LoadReciprocalStoreTest : public testing::Test {};
 
+// ReciprocalExtend 把除数 1 写在 tmp_buf 的首个 block，紧接着的 Div 就读它。两条向量指令之间
+// 没有 PipeBarrier 时，Div 可能读到 tmp_buf 里的残留值而不是刚写入的 1。CPU 仿真逐条执行，
+// 数值用例探不到这种流水线冒险，所以这里只约束生成文本里的指令顺序。
+static void AssertReciprocalBarrierOrder(const codegen::CodegenResult &result) {
+  const size_t wrapper_begin = result.kernel.find("__ASCENDC_API_RECIPROCAL_H__");
+  const size_t wrapper_end = result.kernel.find("#endif  // __ASCENDC_API_RECIPROCAL_H__");
+  ASSERT_NE(wrapper_begin, std::string::npos);
+  ASSERT_NE(wrapper_end, std::string::npos);
+  const size_t duplicate_pos = result.kernel.find("Duplicate(ones,", wrapper_begin);
+  const size_t div_pos = result.kernel.find("Div(dst[calc_size], ones,", wrapper_begin);
+  ASSERT_LT(duplicate_pos, wrapper_end);
+  ASSERT_LT(div_pos, wrapper_end);
+  const size_t barrier_pos = result.kernel.find("PipeBarrier<PIPE_V>()", duplicate_pos);
+  EXPECT_LT(duplicate_pos, barrier_pos);
+  EXPECT_LT(barrier_pos, div_pos);
+}
+
 TEST_F(LoadReciprocalStoreTest, LoadReciprocalStoreCodegen) {
   bool gen_success = true;
   af::AscGraph test_graph("load_reciprocal_store");
@@ -67,6 +84,7 @@ TEST_F(LoadReciprocalStoreTest, LoadReciprocalStoreCodegen) {
     InitScheduleResultsByImplGraphs(test_impl_graphs, fused_schedule_result);
     codegen::CodegenResult result;
     EXPECT_EQ(codegen.Generate(fused_schedule_result, result), 0);
+    AssertReciprocalBarrierOrder(result);
     kernel_file << tilig_stub << RemoveSubDirInclude(result.kernel);
     tiling_file << result.tiling;
     tiling_data_file << result.tiling_data;
