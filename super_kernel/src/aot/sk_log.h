@@ -42,7 +42,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <cstdlib>
-#include "dlog_pub.h"
+#include "../../../common/dlog_format.h"
 
 // Forward declaration for aclmdlRI
 typedef void *aclmdlRI;
@@ -52,25 +52,13 @@ typedef void *aclmdlRI;
 
 // ==================== Low-Level Log Macros (SK_DLOG*) ====================
 // These macros directly call dlog_* interfaces, used for passthrough
-#define SK_DLOGD(format, ...)                                                              \
-  do {                                                                                     \
-    dlog_debug(ASCENDC_MODULE_NAME, "[SK][%s] " format "\n", __FUNCTION__, ##__VA_ARGS__); \
-  } while (0)
+#define SK_DLOGD(format, ...) DLOG_FORMAT_D("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGW(format, ...)                                                             \
-  do {                                                                                    \
-    dlog_warn(ASCENDC_MODULE_NAME, "[SK][%s] " format "\n", __FUNCTION__, ##__VA_ARGS__); \
-  } while (0)
+#define SK_DLOGW(format, ...) DLOG_FORMAT_W("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGI(format, ...)                                                             \
-  do {                                                                                    \
-    dlog_info(ASCENDC_MODULE_NAME, "[SK][%s] " format "\n", __FUNCTION__, ##__VA_ARGS__); \
-  } while (0)
+#define SK_DLOGI(format, ...) DLOG_FORMAT_I("SK", format, ##__VA_ARGS__)
 
-#define SK_DLOGE(format, ...)                                                              \
-  do {                                                                                     \
-    dlog_error(ASCENDC_MODULE_NAME, "[SK][%s] " format "\n", __FUNCTION__, ##__VA_ARGS__); \
-  } while (0)
+#define SK_DLOGE(format, ...) DLOG_FORMAT_E("SK", format, ##__VA_ARGS__)
 
 // ==================== Helper Macro Definitions ====================
 #define CHECK_ACL(x)                   \
@@ -94,10 +82,10 @@ typedef void *aclmdlRI;
     }                                                  \
   } while (0)
 
-#define SK_DLOGE_WITH_REPORT(format, ...)                                                  \
-  do {                                                                                     \
-    dlog_error(ASCENDC_MODULE_NAME, "[SK][%s] " format "\n", __FUNCTION__, ##__VA_ARGS__); \
-    REPORT_ERROR_MESSAGE(format, ##__VA_ARGS__);                                           \
+#define SK_DLOGE_WITH_REPORT(format, ...)        \
+  do {                                           \
+    SK_DLOGE(format, ##__VA_ARGS__);             \
+    REPORT_ERROR_MESSAGE(format, ##__VA_ARGS__); \
   } while (0)
 
 // ==================== Helper Functions ====================

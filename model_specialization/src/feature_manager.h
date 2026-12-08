@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <string_view>
 #include "kernel_compile_features.h"
-#include "sk_log.h"
+#include "model_spec_log.h"
 
 namespace model_spec {
 
@@ -55,7 +55,7 @@ auto FeatureManager::Get() const {
   static_assert(F == Feature::COMPILE_JOBS || F == Feature::ENABLE_SK || F == Feature::IS_SCOPE_JIT,
                 "Unsupported model feature or missing kernel entry");
   if (!initialized_) {
-    SK_DLOGE("FeatureManager must be initialized before Get");
+    MODEL_SPEC_DLOGE("FeatureManager must be initialized before Get");
   }
   if constexpr (F == Feature::COMPILE_JOBS) {
     return compileJobs_;
@@ -73,11 +73,11 @@ auto FeatureManager::Get(std::string_view kernelEntry) const {
   static_assert(F == Feature::BASIC_COMPILE_OPTIONS || F == Feature::SK_COMPILE_OPTIONS,
                 "Unsupported kernel feature or unexpected kernel entry");
   if (!initialized_) {
-    SK_DLOGE("FeatureManager must be initialized before Get");
+    MODEL_SPEC_DLOGE("FeatureManager must be initialized before Get");
     return std::vector<std::string>{};
   }
   if (kernelEntry.empty()) {
-    SK_DLOGE("Static compile kernel entry must not be empty");
+    MODEL_SPEC_DLOGE("Static compile kernel entry must not be empty");
     return std::vector<std::string>{};
   }
   if constexpr (F == Feature::BASIC_COMPILE_OPTIONS) {
@@ -85,7 +85,7 @@ auto FeatureManager::Get(std::string_view kernelEntry) const {
   }
   if constexpr (F == Feature::SK_COMPILE_OPTIONS) {
     if (!enableSk_) {
-      SK_DLOGI("SuperKernel is disabled, return empty SK compile options");
+      MODEL_SPEC_DLOGI("SuperKernel is disabled, return empty SK compile options");
       return std::vector<std::string>{};
     }
     return compileOptions_.Get(detail::CompileOptionType::SK, kernelEntry, true);

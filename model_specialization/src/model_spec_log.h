@@ -8,15 +8,14 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef PATTERN_COMMON_H
-#define PATTERN_COMMON_H
-#include <string>
+#ifndef MODEL_SPEC_LOG_H
+#define MODEL_SPEC_LOG_H
 
-namespace sk {
-// Shared SuperKernel rules: trim whitespace, full case-sensitive matching, '.' and postfix '*'.
-std::string TrimString(const std::string &pattern);
-bool IsValidRegexPattern(const std::string &pattern);
-bool MatchKernelNamePattern(const std::string &pattern, const std::string &kernelName);
-}  // namespace sk
+#include "../../common/dlog_format.h"
+
+#define MODEL_SPEC_DLOGE(format, ...) DLOG_FORMAT_E("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGW(format, ...) DLOG_FORMAT_W("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGI(format, ...) DLOG_FORMAT_I("MODEL_SPEC", format, ##__VA_ARGS__)
+#define MODEL_SPEC_DLOGD(format, ...) DLOG_FORMAT_D("MODEL_SPEC", format, ##__VA_ARGS__)
 
 #endif

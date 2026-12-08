@@ -1045,9 +1045,9 @@ TEST_P(AclSpecOptimizerScopeTest, RejectsUnreadableTasksBeforeCompilationOrMutat
     EXPECT_TRUE(disabled.empty());
     EXPECT_EQ(updateCount, 0U);
     const auto logs = ut_log::LogBuffer::Instance().GetContent();
-    const std::string location =
+    const std::string taskContext =
         "streamId=37 taskId=" + (failure == 0 ? std::string("-1") : std::to_string(*invalid.sequenceId));
-    EXPECT_NE(logs.find("[ERROR] [SK][ReadTaskIdentity] Task identity unavailable: " + location +
+    EXPECT_NE(logs.find("[ERROR] [MODEL_SPEC][ReadTaskIdentity] Task identity unavailable: " + taskContext +
                         " reason=" + std::string(reasons[failure]) + " ret=" + std::to_string(expected)),
               std::string::npos);
     EXPECT_EQ(logs.find("Kernel Specialization:"), std::string::npos);
@@ -1149,7 +1149,9 @@ TEST_P(AclSpecOptimizerScopeTest, TaskSequenceFailurePreventsCompilationOrMutati
   EXPECT_EQ(loadCalls, 0U);
   EXPECT_TRUE(commitOperations.empty());
   const auto logs = ut_log::LogBuffer::Instance().GetContent();
-  EXPECT_NE(logs.find("[ERROR] [SK][Collect] Failed to get task sequence ID: streamId=37 streamIndex=0 taskIndex=1"),
+  EXPECT_NE(logs.find("[ERROR] [MODEL_SPEC][CollectStreamTaskIdentitiesAndScopeMarkers] Failed to get task sequence "
+                      "ID: streamId=37 "
+                      "streamIndex=0 taskIndex=1"),
             std::string::npos);
 }
 
@@ -1408,7 +1410,7 @@ TEST_P(AclSpecOptimizerCandidateTest, KeepsSkippedTasksAndCleansMarkersAfterComp
   const char *apiName = std::get<0>(GetParam()) ? "aclmdlRISpecOptimizeByFlag" : "aclmdlRISpecOptimize";
   EXPECT_NE(logs.find(std::string(apiName) + " started:"), std::string::npos);
   if (expected.taskCount == expected.unsupportedCount) {
-    EXPECT_NE(logs.find("[WARN] [SK][Optimize] " + std::string(apiName) + " has no candidate kernels"),
+    EXPECT_NE(logs.find("[WARN] [MODEL_SPEC][Optimize] " + std::string(apiName) + " has no candidate kernels"),
               std::string::npos);
     EXPECT_EQ(logs.find("finished with nothing to specialize"), std::string::npos);
   }
