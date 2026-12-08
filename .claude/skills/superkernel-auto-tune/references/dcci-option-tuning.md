@@ -54,7 +54,7 @@ profiling producer 必须在 `finalize` 前将自己产生的 profiler 文件、
 采集。不得从 `raw-run`、共享 metadata 或 `sk_prof` 事后重建/修补 manifest，也不得在该
 情况下输出 child regex 或执行联合修复轮。
 
-若 `super_kernel.log` 或等价证据出现 `buffer is full, stop dump the time of nodes`，
+若 `super_kernel.log` 或等价证据出现 `buffer is full`，
 该 child trace 不完整。保留 per-SK profiler 比较，但缩短采集窗口重新取得完整
 `sk_prof` 后才能做 child 归因。
 

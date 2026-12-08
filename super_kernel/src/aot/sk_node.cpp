@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <array>
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <limits>
@@ -328,9 +329,10 @@ SkBindMap InitSuperKernelBindMap(aclrtBinHandle binHdl) {
 
   SK_LOGI("binHdl=0x%lx, metaNum=%lu, payloadSize=%zu", (uint64_t)binHdl, metaNum, payloadSize);
 
-  if (metaNum > std::vector<uint8_t>().max_size() / payloadSize || metaNum > std::vector<size_t>().max_size() ||
-      metaNum > std::vector<void *>().max_size()) {
-    SK_LOGE("SuperKernel metadata count exceeds allocation limit, metaNum=%zu", metaNum);
+  const size_t maxMetaNum = std::min({std::vector<uint8_t>().max_size() / payloadSize, std::vector<size_t>().max_size(),
+                                      std::vector<void *>().max_size()});
+  if (metaNum > maxMetaNum) {
+    SK_LOGE("SuperKernel metadata count exceeds allocation limit, metaNum=%zu, limit=%zu", metaNum, maxMetaNum);
     return {};
   }
   std::vector<uint8_t> dataPool(metaNum * payloadSize);
@@ -649,7 +651,7 @@ bool InitKernelResolvedFuncs(KernelInfos &kernelInfos) {
       return false;
     }
     kernelInfos.resolvedFuncs[i] = info;
-    SK_LOGI(
+    SK_LOGD(
         "split[%zu] funcAddr[0]=0x%lx, funcAddr[1]=0x%lx, "
         "prefetchCnt[0]=0x%lx, prefetchCnt[1]=0x%lx, cap=%lu",
         i, info.funcAddr[0], info.funcAddr[1], info.prefetchCnt[0], info.prefetchCnt[1], kernelInfos.cap);
@@ -973,7 +975,7 @@ bool GetScopeKernelInfo(aclmdlRIKernelTaskParams params, const void *devArgs, Ju
     info->isFuseEnable = false;
   }
   SK_LOGI(
-      "Success parse scope kernel task, kernelName: %s, scopeName: %s, isBegin: %d, isEnd: %d, "
+      "Successfully parsed scope kernel task, kernelName: %s, scopeName: %s, isBegin: %d, isEnd: %d, "
       "isPlaceholder: %d, isFuseEnable: %d",
       kernelName, info->scopeName.get(), info->isBegin, info->isEnd, info->isPlaceholder, info->isFuseEnable);
   return true;

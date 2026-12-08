@@ -326,7 +326,7 @@ bool CollectStreamCandidates(SuperKernelGraph &graph, const std::vector<ScopeStr
       candidates.mainStream.push_back(curStreamIdx);
       plans[curStreamIdx].candidateNodeId = candidateNodeId;
       isMainStreamCandidate = true;
-      SK_LOGI("main stream candidate added: streamId=%u, candidateNodeId=%lu", curStreamInfo.streamIdx,
+      SK_LOGD("main stream candidate added: streamId=%u, candidateNodeId=%lu", curStreamInfo.streamIdx,
               candidateNodeId);
     }
 
@@ -338,7 +338,7 @@ bool CollectStreamCandidates(SuperKernelGraph &graph, const std::vector<ScopeStr
     if (subStreamNeedCount <= curStreamInfo.nodeSize) {
       candidates.subStream.push_back(curStreamIdx);
       isSubStreamCandidate = true;
-      SK_LOGI("sub stream candidate added: streamId=%u, needNodeCount=%u", curStreamInfo.streamIdx, subStreamNeedCount);
+      SK_LOGD("sub stream candidate added: streamId=%u, needNodeCount=%u", curStreamInfo.streamIdx, subStreamNeedCount);
     }
 
     // SubStreamEntry requires one less node (can reuse frontWait from entry stream)
@@ -346,7 +346,7 @@ bool CollectStreamCandidates(SuperKernelGraph &graph, const std::vector<ScopeStr
     if (subStreamEntryNeedCount <= curStreamInfo.nodeSize) {
       candidates.subStreamEntry.push_back(curStreamIdx);
       isSubStreamEntryCandidate = true;
-      SK_LOGI("sub stream entry candidate added: streamId=%u, needNodeCount=%u", curStreamInfo.streamIdx,
+      SK_LOGD("sub stream entry candidate added: streamId=%u, needNodeCount=%u", curStreamInfo.streamIdx,
               subStreamEntryNeedCount);
     }
 
@@ -564,7 +564,7 @@ bool SuperKernelScopePostProcessor::ApplyEventMemoryForFilteredNodes(
     if (nodeType == SkNodeType::NODE_NOTIFY || nodeType == SkNodeType::NODE_WAIT ||
         nodeType == SkNodeType::NODE_RESET) {
       if (HasAddrValue(*node)) {
-        SK_LOGI("event memory resource already exists, skip: nodeId=%lu, nodeType=%d", node->GetNodeId(),
+        SK_LOGD("event memory resource already exists, skip: nodeId=%lu, nodeType=%d", node->GetNodeId(),
                 static_cast<int>(nodeType));
         continue;
       }
@@ -598,7 +598,7 @@ bool SuperKernelScopePostProcessor::CollectStreamBoundaryPlans(const std::vector
                                                                uint32_t &needFrontWaitCount) {
   uint32_t streamCount = scopeStreamInfos.size();
   for (uint32_t curStreamIdx = 0; curStreamIdx < streamCount; ++curStreamIdx) {
-    SK_LOGI("collect stream info: streamIdx=%u, nodeSize=%lu", curStreamIdx, scopeStreamInfos[curStreamIdx].nodeSize);
+    SK_LOGD("collect stream info: streamIdx=%u, nodeSize=%lu", curStreamIdx, scopeStreamInfos[curStreamIdx].nodeSize);
     const auto &scopeStreamInfo = scopeStreamInfos[curStreamIdx];
 
     auto *headNode = graph.GetNodeById(scopeStreamInfo.headNodeIdx);
@@ -619,7 +619,7 @@ bool SuperKernelScopePostProcessor::CollectStreamBoundaryPlans(const std::vector
     if (tailNode->GetNextNodeId() != INVALID_TASK_ID) {
       plans[curStreamIdx].needBackBlock = true;
     }
-    SK_LOGI(
+    SK_LOGD(
         "stream plan collected: streamId=%u, headNodeId=%lu, tailNodeId=%lu, nodeSize=%lu, needFrontWait=%d, "
         "needBackBlock=%d",
         scopeStreamInfo.streamIdx, scopeStreamInfo.headNodeIdx, scopeStreamInfo.tailNodeIdx, scopeStreamInfo.nodeSize,
@@ -642,7 +642,7 @@ bool SuperKernelScopePostProcessor::ProcessSubStreamSyncEvents(
     if (plans[curStreamIdx].needFrontWait &&
         !ProcessFrontWaitForStream(graph, tempExtInfo, scopeStreamInfos, curStreamIdx, lastNodeId,
                                    lastTaskByStreamAfterFilter, needFrontWaitCount, prevWaitStreamIdx)) {
-      SK_LOGE("process front-wait failed streamId=%u, nodeSize=%lu, FrontWait=%u",
+      SK_LOGE("process front-wait failed streamId=%u, nodeSize=%lu, FrontWait=%d",
               scopeStreamInfos[curStreamIdx].streamIdx, scopeStreamInfos[curStreamIdx].nodeSize,
               plans[curStreamIdx].needFrontWait);
       if (tempExtInfo.processStatus != ScopeProcessStatus::UNRECOVERABLE_FAIL) {
@@ -654,7 +654,7 @@ bool SuperKernelScopePostProcessor::ProcessSubStreamSyncEvents(
     if (plans[curStreamIdx].needBackBlock &&
         !ProcessBackBlockForStream(graph, tempExtInfo, scopeStreamInfos, curStreamIdx, lastNodeId,
                                    lastTaskByStreamAfterFilter)) {
-      SK_LOGE("process back-block failed streamId=%u, nodeSize=%lu, BackBlock=%u",
+      SK_LOGE("process back-block failed streamId=%u, nodeSize=%lu, BackBlock=%d",
               scopeStreamInfos[curStreamIdx].streamIdx, scopeStreamInfos[curStreamIdx].nodeSize,
               plans[curStreamIdx].needBackBlock);
       if (tempExtInfo.processStatus != ScopeProcessStatus::UNRECOVERABLE_FAIL) {
@@ -676,7 +676,7 @@ bool SuperKernelScopePostProcessor::FinalizePostProcess(SuperKernelScopeInfo &sc
   for (const auto &customParams : tempExtInfo.customParamsList) {
     totalCustomParamSize += customParams.size();
   }
-  SK_LOGI("scope processing end: streamCount=%u, skMainNodeId=%lu, eventNodeCount=%zu, totalCustomParamSize=%zu",
+  SK_LOGI("scope processing end: streamCount=%zu, skMainNodeId=%lu, eventNodeCount=%zu, totalCustomParamSize=%zu",
           scopeInfo.GetScopeStreamInfos().size(), tempExtInfo.skMainNodeId, tempExtInfo.eventNodes.size(),
           totalCustomParamSize);
 
