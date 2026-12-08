@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -177,7 +178,7 @@ TEST_F(FeatureManagerTest, SkFeaturesGenerateKernelSpecificOptions) {
       {"DCCI_DISABLE_ON_KERNEL", 1, dcciNames},
   };
   options.enableSK = true;
-  options.specSKFeatureCount = 2;
+  options.specSKFeatureCount = std::size(skFeatures);
   options.specSKFeatures = skFeatures;
   ASSERT_TRUE(manager.Init(&options));
 
@@ -267,7 +268,7 @@ TEST_F(FeatureManagerTest, DcciRulesValidateAndOwnBoundaryNames) {
       {"DCCI_BEFORE_KERNEL_START", 1, boundary},
   };
   config.enableSK = true;
-  config.specSKFeatureCount = 2;
+  config.specSKFeatureCount = std::size(features);
   config.specSKFeatures = features;
   ASSERT_TRUE(manager.Init(&config));
   pattern = ".*";
@@ -294,7 +295,7 @@ TEST_F(FeatureManagerTest, EmptyRepeatedDcciListIsRejectedBeforeConversion) {
       {"DCCI_DISABLE_ON_KERNEL", 0, nullptr},
   };
   options.enableSK = true;
-  options.specSKFeatureCount = 2;
+  options.specSKFeatureCount = std::size(features);
   options.specSKFeatures = features;
   EXPECT_FALSE(manager.Init(&options));
   std::swap(features[0], features[1]);
@@ -307,7 +308,6 @@ TEST_F(FeatureManagerTest, IgnoredKnownSkFeaturesDoNotReadKernelNames) {
       {"PRELOAD_CODE", 1, badNames},
       {"SPLIT_MODE", 1, badNames},
       {"STREAM_FUSION", 1, badNames},
-      {"DEBUG_SYNC_ALL", 1, badNames},
       {"KERNEL_MAP", 1, badNames},
       {"AUTO_OP_PARALLEL", 1, badNames},
       {"DCCI_BEFORE_KERNEL_START", 1, badNames},
@@ -318,7 +318,6 @@ TEST_F(FeatureManagerTest, IgnoredKnownSkFeaturesDoNotReadKernelNames) {
       {"DCCI_AFTER_KERNEL_END", 1, badNames},
       {"AGGRESSIVE_OPT_STRATEGIES", 1, badNames},
       {"UBUF_LOCK_IGNORE_KERNEL", 1, badNames},
-      {"EARLY_START", 1, badNames},
   };
   options.enableSK = true;
   options.specSKFeatureCount = sizeof(features) / sizeof(features[0]);
@@ -326,6 +325,137 @@ TEST_F(FeatureManagerTest, IgnoredKnownSkFeaturesDoNotReadKernelNames) {
 
   ASSERT_TRUE(manager.Init(&options));
   EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add"), (Arguments{"--enable-super-kernel"}));
+}
+
+TEST_F(FeatureManagerTest, EarlyStartIsSuppressedForKernelsMatchedByDebugSyncAll) {
+  const char *earlyNames[] = {"add.*", "relu"};
+  const char *debugNames[] = {"add.*"};
+  aclmdlRISpecSKFeature features[] = {
+      {"EARLY_START", std::size(earlyNames), earlyNames},
+      {"DEBUG_SYNC_ALL", 1, debugNames},
+  };
+  options.enableSK = true;
+  options.specSKFeatureCount = std::size(features);
+  options.specSKFeatures = features;
+
+  ASSERT_TRUE(manager.Init(&options));
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add_100000"), (Arguments{"--enable-super-kernel"}));
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"),
+            (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPERKERNEL_EARLY_START_V3",
+                       "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START", "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END"}));
+}
+
+TEST_F(FeatureManagerTest, EarlyStartAndDebugAreOrderIndependentAndRespectEnableSk) {
+  const char *names[] = {".*", "relu"};
+  const Arguments enabled{"--enable-super-kernel", "-D__ASCENDC_SUPERKERNEL_EARLY_START_V3",
+                          "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START", "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END"};
+  for (bool early : {false, true}) {
+    for (bool debug : {false, true}) {
+      std::vector<aclmdlRISpecSKFeature> features;
+      if (early) {
+        features.push_back({"EARLY_START", std::size(names), names});
+        features.push_back({"EARLY_START", std::size(names), names});
+      }
+      if (debug) {
+        features.push_back({"DEBUG_SYNC_ALL", std::size(names), names});
+      }
+      options.enableSK = true;
+      options.specSKFeatureCount = features.size();
+      options.specSKFeatures = features.data();
+      constexpr size_t ORDER_VARIANT_COUNT = 2;
+      for (size_t order = 0; order < ORDER_VARIANT_COUNT; ++order) {
+        ASSERT_TRUE(manager.Init(&options));
+        EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"),
+                  early && !debug ? enabled : Arguments{"--enable-super-kernel"});
+        std::reverse(features.begin(), features.end());
+      }
+      options.enableSK = false;
+      ASSERT_TRUE(manager.Init(&options));
+      EXPECT_TRUE(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu").empty());
+    }
+  }
+}
+
+TEST_F(FeatureManagerTest, DebugSyncAllPreservesBasicArgumentsAndOtherSkFeatures) {
+  const char *names[] = {"relu"};
+  const char *basicArguments[] = {"-D__ASCENDC_SUPERKERNEL_EARLY_START_V3", "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START",
+                                  "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END", "-O2", "-O2"};
+  aclmdlRISpecCompileOption basic[] = {{nullptr, std::size(basicArguments), basicArguments}};
+  aclmdlRISpecSKFeature features[] = {
+      {"EARLY_START", std::size(names), names},
+      {"DEBUG_PER_OP_MAX_CORE_NUM", std::size(names), names},
+      {"DEBUG_SYNC_ALL", std::size(names), names},
+  };
+  options.enableSK = true;
+  options.specCompileOptions = basic;
+  options.specCompileOptionCount = std::size(basic);
+  options.specSKFeatures = features;
+  options.specSKFeatureCount = std::size(features);
+
+  const Arguments expectedBasic(std::begin(basicArguments), std::end(basicArguments));
+  const Arguments expectedSk{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_DEBUG__"};
+  ASSERT_TRUE(manager.Init(&options));
+  EXPECT_EQ(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("relu"), expectedBasic);
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"), expectedSk);
+
+  std::reverse(std::begin(features), std::end(features));
+  ASSERT_TRUE(manager.Init(&options));
+  EXPECT_EQ(manager.Get<Feature::BASIC_COMPILE_OPTIONS>("relu"), expectedBasic);
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"), expectedSk);
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add"), Arguments{"--enable-super-kernel"});
+}
+
+TEST_F(FeatureManagerTest, DebugSyncAllPreservesDcciDefineAndUndefineOrder) {
+  const char *all[] = {".*"};
+  const char *add[] = {"add.*"};
+  aclmdlRISpecSKFeature features[] = {
+      {"EARLY_START", 1, all},
+      {"DEBUG_SYNC_ALL", 1, add},
+      {"DCCI_DISABLE_ON_KERNEL", 1, all},
+      {"DCCI_BEFORE_KERNEL_START", 1, add},
+      {"DCCI_AFTER_KERNEL_END", 1, add},
+  };
+  options.enableSK = true;
+  options.specSKFeatureCount = std::size(features);
+  options.specSKFeatures = features;
+  const Arguments expectedAdd{"--enable-super-kernel", "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__",
+                              "-U__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"};
+  for (size_t i = 0; i < std::size(features); ++i) {
+    std::swap(features[0], features[i]);
+    ASSERT_TRUE(manager.Init(&options));
+    EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add_kernel"), expectedAdd);
+    const auto relu = manager.Get<Feature::SK_COMPILE_OPTIONS>("relu");
+    EXPECT_NE(std::find(relu.begin(), relu.end(), "-D__ASCENDC_SUPERKERNEL_EARLY_START_V3"), relu.end());
+    EXPECT_NE(std::find(relu.begin(), relu.end(), "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START"), relu.end());
+    EXPECT_NE(std::find(relu.begin(), relu.end(), "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END"), relu.end());
+    EXPECT_NE(std::find(relu.begin(), relu.end(), "-D__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"),
+              relu.end());
+    EXPECT_EQ(std::find(relu.begin(), relu.end(), "-U__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__"),
+              relu.end());
+  }
+}
+
+TEST_F(FeatureManagerTest, EarlyStartAndDebugValidateAndOwnTheirPatterns) {
+  char pattern[] = "relu";
+  const char *names[] = {pattern};
+  aclmdlRISpecSKFeature features[] = {{"EARLY_START", 1, names}, {"DEBUG_SYNC_ALL", 1, names}};
+  options.enableSK = true;
+  options.specSKFeatureCount = std::size(features);
+  options.specSKFeatures = features;
+  ASSERT_TRUE(manager.Init(&options));
+  pattern[0] = 'x';
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"), Arguments{"--enable-super-kernel"});
+  for (const char *feature : {"EARLY_START", "DEBUG_SYNC_ALL"}) {
+    features[0].feature = feature;
+    for (const char *invalid : {static_cast<const char *>(nullptr), "", "[", "*"}) {
+      names[0] = invalid;
+      EXPECT_FALSE(manager.Init(&options));
+      EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu"), Arguments{"--enable-super-kernel"});
+    }
+    features[0].kernelNames = nullptr;
+    EXPECT_FALSE(manager.Init(&options));
+    features[0].kernelNames = names;
+  }
 }
 
 TEST_F(FeatureManagerTest, InvalidSkFeatureInputsFail) {
@@ -363,7 +493,7 @@ TEST_F(FeatureManagerTest, RepeatedSkFeatureUsesNormalRuleProcessing) {
       {"DEBUG_PER_OP_MAX_CORE_NUM", 1, names},
   };
   options.enableSK = true;
-  options.specSKFeatureCount = 2;
+  options.specSKFeatureCount = std::size(features);
   options.specSKFeatures = features;
   ASSERT_TRUE(manager.Init(&options));
   EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add"),

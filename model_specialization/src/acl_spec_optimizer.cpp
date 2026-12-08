@@ -383,6 +383,22 @@ bool CaptureKernelArguments(const aclmdlRIKernelTaskParams &params, KernelSpecRe
   }
 }
 
+bool BuildCompileOptions(const FeatureManager &featureManager, KernelSpecRequest &request) {
+  const auto &params = request.originalParams.kernelTaskParams;
+  request.basicOptionStorage = featureManager.Get<Feature::BASIC_COMPILE_OPTIONS>(request.kernelEntry);
+  request.skOptionStorage = featureManager.Get<Feature::SK_COMPILE_OPTIONS>(request.kernelEntry);
+  if (featureManager.Get<Feature::ENABLE_SK>()) {
+    if (params.numBlocks == 0U) {
+      MODEL_SPEC_DLOGI("aclmdlRISpecOptimize keep dynamic task: streamId=%d taskId=%" PRId64
+                       " kernel=%s reason=invalid logical block count numBlocks=%u",
+                       request.streamId, request.taskId, request.kernelEntry.c_str(), params.numBlocks);
+      return false;
+    }
+    request.skOptionStorage.emplace_back("-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=" + std::to_string(params.numBlocks));
+  }
+  return true;
+}
+
 }  // namespace
 
 aclError AclSpecOptimizer::Init(aclmdlRI model) {
@@ -659,8 +675,9 @@ bool AclSpecOptimizer::TryBuildRequest(const aclmdlRITaskParams &originalParams,
                      streamId, taskId, request.kernelEntry.c_str());
     return false;
   }
-  request.basicOptionStorage = featureManager.Get<Feature::BASIC_COMPILE_OPTIONS>(request.kernelEntry);
-  request.skOptionStorage = featureManager.Get<Feature::SK_COMPILE_OPTIONS>(request.kernelEntry);
+  if (!BuildCompileOptions(featureManager, request)) {
+    return false;
+  }
   request.outputElfPath = (fs::path(std::string(outputDirectory)) /
                            ("stream_" + std::to_string(streamIndex) + "_task_" + std::to_string(taskIndex) + ".elf"))
                               .string();

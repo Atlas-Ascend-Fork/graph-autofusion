@@ -984,6 +984,42 @@ class AclSpecOptimizerScopeTest : public AclSpecOptimizerCollectionTest, public 
   aclError RunEntry() {
     return GetParam() ? aclmdlRISpecOptimizeByFlag(&model, nullptr) : aclmdlRISpecOptimize(&model, nullptr);
   }
+  void ExpectTaskParametersPreserved(const CollectorTask &updated, const aclmdlRITaskParams &original) {
+    auto restored = updated.params;
+    EXPECT_EQ(restored.kernelTaskParams.funcHandle, &staticFunctionToken);
+    restored.kernelTaskParams.funcHandle = original.kernelTaskParams.funcHandle;
+    EXPECT_EQ(std::memcmp(&restored, &original, sizeof(original)), 0);
+  }
+  void ExpectScopeSelectionLogs() {
+    const auto logs = ut_log::LogBuffer::Instance().GetContent();
+    EXPECT_EQ(logs.find("streamIndex="), std::string::npos);
+    EXPECT_EQ(logs.find("taskIndex="), std::string::npos);
+    if (GetParam()) {
+      const char *rows[]{"streamId=37, taskId=2, type=KERNEL, kernel=AddCustom",
+                         "streamId=37, taskId=3, type=KERNEL, kernel=sk_scope_kernel_begin_dav_2201",
+                         "streamId=95, taskId=9, type=KERNEL, kernel=AddCustom"};
+      size_t next = 0;
+      for (const char *row : rows) {
+        const std::string line = std::string("Kernel Specialization: [IN_SCOPE] ") + row;
+        const size_t position = logs.find(line, next);
+        ASSERT_NE(position, std::string::npos) << line;
+        next = position + line.size();
+        EXPECT_EQ(logs.find(line, next), std::string::npos);
+      }
+      size_t logCount = 0;
+      for (size_t pos = logs.find("Kernel Specialization:"); pos != std::string::npos;
+           pos = logs.find("Kernel Specialization:", pos + 1)) {
+        ++logCount;
+      }
+      EXPECT_EQ(logCount, std::size(rows));
+    } else {
+      EXPECT_EQ(logs.find("Kernel Specialization:"), std::string::npos);
+    }
+    EXPECT_EQ(logs.find("JIT Scope:"), std::string::npos);
+    const char *apiName = GetParam() ? "aclmdlRISpecOptimizeByFlag" : "aclmdlRISpecOptimize";
+    EXPECT_NE(logs.find(std::string(apiName) + " started:"), std::string::npos);
+    EXPECT_NE(logs.find(std::string(apiName) + " finished:"), std::string::npos);
+  }
   aclmdlRITask MakeUnreadableTask(size_t failure, KernelState &invalidKernel, CollectorTask &invalid) {
     invalid.sequenceId = std::numeric_limits<uint32_t>::max();
     invalid.params.kernelTaskParams.funcHandle = &invalidKernel;
@@ -1083,45 +1119,15 @@ TEST_P(AclSpecOptimizerScopeTest, MultiStreamSelectionPreservesOtherTasksAndComm
   EXPECT_EQ(binaryQueries, expected.size());
   EXPECT_EQ(copyQueries, 0U);
   EXPECT_EQ(updateCount, 1U);
-  EXPECT_EQ(sequenceQueries, 11U);
-  EXPECT_EQ(streamIdQueries, 3U);
-  auto restored = task.params;
-  EXPECT_EQ(restored.kernelTaskParams.funcHandle, &staticFunctionToken);
-  restored.kernelTaskParams.funcHandle = original.kernelTaskParams.funcHandle;
-  EXPECT_EQ(std::memcmp(&restored, &original, sizeof(original)), 0);
+  EXPECT_EQ(sequenceQueries, stream.tasks.size() + empty.tasks.size() + second.tasks.size());
+  EXPECT_EQ(streamIdQueries, model.streams.size());
+  ExpectTaskParametersPreserved(task, original);
   EXPECT_EQ(args, originalArgs);
   if (GetParam()) {
     EXPECT_EQ(std::memcmp(&before.params, &original, sizeof(original)), 0);
     EXPECT_EQ(std::memcmp(&after.params, &original, sizeof(original)), 0);
   }
-  const auto logs = ut_log::LogBuffer::Instance().GetContent();
-  EXPECT_EQ(logs.find("streamIndex="), std::string::npos);
-  EXPECT_EQ(logs.find("taskIndex="), std::string::npos);
-  if (GetParam()) {
-    const std::array<const char *, 3> rows{"streamId=37, taskId=2, type=KERNEL, kernel=AddCustom",
-                                           "streamId=37, taskId=3, type=KERNEL, kernel=sk_scope_kernel_begin_dav_2201",
-                                           "streamId=95, taskId=9, type=KERNEL, kernel=AddCustom"};
-    size_t next = 0;
-    for (const char *row : rows) {
-      const std::string line = std::string("Kernel Specialization: [IN_SCOPE] ") + row;
-      const size_t position = logs.find(line, next);
-      ASSERT_NE(position, std::string::npos) << line;
-      next = position + line.size();
-      EXPECT_EQ(logs.find(line, next), std::string::npos);
-    }
-    size_t logCount = 0;
-    for (size_t pos = logs.find("Kernel Specialization:"); pos != std::string::npos;
-         pos = logs.find("Kernel Specialization:", pos + 1)) {
-      ++logCount;
-    }
-    EXPECT_EQ(logCount, rows.size());
-  } else {
-    EXPECT_EQ(logs.find("Kernel Specialization:"), std::string::npos);
-  }
-  EXPECT_EQ(logs.find("JIT Scope:"), std::string::npos);
-  const char *apiName = GetParam() ? "aclmdlRISpecOptimizeByFlag" : "aclmdlRISpecOptimize";
-  EXPECT_NE(logs.find(std::string(apiName) + " started:"), std::string::npos);
-  EXPECT_NE(logs.find(std::string(apiName) + " finished:"), std::string::npos);
+  ExpectScopeSelectionLogs();
 }
 
 TEST_P(AclSpecOptimizerScopeTest, MissingStreamIdDoesNotChangeOptimizationBehavior) {
@@ -1508,9 +1514,79 @@ TEST_F(AclSpecOptimizerCollectionTest, UsesFeatureQueriesAndPassesRuntimeSizeWit
   }
   EXPECT_EQ(lastParameterIndex, kernel.paramCount - 1);
   EXPECT_EQ(request.basicOptionStorage, (std::vector<std::string>{"-mllvm", "value with spaces", "-mllvm"}));
-  EXPECT_EQ(request.skOptionStorage, (std::vector<std::string>{"--enable-super-kernel"}));
+  EXPECT_EQ(request.skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel", "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=7"}));
   EXPECT_EQ(request.outputElfPath, "/tmp/spec-output/stream_0_task_0.elf");
   EXPECT_EQ(task.params.kernelTaskParams.funcHandle, &kernel);
+}
+
+TEST_F(AclSpecOptimizerCollectionTest, EarlyStartCandidatesReachCollectedKernelRequest) {
+  const char *names[] = {".*"};
+  aclmdlRISpecSKFeature feature{"EARLY_START", 1, names};
+  aclmdlRISpecOptions options{};
+  options.enableSK = true;
+  options.specSKFeatureCount = 1;
+  options.specSKFeatures = &feature;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), 1U);
+  EXPECT_EQ(requests.front()->skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel", "-D__ASCENDC_SUPERKERNEL_EARLY_START_V3",
+                                      "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START", "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END",
+                                      "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=7"}));
+}
+
+TEST_F(AclSpecOptimizerCollectionTest, LogicalBlockCountsArePerTaskAndSkOnly) {
+  constexpr uint32_t FIRST_TASK_BLOCKS = 4;
+  constexpr uint32_t SECOND_TASK_BLOCKS = 8;
+  CollectorTask secondTask = task;
+  task.params.kernelTaskParams.numBlocks = FIRST_TASK_BLOCKS;
+  secondTask.params.kernelTaskParams.numBlocks = SECOND_TASK_BLOCKS;
+  stream.tasks = {&task, &secondTask};
+  aclmdlRISpecOptions options{};
+  options.enableSK = true;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), stream.tasks.size());
+  EXPECT_EQ(requests[0]->skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel",
+                                      "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=" + std::to_string(FIRST_TASK_BLOCKS)}));
+  EXPECT_EQ(requests[1]->skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel",
+                                      "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=" + std::to_string(SECOND_TASK_BLOCKS)}));
+  EXPECT_TRUE(requests[0]->basicOptionStorage.empty());
+  EXPECT_TRUE(requests[1]->basicOptionStorage.empty());
+  EXPECT_EQ(task.params.kernelTaskParams.numBlocks, FIRST_TASK_BLOCKS);
+  EXPECT_EQ(secondTask.params.kernelTaskParams.numBlocks, SECOND_TASK_BLOCKS);
+
+  options.enableSK = false;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), stream.tasks.size());
+  EXPECT_TRUE(requests[0]->skOptionStorage.empty());
+  EXPECT_TRUE(requests[1]->skOptionStorage.empty());
+}
+
+TEST_F(AclSpecOptimizerCollectionTest, InvalidSkBlockCountKeepsOnlyThatTaskDynamic) {
+  CollectorTask validTask = task;
+  task.params.kernelTaskParams.numBlocks = 0;
+  stream.tasks = {&task, &validTask};
+  aclmdlRISpecOptions options{};
+  options.enableSK = true;
+  ASSERT_TRUE(manager.Init(&options));
+  const auto originalFunction = task.params.kernelTaskParams.funcHandle;
+  ut_log::LogBuffer::Instance().Clear();
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), 1U);
+  EXPECT_EQ(requests.front()->task, &validTask);
+  EXPECT_EQ(task.params.kernelTaskParams.funcHandle, originalFunction);
+  const auto logs = ut_log::LogBuffer::Instance().GetContent();
+  EXPECT_NE(logs.find("invalid logical block count numBlocks=0"), std::string::npos);
+
+  options.enableSK = false;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  EXPECT_EQ(requests.size(), stream.tasks.size());
 }
 
 TEST_F(AclSpecOptimizerCollectionTest, DeviceBufferIsUnsupportedWithoutDeviceCopy) {
