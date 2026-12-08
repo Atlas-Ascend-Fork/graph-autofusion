@@ -237,7 +237,7 @@ LogicalResult checkReduceLayout(Operation *op, const afir::ReducePlan &plan, int
   }
   const bool isAR = plan.pattern == afir::ReducePattern::AR;
   // 单根归约轴的 RA 不需要拼接外维，维持原有接受面（不做 A/R 组的连续性证明）。
-  if (!isAR && plan.last.axes.size() <= 1) {
+  if (!isAR && plan.last.axes.size() == 1) {
     return success();
   }
   auto operandDescs = op->getAttrOfType<ArrayAttr>(afir::kOperandDescsAttrName);

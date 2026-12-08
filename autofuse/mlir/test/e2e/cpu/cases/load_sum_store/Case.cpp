@@ -54,17 +54,13 @@ af::AscGraph BuildGraph() {
     // 两者的输出形状本来就得分别登记给 harness 分配缓冲，让它同时当判据就不会各说各话。
     reduce_axes = {output_shape.begin()[0] == 1 ? 0U : 1U};
   } else if (input_shape.size() == 3U) {
-    // 三维 ARA 注册保留 z0/z2、归约 z1，用于覆盖 AllLoad 的 RA 布局和 A 组多轴乘积。
-    // 二维 RA 不满足 IsLegacyFullLoadReduce 或 IsTailReduceFullLoad，不会生成 AllLoad 候选。
-    // ARA 的 vectorized_axis 为 [R, A_inner, A_outer]，归类为 RA，first.axes 包含两根 A 轴。
-    // 详见 2026-10-01-afir-reduce-allload-template-design.md 2.2、2.3。
-    // 三维有两种注册，按输出形状区分（与 KernelTest 的判据同源）：
-    //  - 输出 `[A0, 1, A1]`：归约中间维 z1。ARA 的 vectorized_axis 为 [R, A_inner, A_outer]，
-    //    归类为 RA，first.axes 含两根 A 轴；二维 RA 不满足 IsLegacyFullLoadReduce /
-    //    IsTailReduceFullLoad，不会生成 AllLoad 候选。详见
+    // 三维有两种注册，按输出形状区分：
+    //  - 输出 `[A0, 1, A1]`：ARA，保留 z0/z2、归约 z1。vectorized_axis 为 [R, A_inner, A_outer]，
+    //    归类为 RA，first.axes 含两根 A 轴，用于覆盖 AllLoad 的 RA 布局与 A 组多轴乘积；二维 RA
+    //    不满足 IsLegacyFullLoadReduce / IsTailReduceFullLoad，不会生成 AllLoad 候选。详见
     //    2026-10-01-afir-reduce-allload-template-design.md 2.2、2.3。
     //  - 输出 `[1, 1, A1]`：z0、z1 一起归约，R 组得到两根连续轴。外维组被 srcShape 折成一个
-    //    行数，能否拼成连续一片要靠本用例实测，而不是只证明。
+    //    行数，能否拼成连续一片要靠 E2E 实测，而不是只证明。
     const bool reduces_leading_pair =
         output_shape.size() == 3U && output_shape.begin()[0] == 1 && output_shape.begin()[1] == 1;
     reduce_axes = reduces_leading_pair ? std::vector<size_t>{0U, 1U} : std::vector<size_t>{1U};

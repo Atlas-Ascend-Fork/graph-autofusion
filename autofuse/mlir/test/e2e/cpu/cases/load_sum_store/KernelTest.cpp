@@ -32,12 +32,11 @@ extern "C" int64_t AutofuseE2eInitTiling(AutofuseTilingData *tiling, uint64_t *w
 
 // `[R, R, A]`：z0、z1 一起归约，结果只剩尾维。外维组在 `srcShape` 里被折成一个行数，若按
 // nominal 而不是 actual 折，尾块空行会被当成数据行——这条期望值就是该判据的数值对照。
-static void CheckRowReduceOutput(const float *input0, const float *output, const std::vector<int64_t> &input_shape,
-                                 uint32_t output_element_count) {
+static void CheckRowReduceOutput(const float *input0, const float *output,
+                                 const std::vector<int64_t> &input_shape) {
   const uint32_t leading = static_cast<uint32_t>(input_shape[0]);
   const uint32_t reduced = static_cast<uint32_t>(input_shape[1]);
   const uint32_t trailing = static_cast<uint32_t>(input_shape.back());
-  ASSERT_EQ(output_element_count, trailing);
   for (uint32_t inner = 0; inner < trailing; ++inner) {
     float expected = 0.0F;
     for (uint32_t outer = 0; outer < leading; ++outer) {
@@ -88,15 +87,18 @@ static void CheckTwoAxisReduceOutput(const float *input0, const float *output, c
 }
 
 static void CheckReduceOutput(const float *input0, const float *output, const std::vector<int64_t> &input_shape,
-                              uint32_t input_element_count, uint32_t output_element_count, bool reduces_leading_axis) {
+                              uint32_t input_element_count, uint32_t output_element_count, bool reduces_leading_axis,
+                              bool reduces_leading_pair) {
   if (input_shape.size() == 3U) {
     const uint32_t leading = static_cast<uint32_t>(input_shape[0]);
     const uint32_t reduced = static_cast<uint32_t>(input_shape[1]);
     const uint32_t trailing = static_cast<uint32_t>(input_shape[2]);
     ASSERT_EQ(leading * reduced * trailing, input_element_count);
-    if (output_element_count == trailing) {
-      CheckRowReduceOutput(input0, output, input_shape, output_element_count);
+    if (reduces_leading_pair) {
+      CheckRowReduceOutput(input0, output, input_shape);
     } else {
+      // ARA：`[A0, R, A1]`，沿中间维求和。保留维有两根，所以 `A` 侧是连乘出来的——这正是
+      // 这条注册存在的理由（见 `Case.cpp` 三维分支的注释）。
       ASSERT_EQ(output_element_count, leading * trailing);
       for (uint32_t outer = 0; outer < leading; ++outer) {
         for (uint32_t inner = 0; inner < trailing; ++inner) {
@@ -199,6 +201,9 @@ static void CheckLoadSumStoreResult(uint32_t scratchRounds = 0) {
   const std::vector<int64_t> output_shape(GetShapeConfig(kOutputShapes, 0).shape);
   ASSERT_TRUE(input_shape.size() == 2U || input_shape.size() == 3U || input_shape.size() == 4U);
   const bool reduces_leading_axis = input_shape.size() == 2U && output_shape[0] == 1;
+  // 三维的两种注册同样按输出形状区分，与 `Case.cpp` 三维分支用同一个式子。
+  const bool reduces_leading_pair = input_shape.size() == 3U && output_shape.size() == 3U &&
+                                    output_shape[0] == 1 && output_shape[1] == 1;
 
   float *input0 = static_cast<float *>(AscendC::GmAlloc(input_element_count * sizeof(float)));
   float *output = static_cast<float *>(AscendC::GmAlloc(output_element_count * sizeof(float)));
@@ -254,7 +259,8 @@ static void CheckLoadSumStoreResult(uint32_t scratchRounds = 0) {
   ICPU_RUN_KF(AF_MLIR_E2E_CPU_KERNEL_SYMBOL, blockDim, reinterpret_cast<uint8_t *>(input0),
               reinterpret_cast<uint8_t *>(output), reinterpret_cast<uint8_t *>(workspace), tilingData);
 
-  CheckReduceOutput(input0, output, input_shape, input_element_count, output_element_count, reduces_leading_axis);
+  CheckReduceOutput(input0, output, input_shape, input_element_count, output_element_count, reduces_leading_axis,
+                    reduces_leading_pair);
 
 #ifdef AF_RCORE_SCRATCH_TEST
   if (!::testing::Test::HasFatalFailure()) {

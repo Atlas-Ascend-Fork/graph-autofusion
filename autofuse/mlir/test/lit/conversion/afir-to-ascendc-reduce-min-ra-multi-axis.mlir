@@ -27,8 +27,8 @@
 // CHECK-LABEL: func.func private @stage0_template0
 // 外维行数必须由 actual(axis 6) 乘出来，不能回退到 nominal：这正是本次修复的要害。
 // CHECK: %[[ACT:.*]] = arith.select {{.*}}{afir.axis_binding = #afir.axis_binding<axis = 6, role = actual_size>}
-// CHECK: %[[INNER_A:.*]], %{{.*}} = arith.mulsi_extended %{{.*}}, %[[ACT]] : index
-// CHECK: %[[ROWS:.*]], %{{.*}} = arith.mulsi_extended %[[INNER_A]], %c8{{[_0-9]+}} : index
+// CHECK: %[[R_PARTIAL:.*]], %{{.*}} = arith.mulsi_extended %{{.*}}, %[[ACT]] : index
+// CHECK: %[[ROWS:.*]], %{{.*}} = arith.mulsi_extended %[[R_PARTIAL]], %c8{{[_0-9]+}} : index
 // CHECK: %[[ROWS_I32:.*]] = arith.index_cast %[[ROWS]] : index to i32
 // CHECK: %[[LAST_I32:.*]] = arith.index_cast %{{.*}} : index to i32
 // CHECK: ascendc.reduce_min_2d_l2 {{.*}}, %[[ROWS_I32]], %[[LAST_I32]]
@@ -136,8 +136,8 @@ module @autofused_div_amin_d8faf8454dd94a35fce1c6b7538df101_subgraph0_plan0 attr
 // B1 与 9362 用同一套锚点：这道闸门与 SoC 无关，两个平台都要钉住「行数由 actual 乘出来」。
 // B1-LABEL: func.func private @stage0_template0
 // B1: %[[B1_ACT:.*]] = arith.select {{.*}}{afir.axis_binding = #afir.axis_binding<axis = 6, role = actual_size>}
-// B1: %[[B1_INNER:.*]], %{{.*}} = arith.mulsi_extended %{{.*}}, %[[B1_ACT]] : index
-// B1: %[[B1_ROWS:.*]], %{{.*}} = arith.mulsi_extended %[[B1_INNER]], %c8{{[_0-9]+}} : index
+// B1: %[[B1_R_PARTIAL:.*]], %{{.*}} = arith.mulsi_extended %{{.*}}, %[[B1_ACT]] : index
+// B1: %[[B1_ROWS:.*]], %{{.*}} = arith.mulsi_extended %[[B1_R_PARTIAL]], %c8{{[_0-9]+}} : index
 // B1: %[[B1_ROWS_I32:.*]] = arith.index_cast %[[B1_ROWS]] : index to i32
 // B1: %[[B1_LAST_I32:.*]] = arith.index_cast %{{.*}} : index to i32
 // B1: ascendc.reduce_min_2d_l2 {{.*}}, %[[B1_ROWS_I32]], %[[B1_LAST_I32]]
