@@ -93,13 +93,13 @@ struct LogicalReductionDomain {
   llvm::SmallVector<ExprAttr, 2> sizes;
 };
 
-// 从轴图追溯归约域，不创建 SSA；描述缺失、来源不可追溯或尺寸非法时失败。
-// 跨阶段生成的 Original 轴可能仅表示 partial 数量，本函数不证明域的完整性。
+// Follow legacy Mean: identify reduced dimensions from strides/repeats, trace
+// their original axes and deduplicate. No producer or stage completion check.
+// Missing descriptors, invalid provenance and invalid sizes still fail.
 FailureOr<LogicalReductionDomain> analyzeLogicalReductionDomain(Operation *op, std::string *diagnostic = nullptr);
 
-// Bridge 建完模块、内存物化前追踪 Mean 输入来源，并标注已证明的 reduction_domain。
-// 来源涉及携带归约产物的跨阶段 workspace 时不标注；同函数内的已完成归约不因此被拒。
-// 无法证明时不写属性，由消费侧处理失败。
+// Capture the axis-derived denominator before buffer materialization. The
+// scheduler owns split Mean semantics: phase 1 scales, phase 2 sums.
 void annotateReductionDomains(ModuleOp module);
 
 // 消费已证明的域：缺少属性即失败，不回落到轴图推断。

@@ -38,6 +38,7 @@
 #include "dialect/AFIR/Transforms/VerifyKernelComplete.h"
 #include "support/CapabilityShortfall.h"
 #include "common/tiling_schema/schedule_group_names.h"
+#include "common_utils.h"
 #include "dialect/AFPlan/IR/AFPlan.h"
 #include "ascir/Dialect/EmitAsc/IR/EmitAsc.h"
 #include "graph/ascendc_ir/ascendc_ir_core/ascendc_ir.h"
@@ -4686,4 +4687,118 @@ TEST(ScheduleToAfirTest, BoolOutsideTheComparisonFamilyStillFallsBack) {
   //    到 `LogicalNot` 这一步就停了。
   mlir::MLIRContext consumerContext;
   expectFallback(BridgeSingleGraph(consumerContext, MakeBoolComparisonConsumerGraph()));
+}
+
+// The denominator follows original axes, independently of diagnostic strategy
+// names or phase labels on workspace producers.
+TEST(ScheduleToAfirTest, CrossStageMeanDomainIsIndependentOfCompletionIdentity) {
+  const std::vector<af::Expression> shape = {af::Symbol(8), af::Symbol(1024)};
+  af::testing::AscGraphBuilder builder("completion_identity");
+  builder.Loops(shape).Data("x", 0).Load("load", "x").Sum("sum", "load", {1}).Sub("center", "load", "sum");
+  mlir::test::AddReduce<af::ascir_op::Mean>(builder, "mean", "center", shape, {1}, af::DT_FLOAT);
+  auto graph = builder.Store("store", "mean").Output("out", "store", 0).Build();
+  graph.FindNode("out")->outputs[0].attr.repeats = {af::Symbol(8), af::Symbol(1)};
+  graph.FindNode("out")->outputs[0].attr.strides = {af::Symbol(1), af::Symbol(0)};
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  namespace semantic = ascgen_utils::template_semantic;
+  ascir::ScheduledResult *common = nullptr;
+  for (auto &plans : fused.node_idx_to_scheduled_results) {
+    for (auto &plan : plans) {
+      if (plan.semantic_name == semantic::kReduceCommon) {
+        common = &plan;
+        break;
+      }
+    }
+    if (common != nullptr) {
+      break;
+    }
+  }
+  ASSERT_NE(common, nullptr);
+  ASSERT_GT(common->schedule_groups.size(), 1U);
+  struct Case {
+    const char *strategy;
+    const char *role;
+  };
+  const Case cases[] = {
+      {semantic::kReduceCommon, ""},
+      {semantic::kReduceAllLoad, ""},
+      {semantic::kReduceNormRecompute, ""},
+      {semantic::kReduceRCore, semantic::kReducePhase1},
+      {semantic::kReduceRCore, "Reduce/RCore/Phase1/Norm+Inline"},
+      {semantic::kReduceRCore, semantic::kReducePhase2},
+      {semantic::kReduceRCore, "Reduce/RCore/Phase2/Norm"},
+      {semantic::kReduceRCore, "Reduce/RCore/Phase2+Inline"},
+      {"", ""},
+      {"Unknown", ""},
+      {semantic::kReduceRCore, "Reduce/RCore/Phase20"},
+      {semantic::kReduceCommon, semantic::kReducePhase1},
+      {semantic::kReduceAllLoad, "Reduce/RCore/Phase1/Norm"},
+      {semantic::kReduceNormRecompute, "Reduce/RCore/Phase1+Inline"},
+  };
+  for (const auto &test : cases) {
+    SCOPED_TRACE(std::string(test.strategy) + " | " + test.role);
+    common->semantic_name = test.strategy;
+    for (auto &group : common->schedule_groups) {
+      for (auto &impl : group.impl_graphs) {
+        ASSERT_EQ(ascgen_utils::SetTemplateSemanticNameForGraph(impl, test.role), af::SUCCESS);
+      }
+    }
+    mlir::MLIRContext context;
+    auto module = mlir::afir::bridge::PlanToAfir(context, fused, *common, 0, 0);
+    ASSERT_TRUE(module);
+    size_t means = 0;
+    module->walk([&](mlir::afir::MeanOp mean) {
+      ++means;
+      auto domain = mean->getAttrOfType<mlir::afir::ReductionDomainAttr>(mlir::afir::kReductionDomainAttrName);
+      ASSERT_TRUE(domain);
+      ASSERT_EQ(domain.getSizes().size(), 1U);
+      EXPECT_EQ(domain.getSizes().front().getValue().getValue(), "1024");
+    });
+    EXPECT_GT(means, 0U);
+  }
+}
+
+// Split Mean keeps the global denominator in phase 1. Phase 2 is Sum, so
+// removing completion checks must not introduce a second normalization.
+TEST(ScheduleToAfirTest, SplitMeanCarriesGlobalDenominatorOnlyInFirstPhase) {
+  const std::vector<af::Expression> shape = {af::Symbol(8), af::Symbol(131073)};
+  af::testing::AscGraphBuilder builder("split_mean_domain");
+  builder.Loops(shape).Data("x", 0).Load("load", "x");
+  mlir::test::AddReduce<af::ascir_op::Mean>(builder, "mean", "load", shape, {1}, af::DT_FLOAT);
+  auto graph = builder.Store("store", "mean").Output("out", "store", 0).Build();
+  graph.FindNode("out")->outputs[0].attr.repeats = {af::Symbol(8), af::Symbol(1)};
+  graph.FindNode("out")->outputs[0].attr.strides = {af::Symbol(1), af::Symbol(0)};
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  size_t candidates = 0;
+  for (auto &plans : fused.node_idx_to_scheduled_results) {
+    for (auto &plan : plans) {
+      if (plan.semantic_name != ascgen_utils::template_semantic::kReduceRCore) {
+        continue;
+      }
+      ++candidates;
+      mlir::MLIRContext context;
+      auto module = mlir::afir::bridge::PlanToAfir(context, fused, plan, 0, 0);
+      ASSERT_TRUE(module);
+      size_t means = 0;
+      size_t sums = 0;
+      module->walk([&](mlir::afir::MeanOp mean) {
+        ++means;
+        auto domain = mean->getAttrOfType<mlir::afir::ReductionDomainAttr>(mlir::afir::kReductionDomainAttrName);
+        ASSERT_TRUE(domain);
+        ASSERT_EQ(domain.getSizes().size(), 1U);
+        EXPECT_EQ(domain.getSizes().front().getValue().getValue(), "131073");
+      });
+      module->walk([&](mlir::afir::SumOp sum) {
+        ++sums;
+        EXPECT_FALSE(sum->hasAttr(mlir::afir::kReductionDomainAttrName));
+      });
+      EXPECT_EQ(means, 1U);
+      EXPECT_EQ(sums, 1U);
+    }
+  }
+  EXPECT_GT(candidates, 0U);
 }
