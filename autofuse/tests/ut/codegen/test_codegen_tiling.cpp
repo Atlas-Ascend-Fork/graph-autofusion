@@ -4726,6 +4726,11 @@ TEST_F(TestCodegenTiling, CubeWrapperShouldPreserveTilingDataBytes) {
   EXPECT_LT(matmul_tiling_header_pos, autofuse_namespace_pos);
   EXPECT_NE(wrapper_cpp.find("result.tiling_data.assign"), std::string::npos);
   EXPECT_NE(wrapper_cpp.find("raw_tiling_data->GetDataSize()"), std::string::npos);
+  EXPECT_NE(wrapper_cpp.find("static std::mutex limits_mutex"), std::string::npos);
+  EXPECT_NE(wrapper_cpp.find("cached_valid && cached_device_id == device_id"), std::string::npos);
+  EXPECT_NE(wrapper_cpp.find("GetRuntimePlatformInfosByDevice(device_id, platform_info, true)"), std::string::npos);
+  EXPECT_NE(wrapper_cpp.find("if (aic_num == 0U || aiv_num == 0U)"), std::string::npos);
+  EXPECT_NE(wrapper_cpp.find("cached_aiv_num = aiv_num"), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, CubeWrapperShouldSupportBiasAndOffsetInputs) {

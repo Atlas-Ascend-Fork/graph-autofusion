@@ -1302,14 +1302,41 @@ extern "C" bool AutofuseDoCubeMatMulTiling(const ge::autofuse::CompileInfo *comp
 }
 
 bool GetCubePlatformCoreLimits(const CompileInfo &compile_info, uint32_t &aic_num, uint32_t &aiv_num) {
+  // Platform core counts remain unchanged during the process lifetime. Cache one device slot to avoid
+  // deep-copying the complete platform information on every call. Failed queries are not cached so callers
+  // retain the existing retry behavior. FillRuntimePlatformInfo still uses need_deep_copy=true because it
+  // updates the returned platform information.
+  static std::mutex limits_mutex;
+  static bool cached_valid = false;
+  static uint32_t cached_device_id = 0U;
+  static uint32_t cached_aic_num = 0U;
+  static uint32_t cached_aiv_num = 0U;
+  const uint32_t device_id = GetCompileDeviceId(compile_info);
+  {
+    std::lock_guard<std::mutex> lock(limits_mutex);
+    if (cached_valid && cached_device_id == device_id) {
+      aic_num = cached_aic_num;
+      aiv_num = cached_aiv_num;
+      return true;
+    }
+  }
+
   fe::PlatFormInfos platform_info;
-  if (fe::PlatformInfoManager::GeInstance().GetRuntimePlatformInfosByDevice(
-          GetCompileDeviceId(compile_info), platform_info, true) != 0U) {
+  if (fe::PlatformInfoManager::GeInstance().GetRuntimePlatformInfosByDevice(device_id, platform_info, true) != 0U) {
     return false;
   }
   aic_num = GetPlatformCoreNum(platform_info, "AiCore", "cube_core_cnt");
   aiv_num = GetPlatformCoreNum(platform_info, "VectorCore", "vector_core_cnt");
-  return aic_num != 0U;
+  if (aic_num == 0U || aiv_num == 0U) {
+    return aic_num != 0U;
+  }
+
+  std::lock_guard<std::mutex> lock(limits_mutex);
+  cached_valid = true;
+  cached_device_id = device_id;
+  cached_aic_num = aic_num;
+  cached_aiv_num = aiv_num;
+  return true;
 }
 
 CubeKernelTilingWrapper::CubeKernelTilingWrapper() {}
