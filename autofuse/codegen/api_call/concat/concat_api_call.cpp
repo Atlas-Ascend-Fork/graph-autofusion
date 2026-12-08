@@ -36,6 +36,15 @@ Status FindNonZeroStride(const std::vector<ascir::SizeExpr> &vectorized_strides,
                  af::ToString(vectorized_strides).c_str());
   return af::SUCCESS;
 }
+
+// 临时缓冲平分为 low/high 两半，每列（按 gcd 对齐）每次 repeat 占用 1024 字节；
+// gcd 为 0 或单列跨度小于 gcd（单位为 0）时按放不下处理，返回 0
+uint32_t CalcMaxRepeatTimes(uint32_t tmp_buf_size, uint32_t dst_col_size, uint32_t gcd) {
+  if (gcd == 0U || dst_col_size < gcd) {
+    return 0U;
+  }
+  return (tmp_buf_size >> 10U) / (dst_col_size / gcd);
+}
 }  // namespace
 
 Status ConcatApiCall::ParseAttr(const ascir::NodeView &node) {
@@ -71,22 +80,12 @@ Status ConcatApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
   ConcatTiling concat_tiling;
   GE_ASSERT_SUCCESS(InitializeTiling(concat_dim, inputs, y, concat_tiling));
   std::stringstream ss;
-  if (use_concat_small_tail_api_) {
-    GE_ASSERT_TRUE(id != -1L, "ConcatApiCall cannot find tmp buffer id to use.");
-    if (concat_tiling.dst_col_size_expr.IsConstExpr()) {
-      GE_ASSERT_SUCCESS(CalcTiling(concat_dim, inputs, concat_tiling));
-      DefineInputList(concat_tiling, dtype_name, inputs, ss);
-      GE_ASSERT_SUCCESS(DefineConcatContext(concat_tiling, dtype_name, tpipe.tiler, ss));
-      DefineConcatTiling(concat_tiling, ss);
-      ss << "ConcatExtendV2(concat_context, tiling, " << y << ", " << tpipe.tmp_buf << "_" << std::to_string(id) << ");"
-         << std::endl;
-    } else {
-      DefineInputList(concat_tiling, dtype_name, inputs, ss);
-      GE_ASSERT_SUCCESS(DefineConcatContext(concat_tiling, dtype_name, tpipe.tiler, ss));
-      DefineConcatShape(concat_tiling, tpipe.tiler, ss);
-      ss << "ConcatExtendV2Dyn(concat_context, concat_shape, " << y << ", " << tpipe.tmp_buf << "_"
-         << std::to_string(id) << ");" << std::endl;
-    }
+  // 小尾 API 按输出行距占用临时缓冲，输出行距被逐列 padding 放大时放不下一次 repeat；
+  // 此时各列在输入、输出两侧均已按块对齐，退回逐列整块搬运。
+  if (use_concat_small_tail_api_ && !IsSmallTailTmpBufSufficient(concat_tiling)) {
+    GE_ASSERT_SUCCESS(GenerateSmallTailFallback(inputs, y, concat_tiling, tpipe.tiler, ss));
+  } else if (use_concat_small_tail_api_) {
+    GE_ASSERT_SUCCESS(GenerateSmallTail(concat_dim, id, dtype_name, inputs, y, concat_tiling, tpipe, ss));
   } else {
     if (IsAllAligned(concat_tiling)) {
       GE_ASSERT_SUCCESS(GenerateForAllAligned(inputs, y, concat_tiling, tpipe.tiler, ss));
@@ -101,6 +100,43 @@ Status ConcatApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
     }
   }
   result = ss.str();
+  return af::SUCCESS;
+}
+
+Status ConcatApiCall::GenerateSmallTailFallback(const vector<std::reference_wrapper<const Tensor>> &inputs,
+                                                const Tensor &y, ConcatApiCall::ConcatTiling &tiling,
+                                                const Tiler &tiler, std::stringstream &ss) const {
+  int64_t tmp_buf_size = -1;
+  int64_t dst_row_stride = -1;
+  (void)node_->attr.tmp_buffers.front().buf_desc.size.GetConstValue(tmp_buf_size);
+  (void)tiling.dst_row_stride.GetConstValue(dst_row_stride);
+  GELOGW(
+      "Concat small tail api tmp buffer cannot hold one repeat, fallback to all aligned copy, tmp_buf_size = %ld, "
+      "dst_row_stride = %ld.",
+      tmp_buf_size, dst_row_stride);
+  GE_ASSERT_TRUE(IsAllAligned(tiling),
+                 "Concat small tail api tmp buffer cannot hold one repeat and inputs are not all aligned");
+  return GenerateForAllAligned(inputs, y, tiling, tiler, ss);
+}
+
+Status ConcatApiCall::GenerateSmallTail(size_t concat_dim, int64_t tmp_buf_id, const std::string &dtype_name,
+                                        const vector<std::reference_wrapper<const Tensor>> &inputs, const Tensor &y,
+                                        ConcatTiling &tiling, const TPipe &tpipe, std::stringstream &ss) const {
+  GE_ASSERT_TRUE(tmp_buf_id != -1L, "ConcatApiCall cannot find tmp buffer id to use.");
+  if (tiling.dst_col_size_expr.IsConstExpr()) {
+    GE_ASSERT_SUCCESS(CalcTiling(concat_dim, inputs, tiling));
+    DefineInputList(tiling, dtype_name, inputs, ss);
+    GE_ASSERT_SUCCESS(DefineConcatContext(tiling, dtype_name, tpipe.tiler, ss));
+    DefineConcatTiling(tiling, ss);
+    ss << "ConcatExtendV2(concat_context, tiling, " << y << ", " << tpipe.tmp_buf << "_" << std::to_string(tmp_buf_id)
+       << ");" << std::endl;
+  } else {
+    DefineInputList(tiling, dtype_name, inputs, ss);
+    GE_ASSERT_SUCCESS(DefineConcatContext(tiling, dtype_name, tpipe.tiler, ss));
+    DefineConcatShape(tiling, tpipe.tiler, ss);
+    ss << "ConcatExtendV2Dyn(concat_context, concat_shape, " << y << ", " << tpipe.tmp_buf << "_"
+       << std::to_string(tmp_buf_id) << ");" << std::endl;
+  }
   return af::SUCCESS;
 }
 
@@ -271,7 +307,7 @@ Status ConcatApiCall::CalcTiling([[maybe_unused]] size_t concat_dim,
   }
 
   tiling.dst_row_num_unit = tiling.dst_col_size * kScaleToB16;
-  tiling.max_repeat_times = (tiling.tmp_buf_size >> 10U) / (tiling.dst_col_size / tiling.gcd);
+  tiling.max_repeat_times = CalcMaxRepeatTimes(tiling.tmp_buf_size, tiling.dst_col_size, tiling.gcd);
   GE_ASSERT_TRUE(tiling.max_repeat_times > 0);
   // 非尾块, 每次loop的结果元素个数
   tiling.max_element_num = tiling.max_repeat_times * (tiling.dst_col_size / tiling.gcd) * kEltNumPerBlock;
@@ -306,6 +342,26 @@ Status ConcatApiCall::CalcTilingForInputs(const vector<std::reference_wrapper<co
     concat_tiling.gather_mask_dim_sizes.emplace_back(last_dim_size);
   }
   return af::SUCCESS;
+}
+
+bool ConcatApiCall::IsSmallTailTmpBufSufficient(const ConcatTiling &tiling) const {
+  int64_t tmp_buf_size = -1;
+  int64_t dst_col_size = -1;
+  // 与 Generate 中静态/动态路径的分派判据保持一致，输出列宽为动态时不在编译期计算 repeat 次数
+  if (!tiling.dst_col_size_expr.IsConstExpr() || node_->attr.tmp_buffers.empty() ||
+      !node_->attr.tmp_buffers.front().buf_desc.size.GetConstValue(tmp_buf_size) ||
+      !tiling.dst_row_stride.GetConstValue(dst_col_size)) {
+    return true;
+  }
+  uint32_t gcd = kAddrListSize;
+  for (const auto &src_col_size_expr : tiling.src_col_size_exprs) {
+    int64_t src_col_size = -1;
+    if (!src_col_size_expr.GetConstValue(src_col_size)) {
+      return true;
+    }
+    gcd = ascgen_utils::Gcd(gcd, static_cast<uint32_t>(src_col_size));
+  }
+  return CalcMaxRepeatTimes(static_cast<uint32_t>(tmp_buf_size), static_cast<uint32_t>(dst_col_size), gcd) > 0U;
 }
 
 void ConcatApiCall::DefineConcatTiling(const ConcatApiCall::ConcatTiling &tiling, std::stringstream &ss) {

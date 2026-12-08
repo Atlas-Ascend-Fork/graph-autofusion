@@ -27,6 +27,9 @@ add_executable(codegen_st
         # CV bmm 融合 bias load 偏移折叠（GetCubeOperandLoadOffsetBytes / AppendMatMulInputArgs
         # 的 bias 槽位偏移路径）用例由 UT 维护，ST 复用以满足 ST 增量覆盖率门禁。
         ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_cube_bias_offset.cpp
+        # concat small-tail 可行性回退（IsSmallTailTmpBufSufficient / GenerateSmallTailFallback 路径）用例由 UT 维护，
+        # ST 复用以满足 ST 增量覆盖率门禁。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_concat_api_call.cpp
 )
 target_compile_definitions(codegen_st PRIVATE
         CMAKE_BINARY_DIR="${CMAKE_BINARY_DIR}"
