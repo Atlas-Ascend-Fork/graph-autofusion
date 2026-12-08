@@ -436,8 +436,8 @@ af::Status CompleteInputDataTensorAttrs(const RewrittenGraphAnalysis &analysis) 
     for (const af::AscNodePtr &load : loads) {
       const af::AscNodePtr data = ascgen_utils::indirect_load::GetInputProducer(load, 0UL);
       GE_ASSERT_NOTNULL(data, "IndirectLoad input Load[%s] has no producer.", load->GetNamePtr());
-      GE_ASSERT_TRUE(af::ops::IsOps<af::ascir_op::Data>(data), "IndirectLoad input Load[%s] producer is not Data.",
-                     load->GetNamePtr());
+      GE_ASSERT_TRUE(af::ops::IsOps<af::ascir_op::Data>(data) || af::ops::IsOps<af::ascir_op::Workspace>(data),
+                     "IndirectLoad input Load[%s] producer is not Data or Workspace.", load->GetNamePtr());
       const auto load_outputs = load->outputs();
       const auto data_outputs = data->outputs();
       GE_ASSERT_TRUE(!load_outputs.empty() && !data_outputs.empty(),
