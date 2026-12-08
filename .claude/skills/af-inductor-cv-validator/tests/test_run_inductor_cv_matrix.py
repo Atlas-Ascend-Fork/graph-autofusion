@@ -36,11 +36,12 @@ def make_fake_cann(tmp_path: Path) -> Path:
     opp = cann / "opp"
     opp.mkdir()
     (cann / "set_env.sh").write_text(
-        'export ASCEND_HOME_PATH="$PWD"\n'
-        'export ASCEND_AICPU_PATH="$PWD"\n'
-        'export ASCEND_OPP_PATH="$PWD/opp"\n'
-        'export TOOLCHAIN_HOME="$PWD/toolkit"\n'
-        'export LD_LIBRARY_PATH="$PWD/lib64:${LD_LIBRARY_PATH}"\n',
+        'cann_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"\n'
+        'export ASCEND_HOME_PATH="$cann_root"\n'
+        'export ASCEND_AICPU_PATH="$cann_root"\n'
+        'export ASCEND_OPP_PATH="$cann_root/opp"\n'
+        'export TOOLCHAIN_HOME="$cann_root/toolkit"\n'
+        'export LD_LIBRARY_PATH="$cann_root/lib64:${LD_LIBRARY_PATH}"\n',
         encoding="utf-8",
     )
     return cann
@@ -379,7 +380,11 @@ def test_env_probe_records_portable_runner_inputs(tmp_path: Path):
     assert (env_report.get("probe_env_keys") or {}).get(
         "TORCHINDUCTOR_NPU_BACKEND"
     ) == "ascendc"
-    assert (env_report.get("matmul_v3_header_probe") or {}).get("ok") is False
+    assert env_report["probe_env_keys"]["ASCEND_HOME_PATH"] == str(cann.resolve())
+    assert env_report["probe_env_keys"]["ASCEND_OPP_PATH"] == str(
+        (cann / "opp").resolve()
+    )
+    assert env_report["matmul_v3_header_probe"]["ok"] is False
 
 
 def test_matmul_v3_header_probe_reports_missing_required_macros(tmp_path: Path):
