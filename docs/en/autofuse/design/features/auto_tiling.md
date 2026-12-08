@@ -278,6 +278,18 @@ flowchart TD
 
 The dual-threshold algorithm explicitly trades UB utilization against core utilization. If both thresholds are met, it continues enlarging the Tile. If UB utilization is insufficient, it prioritizes a larger Tile. If core utilization is insufficient, it reduces the Tile to use more cores. Equal-priority handling currently targets two Transpose axes. AutoTuning performs bounded-step refinement around the resulting solution.
 
+<a id="axis-partition-probe"></a>
+
+#### Single-axis partition boundary probes
+
+After `AxesReorder` high-performance tuning, cases enabled by `probe_aligned_core_tile` with one UB tile and one pure multicore variable may test a bounded set of partition boundaries. Generator eligibility and runtime switches still apply; dynamic and multi-axis cases that do not qualify use the existing path.
+
+For axis extent `L`, original tile `t0` and `q=ceil(L/t0)`, candidates are the full axis `L`, the lower bound for `q-1` partitions rounded up to the least common multiple of hard and suggested alignment, and `L/q` when divisible. Duplicate, misaligned or incorrectly partitioned candidates are skipped. Each candidate uses at most the original budget and the original solution's actual core count: at most six multicore solves.
+
+Each attempt starts from the baseline snapshot, checks UB, mixed and core constraints under its probe budget, then scores with the original budget and the existing ATT objective. Only strictly better legal candidates replace the baseline; ties retain it. Evaluation errors discard the candidate and restore state. This increases coverage without guaranteeing a global optimum; ranking errors still require separate analysis.
+
+See the [solver](../../../../../autofuse/att/core/axes_reorder/axes_reorder_body.inc), [native and generated-path tests](../../../../../autofuse/tests/ut/python/test_axes_solver_resources.py), and the `bed7` case in the [reproduction script](../../../../../autofuse/tools/modeling/v35/dma/reproduce_transpose_copy.py). Device accuracy, performance and host solve cost require measurements under the same environment.
+
 #### Stability and Failure Semantics
 
 Results are numbered in stable ScheduleGroup/Case order to produce ATT tiling keys. Cube keys have independent semantics and must not be assumed to share a bit field with ATT keys. For static Shape and the same concrete input, the key and complete TilingData must be stable. Multi-Group scenarios require stability both within each Group and in the final combination. If no feasible solution exists, the system returns `false/af::FAILED` and does not generate an invalid stub.

@@ -1,0 +1,5 @@
+factor_id,experiment,role,dtype,dtype_size,block_dim,api,dims,gm_or_input_strides,ub_or_output_strides,compact_packed,point_flush,nd_dci,packing_extra
+compact_bias_train_1,sas_compact_bias,train,float32,4,64,LOAD,256x32,96x1,32x1,1,0,0,0
+compact_bias_train_2,sas_compact_bias,train,float32,4,64,LOAD,384x32,96x1,32x1,1,0,0,0
+compact_bias_holdout,sas_compact_bias,holdout,float32,4,60,LOAD,320x32,96x1,32x1,1,0,0,0
+compact_bias_target,sas_compact_bias,known,float32,4,64,LOAD,300x32,96x1,32x1,1,0,0,0

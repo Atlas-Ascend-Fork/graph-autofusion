@@ -136,6 +136,7 @@ target_sources(codegen PRIVATE
 target_sources(att_st PRIVATE
         ${ATT_ST_FILES}
         ${ATT_MODEL_SCENARIO_SOURCES}
+        ${CMAKE_CURRENT_SOURCE_DIR}/ut/att/gen_model_info/api_perf_register/test_nddma_model_v2.cpp
 )
 
 target_sources(att_ut PRIVATE

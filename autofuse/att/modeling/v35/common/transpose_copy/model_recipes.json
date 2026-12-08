@@ -1,0 +1,104 @@
+{
+  "padded": {
+    "source": "autofuse/v35/att/api_perf_register/nddma_model.cpp",
+    "symbol": "ApplyFp32BatchedPaddedTranspose",
+    "design": "autofuse/att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_direct_store.md",
+    "cases": "autofuse/att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_padded_cases.csv",
+    "api": "NDDMA",
+    "protocol": "N",
+    "case": "afe9",
+    "fits": [
+      {
+        "name": "Batched padded NDDMA",
+        "x": "payload_kib",
+        "y": "mte2_slope",
+        "degrees": [
+          0,
+          1,
+          2
+        ]
+      }
+    ]
+  },
+  "lanes": {
+    "source": "autofuse/v35/att/api_perf_register/nddma_model.cpp",
+    "symbol": "ApplyFp32AlignedLaneSwap",
+    "design": "autofuse/att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_direct_store.md",
+    "cases": "autofuse/att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_lanes_cases.csv",
+    "api": "NDDMA",
+    "protocol": "H",
+    "case": "af67",
+    "fits": [
+      {
+        "name": "Aligned lane-swap NDDMA",
+        "x": "payload_kib",
+        "y": "mte2_slope",
+        "degrees": [
+          0,
+          1
+        ]
+      }
+    ]
+  },
+  "dense_padded_2d": {
+    "source": "autofuse/v35/att/api_perf_register/nddma_model.cpp",
+    "symbol": "ApplyDensePaddedNddma",
+    "design": "autofuse/att/modeling/v35/mte2/nddma/two_dimensional/design.md",
+    "cases": "autofuse/att/modeling/v35/mte2/nddma/two_dimensional/cases-dense-padded-core-range.csv",
+    "api": "NDDMA",
+    "rank": 2,
+    "protocol": "N",
+    "case": "twin_893b",
+    "fits": [
+      {
+        "name": "FP32 dense padded NDDMA",
+        "x": "payload_kib",
+        "y": "mte2_slope",
+        "degrees": [
+          0,
+          1
+        ]
+      }
+    ]
+  },
+  "compact_short_row": {
+    "source": "autofuse/v35/att/api_perf_register/ascir_api_perf_v2.cpp",
+    "symbol": "SelectCalibratedCompactLoad",
+    "design": "autofuse/att/modeling/v35/mte2/load/design.md",
+    "cases": "autofuse/att/modeling/v35/mte2/load/cases-compact-short-row.csv",
+    "api": "LOAD",
+    "protocol": "H",
+    "case": "sas_22a74",
+    "fits": [
+      {
+        "name": "FP32 Compact Load, short rows with wide pitch",
+        "x": "rows",
+        "y": "mte2_slope",
+        "degrees": [
+          0,
+          1
+        ]
+      }
+    ]
+  },
+  "compact_packed_row": {
+    "source": "autofuse/v35/att/api_perf_register/ascir_api_perf_v2.cpp",
+    "symbol": "SelectCalibratedCompactLoad",
+    "design": "autofuse/att/modeling/v35/mte2/load/design.md",
+    "cases": "autofuse/att/modeling/v35/mte2/load/cases-compact-packed-row.csv",
+    "api": "LOAD",
+    "protocol": "H",
+    "case": "sas_f83",
+    "fits": [
+      {
+        "name": "FP32 Compact Load, packed rows with narrow pitch",
+        "x": "rows",
+        "y": "mte2_slope",
+        "degrees": [
+          0,
+          1
+        ]
+      }
+    ]
+  }
+}

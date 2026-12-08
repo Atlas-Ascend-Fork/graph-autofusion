@@ -278,6 +278,18 @@ flowchart TD
 
 双阈值算法在 UB 利用率和核数利用率之间做显式权衡：双阈值均达标时继续扩大 Tile，UB 不足时优先增大 Tile，核数不足时缩小 Tile 换取更多核。同等优先级算法当前主要处理 Transpose 的两根轴；AutoTuning 在上述阶段完成后对邻近方案做有限步长微调。
 
+<a id="axis-partition-probe"></a>
+
+#### 单轴切块边界补试
+
+在现有 `AxesReorder` 高性能调优完成后，符合生成器 `probe_aligned_core_tile` 准入条件且仅有一个 UB tile 和一个纯分核变量的 case，可补试有限的单轴切块边界。生成器条件及运行时开关仍决定是否进入；动态、多轴等未满足条件的场景沿用原路径。
+
+设轴长 `L`、当前 tile 为 `t0`，切块数 `q = ceil(L / t0)`。在现有范围、硬对齐和建议对齐条件下，依次尝试整轴 `L`、`q-1` 块按硬对齐和建议对齐的最小公倍数取整后的下界，以及 `L` 能被 `q` 整除时的 `L/q`；与原值或其他候选重复、对齐后切块数不符的点跳过。每个候选最多尝试原核预算和原解实际核数两个预算，因此最多进行六次多核求解。
+
+每次从基准变量快照出发，先用试探预算检查 UB、混合及核数约束，再恢复原预算并通过已有 ATT 目标估值比较；只接受严格更优的合法候选，相等时保留原解。候选求值异常丢弃该点并恢复状态。补试增加候选覆盖，不保证全局最优；模型排序偏差仍需单独分析。
+
+[求解器实现](../../../../../autofuse/att/core/axes_reorder/axes_reorder_body.inc)；[原生及生成路径测试](../../../../../autofuse/tests/ut/python/test_axes_solver_resources.py)；[端到端复现脚本](../../../../../autofuse/tools/modeling/v35/dma/reproduce_transpose_copy.py)的 `bed7` 用例用于比较默认和 PGO tiling。真实设备的精度、性能与 Host 求解开销需按同环境实测，不能由候选覆盖直接推断。
+
 #### 稳定性与失败语义
 
 求解结果按稳定的 ScheduleGroup/Case 顺序编号，得到 ATT tiling key；Cube key 使用独立语义，不能假设与 ATT key 共用位域。静态 Shape 对同一具体输入必须得到固定 key 和完整 TilingData，多 Group 还要求每个 Group 及最终组合结果都固定。无可行解直接返回 `false/af::FAILED`，不生成 invalid stub。

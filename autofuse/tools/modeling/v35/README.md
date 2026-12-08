@@ -7,7 +7,8 @@
 | 工具 | 用途 |
 | --- | --- |
 | [NDDMA](nddma/README.md) | Round1–5 采集、拟合、预测，以及单配置实测 |
-| [普通 Load / Store](dma/README.md) | v35 FP32 DMA 上板采集、精度校验和复现 |
+| [Load 批跑](load/README.md) / [Store 批跑](store/README.md) | 按 API 执行采集、精度校验、拟合及冻结公式核验 |
+| [DMA 采集工程](dma/README.md) | Load / Store / NDDMA 共用的设备采集器 |
 | [MTE2](mte2/README.md) | Load / NDDMA 已归档数据的误差核对与重拟合 |
 | [Gather](vector/gather/README.md) | bank 与 mask 组件上板采集 |
 | [VF 高精度采集](vector/vf/README.md) | 独立向量指令采集与拟合 |

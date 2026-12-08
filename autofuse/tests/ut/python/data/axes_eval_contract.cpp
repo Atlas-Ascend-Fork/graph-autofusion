@@ -73,6 +73,9 @@ class ProbeSolverT : public Base {
   ProbeSolverT(const AxesReorderSolverInput &input, Probe &probe) : Base(input) {
     this->eval_context_.sdk_context = &probe;
   }
+  uint32_t CoreBudget() const {
+    return this->input_.core_num;
+  }
   using Base::ApplyPromptAlign;
   using Base::SatisfyCons;
 
@@ -251,6 +254,26 @@ bool CheckPromptAlignmentAdapters() {
   return optional.var.value == 31 && solver.GetEvaluationContext().first_error == EvalStatus::kSuccess;
 }
 
+bool CheckPartitionProbeRestoresAfterCandidateError() {
+  Fixture fixture;
+  fixture.var.value = 8;
+  fixture.var.mc_related = true;
+  fixture.probe.limit = 16;
+  TilingVariable loop;
+  loop.value = 2;
+  loop.upper_bound = [](Variable **) -> int64_t { return 2; };
+  loop.upper_bound_entry = NativeUpperBoundEntry;
+  TilingVariable *mc[] = {&loop};
+  fixture.input.pure_mc_vars = mc;
+  fixture.input.pure_mc_vars_size = 1;
+  fixture.input.core_num = 4;
+  fixture.probe.fail_at = 4;  // First candidate's local-buffer constraint.
+  ProbeSolver solver(fixture.input, fixture.probe);
+  solver.ProbeFullAxisTile();
+  return fixture.probe.value_at_failure == 16 && fixture.var.value == 8 && loop.value == 2 &&
+         solver.CoreBudget() == 4 && solver.GetEvaluationContext().first_error == EvalStatus::kSuccess;
+}
+
 bool CheckAlignedCoreProbeSkipsMissingAxes() {
   TilingVariable axis;
   TilingVariable *vars[] = {&axis};
@@ -321,7 +344,8 @@ int main() {
   }
   return InjectAtEveryEvaluation(false, false, false, true) && InjectAtEveryEvaluation(true, true, true, true) &&
                  CheckBindingsAndIsolation() && CheckInvalidBindings() && CheckPromptAlignmentAdapters() &&
-                 CheckPgoFailure() && CheckAlignedCoreProbeSkipsMissingAxes()
+                 CheckPgoFailure() && CheckAlignedCoreProbeSkipsMissingAxes() &&
+                 CheckPartitionProbeRestoresAfterCandidateError()
              ? 0
              : 2;
 }

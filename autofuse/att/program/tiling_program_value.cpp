@@ -25,9 +25,8 @@ auto EvaluateLog(T value) {
   return Log(value);
 }
 template <typename T>
-auto EvaluatePow(T left, T right) {
-  static_assert(std::is_same_v<decltype(Pow(left, right)), double>, "native Pow profile requires double result");
-  return Pow(left, right);
+double EvaluatePow(T left, T right) {
+  return Pow(static_cast<double>(left), static_cast<double>(right));
 }
 }  // namespace native_scalar
 #undef Log

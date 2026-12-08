@@ -4,6 +4,36 @@ This directory contains the NDDMA performance modeling workflow, including
 data collection scripts, fitted model parameters, diagnostic plots, and ad-hoc
 prediction tools.
 
+<a id="batch-models"></a>
+
+## API batch runner
+
+From the repository root, list or check all 23 experiments:
+
+```bash
+python3 autofuse/tools/modeling/v35/nddma/run_models.py --list
+python3 autofuse/tools/modeling/v35/nddma/run_models.py --mode check
+```
+
+Specify experiment names to select a subset. The runner discovers new scripts in
+`experiments/` and runs declared prerequisites first. See the
+[batch commands](README.md#batch-models) for device measurement and offline fitting.
+
+`direct_store` uses the `nddma_full_store` collector with a 4 GiB input pool and
+reads `direct_store.json` in fit mode. `wide_ng2` runs `att_dma_wide_ng2` (built via
+`--target att_dma_wide_ng2`) across all four batches via `wide_ng2_profile.py` and
+fits `wide_ng2.csv` with `fit_wide_ng2.py`. `narrow_source` runs `nddma` and
+`nddma_long` (49 GiB pool), restores original `case_id` values via
+`narrow_source_profile.py`, and calls `v35/mte2/calibrate.py` (offline fit reads
+`narrow_source.csv`). The sparse and specialized ND series (`fp16_sparse_rank3`,
+`fp16_two_level_sparse`, `fp16_commensurate_strides`, `fp16_short_inner_stride`,
+`fp32_sparse_wide_plane`, `fp32_packed_short`, `fp32_wide_padded_row`,
+`fp32_narrow_source_extended`, `fp32_packed_unit_axis`, `fp16_medium_pitch_ng2`)
+use `nddma`, `nddma_long`, or `nddma_grid` with `load_profile_csv.py` and
+`fit_sparse_nddma.py` / `fit_dma_factor_model.py`. Both `same_loop_wide_group`
+(reads `same_loop_wide_group.csv`) and `padded_ng2` (reads `padded_ng2.csv`) have
+no independent collector in this repository, so their measure mode reports an error.
+
 ## Functionality
 
 The model is built in five rounds:

@@ -63,3 +63,25 @@ N_G2 系数见[参数记录](results/report.md#当前-n_g2-参数)及 [ng2_model
 当前未归档该参数组合的独立实测精度，不保存旧误差表或旧图。
 
 公共约束见[实验约定](../exploration/experiment_conventions.md)，用例字段见[用例说明](../cases.md)。
+
+## FP32 转置与 UB 行尾填充
+
+此分支适用于 `ApplyDensePaddedNddma` 的 `kHighCoreDensePaddedTranspose`。代表图将连续输入
+`[4992,64]` 变换为 `[128,39,2,32]`，通过两次 Permute 和连续 Clone 输出
+`[128,2,32,39]`。快解在 GM 到 UB 的搬运中完成末两轴转置，每个 39 元素的有效行
+在 UB 内占 40 个元素。以二维平面为例，外轴到内轴的尺寸为 `[64,39]`，GM stride
+为 `[1,64]`，UB stride 为 `[40,1]`。
+
+已有模型覆盖 32–56 个活跃核。补充的独立模型覆盖 60–64 核、48–64 行、
+37–43 元素有效宽度、无 GM 行间空隙和按 32 B 补齐的 UB，估值公式为
+`354.5415868065 + elements × 0.2420964395` cycles，其中 elements 为一次搬运的有效元素数。
+64 核代表描述符实测约 948 cycles，公式估值约 959 cycles。60、64 核的留出误差
+分别为 7.48%、5.22%。未覆盖的 57–59 核和其他布局走既有估值。设备端沿用原 NDDMA
+和 Store 的模板身份及 API。
+
+- [合成描述符](cases-dense-padded-core-range.csv)覆盖 48、56、60、64 核。60、64 核使用
+  独立训练和留出，48、56 核作为控制。采集按 `N` 协议轮换 GM 地址，使用 normal L2 hint。
+- [NDDMA 批跑](../../../../../../tools/modeling/v35/nddma/README.md#batch-models)中的
+  `dense_padded_2d` 实验可复采并输出离线拟合和留出误差，供比较冻结公式。
+- [端到端复现](../../../../../../tools/modeling/v35/dma/reproduce_transpose_copy.py)使用
+  `twin_893b` 用例，按同一输入复测默认及 PGO，并保存精度检查和 kernel profiling。

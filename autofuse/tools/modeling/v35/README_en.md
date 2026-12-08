@@ -8,7 +8,8 @@ Collection and fitting code is centralized here. Designs, cases, and concise mea
 | Tool | Purpose |
 | --- | --- |
 | [NDDMA](nddma/README_en.md) | Round1-5 collection, fitting, prediction, and single-configuration measurement |
-| [Ordinary Load / Store](dma/README_en.md) | v35 FP32 DMA device collection, accuracy validation, and reproduction |
+| [Load batch](load/README_en.md) / [Store batch](store/README_en.md) | Per-API collection, accuracy checks, fitting and frozen formula validation |
+| [DMA collection](dma/README_en.md) | Shared device collectors for Load / Store / NDDMA |
 | [MTE2](mte2/README_en.md) | Error checking and refitting for archived Load / NDDMA data |
 | [Gather](vector/gather/README_en.md) | Device collection of bank and mask components |
 | [High-accuracy VF profiling](vector/vf/README_en.md) | Standalone vector instruction profiling and fitting |

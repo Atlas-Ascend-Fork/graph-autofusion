@@ -23,3 +23,17 @@ holdout_36_14336_4,float32,1,14336,0,36,4,holdout
 holdout_36_14336_16,float32,1,14336,0,36,16,holdout
 known_16_24576_4,float32,1,24576,0,16,4,known
 known_16_24576_16,float32,1,24576,0,16,16,known
+holdout_42_24704_4,float32,1,24704,0,42,4,holdout
+holdout_42_24704_16,float32,1,24704,0,42,16,holdout
+holdout_44_18944_4,float32,1,18944,0,44,4,holdout
+holdout_44_18944_16,float32,1,18944,0,44,16,holdout
+holdout_46_28416_4,float32,1,28416,0,46,4,holdout
+holdout_46_28416_16,float32,1,28416,0,46,16,holdout
+known_43_29952_4,float32,1,29952,0,43,4,known
+known_43_29952_16,float32,1,29952,0,43,16,known
+control_48_32512_4,float32,1,32512,0,48,4,control
+control_48_32512_16,float32,1,32512,0,48,16,control
+control_52_29952_4,float32,1,29952,0,52,4,control
+control_52_29952_16,float32,1,29952,0,52,16,control
+control_43_29984_4,float32,1,29984,0,43,4,control
+control_43_29984_16,float32,1,29984,0,43,16,control

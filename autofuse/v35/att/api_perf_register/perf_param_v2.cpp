@@ -1068,6 +1068,18 @@ const std::string kParamV2Info = R"(
             "float32tofloat32": {"h": 392.7109059476482, "a": 32.52458821557291, "b": 0, "hl": 0, "data_type_size": 4}
         }
     },
+    "LoadCompactShortRowPayload": {
+        "model_type": "LoadStoreFunc",
+        "model_params": {
+            "float32tofloat32": {"h": 18.26099214, "a": 13.71232077, "b": 0, "hl": 0, "data_type_size": 4}
+        }
+    },
+    "LoadCompactPackedRowPayload": {
+        "model_type": "LoadStoreFunc",
+        "model_params": {
+            "float32tofloat32": {"h": 61.32043974, "a": 49.83624317, "b": 0, "hl": 0, "data_type_size": 4}
+        }
+    },
     "LoadSmallPayloadCompact": {
         "model_type": "LoadStoreFunc",
         "model_params": {

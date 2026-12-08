@@ -220,7 +220,7 @@ bool AxesReorderSolver::MulticoreTiling(bool block_loop_auto_tune, bool enable_w
     while (SatisfyCons(ConstraintType::MC_MIXED) && (var->value < upper_bound_val)) {
       var->value += var->align;
       AF_AXES_CAL_REAL_USED_CORE_NUM(corenum);
-      if ((corenum < std::max(1L, cur_corenum - 1))) {
+      if ((corenum < std::max<int64_t>(1, cur_corenum - 1))) {
         break;
       }
       double corenum_fp;
@@ -2132,9 +2132,134 @@ bool AxesReorderSolver::ProbeAlignedCoreTile(uint32_t block_dim) {
 #endif
 }
 
+void AxesReorderSolver::BuildPartitionCandidates(const TilingVariable &tile, int64_t extent, int64_t original_tile,
+                                                 int64_t (&candidates)[3]) {
+  const auto partitions = extent / original_tile + (extent % original_tile != 0);
+  candidates[0] = extent;
+  candidates[1] = 0;
+  candidates[2] = 0;
+  if (partitions > 2) {
+    const auto divisor = partitions - 1;
+    const auto boundary = extent / divisor + (extent % divisor != 0);
+    // Both alignments constrain legal tiles; avoid overflow if their LCM exceeds the extent.
+    auto gcd_left = tile.align;
+    auto gcd_right = tile.prompt_align;
+    while (gcd_right != 0) {
+      const auto remainder = gcd_left % gcd_right;
+      gcd_left = gcd_right;
+      gcd_right = remainder;
+    }
+    const auto align_factor = tile.align / gcd_left;
+    if (align_factor <= extent / tile.prompt_align) {
+      const auto alignment = align_factor * tile.prompt_align;
+      const auto remainder = boundary % alignment;
+      const auto padding = remainder == 0 ? 0 : alignment - remainder;
+      if (padding <= extent - boundary) {
+        const auto aligned = boundary + padding;
+        if (extent / aligned + (extent % aligned != 0) == divisor) {
+          candidates[1] = aligned;
+        }
+      }
+    }
+  }
+  if (extent % partitions == 0) {
+    candidates[2] = extent / partitions;
+  }
+}
+
+// Compare a bounded set of axis partition boundaries using the existing multicore solver.
+void AxesReorderSolver::ProbeFullAxisTile() {
+  if (input_.local_buffer_vars_size != 1U || input_.pure_mc_vars_size != 1U) {
+    return;
+  }
+  auto &tile = *input_.local_buffer_vars[0];
+  auto &loop = *input_.pure_mc_vars[0];
+  if (!tile.mc_related || tile.notail || loop.notail || loop.value <= 1 || !AF_AXES_HAS_UPPER_BOUND(&tile) ||
+      tile.value <= 0 || tile.align <= 0 || tile.prompt_align <= 0) {
+    return;
+  }
+  const auto extent = AF_AXES_EVAL_UPPER_BOUND(&tile);
+  if (extent <= tile.value) {
+    return;
+  }
+  const auto original_tile = tile.value;
+  int64_t candidates[3];
+  BuildPartitionCandidates(tile, extent, original_tile, candidates);
+  ProbePartitionCandidates(tile, candidates);
+}
+
+bool AxesReorderSolver::IsPartitionCandidateValid(const TilingVariable &tile, int64_t original_tile,
+                                                     const int64_t (&candidates)[3], uint32_t index) {
+  const auto candidate = candidates[index];
+  return candidate > 0 && candidate != original_tile && candidate % tile.align == 0 &&
+         candidate % tile.prompt_align == 0 && (index == 0 || candidate != candidates[0]) &&
+         (index <= 1 || candidate != candidates[1]);
+}
+
+void AxesReorderSolver::ProbePartitionCandidates(TilingVariable &tile, const int64_t (&candidates)[3]) {
+  const auto original_tile = tile.value;
+  const auto prior_perf = AF_AXES_GET_PERF();
+  int64_t prior_real_cores = 0;
+  const bool has_prior_budget = AF_AXES_CAL_REAL_USED_CORE_NUM(prior_real_cores) && prior_real_cores > 0;
+  const auto saved_core_num = input_.core_num;
+  TilingVariable baseline_vars[AF_AXES_BACKUP_SIZE(input_.tiling_vars_size)];
+  TilingVariable baseline_mc[AF_AXES_BACKUP_SIZE(input_.pure_mc_vars_size)];
+  TilingVariable baseline_lb[AF_AXES_BACKUP_SIZE(input_.local_buffer_vars_size)];
+  TilingVariable best_vars[AF_AXES_BACKUP_SIZE(input_.tiling_vars_size)];
+  TilingVariable best_mc[AF_AXES_BACKUP_SIZE(input_.pure_mc_vars_size)];
+  TilingVariable best_lb[AF_AXES_BACKUP_SIZE(input_.local_buffer_vars_size)];
+  SaveInputTilingVars(baseline_vars, baseline_mc, baseline_lb);
+  SaveInputTilingVars(best_vars, best_mc, best_lb);
+  auto best_perf = prior_perf;
+  const uint32_t budgets[2] = {saved_core_num, has_prior_budget && prior_real_cores < saved_core_num
+                                                   ? static_cast<uint32_t>(prior_real_cores)
+                                                   : 0U};
+  for (uint32_t i = 0; i < 3U; ++i) {
+    const auto candidate = candidates[i];
+    if (!IsPartitionCandidateValid(tile, original_tile, candidates, i)) {
+      continue;
+    }
+    for (const auto budget : budgets) {
+      if (budget == 0U) {
+        continue;
+      }
+      RestoreInputTilingVars(baseline_vars, baseline_mc, baseline_lb);
+      input_.core_num = budget;
+#if AF_AXES_EXPLICIT_EVAL
+      try {
+#endif
+        double perf = 0.0;
+        if (tile.SetValue(candidate) && SatisfyCons(ConstraintType::LOCAL_BUFFER) &&
+            SatisfyCons(ConstraintType::LB_MIXED) && MulticoreTiling(false, false) && tile.value == candidate &&
+            EvaluateTileProbe(perf, saved_core_num) && perf < best_perf) {
+          best_perf = perf;
+          SaveInputTilingVars(best_vars, best_mc, best_lb);
+        }
+#if AF_AXES_EXPLICIT_EVAL
+      } catch (const EvalAbort &) {
+        eval_context_.ResetError();
+      }
+#endif
+      input_.core_num = saved_core_num;
+    }
+  }
+  RestoreInputTilingVars(best_vars, best_mc, best_lb);
+  input_.core_num = saved_core_num;
+}
+
 bool AxesReorderSolver::SatisfyTileProbeConstraints() {
   return SatisfyCons(ConstraintType::LOCAL_BUFFER) && SatisfyCons(ConstraintType::LB_MIXED) &&
          SatisfyCons(ConstraintType::MC_MIXED) && SatisfyMCCons();
+}
+
+// Check against the probe budget, then score under the caller's original budget.
+bool AxesReorderSolver::EvaluateTileProbe(double &perf, uint32_t objective_core_num) {
+  if (!SatisfyTileProbeConstraints()) {
+    return false;
+  }
+  input_.core_num = objective_core_num;
+  perf = AF_AXES_GET_PERF();
+  return true;
 }
 
 // Probe one outer tile against the existing constraints and objective.
@@ -2159,7 +2284,8 @@ bool AxesReorderSolver::ProbeAlignedOuterTile(TilingVariable &var, int64_t align
     if (!var.SetValue(aligned)) {
       return true;
     }
-    if (!SatisfyTileProbeConstraints() || AF_AXES_GET_PERF() >= original_perf) {
+    double candidate_perf = 0.0;
+    if (!EvaluateTileProbe(candidate_perf, input_.core_num) || candidate_perf >= original_perf) {
       var.SetValue(original);
     }
     return true;
@@ -2214,8 +2340,10 @@ void AxesReorderSolver::ProbeSingleIterationTile() {
       int64_t candidate_cores = 0;
       return AF_AXES_CAL_REAL_USED_CORE_NUM(candidate_cores) && candidate_cores == original_cores;
     };
+    double candidate_perf = 0.0;
     if (!preserves_core_count() || !WorkloadBalance() || !preserves_core_count() ||
-        inner->value % inner->align != 0 || !SatisfyTileProbeConstraints() || !(AF_AXES_GET_PERF() < original_perf)) {
+        inner->value % inner->align != 0 || !EvaluateTileProbe(candidate_perf, input_.core_num) ||
+        !(candidate_perf < original_perf)) {
       inner->SetValue(original);
       loop->SetValue(original_loop);
     }
@@ -2307,6 +2435,9 @@ bool AxesReorderSolver::Run(const bool is_trade_off, const bool is_block_loop_au
     OP_LOGD(OP_NAME, "Do not need auto tuning, is_trade_off: %d, enable_equal_order: %d, input: %s.",
             is_trade_off, enable_equal_order, input_.DebugString().c_str());
     return false;
+  }
+  if (input_.probe_aligned_core_tile) {
+    ProbeFullAxisTile();
   }
   return true;
 }

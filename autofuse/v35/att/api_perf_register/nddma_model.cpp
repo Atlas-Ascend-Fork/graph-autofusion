@@ -1012,6 +1012,29 @@ bool ApplyFp32UnitAxisPacked3DCost(const NddmaNormalizedDesc &desc, const Expr &
   return true;
 }
 
+bool StaticEq(const Expr &a, const Expr &b) {
+  return af::SymbolicUtils::StaticCheckEq(a, b) == af::TriBool::kTrue;
+}
+
+bool SelectDirectNddmaFit(const Expr &violation, const Expr &fitted, const char *name, Expr &high_core,
+                          NddmaModelResult &result) {
+  const auto &zero = af::sym::kSymbolZero;
+  if (af::SymbolicUtils::StaticCheckGt(violation, zero) == af::TriBool::kTrue) {
+    return false;
+  }
+  if (StaticEq(violation, zero)) {
+    high_core = fitted;
+    return true;
+  }
+  Expr guarded;
+  GetPerfVar(name, guarded, result.ternary_ops);
+  TernaryOp guard(CondType::K_EQ, violation, zero, fitted, high_core);
+  guard.SetVariable(guarded);
+  result.ternary_ops[guarded] = std::move(guard);
+  high_core = guarded;
+  return true;
+}
+
 bool IsNg2Eligible(const NddmaNormalizedDesc &normalized, NddmaNg2Config &config, bool require_packed = true) {
   std::vector<size_t> non_unit_positions;
   for (size_t pos = 0U; pos < normalized.output_dims.size(); ++pos) {
@@ -1355,6 +1378,21 @@ constexpr DensePaddedNddmaCalibration kDensePaddedTranspose = {32,
                                                                347.52579736,
                                                                3731.65830216 / 16384.0,
                                                                "nddma_dense_padded_transpose"};
+// The independently measured high-core domain uses tightly packed GM planes.
+constexpr DensePaddedNddmaCalibration kHighCoreDensePaddedTranspose = {48,
+                                                                       64,
+                                                                       37,
+                                                                       43,
+                                                                       48,
+                                                                       64,
+                                                                       8,
+                                                                       0,
+                                                                       60,
+                                                                       64,
+                                                                       true,
+                                                                       354.54158680653836,
+                                                                       0.2420964395076146,
+                                                                       "nddma_high_core_dense_padded_transpose"};
 // Use the existing startup and payload form for rows confined to a 32-element padded span.
 constexpr DensePaddedNddmaCalibration kNarrowDensePaddedTranspose = {64,
                                                                      128,
@@ -1467,6 +1505,87 @@ bool ApplyFp32ShortStrided3DCost(const NddmaNormalizedDesc &desc, const Expr &bl
   result.ternary_ops[guarded] = std::move(guard);
   high_core = guarded;
   return true;
+}
+
+// The fitted source is a contiguous batch of 2D transposed planes; UB rows alone are padded.
+bool ApplyFp32BatchedPaddedTranspose(const NddmaNormalizedDesc &desc, const Expr &cores, Expr &high_core,
+                                     NddmaModelResult &result) {
+  const auto &d = desc.output_dims;
+  const auto &gm = desc.input_strides;
+  const auto &ub = desc.output_strides;
+  const auto &one = af::sym::kSymbolOne;
+  if (desc.effective_rank != 3U || !StaticEq(gm[1], one) || !StaticEq(ub[0], one)) {
+    return false;
+  }
+  const auto align = CreateExpr(dma_calibration_v2::kAlignedRowElements);
+  const auto pitch = align * af::sym::Ceiling(af::sym::Div(d[0], align));
+  const auto bytes = d[0] * d[1] * d[2] * CreateExpr(sizeof(float));
+  constexpr dma_calibration_v2::Range kRowWidths{35, 45};
+  constexpr dma_calibration_v2::Range kRowsPerPlane{56, 72};
+  constexpr dma_calibration_v2::Range kPlanes{5, 10};
+  constexpr dma_calibration_v2::Range kCores{48, 64};
+  constexpr dma_calibration_v2::Range kPayloadBytes{49152, 102400};
+  const auto &zero = af::sym::kSymbolZero;
+  Expr violation = zero;
+  for (const auto &part :
+       {OutsideRange(d[0], kRowWidths.lower, kRowWidths.upper),
+        OutsideRange(d[1], kRowsPerPlane.lower, kRowsPerPlane.upper), OutsideRange(d[2], kPlanes.lower, kPlanes.upper),
+        OutsideRange(cores, kCores.lower, kCores.upper), OutsideRange(bytes, kPayloadBytes.lower, kPayloadBytes.upper),
+        AbsExpr(gm[0] - d[1]), AbsExpr(gm[2] - d[0] * d[1]), AbsExpr(ub[1] - pitch), AbsExpr(ub[2] - pitch * d[1]),
+        af::sym::Max(zero, d[0] + one - pitch)}) {
+    if (af::SymbolicUtils::StaticCheckGt(part, zero) == af::TriBool::kTrue) {
+      return false;
+    }
+    violation = violation + part;
+  }
+  constexpr double kBytesPerKiB = 1024.0;
+  constexpr double kStartupCycles = 1055.5126;
+  constexpr double kCyclesPerKiB = 30.8014;
+  constexpr double kCyclesPerKiBSquared = 0.8672;
+  const auto kib = bytes / CreateExpr(kBytesPerKiB);
+  const auto fitted =
+      CreateExpr(kStartupCycles) + kib * (CreateExpr(kCyclesPerKiB) + CreateExpr(kCyclesPerKiBSquared) * kib);
+  return SelectDirectNddmaFit(violation, fitted, "nddma_fp32_batched_padded_transpose", high_core, result);
+}
+
+bool ApplyFp32AlignedLaneSwap(const NddmaNormalizedDesc &desc, const Expr &cores, Expr &high_core,
+                              NddmaModelResult &result) {
+  const auto &d = desc.output_dims;
+  const auto &gm = desc.input_strides;
+  const auto &ub = desc.output_strides;
+  const auto &one = af::sym::kSymbolOne;
+  constexpr int64_t kLanes = 8;
+  const auto lanes = CreateExpr(kLanes);
+  if (desc.effective_rank != 3U || !StaticEq(gm[0], one) || !StaticEq(gm[2], lanes) || !StaticEq(ub[0], one) ||
+      !StaticEq(ub[1], lanes)) {
+    return false;
+  }
+  // This fit uses short runs of aligned vectors across non-page-aligned GM planes.
+  constexpr int64_t kMinGmPitch = 1088;
+  constexpr int64_t kMaxGmPitch = 1400;
+  int64_t gm_pitch = 0;
+  if (!gm[1].GetConstValue(gm_pitch) || gm_pitch < kMinGmPitch || gm_pitch > kMaxGmPitch || gm_pitch % kLanes != 0) {
+    return false;
+  }
+  constexpr dma_calibration_v2::Range kColumns{7, 12};
+  constexpr dma_calibration_v2::Range kRows{131, 168};
+  constexpr dma_calibration_v2::Range kCores{48, 64};
+  const auto &zero = af::sym::kSymbolZero;
+  Expr violation = zero;
+  for (const auto &part : {AbsExpr(d[0] - lanes), OutsideRange(d[1], kColumns.lower, kColumns.upper),
+                           OutsideRange(d[2], kRows.lower, kRows.upper),
+                           OutsideRange(cores, kCores.lower, kCores.upper), AbsExpr(ub[2] - d[1] * lanes)}) {
+    if (af::SymbolicUtils::StaticCheckGt(part, zero) == af::TriBool::kTrue) {
+      return false;
+    }
+    violation = violation + part;
+  }
+  constexpr uint64_t kElementsPerKiB = 1024 / sizeof(float);
+  constexpr double kStartupCycles = 104.2826;
+  constexpr double kCyclesPerKiB = 55.25115;
+  const auto kib = d[0] * d[1] * d[2] / CreateExpr(kElementsPerKiB);
+  const auto fitted = CreateExpr(kStartupCycles) + kib * CreateExpr(kCyclesPerKiB);
+  return SelectDirectNddmaFit(violation, fitted, "nddma_fp32_aligned_lane_swap", high_core, result);
 }
 
 std::vector<Expr> GetNarrowSourceDomain(const Expr &m, const Expr &n, const Expr &step, const Expr &block_dim,
@@ -1831,6 +1950,9 @@ af::Status EvaluateNddmaModel(const NddmaDescriptorInfo &descriptor, const std::
     (void)track_fit("NDDMA_ND_MULTICORE_DENSE_PADDED_FP32_V1", [&] {
       return ApplyDensePaddedNddma(normalized, block_dim, high_core, result, kDensePaddedTranspose);
     });
+    (void)track_fit("NDDMA_ND_MULTICORE_HIGH_CORE_DENSE_PADDED_FP32_V1", [&] {
+      return ApplyDensePaddedNddma(normalized, block_dim, high_core, result, kHighCoreDensePaddedTranspose);
+    });
     (void)track_fit("NDDMA_ND_MULTICORE_NARROW_DENSE_PADDED_FP32_V1", [&] {
       return ApplyDensePaddedNddma(normalized, block_dim, high_core, result, kNarrowDensePaddedTranspose);
     });
@@ -1839,6 +1961,10 @@ af::Status EvaluateNddmaModel(const NddmaDescriptorInfo &descriptor, const std::
     });
   }
   if (direct_store && dtype == "float32") {
+    (void)track_fit("NDDMA_ND_FP32_BATCHED_PADDED_TRANSPOSE",
+                    [&] { return ApplyFp32BatchedPaddedTranspose(normalized, block_dim, high_core, result); });
+    (void)track_fit("NDDMA_ND_FP32_ALIGNED_LANE_SWAP",
+                    [&] { return ApplyFp32AlignedLaneSwap(normalized, block_dim, high_core, result); });
     (void)track_fit("NDDMA_ND_MULTICORE_DIRECT_STORE_V1",
                     [&] { return ApplyDirectStoreContention(normalized, block_dim, high_core, result); });
   }

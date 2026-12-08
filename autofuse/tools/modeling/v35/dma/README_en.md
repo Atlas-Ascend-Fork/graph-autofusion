@@ -115,3 +115,65 @@ output budget. Smaller descriptors can reduce this pool parameter.
 ## Dense narrow-row ordinary Load controls
 
 `LoadAlignedDenseBulkPayload` maps to `LOAD_NORMAL`. Reuse the `loop` binary with the archived `api-controls.csv`, `extra-train.csv`, and `frozen-holdout.csv`; hardware LoopMode retains its original three-axis descriptor. `summarize_nddma.py --samples-per-k 16` validates mixed-API launch/profile pairing and fits the K=1/2/4/10 slope. Its default remains 10 measured samples for the existing short NDDMA window. See the [report](../../../../att/modeling/v35/mte2/load/results/dense-bulk-v1/report_en.md).
+
+<a id="transpose-copy-reproduction"></a>
+
+## Transpose and double-buffer copy reproduction
+
+List Load experiments with `python3 autofuse/tools/modeling/v35/load/run_models.py --list`; `padded` and `lanes` run through the [NDDMA batch runner](../nddma/README_en.md#batch-models). The six operator-chain cases share [reproduce_transpose_copy.py](reproduce_transpose_copy.py).
+
+| Model or search | Documentation | Cases | Collection and fitting |
+| --- | --- | --- | --- |
+| Batched plane NDDMA transpose | [NDDMA model](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_direct_store_en.md#nddma-transpose-tools) | [padded CSV](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_padded_cases.csv), `afe9` | [collect.sh](collect.sh) `N` → [summarize_nddma.py](summarize_nddma.py) → [fit_transpose_copy.py](fit_transpose_copy.py), `padded.json` |
+| Aligned lane swap NDDMA | [NDDMA model](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_direct_store_en.md#nddma-transpose-tools) | [lane CSV](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_lanes_cases.csv), `af67` | `collect.sh` `H` → `summarize_nddma.py` → `fit_transpose_copy.py`, `lanes.json` |
+| Full-axis candidate | [Search algorithm](../../../../../docs/en/autofuse/design/features/auto_tiling.md#axis-partition-probe) | `bed7` | [reproduction script](reproduce_transpose_copy.py) compares default and independently replayed PGO tiling |
+
+Run from the repository root in a matching TorchAir/Autofusion and CANN environment on an idle device. The commands use a shared lock and private output directory. Python 3.9+ is required; fitting needs NumPy, and plotting Matplotlib.
+
+```bash
+source /path/to/cann/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+tool=autofuse/tools/modeling/v35/dma
+nddma_cases=autofuse/att/modeling/v35/mte2/nddma/multi_dimensional
+work=$(mktemp -d)
+lock=/path/to/device0.lock
+cmake -S "$tool" -B "$work/build" -DASC_DIR="$ASCEND_HOME_PATH/lib64/cmake" -DNPU_ARCH=dav-3510
+cmake --build "$work/build" --target att_dma_load_nddma -j 4
+bash "$tool/collect.sh" nddma_full_store "$work/build" "$nddma_cases/fp32_transpose_padded_cases.csv" N "$lock" "$work/padded"
+bash "$tool/collect.sh" nddma_full_store "$work/build" "$nddma_cases/fp32_transpose_lanes_cases.csv" H "$lock" "$work/lanes"
+python "$tool/summarize_nddma.py" "$nddma_cases/fp32_transpose_padded_cases.csv" "$work/padded" "$work/padded.json"
+python "$tool/summarize_nddma.py" "$nddma_cases/fp32_transpose_lanes_cases.csv" "$work/lanes" "$work/lanes.json"
+python "$tool/fit_transpose_copy.py" "$work/padded.json" "$work/lanes.json" "$work/fit.json"
+```
+
+Full-store `N` rotates source addresses and `H` reuses hot addresses; both use normal L2 hint. Case lists contain synthetic descriptors and train/holdout/control roles. Profiling and fits stay in `$work`.
+
+End-to-end validation uses random FP32 inputs and checks accuracy, PGO search records and exactly one fused-kernel invocation per iteration; it reports median kernel time, full tiling and selected ELF hash. Use the same Python and libraries for PGO replay:
+
+```bash
+for case in afe9 bed7 af67 sas_f83 sas_22a74 twin_893b; do
+    flock "$lock" python "$tool/reproduce_transpose_copy.py" "$case" default "$work/$case-default"
+    flock "$lock" python "$tool/reproduce_transpose_copy.py" "$case" pgo "$work/$case-pgo"
+    flock "$lock" python "$tool/reproduce_transpose_copy.py" "$case" pgo "$work/$case-replay" \
+        --replay-from "$work/$case-pgo"
+done
+```
+
+For before/after comparison, load each Autofusion package separately, run `default` into separate directories, and compare `result.json` `median_kernel_us`. Check accuracy of default and PGO before replay comparison; first-call total time is reported separately.
+
+<a id="rerun-dma-model"></a>
+
+### Recollect and fit by model
+
+The [machine-readable mapping](../../../../att/modeling/v35/common/transpose_copy/model_recipes.json) connects production symbols, design, synthetic descriptors, protocols and fitting inputs. Its `case` field identifies the originating scenario and need not equal a network-script argument. [run_model.py](run_model.py) runs one scenario using the shared collectors and fitters:
+
+```bash
+python "$tool/run_model.py" padded --check
+python "$tool/run_model.py" lanes --build-dir "$work/build" --device-lock "$lock" --output "$work/lanes-model"
+python "$tool/run_model.py" lanes --cases "$work/lanes-new.csv" --degrees 0 1 2 \
+    --build-dir "$work/build" --device-lock "$lock" --output "$work/lanes-new"
+```
+
+`padded` (`afe9`) defaults to a quadratic fit of MTE2 cycles per call against payload KiB per core; `lanes` (`af67`) defaults to a linear fit. To cover new shapes on the same physical path, copy the CSV and add shape, GM/UB strides and core count, assigning independent `train` and `holdout` roles. The same physical descriptor cannot be in both. `--feature` selects payload, rows or cores; `--degrees` selects polynomial terms.
+
+`report.json` contains the formula, per-point results, holdout mean and maximum absolute percentage errors, and fingerprints of code, design, script, input, samples and collector binary. Collection validates writeback, fitting uses only training points, and recomputation checks sample identity. Outputs remain in the run directory. Compare fixed PGO candidates through the end-to-end entry when validating production defaults. New device APIs, access protocols or multivariate models need matching collection/modeling support. `--check` validates symbol, documentation, case fields and roles; actual sampling, holdout error and production selection validate applicability and performance.

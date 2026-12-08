@@ -1,0 +1,15 @@
+factor_id,experiment,role,dtype,dtype_size,block_dim,api,dims,gm_or_input_strides,ub_or_output_strides,compact_packed,point_flush,nd_dci,packing_extra
+wide_lanes-0,aligned_lane_swap_wide,train,float32,4,48,NDDMA,131x9x8,8x1120x1,72x8x1,,0,0,0
+wide_lanes-1,aligned_lane_swap_wide,train,float32,4,56,NDDMA,140x11x8,8x1160x1,88x8x1,,0,0,0
+wide_lanes-2,aligned_lane_swap_wide,train,float32,4,64,NDDMA,146x8x8,8x1280x1,64x8x1,,0,0,0
+wide_lanes-3,aligned_lane_swap_wide,train,float32,4,52,NDDMA,155x12x8,8x1288x1,96x8x1,,0,0,0
+wide_lanes-4,aligned_lane_swap_wide,train,float32,4,60,NDDMA,160x9x8,8x1336x1,72x8x1,,0,0,0
+wide_lanes-5,aligned_lane_swap_wide,train,float32,4,62,NDDMA,152x7x8,8x1280x1,56x8x1,,0,0,0
+wide_lanes-6,aligned_lane_swap_wide,train,float32,4,64,NDDMA,168x8x8,8x1376x1,64x8x1,,0,0,0
+wide_lanes-7,aligned_lane_swap_wide,train,float32,4,54,NDDMA,132x10x8,8x1088x1,80x8x1,,0,0,0
+wide_lanes-8,aligned_lane_swap_wide,holdout,float32,4,60,NDDMA,134x8x8,8x1176x1,64x8x1,,0,0,0
+wide_lanes-9,aligned_lane_swap_wide,holdout,float32,4,64,NDDMA,155x9x8,8x1272x1,72x8x1,,0,0,0
+wide_lanes-10,aligned_lane_swap_wide,holdout,float32,4,61,NDDMA,164x7x8,8x1400x1,56x8x1,,0,0,0
+wide_lanes-11,aligned_lane_swap_wide,holdout,float32,4,51,NDDMA,145x11x8,8x1240x1,88x8x1,,0,0,0
+wide_lanes-12,aligned_lane_swap_wide,known,float32,4,64,NDDMA,150x8x8,8x1200x1,64x8x1,,0,0,0
+wide_lanes-13,aligned_lane_swap_wide,known,float32,4,62,NDDMA,75x17x8,8x1200x1,136x8x1,,0,0,0

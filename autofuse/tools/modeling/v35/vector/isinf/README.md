@@ -46,6 +46,15 @@ make -j8
 
 ## 运行
 
+<a id="batch-models"></a>
+
+### API 批跑入口
+
+从仓库根目录运行 `python3 autofuse/tools/modeling/v35/vector/isinf/run_models.py --mode check` 可验证用例表。
+选择 `--mode measure --output /path/to/new-run --device-lock /path/to/shared-device.lock` 时，
+入口按 `NPU_ARCH` 在实验目录编译、采集和拟合，可通过 `--build-dir` 复用已有 NPU 构建。
+离线 `--mode fit` 读取 `--samples-dir` 下的 `aligned.csv`，格式与下文的 `samples.csv` 一致。
+
 ### 单点手测
 
 ```bash

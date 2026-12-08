@@ -32,6 +32,62 @@ nddma/
   采集脚本支持 `--cmake-extra-arg=-DREGBASE_INCLUDE_DIR=/path/to/api_regbase`
   指定仓库外头文件；无需复制 ge-develop。
 
+<a id="batch-models"></a>
+
+## API 批跑入口
+
+从仓库根目录执行，省略实验名时运行全部实验。
+
+```bash
+runner=autofuse/tools/modeling/v35/nddma/run_models.py
+python3 "$runner" --list
+python3 "$runner" --mode check
+
+# 检查两个网络场景对应的 API 描述符；采集时改为 --mode measure 并指定构建目录和设备锁
+python3 "$runner" padded lanes --mode check
+
+# 预览所有实验的上板命令和输出路径
+python3 "$runner" --mode measure --dry-run --output /path/to/new-run \
+  --build-dir /path/to/dma-build --device-lock /path/to/shared-device.lock
+
+# 使用已有 lanes.json 和 padded.json 离线拟合
+python3 "$runner" lanes padded --mode fit --samples-dir /path/to/samples \
+  --output /path/to/new-fit
+```
+
+二维填充转置的 48–64 核边界可用 `dense_padded_2d` 单独复采，见
+[描述符、公式及端到端用例](../../../../att/modeling/v35/mte2/nddma/two_dimensional/design.md#fp32-转置与-ub-行尾填充)。
+
+`direct_store` 复用 `nddma_full_store` 采集及其汇总器，固定输入池 4 GiB；离线拟合读取
+`--samples-dir/direct_store.json`（`summarize_nddma.py` 输出的 JSON）。
+`wide_ng2` 复用 `att_dma_wide_ng2`（需单独构建：`cmake --build <build-dir> --target att_dma_wide_ng2 -j 4`）与
+`wide_ng2_profile.py` 分批采集 4 个 batch 后调用 `fit_wide_ng2.py`，离线拟合读取 `--samples-dir/wide_ng2.csv`。
+`narrow_source` 按 49 GiB 池分别调用 `nddma`（常规角色）与 `nddma_long`（`frozen_fit_validation`），经
+`narrow_source_profile.py` 还原原始 `case_id` 后送入 `v35/mte2/calibrate.py`，离线拟合读取
+`--samples-dir/narrow_source.csv`（可直接复用归档 `results/narrow-source-v1/samples.csv`）。
+稀疏与特化 ND 实验（`fp16_sparse_rank3`、`fp16_two_level_sparse`、`fp16_commensurate_strides`、
+`fp16_short_inner_stride`、`fp32_sparse_wide_plane`、`fp32_packed_short`、`fp32_wide_padded_row`、
+`fp32_narrow_source_extended`、`fp32_packed_unit_axis`、`fp16_medium_pitch_ng2`）复用
+`nddma`／`nddma_long`／`nddma_grid` 采集器与 `load_profile_csv.py`，分别调用 `fit_sparse_nddma.py`
+或 `fit_dma_factor_model.py`；离线拟合读取 `--samples-dir/<实验名>/normal.csv`（`fp16_sparse_rank3`
+读取 `rank3.csv` 与 `packed.csv`）。
+`same_loop_wide_group` 离线拟合读取 `--samples-dir/same_loop_wide_group.csv`（含 `case_id`、`wide_mask`、
+`mte2_cycles_per_core`），`padded_ng2` 离线拟合读取 `--samples-dir/padded_ng2.csv`（可直接复用归档
+`results/pr2921-d68/samples.csv`）；仓内没有二者对应的独立采集器，因此其 `--mode measure` 会直接报错，
+不用通用单路 NDDMA 采集器替代。
+
+实际采集时加载 CANN，按目标设备设置 `NPU_ARCH`，并去掉 `--dry-run`。
+`--build-dir` 用于 DMA 采集器系列实验，目录内需要 [DMA 采集工程](../dma/README.md#构建)
+构建出的对应目标（`att_dma_load_nddma`、`att_dma_load_nddma_long`、`att_dma_load_nddma_grid`；
+跑 `wide_ng2` 时另需构建 `att_dma_wide_ng2`）。`lanes`、`padded`、`dense_padded_2d` 的 `.json` 输入来自
+`summarize_nddma.py`，模型和留出误差写入各实验的 `model/report.json`。Round1–5 各自编译采集器，离线拟合读取 `round1.csv` 到
+`round5.csv` 中被选中的轮次及其依赖，CSV 列与下文 `--measurement-csv` 一致。
+
+选择 `round3`、`round4` 或 `round5` 时，批跑先执行 `round1 → round2`，并用本轮刚生成的
+上游模型拟合。实验输出中的因子表、构建与 profiling、模型和图表都使用独立目录。
+若希望仅用历史基线重拟合某一轮，仍可使用下文单轮入口。新增实验只需在
+[`experiments/`](experiments/) 增加子脚本，约定见 [API 批跑说明](../../README.md#api-batch)。
+
 ## ad-hoc：单配置预测与采集
 
 以下命令从 graph-autofusion 仓库根目录运行，参数以 `--help` 为准。
