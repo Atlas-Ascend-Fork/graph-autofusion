@@ -27,6 +27,9 @@ add_executable(optimize_st
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_loop_group_ut.cpp
         # embedding-bag 全管线 codegen 用例由 UT 维护，ST 复用以覆盖 IL/Reduce 的 bag 发射路径。
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_indirect_load_embedding_bag_pipeline.cpp
+        # SIMT 内联 Scalar 在 ParseGraph 常量收集处跳过（ShouldSkipTpipeTensorCollection 为真 → continue）
+        # 的用例由 UT 维护，ST 复用以覆盖 codegen_kernel.cpp 收集循环的该分支，满足 ST 增量覆盖率门禁。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_scalar_simt_constant.cpp
 )
 
 if (ENABLE_ASAN)

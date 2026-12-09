@@ -2319,17 +2319,63 @@ Status IndirectLoadRegApiCall::ResolveSimtMetadata(const ascir::NodeView &node,
 }
 
 std::string IndirectLoadRegApiCall::SimtDefinitionSuffix() const {
-  // Post-reduce and GM-output evaluators of the same node have different
-  // Context layouts and must not share type names or guards. Dual-offset
-  // (_u64/_u32) body emission appends its width suffix after this route
+  // Evaluators of the same node emitted into one source file must not share
+  // type names or guards: a shared guard compiles the later definition out and
+  // leaves its call site using the first definition (e.g. initializing a
+  // __ubuf__ member with a __gm__ pointer). The suffix encodes the codegen
+  // inputs that differ between schedule results of one node in practice:
+  // 1. Output route, keyed on where the value lands: post-reduce (UB local
+  //    target plus the reduce tail), UB local target without post-reduce
+  //    (group member / boundary fusion, per-tile write-back), GM direct store.
+  // 2. GM output chain count when it is not the route's default (one chain for
+  //    the GM route, none otherwise): kGmOutputCount, the OutputTargets members
+  //    and the Store branches all change with it.
+  // 3. Address policy: Context fields and the body addressing differ per
+  //    SimtAddressPolicy, and the policy is classified per schedule result
+  //    from that result's logical view, so two results of one node may differ.
+  // The remaining inputs (index prepass eligibility, runtime-size symbol set,
+  // negative-index flag, per-chain dtype/stride/offset) derive from the node's
+  // inputs and outputs and are assumed identical across its results; a name
+  // derived from a hash of the emitted definition would close that gap.
+  // Dual-offset (_u64/_u32) body emission appends its width suffix after this
   // suffix, so all variants stay distinct in one source file.
-  std::string suffix = has_post_reduce_ ? "_post_reduce" : "_gm_output";
-  if (simt_policy_.policy == ascgen_utils::indirect_load::SimtAddressPolicy::kEmbedding) {
-    // kEmbedding dual-offset tests assert plain <node>_u64/_u32 names and the
-    // embedding Context layout carries no runtime output-inner size field.
-    suffix = "";
+  using Policy = ascgen_utils::indirect_load::SimtAddressPolicy;
+  const char *policy_tag = "_rec";
+  switch (simt_policy_.policy) {
+    case Policy::kStaticPowerOfTwo:
+      policy_tag = "_spt";
+      break;
+    case Policy::kStaticInner:
+      policy_tag = "_sti";
+      break;
+    case Policy::kStructuredMagic:
+      policy_tag = "_mgc";
+      break;
+    case Policy::kEmbedding:
+      policy_tag = "_emb";
+      break;
+    case Policy::kStrided:
+      policy_tag = "_str";
+      break;
+    default:
+      break;
   }
-  return suffix;
+  const size_t gm_chain_count = static_cast<size_t>(std::count_if(
+      output_chains_.begin(), output_chains_.end(), [](const SimtOutputChain &chain) { return !chain.local_target; }));
+  const bool has_local_target = gm_chain_count < output_chains_.size();
+  std::string route_tag = "_gm_output";
+  size_t default_gm_chains = 1UL;
+  if (has_post_reduce_) {
+    route_tag = "_post_reduce";
+    default_gm_chains = 0UL;
+  } else if (has_local_target) {
+    route_tag = "_ub_output";
+    default_gm_chains = 0UL;
+  }
+  if (gm_chain_count != default_gm_chains) {
+    route_tag += "_g" + std::to_string(gm_chain_count);
+  }
+  return route_tag + policy_tag;
 }
 
 bool IndirectLoadRegApiCall::SimtSupportsDualOffsetBody(bool prepass_active) const {

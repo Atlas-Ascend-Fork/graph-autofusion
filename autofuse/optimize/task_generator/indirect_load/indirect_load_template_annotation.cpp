@@ -40,6 +40,8 @@ af::Status CompletePreservedVectorizedViews(const af::AscGraph &graph) {
   for (const auto &node : graph.GetAllNodes()) {
     if (node == nullptr || af::ops::IsOps<af::ascir_op::IndirectLoad>(node) ||
         af::ops::IsOps<af::ascir_op::Output>(node) ||
+        // Scalar/ScalarData are emitted by dedicated SIMT paths; they carry no vectorized view.
+        af::ops::IsOps<af::ascir_op::Scalar>(node) || af::ops::IsOps<af::ascir_op::ScalarData>(node) ||
         !ascgen_utils::indirect_load::GetTemplateBehavior(node).preserves_vectorized_axis) {
       continue;
     }
@@ -147,7 +149,6 @@ af::Status ValidateSimtTemplateRegion(const RewrittenGraphAnalysis &analysis, bo
     if (GetLoadTransposeSource(node) != nullptr) {
       continue;
     }
-    // Compile-time Scalar values are emitted as local constants by the SIMT evaluator.
     // ScalarData is runtime input and still requires an explicit context/GM binding.
     if (af::ops::IsOps<af::ascir_op::ScalarData>(node) || HasControlEdge(node)) {
       GELOGI("[IndirectLoad] Reject SIMT: node[%s(%s)] has ScalarData or control edge", node->GetNamePtr(),
@@ -159,7 +160,10 @@ af::Status ValidateSimtTemplateRegion(const RewrittenGraphAnalysis &analysis, bo
     // （ArangeAscIrCodegenImplV2::IsSimtScalarSupported：零输入、int32/int64、单一
     // varying 轴），与发射期同一 V2 能力查询，不可发射时在此拒绝候选（index 链无法
     // 退出求值器——index 计算必须折叠），而不是放行到 codegen 硬失败。
-    if (!is_gm_boundary && !CanEmitSimtScalar(node)) {
+    // Compile-time Scalar is emitted inline by the SIMT evaluator's EmitSimtScalarInput;
+    // ScalarAscIrCodegenImplV2 does not implement IsSimtScalarSupported(), so exempt only
+    // Scalar from the CanEmitSimtScalar gate (control-edge/ScalarData checks above still apply).
+    if (!is_gm_boundary && !af::ops::IsOps<af::ascir_op::Scalar>(node) && !CanEmitSimtScalar(node)) {
       GELOGD("[IndirectLoad] SIMT scalar codegen does not support node[%s, %s].", node->GetNamePtr(),
              node->GetTypePtr());
       return af::SUCCESS;

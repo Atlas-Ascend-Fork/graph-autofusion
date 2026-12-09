@@ -55,6 +55,33 @@ bool IsPostReduceOutputShapeSupported(const af::AscNodePtr &reduce) {
   return outputs.size() == 1UL || (outputs.size() == 2UL && IsDanglingIndexArgReduce(reduce));
 }
 
+// 退化轴：视图轴在变换前后 repeat 均为常量 1（size=1 且未变），索引恒 0，不构成真实归约，也不是
+// 广播恢复轴。归约轴推导、广播恢复轴推导与后置归约布局分类共用同一判据，保证同轴判定两侧口径一致：
+// 前端对 size=1 维的 stride 记法并不统一（torch_npu 置 0，SetContiguousView 等取自然值），只看 stride
+// 会让两侧轴数不等，或把归约输入侧取自然 stride 的退化轴判成归约轴。
+bool IsDegenerateViewAxis(const af::AscTensorAttr &input_attr, const af::AscTensorAttr &output_attr,
+                          const size_t index) {
+  return af::SymbolicUtils::StaticCheckEq(input_attr.repeats[index], af::sym::kSymbolOne) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(output_attr.repeats[index], af::sym::kSymbolOne) == af::TriBool::kTrue;
+}
+
+// 从归约轴 / 广播恢复轴中剔除退化轴：其 stride 变化不构成真实归约或恢复（如归约输入侧取自然 stride 的
+// size=1 维），只看 stride 会让同轴判定两侧轴数不等。若剔除后不再有轴（如仅对 size=1 维归约后原样广播），
+// 保留原集合：该 Reduce / Broadcast 仍是真实的归约 / 恢复节点。
+std::vector<af::AxisId> EraseDegenerateAxes(const af::AscTensorAttr &input_attr, const af::AscTensorAttr &output_attr,
+                                            const std::vector<af::AxisId> &axes) {
+  std::vector<af::AxisId> kept;
+  for (const auto axis : axes) {
+    const auto it = std::find(output_attr.axis.begin(), output_attr.axis.end(), axis);
+    if (it == output_attr.axis.end() ||
+        !IsDegenerateViewAxis(input_attr, output_attr,
+                              static_cast<size_t>(std::distance(output_attr.axis.begin(), it)))) {
+      kept.emplace_back(axis);
+    }
+  }
+  return kept.empty() ? axes : kept;
+}
+
 af::Status BuildPostReduceLayout(const af::AscNodePtr &reduce, PostReduceLayout &layout, bool &is_legal) {
   is_legal = false;
   GE_ASSERT_TRUE(IsPostReduceOutputShapeSupported(reduce),
@@ -72,7 +99,8 @@ af::Status BuildPostReduceLayout(const af::AscNodePtr &reduce, PostReduceLayout 
                      output->attr.repeats.size() == layout.axes.size() &&
                      input_strides.size() == output_strides.size() && output_strides.size() == layout.axes.size(),
                  "IndirectLoad post Reduce metadata rank mismatch.");
-  const auto reduce_axes = ScheduleUtils::CalcReduceAxes(input_strides, output_strides, layout.axes);
+  const auto reduce_axes = EraseDegenerateAxes(
+      input->attr, output->attr, ScheduleUtils::CalcReduceAxes(input_strides, output_strides, layout.axes));
   layout.kinds.clear();
   layout.kinds.reserve(layout.axes.size());
   layout.first_reduce = layout.axes.size();
@@ -250,7 +278,7 @@ bool HasNonTailPostReduceAxis(const af::AscNodePtr &indirect_load) {
 }
 
 // 归约轴推导：复用 Reduce 布局分析的真实 zero 转变规则，不能以任意
-// stride 差作为归约依据；保留轴在重排 View 下也可能改变 stride。
+// stride 差作为归约依据；保留轴在重排 View 下也可能改变 stride。退化轴不计入。
 std::vector<af::AxisId> CalcReduceAxesFromNode(const af::AscNodePtr &reduce) {
   std::vector<af::AxisId> reduced_axes;
   // AscNodeInputs/Outputs::operator()() 每次调用都会执行 Init() 重建内部容器，
@@ -266,17 +294,15 @@ std::vector<af::AxisId> CalcReduceAxesFromNode(const af::AscNodePtr &reduce) {
   const auto &input_attr = inputs[0]->attr;
   const auto &output_attr = outputs[0]->attr;
   if (input_attr.axis.size() != output_attr.axis.size() || input_attr.strides.size() != output_attr.strides.size() ||
-      input_attr.axis.size() != input_attr.strides.size()) {
+      input_attr.axis.size() != input_attr.strides.size() || input_attr.repeats.size() != input_attr.axis.size() ||
+      output_attr.repeats.size() != output_attr.axis.size()) {
     return reduced_axes;
   }
-  const auto axes = ScheduleUtils::CalcReduceAxes(input_attr.strides, output_attr.strides, output_attr.axis);
-  for (const auto axis : axes) {
-    reduced_axes.emplace_back(axis);
-  }
-  return reduced_axes;
+  return EraseDegenerateAxes(input_attr, output_attr,
+                             ScheduleUtils::CalcReduceAxes(input_attr.strides, output_attr.strides, output_attr.axis));
 }
 
-// 广播恢复轴推导：Broadcast 输入 stride 为 0 的轴即广播恢复轴。
+// 广播恢复轴推导：Broadcast 输入 stride 为常量 0 的轴即广播恢复轴，其中退化轴不计入。
 std::vector<af::AxisId> CalcBroadcastAxesFromNode(const af::AscNodePtr &broadcast) {
   std::vector<af::AxisId> broadcast_axes;
   const auto inputs = broadcast->inputs();
@@ -287,17 +313,18 @@ std::vector<af::AxisId> CalcBroadcastAxesFromNode(const af::AscNodePtr &broadcas
   const auto &input_attr = inputs[0]->attr;
   const auto &output_attr = outputs[0]->attr;
   if (input_attr.axis.size() != output_attr.axis.size() || input_attr.strides.size() != output_attr.strides.size() ||
-      input_attr.axis.size() != input_attr.strides.size()) {
+      input_attr.axis.size() != input_attr.strides.size() || input_attr.repeats.size() != input_attr.axis.size() ||
+      output_attr.repeats.size() != output_attr.axis.size()) {
     return broadcast_axes;
   }
   for (size_t i = 0UL; i < input_attr.axis.size(); ++i) {
-    const bool zero_stride =
-        af::SymbolicUtils::StaticCheckEq(input_attr.strides[i], af::sym::kSymbolZero) == af::TriBool::kTrue;
-    if (zero_stride) {
+    if (af::SymbolicUtils::StaticCheckEq(input_attr.strides[i], af::sym::kSymbolZero) == af::TriBool::kTrue) {
       broadcast_axes.emplace_back(output_attr.axis[i]);
     }
   }
-  return broadcast_axes;
+  // 输出零步长但 repeat>1 的未物化逻辑广播仍按输入零步长计为恢复轴；两侧 repeat 均为 1 的退化轴
+  // （如前端 gather 降级在输出视图前插入的单元素 gather 轴）不是广播恢复轴，与归约侧同判据剔除。
+  return EraseDegenerateAxes(input_attr, output_attr, broadcast_axes);
 }
 
 // Reduce → Broadcast 同轴判定：广播恢复轴集合与归约轴集合完全一致（按轴 ID 集合比较）。

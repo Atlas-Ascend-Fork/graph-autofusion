@@ -3553,6 +3553,11 @@ Status Kernel::ParseGraph(const ascir::ImplGraph &graph, const ascir::FusedSched
 
   for (auto node : graph.GetAllNodes()) {
     if (IsOps<Scalar>(node) || IsOps<IndexExpr>(node)) {
+      // SIMT 求值器内联发射的 Scalar（ShouldSkipTpipeTensorCollection）不物化为张量、无全局常量，
+      // 故不纳入全局常量收集；其余常量在全局常量缺失时仍按错误处理（保留原健壮性断言）。
+      if (ascgen_utils::indirect_load::ShouldSkipTpipeTensorCollection(node)) {
+        continue;
+      }
       kernel.constant_tensors.emplace_back(node->outputs[0].attr.mem.tensor_id);
     }
   }
