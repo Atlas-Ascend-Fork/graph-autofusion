@@ -54,3 +54,5 @@ Focus designs on modeling evidence, provide executable cases, and use actual val
 Record model and environment versions, align prediction and measurement scopes, and separate fitting from independent validation data.
 Keep raw logs, profiling artifacts, and binaries outside the repository and reference them through the evidence index.
 Use `.gitkeep` to preserve empty directories and remove it when archive content is added.
+
+Cross-API copy experiments and reproduction are indexed in [transpose and copy experiments](common/transpose_copy/design_en.md).

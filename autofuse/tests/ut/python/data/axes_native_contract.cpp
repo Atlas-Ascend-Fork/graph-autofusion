@@ -23,7 +23,9 @@
 #define OP_LOGW(...) ((void)0)
 #define OP_LOGE(...) ((void)0)
 #define OP_NAME "NativeEvaluationContract"
+#define private public
 #include "axes_native_core.h"
+#undef private
 
 template <typename Base>
 class NativeSolver : public Base {
@@ -313,7 +315,7 @@ class SingleIterationSolver : public CoreCostSolver {
 };
 
 bool CheckSingleIterationProbe(int64_t ub_limit, int64_t expected_tile, int64_t expected_loop,
-                               bool can_count_cores = true) {
+                               bool can_count_cores = true, bool full_axis = false) {
   TilingVariable tile;
   TilingVariable loop;
   Variable *parents[] = {&tile};
@@ -339,8 +341,214 @@ bool CheckSingleIterationProbe(int64_t ub_limit, int64_t expected_tile, int64_t 
   input.all_cons = constraints;
   input.all_cons_size = 1;
   SingleIterationSolver solver(input, can_count_cores);
-  solver.ProbeSingleIterationTile();
+  if (full_axis) {
+    tile.upper_bound = [](Variable **) -> int64_t { return 16; };
+    solver.ProbeFullAxisTile();
+  } else {
+    solver.ProbeSingleIterationTile();
+  }
   return (!can_count_cores || solver.Blocks() == 4) && tile.value == expected_tile && loop.value == expected_loop;
+}
+
+class FullAxisBudgetSolver : public CoreCostSolver {
+ public:
+  FullAxisBudgetSolver(const AxesReorderSolverInput &input, bool accept)
+      : CoreCostSolver(input, 0.0), accept_(accept) {}
+
+  uint32_t CoreBudget() const {
+    return input_.core_num;
+  }
+
+ protected:
+  bool CalUsedCoreNum(double &value) override {
+    value = 128.0 * (150.0 / input_.local_buffer_vars[0]->value) / input_.pure_mc_vars[0]->value;
+    return true;
+  }
+
+  double GetPerf() override {
+    const auto tile = input_.local_buffer_vars[0]->value;
+    const auto loop = input_.pure_mc_vars[0]->value;
+    if (tile == 75 && loop == 5) {
+      return 5343.809016590394;
+    }
+    if (!accept_) {
+      return 100000.0;
+    }
+    if (tile == 150 && loop == 2) {
+      // The first budget improves the baseline, but the second budget is better.
+      return 5000.0;
+    }
+    if (tile == 150 && loop == 3) {
+      return 4665.307165008353;
+    }
+    return 100000.0;
+  }
+
+ private:
+  bool accept_;
+};
+
+bool CheckFullAxisBudgetCap(bool accept, bool ub_reject = false) {
+  TilingVariable tile;
+  TilingVariable loop;
+  Variable *parents[] = {&tile};
+  InitThresholdVariables(tile, loop, parents, false);
+  tile.value = 75;
+  tile.upper_bound = [](Variable **) -> int64_t { return 150; };
+  loop.value = 5;
+  loop.upper_bound_vars = parents;
+  loop.upper_bound = [](Variable **vars) -> int64_t { return 128 * ((150 + vars[0]->value - 1) / vars[0]->value); };
+  TilingVariable *local[] = {&tile};
+  TilingVariable *multicore[] = {&loop};
+  TilingVariable *all[] = {&loop, &tile};
+  Constraint ub;
+  ub.type = ConstraintType::LOCAL_BUFFER;
+  ub.rel_tiling_vars = local;
+  ub.rel_hw_spec = ub_reject ? 100 : 1000;
+  ub.eval = [](TilingVariable **vars, Variable **, int64_t limit) { return vars[0]->value - limit; };
+  Constraint *constraints[] = {&ub};
+  AxesReorderSolverInput input;
+  input.core_num = 64;
+  input.tiling_vars = all;
+  input.tiling_vars_size = 2;
+  input.pure_mc_vars = multicore;
+  input.pure_mc_vars_size = 1;
+  input.local_buffer_vars = local;
+  input.local_buffer_vars_size = 1;
+  input.ordered_local_buffer_vars = local;
+  input.all_cons = constraints;
+  input.all_cons_size = 1;
+  FullAxisBudgetSolver solver(input, accept);
+  solver.ProbeFullAxisTile();
+  const bool valid = solver.CoreBudget() == 64 && tile.value == (accept ? 150 : 75) && loop.value == (accept ? 3 : 5);
+  if (!valid) {
+    std::fprintf(stderr, "full-axis retry: accept=%d ub_reject=%d tile=%lld loop=%lld core=%u\n", accept, ub_reject,
+                 static_cast<long long>(tile.value), static_cast<long long>(loop.value), solver.CoreBudget());
+  }
+  return valid;
+}
+
+class PartitionBoundarySolver : public CoreCostSolver {
+ public:
+  PartitionBoundarySolver(const AxesReorderSolverInput &input, int64_t preferred)
+      : CoreCostSolver(input, 0.0), preferred_(preferred) {}
+  uint32_t CoreBudget() const {
+    return input_.core_num;
+  }
+
+ protected:
+  bool CalUsedCoreNum(double &value) override {
+    const auto tile = input_.local_buffer_vars[0]->value;
+    const auto parts = 156 / tile + (156 % tile != 0);
+    value = 64.0 * parts / input_.pure_mc_vars[0]->value;
+    return true;
+  }
+  double GetPerf() override {
+    return input_.local_buffer_vars[0]->value == preferred_ ? 1.0 : 10.0;
+  }
+
+ private:
+  int64_t preferred_;
+};
+
+bool CheckPartitionBoundary(int64_t preferred, int64_t ub_limit, int64_t expected, int64_t alignment = 4) {
+  TilingVariable tile;
+  TilingVariable loop;
+  Variable *parents[] = {&tile};
+  InitThresholdVariables(tile, loop, parents, false);
+  tile.value = 60;
+  tile.align = alignment;
+  tile.prompt_align = 4;
+  tile.upper_bound = [](Variable **) -> int64_t { return 156; };
+  loop.value = 5;
+  loop.upper_bound = [](Variable **vars) -> int64_t {
+    return 64 * (156 / vars[0]->value + (156 % vars[0]->value != 0));
+  };
+  TilingVariable *local[] = {&tile};
+  TilingVariable *multicore[] = {&loop};
+  TilingVariable *all[] = {&loop, &tile};
+  Constraint ub;
+  ub.type = ConstraintType::LOCAL_BUFFER;
+  ub.rel_tiling_vars = local;
+  ub.rel_hw_spec = ub_limit;
+  ub.eval = [](TilingVariable **vars, Variable **, int64_t limit) { return vars[0]->value - limit; };
+  Constraint *constraints[] = {&ub};
+  AxesReorderSolverInput input;
+  input.core_num = 64;
+  input.tiling_vars = all;
+  input.tiling_vars_size = 2;
+  input.pure_mc_vars = multicore;
+  input.pure_mc_vars_size = 1;
+  input.local_buffer_vars = local;
+  input.local_buffer_vars_size = 1;
+  input.ordered_local_buffer_vars = local;
+  input.all_cons = constraints;
+  input.all_cons_size = 1;
+  PartitionBoundarySolver solver(input, preferred);
+  solver.ProbeFullAxisTile();
+  if (tile.value != expected || solver.CoreBudget() != 64 || (expected == 60 && loop.value != 5)) {
+    std::fprintf(stderr, "partition: preferred=%lld tile=%lld loop=%lld budget=%u\n", static_cast<long long>(preferred),
+                 static_cast<long long>(tile.value), static_cast<long long>(loop.value), solver.CoreBudget());
+    return false;
+  }
+  return true;
+}
+
+class AlignedTileSolver : public CoreCostSolver {
+ public:
+  explicit AlignedTileSolver(const AxesReorderSolverInput &input) : CoreCostSolver(input, 0.0) {}
+
+ protected:
+  bool CalUsedCoreNum(double &value) override {
+    value = 256.0 / input_.local_buffer_vars[0]->value / input_.pure_mc_vars[0]->value;
+    return true;
+  }
+
+  double GetPerf() override {
+    const auto tile = input_.local_buffer_vars[0]->value;
+    if (tile == 20) {
+      return 1256.860924765102;
+    }
+    if (tile == 32) {
+      return 1157.3592521127134;
+    }
+    return 100000.0;
+  }
+};
+
+bool CheckAlignedOuterTileProbe() {
+  TilingVariable tile;
+  TilingVariable loop;
+  Variable *parents[] = {&tile};
+  InitThresholdVariables(tile, loop, parents, false);
+  tile.value = 20;
+  tile.upper_bound = [](Variable **) -> int64_t { return 256; };
+  loop.value = 1;
+  loop.upper_bound_vars = parents;
+  loop.upper_bound = [](Variable **vars) -> int64_t { return 256 * ((256 + vars[0]->value - 1) / vars[0]->value); };
+  TilingVariable *local[] = {&tile};
+  TilingVariable *multicore[] = {&loop};
+  TilingVariable *all[] = {&loop, &tile};
+  Constraint ub;
+  ub.type = ConstraintType::LOCAL_BUFFER;
+  ub.rel_tiling_vars = local;
+  ub.rel_hw_spec = 1000;
+  ub.eval = [](TilingVariable **vars, Variable **, int64_t limit) { return vars[0]->value - limit; };
+  Constraint *constraints[] = {&ub};
+  AxesReorderSolverInput input;
+  input.core_num = 64;
+  input.tiling_vars = all;
+  input.tiling_vars_size = 2;
+  input.pure_mc_vars = multicore;
+  input.pure_mc_vars_size = 1;
+  input.local_buffer_vars = local;
+  input.local_buffer_vars_size = 1;
+  input.ordered_local_buffer_vars = local;
+  input.all_cons = constraints;
+  input.all_cons_size = 1;
+  AlignedTileSolver solver(input);
+  solver.ProbeAlignedOuterTile(tile, 32);
+  return tile.value == 32 && loop.value == 1;
 }
 
 int CheckLegacyAndPgoSolver() {
@@ -398,10 +606,30 @@ int CheckThresholdSearchVariants() {
   return 0;
 }
 
+int CheckPartitionVariants() {
+  if (!CheckPartitionBoundary(80, 156, 80) || !CheckPartitionBoundary(52, 156, 52) ||
+      !CheckPartitionBoundary(80, 60, 60) || !CheckPartitionBoundary(60, 156, 60) ||
+      !CheckPartitionBoundary(84, 156, 84, 6)) {
+    return 11;
+  }
+  if (!CheckFullAxisBudgetCap(true) || !CheckFullAxisBudgetCap(false) || !CheckFullAxisBudgetCap(false, true) ||
+      !CheckAlignedOuterTileProbe()) {
+    return 10;
+  }
+  return 0;
+}
+
 int main() {
+  const int partition_result = CheckPartitionVariants();
+  if (partition_result != 0) {
+    return partition_result;
+  }
   if (!CheckSingleIterationProbe(16, 16, 1) || !CheckSingleIterationProbe(12, 8, 2) ||
       !CheckSingleIterationProbe(16, 8, 2, false)) {
     return 8;
+  }
+  if (!CheckSingleIterationProbe(16, 16, 1, true, true) || !CheckSingleIterationProbe(12, 8, 2, true, true)) {
+    return 9;
   }
   if (!CheckInfeasibleMidpointSkipped()) {
     return 7;

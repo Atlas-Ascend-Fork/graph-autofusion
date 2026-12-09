@@ -30,7 +30,7 @@ constexpr size_t kMaxErrorStrLen = 128U;
 namespace af {
 std::string RealPath(const char_t *path) {
   if (path == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "path is nullptr, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "path is nullptr, check invalid");
     GELOGE(FAILED, "[Check][Param] path pointer is NULL.");
     return "";
   }
@@ -100,7 +100,7 @@ static inline int32_t CheckAndMkdir(const char_t *tmp_dir_path, mmMode_t mode) {
  *  @return 0 success
  */
 int32_t CreateDir(const std::string &directory_path, uint32_t mode) {
-  GE_CHK_BOOL_EXEC(!directory_path.empty(), REPORT_INNER_ERR_MSG("E18888", "directory path is empty, check invalid");
+  GE_CHK_BOOL_EXEC(!directory_path.empty(), REPORT_INNER_ERR_MSG("E19999", "directory path is empty, check invalid");
                    return -1, "[Check][Param] directory path is empty.");
   const auto dir_path_len = directory_path.length();
   GE_CHK_BOOL_EXEC(dir_path_len < static_cast<size_t>(MMPA_MAX_PATH), return -1,
@@ -210,7 +210,7 @@ graphStatus GetBinFromFile(const std::string &path, char_t *buffer, size_t &data
   const size_t len = static_cast<size_t>(ifs.tellg());
   (void)ifs.seekg(0, std::ifstream::beg);
   if (len != data_len) {
-    REPORT_INNER_ERR_MSG("E18888", "Bin length[%zu] is not equal to defined length[%zu], file_path[%s].", len, data_len,
+    REPORT_INNER_ERR_MSG("E19999", "Bin length[%zu] is not equal to defined length[%zu], file_path[%s].", len, data_len,
                          path.c_str());
     GELOGE(GRAPH_FAILED, "Bin length[%zu] is not equal to defined length[%zu], file_path[%s].", len, data_len,
            path.c_str());

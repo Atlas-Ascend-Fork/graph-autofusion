@@ -82,23 +82,50 @@ bool IsCompactSingleCopy(const codegen::CodegenApiParam &api, const codegen::Dma
          api.template_params.size() >= 2U && api.template_params.back() == "AscendC::PaddingMode::Compact";
 }
 
-bool MatchesCalibratedCompactLoadPitch(const codegen::DataCopyBaseParams &copy, const Expr &width, bool scalar_row) {
-  using namespace dma_calibration_v2;
-  const auto &zero = af::sym::kSymbolZero;
-  if ((!scalar_row && !SameDmaExpr(width, CreateExpr(kLoadCompactWidePitchWidth))) ||
-      !SameDmaExpr(copy.block_len.combined_expr, width) || !SameDmaExpr(copy.dst_stride.combined_expr, zero) ||
-      !copy.block_count.combined_expr.IsValid() || !copy.src_stride.combined_expr.IsValid()) {
-    return false;
+using namespace dma_calibration_v2;
+
+struct CompactLoadCalibration {
+  int32_t width;
+  Range pitch;
+  Range rows;
+  Range cores;
+  const char *model;
+  const char *symbol;
+  bool requires_default_hint;
+};
+
+constexpr CompactLoadCalibration kCompactLoadCalibrations[] = {
+    {1, kLoadCompactScalarPitch, kLoadCompactScalarRows, kLoadCompactScalarCores, "LoadCompactScalarRowPayload",
+     "load_compact_scalar_row_node", false},
+    {kLoadCompactWidePitchWidth, kLoadCompactWidePitch, kLoadCompactWidePitchRows, kLoadCompactWidePitchCores,
+     "LoadCompactWidePitchPayload", "load_compact_wide_pitch_node", false},
+    {kAlignedRowElements, kLoadShortRowCompactPitch, kLoadShortRowCompactRows, kLoadReusedCompactCores,
+     "LoadCompactShortRowPayload", "load_compact_short_row_node", true},
+    {kLoadCompactWidePitchWidth, kLoadPackedRowCompactPitch, kLoadPackedRowCompactRows, kLoadReusedCompactCores,
+     "LoadCompactPackedRowPayload", "load_compact_packed_row_node", true},
+};
+
+const CompactLoadCalibration *FindCompactLoadCalibration(const codegen::DataCopyBaseParams &copy, const Expr &width,
+                                                         const NodeInfo &node) {
+  if (!SameDmaExpr(copy.block_len.combined_expr, width) ||
+      !SameDmaExpr(copy.dst_stride.combined_expr, af::sym::kSymbolZero) || !copy.block_count.combined_expr.IsValid() ||
+      !copy.src_stride.combined_expr.IsValid()) {
+    return nullptr;
   }
   Expr pitch = copy.src_stride.combined_expr + width;
   pitch.Simplify();
   int64_t elements = 0;
-  const auto &pitch_range = scalar_row ? kLoadCompactScalarPitch : kLoadCompactWidePitch;
-  if (!pitch.GetConstValue(elements) || elements < pitch_range.lower || elements > pitch_range.upper ||
-      (!scalar_row && elements % kLoadCompactWidePitchWidth != 0)) {
-    return false;
+  if (!pitch.GetConstValue(elements)) {
+    return nullptr;
   }
-  return true;
+  for (const auto &calibration : kCompactLoadCalibrations) {
+    if (elements >= calibration.pitch.lower && elements <= calibration.pitch.upper &&
+        elements % calibration.width == 0 && SameDmaExpr(width, CreateExpr(calibration.width)) &&
+        (!calibration.requires_default_hint || node.bypass_input_l2 == false)) {
+      return &calibration;
+    }
+  }
+  return nullptr;
 }
 
 // The descriptor uses nominal block count even while pricing a tail.
@@ -119,7 +146,6 @@ af::Status MatchCompactLoadRows(const TensorShapeInfo &shape, const NodeInfo &no
 
 // Match ordinary Compact Load at the physical descriptor used by codegen.
 af::Status SelectCalibratedCompactLoad(const TensorShapeInfo &shape, const NodeInfo &node, PerfOutputInfo &perf) {
-  using namespace dma_calibration_v2;
   if (node.is_cv_ub_fusion || shape.data_type != "float32" || shape.data_type_size != sizeof(float) ||
       shape.dims.empty() || shape.dims.size() > 2U) {
     return af::SUCCESS;
@@ -134,16 +160,18 @@ af::Status SelectCalibratedCompactLoad(const TensorShapeInfo &shape, const NodeI
   const auto &copy = dma->data_copy_params;
   const auto &rows = shape.dims.front();
   const auto &width = shape.dims.size() == 1U ? one : shape.dims.back();
-  const bool scalar_row = SameDmaExpr(width, one);
-  if (!MatchesCalibratedCompactLoadPitch(copy, width, scalar_row)) {
+  const auto *calibration = FindCompactLoadCalibration(copy, width, node);
+  if (calibration == nullptr) {
     return af::SUCCESS;
   }
   const auto outside = [&](const Expr &value, const Range &range) {
     return af::sym::Max(zero, af::sym::Max(CreateExpr(range.lower) - value, value - CreateExpr(range.upper)));
   };
-  const auto &row_range = scalar_row ? kLoadCompactScalarRows : kLoadCompactWidePitchRows;
-  const auto &core_range = scalar_row ? kLoadCompactScalarCores : kLoadCompactWidePitchCores;
-  const auto violation = outside(rows, row_range) + outside(CreateExpr("block_dim"), core_range);
+  const auto row_violation = outside(rows, calibration->rows);
+  if (af::SymbolicUtils::StaticCheckGt(row_violation, zero) == af::TriBool::kTrue) {
+    return af::SUCCESS;
+  }
+  const auto violation = row_violation + outside(CreateExpr("block_dim"), calibration->cores);
   if (af::SymbolicUtils::StaticCheckGt(violation, zero) == af::TriBool::kTrue) {
     return af::SUCCESS;
   }
@@ -153,10 +181,9 @@ af::Status SelectCalibratedCompactLoad(const TensorShapeInfo &shape, const NodeI
     return af::SUCCESS;
   }
   Expr fitted;
-  const char *model = scalar_row ? "LoadCompactScalarRowPayload" : "LoadCompactWidePitchPayload";
-  GE_ASSERT_SUCCESS(GetPerf({model, shape.data_type, shape.data_type, {rows, width}, zero}, fitted));
+  GE_ASSERT_SUCCESS(GetPerf({calibration->model, shape.data_type, shape.data_type, {rows, width}, zero}, fitted));
   auto &cycles = perf.pipe_res.at(PipeType::AIV_MTE2);
-  const auto result = CreateExpr(scalar_row ? "load_compact_scalar_row_node" : "load_compact_wide_pitch_node");
+  const auto result = CreateExpr(calibration->symbol);
   TernaryOp guard(CondType::K_EQ, violation, zero, fitted, cycles);
   guard.SetVariable(result);
   perf.ternary_ops[result] = std::move(guard);
@@ -176,7 +203,6 @@ struct LoopLoadCalibration {
   bool require_normal_loop;
 };
 
-using namespace dma_calibration_v2;
 constexpr LoopLoadCalibration kAlignedLoopLoad{kLoadLoopOuter,
                                                kLoadLoopRows,
                                                kLoadLoopWidth,

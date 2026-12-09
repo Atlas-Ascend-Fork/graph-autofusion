@@ -2375,6 +2375,10 @@ def main() -> int:
                     "error": "missing CASE_RESULT",
                 }
             result["exit_code"] = proc.returncode
+            if proc.returncode != 0:
+                result["ok"] = False
+                if not result.get("error"):
+                    result["error"] = f"child exited with status {proc.returncode}"
         except subprocess.TimeoutExpired as exc:
             result = {
                 "name": case.name,

@@ -62,7 +62,7 @@ graphStatus UpdateOutputForMultiBatch(const ConstNodePtr &node,
     for (size_t j = 0UL; j < ref_out_tensors[i].size(); ++j) {
       auto &tensor = ref_out_tensors[i].at(j);
       if (ref_out_tensor.GetDataType() != tensor.GetDataType()) {
-        REPORT_INNER_ERR_MSG("E18888", "node[%s] does not support diff dtype among all ref output",
+        REPORT_INNER_ERR_MSG("E19999", "node[%s] does not support diff dtype among all ref output",
                              node->GetName().c_str());
         GELOGE(GRAPH_FAILED, "[Check][Param] node[%s] does not support diff dtype among all ref output",
                node->GetName().c_str());
@@ -74,7 +74,7 @@ graphStatus UpdateOutputForMultiBatch(const ConstNodePtr &node,
       for (const auto dim : shape.GetDims()) {
         if ((dim != 0) && ((std::numeric_limits<int64_t>::max() / dim) < size)) {
           REPORT_INNER_ERR_MSG(
-              "E18888",
+              "E19999",
               "The shape:%s size overflow at dim:%" PRId64 ", current size:%" PRId64 ", limit:%" PRId64 ", node:%s",
               shape.ToString().c_str(), dim, size, std::numeric_limits<int64_t>::max(), node->GetName().c_str());
           GELOGE(PARAM_INVALID, "[Check][Overflow] The shape size overflow, dim:%" PRId64 ", current size:%" PRId64,
@@ -112,7 +112,7 @@ graphStatus UpdateParentNodeForBranch(const ConstNodePtr &node,
     af::GeShape &ref_out_tensor_shape = ref_out_tensor.MutableShape();
     for (auto &tensor : ref_out_tensors[i]) {
       if (ref_out_tensor.GetDataType() != tensor.GetDataType()) {
-        REPORT_INNER_ERR_MSG("E18888", "node[%s] does not support diff dtype among all ref output, shape:%s",
+        REPORT_INNER_ERR_MSG("E19999", "node[%s] does not support diff dtype among all ref output, shape:%s",
                              node->GetName().c_str(), ref_out_tensor_shape.ToString().c_str());
         GELOGE(GRAPH_FAILED, "[Check][Param] node[%s] does not support diff dtype output", node->GetName().c_str());
         return GRAPH_FAILED;
@@ -158,7 +158,7 @@ void SetShapeRangeForWhile(GeShape &data_shape, const GeShape &out_shape, bool &
 
 namespace {
 graphStatus ReportWhileOutputTensorCount(const ConstNodePtr &node, size_t index, size_t count) {
-  REPORT_INNER_ERR_MSG("E18888", "while out[%zu] of %s has %zu, expected 1", index, node->GetName().c_str(), count);
+  REPORT_INNER_ERR_MSG("E19999", "while out[%zu] of %s has %zu, expected 1", index, node->GetName().c_str(), count);
   GELOGE(GRAPH_FAILED, "[Check] while out[%zu] of %s has %zu, expected 1", index, node->GetName().c_str(), count);
   return GRAPH_FAILED;
 }
@@ -168,7 +168,7 @@ graphStatus UpdateParentNodeForWhile(const ConstNodePtr &node, std::vector<std::
                                      std::vector<std::vector<GeTensorDesc>> &ref_out_tensors) {
   GELOGD("Enter update parent node shape for class while op process");
   if (ref_data_tensors.size() != ref_out_tensors.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "op:%s(%s) input number[%zu] and output number[%zu] are not the same!",
+    REPORT_INNER_ERR_MSG("E19999", "op:%s(%s) input number[%zu] and output number[%zu] are not the same!",
                          node->GetName().c_str(), node->GetType().c_str(), ref_data_tensors.size(),
                          ref_out_tensors.size());
     GELOGE(GRAPH_FAILED, "[Check][Param] while op [%s] input number[%zu] and output number[%zu] are not the same!",
@@ -191,7 +191,7 @@ graphStatus UpdateParentNodeForWhile(const ConstNodePtr &node, std::vector<std::
       // if the input tensor shares multiple references, the ranges should ensure consistency
       std::vector<std::pair<int64_t, int64_t>> data_shape_range;
       if (ref_out_tensor.GetDataType() != tensor.GetDataType()) {
-        REPORT_INNER_ERR_MSG("E18888", "node[%s] does not support diff dtype or format among all ref output",
+        REPORT_INNER_ERR_MSG("E19999", "node[%s] does not support diff dtype or format among all ref output",
                              node->GetName().c_str());
         GELOGE(GRAPH_FAILED, "[Check][Param] node[%s] does not support diff dtype or format output.",
                node->GetName().c_str());
@@ -229,7 +229,7 @@ graphStatus UpdateSubGraphDataNodes(const ConstNodePtr &node) {
   for (const auto &name : sub_graph_names) {
     const auto sub_graph = root_graph->GetSubgraph(name);
     if (sub_graph == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Can not find the subgraph %s for node %s", name.c_str(), node->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "Can not find the subgraph %s for node %s", name.c_str(), node->GetName().c_str());
       GE_LOGE("[Get][Graph] can not find the subgraph %s for node %s", name.c_str(), node->GetName().c_str());
       return GRAPH_FAILED;
     }
@@ -240,14 +240,14 @@ graphStatus UpdateSubGraphDataNodes(const ConstNodePtr &node) {
       int32_t ref_i;
       const auto data_opdesc = node_sub->GetOpDesc();
       if (data_opdesc == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "Invalid data node on the sub graph %s parent node %s, no OpDesc", name.c_str(),
+        REPORT_INNER_ERR_MSG("E19999", "Invalid data node on the sub graph %s parent node %s, no OpDesc", name.c_str(),
                              node->GetName().c_str());
         GE_LOGE("[Get][OpDesc] Invalid data node on the sub graph %s parent node %s, no OpDesc", name.c_str(),
                 node->GetName().c_str());
         return GRAPH_FAILED;
       }
       if (!AttrUtils::GetInt(data_opdesc, ATTR_NAME_PARENT_NODE_INDEX, ref_i)) {
-        REPORT_INNER_ERR_MSG("E18888", "Invalid data node on the sub graph %s parent node %s, no ref-index attribute",
+        REPORT_INNER_ERR_MSG("E19999", "Invalid data node on the sub graph %s parent node %s, no ref-index attribute",
                              name.c_str(), node->GetName().c_str());
         GE_LOGE("[Get][Int] Invalid data node on the sub graph %s parent node %s, no ref-index attribute", name.c_str(),
                 node->GetName().c_str());
@@ -258,7 +258,7 @@ graphStatus UpdateSubGraphDataNodes(const ConstNodePtr &node) {
       }
       auto input_desc = op_desc->MutableInputDesc(static_cast<uint32_t>(ref_i));
       if (input_desc == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888",
+        REPORT_INNER_ERR_MSG("E19999",
                              "The ref index(%d) on the data %s on the sub graph %s "
                              "parent node %s is incompatible, expected in range [0, inputs num %u)",
                              ref_i, node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str(),
@@ -290,7 +290,7 @@ graphStatus UpdateSubGraphDataNodes(const ConstNodePtr &node) {
 
       auto ret = data_opdesc->UpdateInputDesc(0U, *input_desc);
       if (ret != GRAPH_SUCCESS) {
-        REPORT_INNER_ERR_MSG("E18888", "Failed to update input desc of data %s on the sub graph %s parent node %s",
+        REPORT_INNER_ERR_MSG("E19999", "Failed to update input desc of data %s on the sub graph %s parent node %s",
                              node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str());
         GE_LOGE("[Update][InputDesc] of data %s on the sub graph %s parent node %s failed", node_sub->GetName().c_str(),
                 name.c_str(), node->GetName().c_str());
@@ -298,7 +298,7 @@ graphStatus UpdateSubGraphDataNodes(const ConstNodePtr &node) {
       }
       ret = data_opdesc->UpdateOutputDesc(0U, *input_desc);
       if (ret != GRAPH_SUCCESS) {
-        REPORT_INNER_ERR_MSG("E18888", "Failed to update output desc of data %s on the sub graph %s parent node %s",
+        REPORT_INNER_ERR_MSG("E19999", "Failed to update output desc of data %s on the sub graph %s parent node %s",
                              node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str());
         GE_LOGE("[Update][OutputDesc] of data %s on the sub graph %s parent node %s failed",
                 node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str());
@@ -325,12 +325,12 @@ graphStatus FindSubgraphDataAndNetoutput(const std::shared_ptr<ComputeGraph> &su
 
       int32_t ref_i;
       if (!AttrUtils::GetInt(sub_node->GetOpDesc(), ATTR_NAME_PARENT_NODE_INDEX, ref_i)) {
-        REPORT_INNER_ERR_MSG("E18888", "subgraph data node[%s] has no parent node!", sub_node->GetName().c_str());
+        REPORT_INNER_ERR_MSG("E19999", "subgraph data node[%s] has no parent node!", sub_node->GetName().c_str());
         GELOGE(GRAPH_FAILED, "[Get][Int] subgraph data node[%s] has no parent node!", sub_node->GetName().c_str());
         return GRAPH_FAILED;
       }
       if ((ref_i < 0) || (static_cast<uint32_t>(ref_i) >= node->GetAllInDataAnchorsSize())) {
-        REPORT_INNER_ERR_MSG("E18888", "data node[%s]'s ref index[%d] is not in range [0, %u)!",
+        REPORT_INNER_ERR_MSG("E19999", "data node[%s]'s ref index[%d] is not in range [0, %u)!",
                              sub_node->GetName().c_str(), ref_i, node->GetAllInDataAnchorsSize());
         GELOGE(GRAPH_FAILED, "[Check][Param] data node[%s]'s ref index[%d] is not in range [0, %u)!",
                sub_node->GetName().c_str(), ref_i, node->GetAllInDataAnchorsSize());
@@ -356,7 +356,7 @@ graphStatus UpdateParentNodeOutTensor(const ConstNodePtr &node) {
   for (const auto &name : sub_graph_names) {
     const auto sub_graph = root_graph->GetSubgraph(name);
     if (sub_graph == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Can not find the subgraph %s for node %s", name.c_str(), node->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "Can not find the subgraph %s for node %s", name.c_str(), node->GetName().c_str());
       GE_LOGE("[Get][Subgraph] Can not find the subgraph %s for node %s", name.c_str(), node->GetName().c_str());
       return GRAPH_FAILED;
     }
@@ -366,7 +366,7 @@ graphStatus UpdateParentNodeOutTensor(const ConstNodePtr &node) {
       return ret;
     }
     if (netoutput == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "No NetOutput node on sub graph %s, parent node %s", name.c_str(),
+      REPORT_INNER_ERR_MSG("E19999", "No NetOutput node on sub graph %s, parent node %s", name.c_str(),
                            node->GetName().c_str());
       GE_LOGE("[Check][Param] No NetOutput node on sub graph %s, parent node %s", name.c_str(),
               node->GetName().c_str());
@@ -374,7 +374,7 @@ graphStatus UpdateParentNodeOutTensor(const ConstNodePtr &node) {
     }
     const auto netoutput_opdesc = netoutput->GetOpDesc();
     if (netoutput_opdesc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Invalid NetOutput node on sub graph %s, parent node %s, no OpDesc on it",
+      REPORT_INNER_ERR_MSG("E19999", "Invalid NetOutput node on sub graph %s, parent node %s, no OpDesc on it",
                            name.c_str(), node->GetName().c_str());
       GE_LOGE("[Get][OpDesc] Invalid NetOutput node on sub graph %s, parent node %s, no OpDesc on it", name.c_str(),
               node->GetName().c_str());
@@ -383,7 +383,7 @@ graphStatus UpdateParentNodeOutTensor(const ConstNodePtr &node) {
     for (auto &edge_anchor : netoutput->GetAllInDataAnchors()) {
       const auto edge_desc = netoutput_opdesc->MutableInputDesc(static_cast<uint32_t>(edge_anchor->GetIdx()));
       if (edge_desc == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888",
+        REPORT_INNER_ERR_MSG("E19999",
                              "Invalid NetOutput node on sub graph %s, parent node %s, "
                              "can not find input tensor %d",
                              name.c_str(), node->GetName().c_str(), edge_anchor->GetIdx());
@@ -655,7 +655,7 @@ ShapeRefiner::GetRealInNodesAndIndex(NodePtr &input_node, int32_t &output_idx, s
 
   if (IsOpWithSubgraph(input_node)) {
     if (GetOutNodesByParentNodeOutIndex(input_node, output_idx, nodes_idx) != SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Get outnodes of %s by parent node out index failed.",
+      REPORT_INNER_ERR_MSG("E19999", "Get outnodes of %s by parent node out index failed.",
                            input_node->GetName().c_str());
       GELOGE(FAILED, "[Get][Outnodes] of %s by parent node out index failed.", input_node->GetName().c_str());
       return FAILED;
@@ -694,7 +694,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus ShapeRefiner::CreateI
     auto out_idx = out_anchor->GetIdx();
     std::map<NodePtr, int32_t> input_nodes_2_out_idx;
     if (GetRealInNodesAndIndex(input_node, out_idx, input_nodes_2_out_idx) != SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to get real in nodes and index, node:%s", node->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "Failed to get real in nodes and index, node:%s", node->GetName().c_str());
       GELOGE(GRAPH_FAILED, "[Get][InNodesAndIndex] of node[%s] failed.", node->GetName().c_str());
       return GRAPH_FAILED;
     }
@@ -771,7 +771,7 @@ graphStatus ShapeRefiner::InferShapeAndType(const ConstNodePtr &node, Operator &
     const auto temp_op_desc = af::OpDescUtils::GetOpDescFromOperator(node_op);
     node_op.BreakConnect();
     if (temp_op_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "GetOpDescFromOperator failed, return nullptr.");
+      REPORT_INNER_ERR_MSG("E19999", "GetOpDescFromOperator failed, return nullptr.");
       GELOGE(GRAPH_FAILED, "[Get][OpDesc] temp op desc is null");
       return GRAPH_FAILED;
     }
@@ -828,7 +828,7 @@ graphStatus ShapeRefiner::DoInferShapeAndTypeForRunning(const ConstNodePtr &node
     const auto infer_func =
         OperatorFactoryImpl::GetInferShapeFunc((it == kGeLocalOpMapping.end()) ? origin_type : it->second);
     if (infer_func == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "Failed to Get InferFunc. Reason: ASCEND_OPP_PATH is not set or it's invalid;"
                            " Or the infer func of %s is not registered.",
                            origin_type.c_str());
@@ -883,7 +883,7 @@ ShapeRefiner::InferShapeAndTypeForRunning(const NodePtr &node, Operator &op, con
     PrintInOutTensorShape(node, "after_infershape when running");
     return GRAPH_SUCCESS;
   } else {
-    REPORT_INNER_ERR_MSG("E18888", "%s(%s) call infer function failed.", node->GetName().c_str(),
+    REPORT_INNER_ERR_MSG("E19999", "%s(%s) call infer function failed.", node->GetName().c_str(),
                          node->GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Call][InferFunction] failed, node:%s(%s).", node->GetName().c_str(),
            node->GetType().c_str());
@@ -935,7 +935,7 @@ ShapeRefiner::PostProcessAfterInfershape(const NodePtr &node, const Operator &op
   }
 
   if (UpdateInputOutputDesc(node) != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Update input and output desc of %s failed.", node->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Update input and output desc of %s failed.", node->GetName().c_str());
     GELOGE(GRAPH_FAILED, "[Update][TensorDesc] Update input and output desc of %s failed.", node->GetName().c_str());
     return GRAPH_FAILED;
   }
@@ -968,14 +968,14 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus ShapeRefiner::InferSh
   if (need_update_input) {
     const auto status = UpdateOpInputDesc(node);
     if (status != GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "update op input_desc failed! ret:%u, node:%s", status, node->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "update op input_desc failed! ret:%u, node:%s", status, node->GetName().c_str());
       GELOGE(GRAPH_FAILED, "[Update][OpInputDesc] failed! ret:%u", status);
       return status;
     }
   }
 
   if (NodeUtilsEx::Verify(node) != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Verifying %s(%s) failed.", node->GetName().c_str(), node->GetType().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Verifying %s(%s) failed.", node->GetName().c_str(), node->GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Call][Verify] Verifying %s(%s) failed.", node->GetName().c_str(), node->GetType().c_str());
     return GRAPH_FAILED;
   }
@@ -985,7 +985,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus ShapeRefiner::InferSh
   if (!is_unknown_graph) {
     InferenceContextPtr inference_context;
     if (CreateInferenceContext(node, inference_context) != SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "CreateInferenceContext of %s failed.", node->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "CreateInferenceContext of %s failed.", node->GetName().c_str());
       GELOGE(GRAPH_FAILED, "[Create][Context] CreateInferenceContext of %s failed.", node->GetName().c_str());
       return GRAPH_FAILED;
     }
@@ -999,7 +999,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus ShapeRefiner::InferSh
   const graphStatus status = InferShapeAndType(node, op, before_subgraph);
   const bool check_status_valid = (status == GRAPH_PARAM_INVALID) || (status == GRAPH_SUCCESS);
   if (!check_status_valid) {
-    REPORT_INNER_ERR_MSG("E18888", "%s(%s) call infer function failed.", node->GetName().c_str(),
+    REPORT_INNER_ERR_MSG("E19999", "%s(%s) call infer function failed.", node->GetName().c_str(),
                          node->GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Call][InferFunction] failed, node:%s(%s).", node->GetName().c_str(),
            node->GetType().c_str());

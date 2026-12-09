@@ -124,3 +124,9 @@ For each combo, scan multiple `count` groups (recommended to cover repeat_time 1
 
 - dav-3510 NPU mode compilation passed; the full pipeline of `run_bench.py` in both npu/cpu modes (build, matrix, run, collection, CSV) verified.
 - Under CPU simulation (`CMAKE_ASC_RUN_MODE=cpu`), all 4 combos and tail-block scenarios (count=1/63/65/129, etc.) returned `VERIFY,PASS`.
+
+<a id="batch-models"></a>
+
+## API batch runner
+
+From the repository root, `python3 autofuse/tools/modeling/v35/vector/isinf/run_models.py --mode check` validates the case list. `--mode measure --output /path/to/new-run --device-lock /path/to/shared-device.lock` builds, collects and fits by `NPU_ARCH`; `--build-dir` reuses an existing NPU build. Offline `--mode fit` reads `aligned.csv` under `--samples-dir` in the `samples.csv` format described above.

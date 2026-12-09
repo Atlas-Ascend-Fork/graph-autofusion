@@ -351,10 +351,17 @@ private:
   inline TilingVariable *FindWorkloadBalanceVar(TilingVariable *const *vars) const;
   inline bool WorkloadBalance();
   bool SatisfyTileProbeConstraints();
+  bool EvaluateTileProbe(double &perf, uint32_t objective_core_num);
   bool CanProbeSingleIterationTile() const;
   template <typename Probe>
   void ProbeOtherCoreBudgets(uint32_t block_dim, bool enable_equal_order, const Probe &probe);
   bool ProbeAlignedCoreTile(uint32_t block_dim);
+  void BuildPartitionCandidates(const TilingVariable &tile, int64_t extent, int64_t original_tile,
+                                int64_t (&candidates)[3]);
+  bool IsPartitionCandidateValid(const TilingVariable &tile, int64_t original_tile,
+                                 const int64_t (&candidates)[3], uint32_t index);
+  void ProbePartitionCandidates(TilingVariable &tile, const int64_t (&candidates)[3]);
+  void ProbeFullAxisTile();
   bool AutoTuning(bool has_threshold_seed, bool enable_equal_order);
   inline bool IsSatisfyCons(TilingVariable *var, int64_t value, ConstraintType cons_type, double ratio = 1.0);
   inline bool BinaryFindUpperBoundSatisfiedUBLimit(TilingVariable *var, int64_t lower_bound,

@@ -23,6 +23,7 @@
 #include "graph_construct_utils.h"
 #include "tests/common/att/soc_perf_test_config.h"
 #include "tests/ut/att/testcase/gen_model_info/api_perf_register/runtime_stub.h"
+#include "v35/att/api_perf_register/perf_param_v2.h"
 #include "v35/att/api_perf_register/ascendc_api_perf/data_move_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascir_api_perf_v2.h"
 
@@ -1307,6 +1308,67 @@ TEST_F(CalibratedAscirPerfV2, CompactWidePitchLoadFollowsTheGeneratedDescriptor)
   CheckCompactScalarLoad(shape, node, dma, *load);
 }
 
+TEST_F(CalibratedAscirPerfV2, CompactLoadWorkingSetCalibrationRequiresDefaultL2Hint) {
+  struct CompactCase {
+    int64_t rows;
+    int64_t width;
+    int64_t pitch;
+    const char *symbol;
+    double cycles;
+  };
+  const CompactCase cases[] = {
+      {150, 8, 4096, "load_compact_short_row_node", 368.31114623},
+      {300, 32, 96, "load_compact_packed_row_node", 831.84400964},
+  };
+  const auto load = ApiPerfFactory::Instance().Create("LoadV2");
+  ASSERT_NE(load, nullptr);
+  for (const auto &sample : cases) {
+    TensorShapeInfo shape;
+    shape.data_type = "float32";
+    shape.data_type_size = sizeof(float);
+    shape.repeats = {CreateExpr(sample.rows), CreateExpr(sample.width)};
+    shape.origin_repeats = shape.repeats;
+    shape.gm_strides = {CreateExpr(sample.pitch), af::sym::kSymbolOne};
+    shape.strides = {CreateExpr(sample.width), af::sym::kSymbolOne};
+    NodeInfo node;
+    node.node_ptr = GraphConstructUtils::ConstructSingleOp("Load", 1, 1);
+    ASSERT_NE(node.node_ptr, nullptr);
+    const auto api = MakeCompactLoadApi(sample.rows, sample.width, sample.pitch - sample.width);
+    ASSERT_EQ(codegen::CodegenApiParam::Register(node.node_ptr, api), af::SUCCESS);
+    const auto symbol = CreateExpr(sample.symbol);
+    for (auto bypass : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}}) {
+      node.bypass_input_l2 = bypass;
+      PerfOutputInfo perf;
+      ASSERT_EQ(load->GetPerfFunc()({shape}, {shape}, node, perf), af::SUCCESS);
+      EXPECT_EQ(perf.ternary_ops.count(symbol), bypass == false ? 1U : 0U);
+      if (bypass == false) {
+        EXPECT_NEAR(EvaluatePipeCycles(perf, PipeType::AIV_MTE2, {{CreateExpr("block_dim"), CreateExpr(64)}}),
+                    sample.cycles, 0.01);
+      }
+    }
+  }
+}
+
+TEST_F(CalibratedAscirPerfV2, CompactLoadPrunesStaticRowsOutsideCalibrationWithSymbolicCores) {
+  const auto load = ApiPerfFactory::Instance().Create("LoadV2");
+  ASSERT_NE(load, nullptr);
+  TensorShapeInfo shape;
+  shape.data_type = "float32";
+  shape.data_type_size = sizeof(float);
+  shape.repeats = {CreateExpr(100), CreateExpr(8)};
+  shape.origin_repeats = shape.repeats;
+  shape.gm_strides = {CreateExpr(4096), af::sym::kSymbolOne};
+  shape.strides = {CreateExpr(8), af::sym::kSymbolOne};
+  NodeInfo node;
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp("Load", 1, 1);
+  ASSERT_NE(node.node_ptr, nullptr);
+  node.bypass_input_l2 = false;
+  ASSERT_EQ(codegen::CodegenApiParam::Register(node.node_ptr, MakeCompactLoadApi(100, 8, 4088)), af::SUCCESS);
+  PerfOutputInfo perf;
+  ASSERT_EQ(load->GetPerfFunc()({shape}, {shape}, node, perf), af::SUCCESS);
+  EXPECT_EQ(perf.ternary_ops.count(CreateExpr("load_compact_short_row_node")), 0U);
+}
+
 TEST_F(CalibratedAscirPerfV2, MergedCompactLoadChargesThePhysicalRowStride) {
   TensorShapeInfo shape;
   shape.data_type = "float32";
@@ -1778,8 +1840,9 @@ void CheckAlignedStorePayloadDomains(const PerfOutputInfo &store, const Accepts 
   EXPECT_EQ(accepts(medium->second, 1, 6144, 0, 16), af::TriBool::kTrue);
   EXPECT_EQ(accepts(medium->second, 1, 6140, 0, 16), af::TriBool::kFalse);
   EXPECT_EQ(accepts(medium->second, 2, 3072, 0, 16), af::TriBool::kFalse);
-  EXPECT_EQ(accepts(medium->second, 1, 6144, 0, 41), af::TriBool::kFalse);
-
+  EXPECT_EQ(accepts(medium->second, 1, 7488, 0, 43), af::TriBool::kFalse);
+  EXPECT_EQ(accepts(medium->second, 1, 4736, 0, 46), af::TriBool::kFalse);
+  EXPECT_EQ(accepts(medium->second, 1, 6144, 0, 47), af::TriBool::kFalse);
   const auto concurrent = store.ternary_ops.find(CreateExpr("StoreAlignedConcurrentPayload_small_dma_node"));
   ASSERT_NE(concurrent, store.ternary_ops.end());
   EXPECT_EQ(accepts(concurrent->second, 1, 2112, 0, 42), af::TriBool::kTrue);

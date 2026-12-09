@@ -165,7 +165,7 @@ graphStatus Model::SaveToFile(const std::string &file_name, const bool force_sep
     ret = (*this).SaveSeparateModel(buffer, real_path);
   }
   if (ret != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "[Save][Data] to file:%s fail.", file_name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "[Save][Data] to file:%s fail.", file_name.c_str());
     GELOGE(ret, "[Save][Data] to file:%s fail.", file_name.c_str());
     return ret;
   }
@@ -182,17 +182,17 @@ graphStatus Model::SaveToFile(const std::string &file_name, const bool force_sep
                                static_cast<uint32_t>(ACCESS_PERMISSION_BITS));
     if (fd < 0) {
       const std::string reason = GetStrError();
-      REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, reason:%s", &real_path[0], reason.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "open file:%s failed, reason:%s", &real_path[0], reason.c_str());
       GELOGE(GRAPH_FAILED, "[Open][File] %s failed, error:%s ", &real_path[0], reason.c_str());
       return GRAPH_FAILED;
     }
     const bool result = ge_proto.SerializeToFileDescriptor(fd);
     if (!result) {
-      REPORT_INNER_ERR_MSG("E18888", "SerializeToFileDescriptor failed, file:%s.", &real_path[0]);
+      REPORT_INNER_ERR_MSG("E19999", "SerializeToFileDescriptor failed, file:%s.", &real_path[0]);
       GELOGE(GRAPH_FAILED, "[Call][SerializeToFileDescriptor] failed, file:%s.", &real_path[0]);
       if (mmClose(fd) != 0) {
         const std::string reason = GetStrError();
-        REPORT_INNER_ERR_MSG("E18888", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
+        REPORT_INNER_ERR_MSG("E19999", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
         GELOGE(GRAPH_FAILED, "[Close][File] %s fail, error:%s.", &real_path[0], reason.c_str());
         return GRAPH_FAILED;
       }
@@ -200,12 +200,12 @@ graphStatus Model::SaveToFile(const std::string &file_name, const bool force_sep
     }
     if (mmClose(fd) != 0) {
       const std::string reason = GetStrError();
-      REPORT_INNER_ERR_MSG("E18888", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
       GELOGE(GRAPH_FAILED, "[Close][File] %s fail, error:%s.", &real_path[0], reason.c_str());
       return GRAPH_FAILED;
     }
     if (!result) {
-      REPORT_INNER_ERR_MSG("E18888", "SerializeToFileDescriptor failed, file:%s.", &real_path[0]);
+      REPORT_INNER_ERR_MSG("E19999", "SerializeToFileDescriptor failed, file:%s.", &real_path[0]);
       GELOGE(GRAPH_FAILED, "[Call][SerializeToFileDescriptor] failed, file:%s.", &real_path[0]);
       return GRAPH_FAILED;
     }
@@ -225,14 +225,14 @@ graphStatus Model::LoadFromFile(const std::string &file_name) {
   const INT32 result = mmRealPath(file_name.c_str(), &real_path[0], MMPA_MAX_PATH);
   if (result != EN_OK) {
     const std::string reason = GetStrError();
-    REPORT_INNER_ERR_MSG("E18888", "get realpath failed for %s, reason:%s.", file_name.c_str(), reason.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "get realpath failed for %s, reason:%s.", file_name.c_str(), reason.c_str());
     GELOGE(GRAPH_FAILED, "[Get][RealPath] failed for %s, error:%s.", file_name.c_str(), reason.c_str());
     return GRAPH_FAILED;
   }
   const int32_t fd = mmOpen(&real_path[0], M_RDONLY);
   if (fd < 0) {
     const std::string reason = GetStrError();
-    REPORT_INNER_ERR_MSG("E18888", "open file:%s failed, reason:%s", &real_path[0], reason.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "open file:%s failed, reason:%s", &real_path[0], reason.c_str());
     GELOGE(GRAPH_FAILED, "[Open][File] %s failed, error:%s", &real_path[0], reason.c_str());
     return GRAPH_FAILED;
   }
@@ -240,11 +240,11 @@ graphStatus Model::LoadFromFile(const std::string &file_name) {
   af::proto::ModelDef model_def;
   const bool ret = model_def.ParseFromFileDescriptor(fd);
   if (!ret) {
-    REPORT_INNER_ERR_MSG("E18888", "ParseFromFileDescriptor failed, file:%s.", &real_path[0]);
+    REPORT_INNER_ERR_MSG("E19999", "ParseFromFileDescriptor failed, file:%s.", &real_path[0]);
     GELOGE(GRAPH_FAILED, "[Call][ParseFromFileDescriptor] failed, file:%s.", &real_path[0]);
     if (mmClose(fd) != 0) {
       const std::string reason = GetStrError();
-      REPORT_INNER_ERR_MSG("E18888", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
       GELOGE(GRAPH_FAILED, "[Close][File] %s fail. error:%s", &real_path[0], reason.c_str());
       return GRAPH_FAILED;
     }
@@ -252,12 +252,12 @@ graphStatus Model::LoadFromFile(const std::string &file_name) {
   }
   if (mmClose(fd) != 0) {
     const std::string reason = GetStrError();
-    REPORT_INNER_ERR_MSG("E18888", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "close file:%s fail, reason:%s.", &real_path[0], reason.c_str());
     GELOGE(GRAPH_FAILED, "[Close][File] %s fail. error:%s", &real_path[0], reason.c_str());
     return GRAPH_FAILED;
   }
   if (!ret) {
-    REPORT_INNER_ERR_MSG("E18888", "ParseFromFileDescriptor failed, file:%s.", &real_path[0]);
+    REPORT_INNER_ERR_MSG("E19999", "ParseFromFileDescriptor failed, file:%s.", &real_path[0]);
     GELOGE(GRAPH_FAILED, "[Call][ParseFromFileDescriptor] failed, file:%s.", &real_path[0]);
     return GRAPH_FAILED;
   }

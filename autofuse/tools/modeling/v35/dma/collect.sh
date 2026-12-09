@@ -9,13 +9,13 @@
 
 set -euo pipefail
 if [[ $# != 6 ]]; then
-    echo "Usage: bash collect.sh <steady|transpose_pipeline|loop|stability|nddma|nddma_full_store|nddma_long|store|store_compact_loop|wide_ng2> <build-dir> <factors.csv> <mode> <device-lock> <new-run-dir>" >&2
+    echo "Usage: bash collect.sh <steady|transpose_pipeline|loop|stability|nddma|nddma_full_store|nddma_long|nddma_grid|store|store_compact_loop|wide_ng2> <build-dir> <factors.csv> <mode> <device-lock> <new-run-dir>" >&2
     exit 2
 fi
 case "$1:$4" in
-    steady:[NC]|transpose_pipeline:[NC]|loop:[NC]|stability:[NC]|nddma:[NC]|nddma_full_store|nddma_long:[NC]) ;;
+    steady:[NC]|transpose_pipeline:[NC]|loop:[NC]|stability:[NC]|nddma:[NC]|nddma_full_store:[NCH]|nddma_long:[NC]|nddma_grid:[NC]) ;;
     store:normal|store:bypass|store_compact_loop:normal|store_compact_loop:bypass|wide_ng2:normal|wide_ng2:bypass) ;;
-    *) echo "Load mode must be N or C. Store mode must be normal or bypass." >&2; exit 2 ;;
+    *) echo "Load mode must be N or C (NDDMA full-store also supports H). Store mode must be normal or bypass." >&2; exit 2 ;;
 esac
 build=$(realpath -- "$2")
 factors=$(realpath -- "$3")
@@ -47,6 +47,8 @@ else
     consumer=tail_store
     if [[ "$1" == nddma_full_store ]]; then
         consumer=span_store
+    elif [[ "$1" == nddma_grid ]]; then
+        consumer=matrix_store
     elif [[ "$1" == transpose_pipeline ]]; then
         consumer=transpose_store
     fi

@@ -325,7 +325,7 @@ graphStatus OpDescImpl::AddInputDesc(const std::string &name, const af::GeTensor
     int32_t index = static_cast<int32_t>(inputs_desc_.size());
     const std::shared_ptr<GeTensorDesc> in_desc = ComGraphMakeShared<GeTensorDesc>(input_desc);
     if (in_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "AddInputDesc failed, as malloc shared_ptr failed.");
+      REPORT_INNER_ERR_MSG("E19999", "AddInputDesc failed, as malloc shared_ptr failed.");
       GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] AddInputDesc failed, as malloc shared_ptr failed.");
       return GRAPH_FAILED;
     }
@@ -345,19 +345,19 @@ graphStatus OpDescImpl::AddInputDescMiddle(const std::string &name, const uint32
     std::string input_name = name + std::to_string(i);
     GE_CHK_BOOL_EXEC(
         (input_name_idx_.find(input_name) == input_name_idx_.end()),
-        REPORT_INNER_ERR_MSG("E18888", "Add input tensor_desc already exists. name[%s]", input_name.c_str());
+        REPORT_INNER_ERR_MSG("E19999", "Add input tensor_desc already exists. name[%s]", input_name.c_str());
         GELOGE(af::FAILED, "[Check][Param] Add input tensor_desc already exists. name[%s]", input_name.c_str());
         return GRAPH_FAILED);
 
     const std::shared_ptr<GeTensorDesc> in_desc = ComGraphMakeShared<GeTensorDesc>(GeTensorDesc());
     if (in_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "AddInputDescMiddle failed, as malloc shared_ptr failed.");
+      REPORT_INNER_ERR_MSG("E19999", "AddInputDescMiddle failed, as malloc shared_ptr failed.");
       GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] AddInputDescMiddle failed, as malloc shared_ptr failed.");
       return GRAPH_FAILED;
     }
 
     if (index > inputs_desc_.size()) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "AddInputDescMiddle failed, as param index(%zu) "
                            "is bigger than inputs size(%zu).",
                            index, inputs_desc_.size());
@@ -386,18 +386,18 @@ graphStatus OpDescImpl::AddOutputDescMiddle(const std::string &name, const uint3
     std::string output_name = name + std::to_string(i);
     GE_CHK_BOOL_EXEC(
         (output_name_idx_.find(output_name) == output_name_idx_.end()),
-        REPORT_INNER_ERR_MSG("E18888", "Add output tensor_desc already exists. name[%s]", output_name.c_str());
+        REPORT_INNER_ERR_MSG("E19999", "Add output tensor_desc already exists. name[%s]", output_name.c_str());
         return GRAPH_FAILED, "[Check][Param] Add output tensor_desc already exists. name[%s]", output_name.c_str());
 
     const std::shared_ptr<GeTensorDesc> out_desc = ComGraphMakeShared<GeTensorDesc>(GeTensorDesc());
     if (out_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "AddOutputDescMiddle failed, as malloc shared_ptr failed.");
+      REPORT_INNER_ERR_MSG("E19999", "AddOutputDescMiddle failed, as malloc shared_ptr failed.");
       GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] AddOutputDescMiddle failed, as malloc shared_ptr failed.");
       return GRAPH_FAILED;
     }
 
     if (index > outputs_desc_.size()) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "AddOutputDescMiddle failed, as param index(%zu) "
                            "is bigger than outputs size(%zu).",
                            index, outputs_desc_.size());
@@ -425,12 +425,12 @@ graphStatus OpDescImpl::AddInputDescForward(const std::string &name, const uint3
     std::string input_name = name + std::to_string(i);
     GE_CHK_BOOL_EXEC(
         (input_name_idx_.find(input_name) == input_name_idx_.end()),
-        REPORT_INNER_ERR_MSG("E18888", "Add input tensor_desc already exists. name[%s]", input_name.c_str());
+        REPORT_INNER_ERR_MSG("E19999", "Add input tensor_desc already exists. name[%s]", input_name.c_str());
         return GRAPH_FAILED, "[Check][Param] Add input tensor_desc already exists. name[%s]", input_name.c_str());
 
     const std::shared_ptr<GeTensorDesc> in_desc = ComGraphMakeShared<GeTensorDesc>(GeTensorDesc());
     if (in_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "AddInputDescForward failed, as malloc shared_ptr failed.");
+      REPORT_INNER_ERR_MSG("E19999", "AddInputDescForward failed, as malloc shared_ptr failed.");
       GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] AddInputDescForward failed, as malloc shared_ptr failed.");
       return GRAPH_FAILED;
     }
@@ -451,12 +451,12 @@ graphStatus OpDescImpl::AddOutputDescForward(const std::string &name, const uint
     std::string output_name = name + std::to_string(index);
     GE_CHK_BOOL_EXEC(
         (output_name_idx_.find(output_name) == output_name_idx_.end()),
-        REPORT_INNER_ERR_MSG("E18888", "Add output tensor_desc already exists. name[%s]", output_name.c_str());
+        REPORT_INNER_ERR_MSG("E19999", "Add output tensor_desc already exists. name[%s]", output_name.c_str());
         return GRAPH_FAILED, "[Check][Param] Add output tensor_desc already exists. name[%s]", output_name.c_str());
 
     const std::shared_ptr<GeTensorDesc> in_desc = ComGraphMakeShared<GeTensorDesc>(GeTensorDesc());
     if (in_desc == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "AddOutputDescForward failed, as malloc shared_ptr failed.");
+      REPORT_INNER_ERR_MSG("E19999", "AddOutputDescForward failed, as malloc shared_ptr failed.");
       GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] AddOutputDescForward failed, as malloc shared_ptr failed.");
       return GRAPH_FAILED;
     }
@@ -486,7 +486,7 @@ graphStatus OpDescImpl::UpdateInputDesc(const uint32_t index, const af::GeTensor
 
   inputs_desc_[static_cast<uint64_t>(index)] = ComGraphMakeShared<GeTensorDesc>(tensor_Desc);
   if (inputs_desc_[static_cast<uint64_t>(index)] == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "UpdateInputDesc failed, as malloc shared_ptr failed.");
+    REPORT_INNER_ERR_MSG("E19999", "UpdateInputDesc failed, as malloc shared_ptr failed.");
     GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] UpdateInputDesc failed, as malloc shared_ptr failed.");
     return GRAPH_FAILED;
   }
@@ -529,7 +529,7 @@ bool OpDescImpl::OpDescGenTensorDescsAreEqual(const OpDescImpl &r_op_desc) const
   const auto inputs_desc_size = this->inputs_desc_.size();
   const auto r_inputs_desc_size = r_op_desc.inputs_desc_.size();
   if (inputs_desc_size != r_inputs_desc_size) {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "param r_op_desc inputs count(%zu) not equal to %s inputs count(%zu), "
                          "verify failed.",
                          r_inputs_desc_size, this->GetName().c_str(), inputs_desc_size);
@@ -540,7 +540,7 @@ bool OpDescImpl::OpDescGenTensorDescsAreEqual(const OpDescImpl &r_op_desc) const
   const auto outputs_desc_size = this->outputs_desc_.size();
   const auto r_outputs_desc_size = r_op_desc.outputs_desc_.size();
   if (outputs_desc_size != r_outputs_desc_size) {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "param r_op_desc outputs count(%zu) not equal to %s outputs count(%zu), "
                          "verify failed.",
                          r_outputs_desc_size, this->GetName().c_str(), outputs_desc_size);
@@ -554,7 +554,7 @@ bool OpDescImpl::OpDescGenTensorDescsAreEqual(const OpDescImpl &r_op_desc) const
     const auto &r_in_ge_tensor_desc = r_op_desc.GetInputDesc(i);
     // Determine the connection relationship by GeTensorDesc
     if (!(in_ge_tensor_desc == r_in_ge_tensor_desc)) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "r_op_desc inputdesc(index:%u) not equal to %s inputdesc(index:%u), "
                            "verify failed.",
                            i, this->GetName().c_str(), i);
@@ -568,7 +568,7 @@ bool OpDescImpl::OpDescGenTensorDescsAreEqual(const OpDescImpl &r_op_desc) const
     const auto &out_ge_tensor_desc = this->GetOutputDesc(i);
     const auto &r_out_ge_tensor_desc = r_op_desc.GetOutputDesc(i);
     if (!(out_ge_tensor_desc == r_out_ge_tensor_desc)) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "r_op_desc outputdesc(index:%u) not equal to %s outputdesc(index:%u), "
                            "verify failed.",
                            i, this->GetName().c_str(), i);
@@ -587,14 +587,14 @@ graphStatus OpDescImpl::UpdateInputDesc(const std::string &name, const af::GeTen
     return GRAPH_FAILED;
   }
   if (it->second >= inputs_desc_.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "%u is out of range(0, %zu), check invalid", it->second, inputs_desc_.size());
+    REPORT_INNER_ERR_MSG("E19999", "%u is out of range(0, %zu), check invalid", it->second, inputs_desc_.size());
     GELOGE(GRAPH_FAILED, "[Check][Param] [%u] more than size:%zu of inputs_desc_", it->second, inputs_desc_.size());
     return GRAPH_FAILED;
   }
 
   inputs_desc_[static_cast<uint64_t>(it->second)] = ComGraphMakeShared<GeTensorDesc>(tensor_Desc);
   if (inputs_desc_[static_cast<uint64_t>(it->second)] == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "UpdateInputDesc failed, as malloc shared_ptr failed.");
+    REPORT_INNER_ERR_MSG("E19999", "UpdateInputDesc failed, as malloc shared_ptr failed.");
     GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] UpdateInputDesc failed, as malloc shared_ptr failed.");
     return GRAPH_FAILED;
   }
@@ -608,12 +608,12 @@ bool OpDescImpl::InputIsSet(const std::string &name) const {
   const auto it = input_name_idx_.find(name);
   if (it != input_name_idx_.end()) {
     GE_IF_BOOL_EXEC(it->second >= inputs_desc_.size(),
-                    REPORT_INNER_ERR_MSG("E18888", "input name(%s) id(%u) is out of range(0, %zu), check invalid",
+                    REPORT_INNER_ERR_MSG("E19999", "input name(%s) id(%u) is out of range(0, %zu), check invalid",
                                          name.c_str(), it->second, inputs_desc_.size());
                     GELOGE(GRAPH_FAILED, "[Check][Param] it->second is invalid."); return false);
     const auto tensor_desc = inputs_desc_[static_cast<uint64_t>(it->second)];
     GE_IF_BOOL_EXEC(tensor_desc == nullptr,
-                    REPORT_INNER_ERR_MSG("E18888", "tensor_desc(index:%u) is null.", it->second);
+                    REPORT_INNER_ERR_MSG("E19999", "tensor_desc(index:%u) is null.", it->second);
                     GELOGE(GRAPH_FAILED, "[Check][Param] tensor_desc(index:%u) is null.", it->second); return false);
     const auto dims = tensor_desc->GetShape().GetDims();
     if (dims.size() > 0U) {
@@ -738,13 +738,13 @@ graphStatus OpDescImpl::AddOutputDesc(const af::GeTensorDesc &output_desc) {
 
 graphStatus OpDescImpl::AddOutputDesc(const std::string &name, const af::GeTensorDesc &output_desc) {
   GE_CHK_BOOL_EXEC((output_name_idx_.find(name) == output_name_idx_.end()),
-                   REPORT_INNER_ERR_MSG("E18888", "Output tensor_Desc already exists. name[%s]", name.c_str());
+                   REPORT_INNER_ERR_MSG("E19999", "Output tensor_Desc already exists. name[%s]", name.c_str());
                    return GRAPH_FAILED, "[Check][Param] Output tensor_Desc already exists. name[%s]", name.c_str());
   const int32_t index = static_cast<int32_t>(outputs_desc_.size());
 
   const std::shared_ptr<GeTensorDesc> tensor = ComGraphMakeShared<GeTensorDesc>(output_desc);
   if (tensor == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "AddOutputDesc failed, as malloc shared_ptr failed.");
+    REPORT_INNER_ERR_MSG("E19999", "AddOutputDesc failed, as malloc shared_ptr failed.");
     GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] AddOutputDesc failed, as malloc shared_ptr failed.");
     return GRAPH_FAILED;
   }
@@ -759,12 +759,12 @@ graphStatus OpDescImpl::AddOutputDesc(const std::string &name, const af::GeTenso
 
 graphStatus OpDescImpl::UpdateOutputDesc(const uint32_t index, const af::GeTensorDesc &tensor_Desc) {
   GE_CHK_BOOL_EXEC((index < outputs_desc_.size()),
-                   REPORT_INNER_ERR_MSG("E18888", "param index(%u) is out of range(0, %zu), check invalid", index,
+                   REPORT_INNER_ERR_MSG("E19999", "param index(%u) is out of range(0, %zu), check invalid", index,
                                         outputs_desc_.size());
                    return GRAPH_FAILED, "[Check][Param] The index is invalid. index[%u]", index);
   outputs_desc_[static_cast<uint64_t>(index)] = ComGraphMakeShared<GeTensorDesc>(tensor_Desc);
   if (outputs_desc_[static_cast<uint64_t>(index)] == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "UpdateOutputDesc failed, as malloc shared_ptr failed.");
+    REPORT_INNER_ERR_MSG("E19999", "UpdateOutputDesc failed, as malloc shared_ptr failed.");
     GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] UpdateOutputDesc failed, as malloc shared_ptr failed.");
     return GRAPH_FAILED;
   }
@@ -781,12 +781,12 @@ graphStatus OpDescImpl::UpdateOutputDesc(const std::string &name, const af::GeTe
     return GRAPH_FAILED;
   }
   GE_IF_BOOL_EXEC(it->second >= outputs_desc_.size(),
-                  REPORT_INNER_ERR_MSG("E18888", "output name(%s) idx(%u) is out of range(0, %zu), check invalid",
+                  REPORT_INNER_ERR_MSG("E19999", "output name(%s) idx(%u) is out of range(0, %zu), check invalid",
                                        name.c_str(), it->second, outputs_desc_.size());
                   GELOGE(GRAPH_FAILED, "[Check][Param] it->second is invalid."); return GRAPH_FAILED);
   outputs_desc_[static_cast<uint64_t>(it->second)] = ComGraphMakeShared<GeTensorDesc>(tensor_Desc);
   if (outputs_desc_[static_cast<uint64_t>(it->second)] == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "UpdateOutputDesc failed, as malloc shared_ptr failed.");
+    REPORT_INNER_ERR_MSG("E19999", "UpdateOutputDesc failed, as malloc shared_ptr failed.");
     GELOGE(GRAPH_FAILED, "[Create][GeTensorDesc] UpdateOutputDesc failed, as malloc shared_ptr failed.");
     return GRAPH_FAILED;
   }
@@ -1412,7 +1412,7 @@ const std::map<std::string, uint32_t> &OpDescImpl::GetSubgraphNameIndexes() cons
 graphStatus OpDescImpl::SetSubgraphInstanceName(const size_t index, const std::string &name) {
   GELOGI("Add sub graph instance name is %s, index is %zu", name.c_str(), index);
   if (index >= subgraph_instance_names_.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "Index %zu exceeds the max instance count %zu", index,
+    REPORT_INNER_ERR_MSG("E19999", "Index %zu exceeds the max instance count %zu", index,
                          subgraph_instance_names_.size());
     GELOGE(GRAPH_PARAM_INVALID, "[Check][Param] Index %zu exceeds the max instance count %zu", index,
            subgraph_instance_names_.size());
@@ -1612,7 +1612,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY void OpDesc::SetOpKernelLibName(c
   impl_->SetOpKernelLibName(name);
   const auto ret = AttrUtils::SetStr(this, ATTR_NAME_OP_KERNEL_LIB_NAME, name);
   if (!ret) {
-    REPORT_INNER_ERR_MSG("E18888", "set %s to op failed.", ATTR_NAME_OP_KERNEL_LIB_NAME.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "set %s to op failed.", ATTR_NAME_OP_KERNEL_LIB_NAME.c_str());
     GELOGE(GRAPH_FAILED, "[Set][Str] %s to op failed.", ATTR_NAME_OP_KERNEL_LIB_NAME.c_str());
   }
 }
@@ -2277,20 +2277,20 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY OpDescBuilder &OpDescBuilder::Add
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY OpDescPtr OpDescBuilder::Build() {
   const OpDescPtr op_desc = MakeShared<OpDesc>(name_, type_);
   if (op_desc == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "create opdesc failed, name:%s, type:%s.", name_.c_str(), type_.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "create opdesc failed, name:%s, type:%s.", name_.c_str(), type_.c_str());
     GELOGE(GRAPH_FAILED, "[Create][OpDesc] failed, name:%s, type:%s.", name_.c_str(), type_.c_str());
     return nullptr;
   }
   for (auto &input : inputs_) {
     if (op_desc->AddInputDesc(input.first, input.second) != GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "AddInputDesc failed, op:%s.", name_.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "AddInputDesc failed, op:%s.", name_.c_str());
       GELOGE(GRAPH_FAILED, "[Add][InputDesc] failed, op:%s.", name_.c_str());
       return nullptr;
     }
   }
   for (auto &output : outputs_) {
     if (op_desc->AddOutputDesc(output.first, output.second) != GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "AddOutputDesc failed, op:%s", name_.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "AddOutputDesc failed, op:%s", name_.c_str());
       GELOGE(GRAPH_FAILED, "[Add][OutputDesc] failed, op:%s.", name_.c_str());
       return nullptr;
     }

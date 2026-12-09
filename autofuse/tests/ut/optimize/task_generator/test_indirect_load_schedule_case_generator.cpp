@@ -4675,8 +4675,49 @@ enum class CompositeNormShape {
   kFoldMismatch  // 尾部归约 stride 已折叠但视图声明未收缩：折叠终态与出口视图不一致
 };
 
-af::AscGraph BuildCompositeNormGraph(CompositeNormShape shape) {
-  af::AscGraph graph("indirect_load_composite_norm_ut_graph");
+// 复合 Norm 用例的视图参数（axis / repeat / stride）。leading_singleton 时各视图首部插入 size=1、
+// stride=0 的单元素轴，复现前端 gather 降级产出的 [1, rows, w] 三维视图（gather 轴随之后移一位）。
+struct CompositeNormViews {
+  std::vector<af::AxisId> input_axes;
+  std::vector<af::AxisId> output_axes;
+  std::vector<af::Expression> input_repeats;
+  std::vector<af::Expression> input_strides;
+  std::vector<af::Expression> entry_repeats;
+  std::vector<af::Expression> entry_strides;
+  std::vector<af::Expression> reduced_repeats;
+  std::vector<af::Expression> reduced_strides;
+  std::vector<af::Expression> brc_repeats;
+  std::vector<af::Expression> brc_strides;
+  int64_t gather_axis = 1;
+};
+
+// 复合 Norm 用例的视图变体（配对 Broadcast 输出、归约输入侧的 stride 改写）。
+enum class CompositeNormViewVariant {
+  kDense,                   // 稠密物化（既有形态）
+  kZeroStride,              // 配对 Broadcast 归约轴零步长且 repeat>1：未物化的逻辑广播
+  kNaturalSingletonStride,  // 配对 Broadcast 输出侧单元素轴取自然 stride（SetContiguousView 等接口不置零）
+  kNaturalSingletonEntryStride  // 归约输入侧单元素轴取自然 stride（归约输出侧仍为 0）
+};
+
+// 各视图首部插入单元素轴 s0（repeat=1、stride=0），gather 轴随之后移一位。
+void PrependSingletonAxis(af::AscGraph &graph, CompositeNormViews &views) {
+  const auto s0 = graph.CreateAxis("s0", af::sym::kSymbolOne);
+  const auto prepend = [](auto &view, const auto &prefix) { view.insert(view.begin(), prefix); };
+  prepend(views.input_axes, s0.id);
+  prepend(views.output_axes, s0.id);
+  prepend(views.input_repeats, af::sym::kSymbolOne);
+  prepend(views.input_strides, af::sym::kSymbolZero);
+  prepend(views.entry_repeats, af::sym::kSymbolOne);
+  prepend(views.entry_strides, af::sym::kSymbolZero);
+  prepend(views.reduced_repeats, af::sym::kSymbolOne);
+  prepend(views.reduced_strides, af::sym::kSymbolZero);
+  prepend(views.brc_repeats, af::sym::kSymbolOne);
+  prepend(views.brc_strides, af::sym::kSymbolZero);
+  views.gather_axis = 2;
+}
+
+CompositeNormViews MakeCompositeNormViews(af::AscGraph &graph, const CompositeNormShape shape,
+                                          const bool leading_singleton, const CompositeNormViewVariant variant) {
   const af::Expression rows = graph.CreateSizeVar(2);
   const af::Expression table_w = graph.CreateSizeVar(64);
   const af::Expression entry_w = graph.CreateSizeVar(shape == CompositeNormShape::kAmplified ? 8 : 32);
@@ -4685,77 +4726,108 @@ af::AscGraph BuildCompositeNormGraph(CompositeNormShape shape) {
   const auto x1 = graph.CreateAxis("x1", table_w);
   const auto y0 = graph.CreateAxis("y0", rows);
   const auto y1 = graph.CreateAxis("y1", brc_w);
-  const std::vector<af::AxisId> input_axes = {x0.id, x1.id};
-  const std::vector<af::AxisId> output_axes = {y0.id, y1.id};
-  const std::vector<af::Expression> input_repeats = {rows, table_w};
-  const std::vector<af::Expression> input_strides = {table_w, af::sym::kSymbolOne};
-  const std::vector<af::Expression> entry_repeats = {rows, entry_w};
-  const std::vector<af::Expression> entry_strides = {entry_w, af::sym::kSymbolOne};
-  const std::vector<af::Expression> reduced_repeats = {rows, af::sym::kSymbolOne};
-  const std::vector<af::Expression> reduced_strides = {af::sym::kSymbolOne, af::sym::kSymbolZero};
-  const std::vector<af::Expression> brc_repeats = {rows, brc_w};
-  const std::vector<af::Expression> brc_strides = {brc_w, af::sym::kSymbolOne};
+  CompositeNormViews views;
+  views.input_axes = {x0.id, x1.id};
+  views.output_axes = {y0.id, y1.id};
+  views.input_repeats = {rows, table_w};
+  views.input_strides = {table_w, af::sym::kSymbolOne};
+  views.entry_repeats = {rows, entry_w};
+  views.entry_strides = {entry_w, af::sym::kSymbolOne};
+  views.reduced_repeats = {rows, af::sym::kSymbolOne};
+  views.reduced_strides = {af::sym::kSymbolOne, af::sym::kSymbolZero};
+  views.brc_repeats = {rows, brc_w};
+  views.brc_strides = {brc_w, af::sym::kSymbolOne};
+  if (leading_singleton) {
+    PrependSingletonAxis(graph, views);
+    if (variant == CompositeNormViewVariant::kNaturalSingletonEntryStride) {
+      views.entry_strides.front() = views.entry_repeats[1] * views.entry_strides[1];
+      views.brc_strides.front() = views.brc_repeats[1] * views.brc_strides[1];
+    }
+  }
+  return views;
+}
 
-  af::ascir_op::Data x("x", graph);
-  x.ir_attr.SetIndex(0);
-  SetNodeView(x, af::DT_FLOAT16, input_axes, input_repeats, input_strides);
-  af::ascir_op::Load input_load("input_load");
-  input_load.x = x.y;
-  SetNodeView(input_load, af::DT_FLOAT16, input_axes, input_repeats, input_strides);
-  af::ascir_op::Data index("index", graph);
-  index.ir_attr.SetIndex(1);
-  SetNodeView(index, af::DT_INT32, output_axes, entry_repeats, entry_strides);
-  af::ascir_op::Load index_load("index_load");
-  index_load.x = index.y;
-  SetNodeView(index_load, af::DT_INT32, output_axes, entry_repeats, entry_strides);
-  af::ascir_op::IndirectLoad indirect_load("indirect_load");
-  indirect_load.x1 = input_load.y;
-  indirect_load.x2 = index_load.y;
-  indirect_load.ir_attr.SetAxis(1);
-  SetNodeView(indirect_load, af::DT_FLOAT16, output_axes, entry_repeats, entry_strides);
+// 配对 Broadcast（sum1→broadcast）的输出 stride：按用例需要改写为未物化的逻辑广播（归约轴零步长、
+// repeat>1），或前置单元素轴取自然 stride。
+std::vector<af::Expression> PairedBroadcastStrides(const CompositeNormViews &views,
+                                                   const CompositeNormViewVariant variant) {
+  std::vector<af::Expression> strides = views.brc_strides;
+  if (variant == CompositeNormViewVariant::kZeroStride) {
+    strides.back() = af::sym::kSymbolZero;
+  } else if (variant == CompositeNormViewVariant::kNaturalSingletonStride) {
+    strides.front() = views.brc_repeats[1] * views.brc_strides[1];
+  }
+  return strides;
+}
 
-  af::ascir_op::Sum sum1("sum1");
-  sum1.x = indirect_load.y;
-  sum1.attr.api.compute_type = af::ComputeType::kComputeReduce;
-  sum1.attr.sched.axis = output_axes;
-  SetNodeView(sum1, af::DT_FLOAT16, output_axes, reduced_repeats, reduced_strides);
-  af::ascir_op::Broadcast broadcast("broadcast");
-  broadcast.x = sum1.y;
-  SetNodeView(broadcast, af::DT_FLOAT16, output_axes, brc_repeats, brc_strides);
-  af::ascir_op::Abs abs_op("abs_op");
-  abs_op.x = broadcast.y;
-  SetVectorApi(abs_op);
-  SetNodeView(abs_op, af::DT_FLOAT16, output_axes, brc_repeats, brc_strides);
+// 尾部阶段：kEquality 为第二组 R→B→E 后满宽落盘（入口==出口）；其余形态尾部归约直连 Store。
+// kFoldMismatch：stride 已折叠（a1 stride 为 0）但视图声明保持满宽，与折叠终态矛盾，候选必须被拒。
+void AddCompositeNormTail(const CompositeNormShape shape, const CompositeNormViews &views, af::ascir_op::Abs &abs_op) {
   af::ascir_op::Sum sum2("sum2");
   sum2.x = abs_op.y;
   sum2.attr.api.compute_type = af::ComputeType::kComputeReduce;
-  sum2.attr.sched.axis = output_axes;
+  sum2.attr.sched.axis = views.output_axes;
   af::ascir_op::Broadcast tail_broadcast("tail_broadcast");
   af::ascir_op::Abs tail_abs("tail_abs");
   af::ascir_op::Store store("store");
   if (shape == CompositeNormShape::kEquality) {
     // 第二阶段同样 R→B 配对，Elementwise 后满宽落盘：入口==出口。
-    SetNodeView(sum2, af::DT_FLOAT16, output_axes, reduced_repeats, reduced_strides);
+    SetNodeView(sum2, af::DT_FLOAT16, views.output_axes, views.reduced_repeats, views.reduced_strides);
     tail_broadcast.x = sum2.y;
-    SetNodeView(tail_broadcast, af::DT_FLOAT16, output_axes, brc_repeats, brc_strides);
+    SetNodeView(tail_broadcast, af::DT_FLOAT16, views.output_axes, views.brc_repeats, views.brc_strides);
     tail_abs.x = tail_broadcast.y;
     SetVectorApi(tail_abs);
-    SetNodeView(tail_abs, af::DT_FLOAT16, output_axes, brc_repeats, brc_strides);
+    SetNodeView(tail_abs, af::DT_FLOAT16, views.output_axes, views.brc_repeats, views.brc_strides);
     store.x = tail_abs.y;
-    SetNodeView(store, af::DT_FLOAT16, output_axes, brc_repeats, brc_strides);
+    SetNodeView(store, af::DT_FLOAT16, views.output_axes, views.brc_repeats, views.brc_strides);
   } else {
-    // 尾部归约直连 Store。kFoldMismatch：stride 已折叠（a1 stride 为 0）但视图
-    // 声明保持满宽，与折叠终态矛盾，候选必须被拒。
+    // 尾部归约直连 Store。
     const bool mismatch = shape == CompositeNormShape::kFoldMismatch;
-    const std::vector<af::Expression> tail_repeats = mismatch ? brc_repeats : reduced_repeats;
-    SetNodeView(sum2, af::DT_FLOAT16, output_axes, tail_repeats, reduced_strides);
+    const std::vector<af::Expression> tail_repeats = mismatch ? views.brc_repeats : views.reduced_repeats;
+    SetNodeView(sum2, af::DT_FLOAT16, views.output_axes, tail_repeats, views.reduced_strides);
     store.x = sum2.y;
-    SetNodeView(store, af::DT_FLOAT16, output_axes, tail_repeats, reduced_strides);
+    SetNodeView(store, af::DT_FLOAT16, views.output_axes, tail_repeats, views.reduced_strides);
   }
   af::ascir_op::Output output("output");
   output.x = store.y;
   output.ir_attr.SetIndex(0);
-  SetNodeView(output, af::DT_FLOAT16, output_axes, *store.y.repeats, *store.y.strides);
+  SetNodeView(output, af::DT_FLOAT16, views.output_axes, *store.y.repeats, *store.y.strides);
+}
+
+af::AscGraph BuildCompositeNormGraph(CompositeNormShape shape, const bool leading_singleton = false,
+                                     const CompositeNormViewVariant variant = CompositeNormViewVariant::kDense) {
+  af::AscGraph graph("indirect_load_composite_norm_ut_graph");
+  const auto views = MakeCompositeNormViews(graph, shape, leading_singleton, variant);
+  af::ascir_op::Data x("x", graph);
+  x.ir_attr.SetIndex(0);
+  SetNodeView(x, af::DT_FLOAT16, views.input_axes, views.input_repeats, views.input_strides);
+  af::ascir_op::Load input_load("input_load");
+  input_load.x = x.y;
+  SetNodeView(input_load, af::DT_FLOAT16, views.input_axes, views.input_repeats, views.input_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, views.output_axes, views.entry_repeats, views.entry_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, views.output_axes, views.entry_repeats, views.entry_strides);
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index_load.y;
+  indirect_load.ir_attr.SetAxis(views.gather_axis);
+  SetNodeView(indirect_load, af::DT_FLOAT16, views.output_axes, views.entry_repeats, views.entry_strides);
+  af::ascir_op::Sum sum1("sum1");
+  sum1.x = indirect_load.y;
+  sum1.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  sum1.attr.sched.axis = views.output_axes;
+  SetNodeView(sum1, af::DT_FLOAT16, views.output_axes, views.reduced_repeats, views.reduced_strides);
+  af::ascir_op::Broadcast broadcast("broadcast");
+  broadcast.x = sum1.y;
+  SetNodeView(broadcast, af::DT_FLOAT16, views.output_axes, views.brc_repeats, PairedBroadcastStrides(views, variant));
+  af::ascir_op::Abs abs_op("abs_op");
+  abs_op.x = broadcast.y;
+  SetVectorApi(abs_op);
+  SetNodeView(abs_op, af::DT_FLOAT16, views.output_axes, views.brc_repeats, views.brc_strides);
+  AddCompositeNormTail(shape, views, abs_op);
   return graph;
 }
 
@@ -4780,6 +4852,9 @@ void ExpectCompositeNormStages(af::AscGraph &graph, size_t expected_stages) {
     EXPECT_EQ(norm_info.stages.size(), expected_stages);
     EXPECT_EQ(norm_info.stages[0UL].reduce_node_name, "sum1");
     EXPECT_EQ(norm_info.stages[1UL].reduce_node_name, "sum2");
+    for (const auto &stage : norm_info.stages) {
+      EXPECT_EQ(stage.reduced_axes.size(), 1UL);  // 仅归约轴，退化轴不计入
+    }
   }
   EXPECT_GE(composite_cnt, 1UL);
 }
@@ -4804,9 +4879,45 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionFoldsAmplifiedBro
   ExpectCompositeNormStages(graph, 2UL);
 }
 
-// 复合 Norm 区域视图折叠：区域链路折叠终态与出口视图不一致时必须拒绝。
-TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionRejectsFoldMismatchView) {
-  auto graph = BuildCompositeNormGraph(CompositeNormShape::kFoldMismatch);
+// 复合 Norm 区域前置 size=1 轴：前端 gather 降级会在视图前插入 stride=0 的单元素 gather
+// 轴，它不是广播恢复轴；同轴判定若把它计入，Reduce/Broadcast 轴数恒不等，全部模板
+// 候选被拒、整图 Optimize fail（动态 fuzz 用例 afError 即此形态）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionIgnoresLeadingSingletonAxis) {
+  for (const CompositeNormShape shape : {CompositeNormShape::kEquality, CompositeNormShape::kTailShrink}) {
+    auto graph = BuildCompositeNormGraph(shape, true);
+    ExpectCompositeNormStages(graph, 2UL);
+  }
+}
+
+// 单元素轴取自然 stride（SetContiguousView 等接口对 size=1 维不置零）：配对 Broadcast 输入侧该轴
+// stride=0、输出 repeat 仍为 1，按 repeat 判定同样不计为广播恢复轴。
+TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionIgnoresSingletonAxisWithNaturalStride) {
+  for (const CompositeNormShape shape : {CompositeNormShape::kEquality, CompositeNormShape::kTailShrink}) {
+    auto graph = BuildCompositeNormGraph(shape, true, CompositeNormViewVariant::kNaturalSingletonStride);
+    ExpectCompositeNormStages(graph, 2UL);
+  }
+}
+
+// 配对 Broadcast 为未物化的逻辑广播（归约轴输出 stride=0 且 repeat>1）：它仍是真实的广播恢复轴，
+// 同轴判定只豁免输出 repeat==1 的单元素轴，不得因输出零步长而漏计。
+TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionKeepsZeroStrideBroadcastPair) {
+  for (const CompositeNormShape shape : {CompositeNormShape::kEquality, CompositeNormShape::kTailShrink}) {
+    auto graph = BuildCompositeNormGraph(shape, false, CompositeNormViewVariant::kZeroStride);
+    ExpectCompositeNormStages(graph, 2UL);
+  }
+}
+
+// 退化轴的自然 stride 落在归约输入侧（SetContiguousView 等接口对 size=1 维不置零，归约输出侧仍为 0）：
+// CalcReduceAxes 会把该轴计为归约轴，Reduce 侧须与 Broadcast 侧按同一判据剔除退化轴，否则轴数不等误拒。
+TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionIgnoresSingletonAxisOnReduceInput) {
+  for (const CompositeNormShape shape : {CompositeNormShape::kEquality, CompositeNormShape::kTailShrink}) {
+    auto graph = BuildCompositeNormGraph(shape, true, CompositeNormViewVariant::kNaturalSingletonEntryStride);
+    ExpectCompositeNormStages(graph, 2UL);
+  }
+}
+
+// 不得产出复合 Norm 候选：Generate 成功，但没有任何候选被标注为通用复合区域。
+void ExpectNoCompositeNorm(af::AscGraph &graph) {
   optimize::IndirectLoadScheduleCaseGenerator generator;
   std::vector<af::AscGraph> graphs;
   std::vector<std::string> score_functions;
@@ -4819,6 +4930,18 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionRejectsFoldMismat
       EXPECT_NE(norm_info.kind, ascgen_utils::norm::NormInfo::Kind::kGenericComposite);
     }
   }
+}
+
+// 复合 Norm 区域视图折叠：区域链路折叠终态与出口视图不一致时必须拒绝。
+TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionRejectsFoldMismatchView) {
+  auto graph = BuildCompositeNormGraph(CompositeNormShape::kFoldMismatch);
+  ExpectNoCompositeNorm(graph);
+}
+
+// 单元素轴豁免不放宽折叠一致性守卫：kFoldMismatch 带前置单元素轴时同样拒绝。
+TEST(IndirectLoadScheduleCaseGeneratorTest, CompositeNormRegionRejectsFoldMismatchWithLeadingSingletonAxis) {
+  auto graph = BuildCompositeNormGraph(CompositeNormShape::kFoldMismatch, true);
+  ExpectNoCompositeNorm(graph);
 }
 
 // 模板候选全部被拒（节点未标注模板）时，节点存在不等于模板接管：

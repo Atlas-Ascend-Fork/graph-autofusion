@@ -66,3 +66,11 @@ Evaluate every sample with the same complete coefficients. Metrics from other mo
 Independent measured accuracy for this parameter combination is not archived; old error tables and figures are excluded.
 
 See [experiment conventions](../exploration/experiment_conventions_en.md) and the [case guide](../cases_en.md).
+
+## FP32 transpose with UB row padding
+
+`kHighCoreDensePaddedTranspose` extends `ApplyDensePaddedNddma`. The representative graph transforms contiguous `[4992,64]` to `[128,39,2,32]`, then uses two Permutes and a contiguous Clone to produce `[128,2,32,39]`. The fast transfer transposes the last axes during GM-to-UB copy and pads each 39-element UB row to 40. A 2D plane has dimensions `[64,39]`, GM strides `[1,64]`, and UB strides `[40,1]`.
+
+The existing model covers 32–56 active cores. The independent extension covers 60–64 cores, 48–64 rows, valid width 37–43, no GM row gap and 32-byte-aligned UB rows: `354.5415868065 + 0.2420964395*elements` cycles. At 64 cores, the representative descriptor measured about 948 cycles versus 959 predicted. Holdout errors are 7.48% and 5.22% at 60 and 64 cores. Cores 57–59 and other layouts retain the old model; device template identity and APIs are unchanged.
+
+[Synthetic cases](cases-dense-padded-core-range.csv) cover 48/56 control cores and 60/64 training and holdout cores with rotating GM addresses and normal L2 hint. The [NDDMA runner](../../../../../../tools/modeling/v35/nddma/README_en.md#batch-models) experiment `dense_padded_2d` recollects and fits; [reproduction](../../../../../../tools/modeling/v35/dma/reproduce_transpose_copy.py) uses `twin_893b` to compare default and PGO, accuracy and profiling.

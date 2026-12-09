@@ -1353,13 +1353,16 @@ LogicalResult registerArithmeticBinaryImplementations(ImplementationRegistry &re
 // `MicroAPI::Adds` / `Maxs` / `Mins` 的循环，接法与 `floor_div.tensor.extend_reg_base` 相同。与
 // `registerArithmeticScalarImplementations` 里的 `*.tensor_scalar.reg_base` 三行按 dtype
 // 互斥，所以选择层不需要优先级。
+// `TmpBufferUse::Unused`：legacy 的 v2 实现在这两种 dtype 上同样不走连续 `Adds`，而是把标量
+// `Duplicate` 到一块与输出等长的 tmp buffer 再调张量版接口，调度经 `CalcTmpBufSize` 分出这一块。
+// 包装的调用不收它——函数签名里有 tmp，调用里没有，与比较算子的 reg 侧同一档。
 LogicalResult registerUnsignedScalarArithmeticImplementations(ImplementationRegistry &registry) {
   constexpr uint32_t unsignedScalarTypes = kUI16 | kUI32;
-  if (failed(registerBinary<AddOp, ascendc::AddsExtendRegBaseOp, ScalarOperand::Any>(
+  if (failed(registerBinary<AddOp, ascendc::AddsExtendRegBaseOp, ScalarOperand::Any, TmpBufferUse::Unused>(
           registry, "add.tensor_scalar.extend_reg_base", ApiFamily::RegBased, unsignedScalarTypes)) ||
-      failed(registerBinary<MaximumOp, ascendc::MaxsExtendRegBaseOp, ScalarOperand::Any>(
+      failed(registerBinary<MaximumOp, ascendc::MaxsExtendRegBaseOp, ScalarOperand::Any, TmpBufferUse::Unused>(
           registry, "maximum.tensor_scalar.extend_reg_base", ApiFamily::RegBased, unsignedScalarTypes)) ||
-      failed(registerBinary<MinimumOp, ascendc::MinsExtendRegBaseOp, ScalarOperand::Any>(
+      failed(registerBinary<MinimumOp, ascendc::MinsExtendRegBaseOp, ScalarOperand::Any, TmpBufferUse::Unused>(
           registry, "minimum.tensor_scalar.extend_reg_base", ApiFamily::RegBased, unsignedScalarTypes))) {
     return failure();
   }

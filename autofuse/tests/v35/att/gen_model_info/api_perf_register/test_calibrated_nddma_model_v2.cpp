@@ -695,6 +695,20 @@ TEST(CalibratedNddmaModelV2, DensePaddedTransposeUsesMeasuredFp32DescriptorDomai
   ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(52), result), af::SUCCESS);
   EXPECT_EQ(result.model_name, model);
   EXPECT_NEAR(GetNddmaConstCycles(result.cycles), 916.02061683, 1e-5);
+  constexpr const char *high_core = "NDDMA_ND_MULTICORE_HIGH_CORE_DENSE_PADDED_FP32_V1";
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(64), result), af::SUCCESS);
+  EXPECT_EQ(result.model_name, high_core);
+  EXPECT_NEAR(GetNddmaConstCycles(result.cycles), 958.8142990175, 1e-5);
+  for (const auto cores : {57, 59, 65}) {
+    ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(cores), result), af::SUCCESS);
+    EXPECT_NE(result.model_name, model);
+    EXPECT_NE(result.model_name, high_core);
+  }
+
+  auto gm_gap = descriptor;
+  gm_gap.input_strides[1] = CreateExpr(72);
+  ASSERT_EQ(EvaluateNddmaModel(gm_gap, "float32", CreateExpr(64), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, high_core);
 
   auto packed = descriptor;
   packed.output_dims[1] = CreateExpr(40);

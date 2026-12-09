@@ -199,14 +199,20 @@ af::Status RefreshCommonUbExprContext(const af::AscGraph &graph, ModelInfo &mode
 }
 }  // namespace
 
-static void FillInt64ReadCachePolicy(const af::AscGraph &graph, const ascir::GmTensorSizes &sizes,
-                                     std::vector<NodeInfo> &nodes) {
+static void FillReadCachePolicy(const af::AscGraph &graph, const ascir::GmTensorSizes &sizes,
+                                std::vector<NodeInfo> &nodes) {
   std::optional<int64_t> l2_size;
+  int64_t static_gm_bytes = 0;
+  const bool has_static_gm_working_set = sizes.total_size.GetConstValue(static_gm_bytes) && static_gm_bytes > 0;
   for (auto &node : nodes) {
     const auto &read = node.node_ptr;
     if (read == nullptr || (!af::ops::IsOps<af::ascir_op::Load>(read) && !af::ops::IsOps<af::ascir_op::Nddma>(read)) ||
-        read->outputs().size() != 1U || read->outputs[0].attr.dtype != ge::DT_INT64 ||
-        read->GetInDataNodesSize() != 1U) {
+        read->outputs().size() != 1U || read->GetInDataNodesSize() != 1U) {
+      continue;
+    }
+    const auto dtype = read->outputs[0].attr.dtype;
+    const bool is_static_fp32_read = dtype == ge::DT_FLOAT && has_static_gm_working_set;
+    if (dtype != ge::DT_INT64 && !is_static_fp32_read) {
       continue;
     }
     const auto input = std::dynamic_pointer_cast<af::AscNode>(*read->GetInDataNodes().begin());
@@ -220,7 +226,10 @@ static void FillInt64ReadCachePolicy(const af::AscGraph &graph, const ascir::GmT
       }
       l2_size = capacity;
     }
-    node.bypass_input_l2 = optimize::L2CacheHintManager::GetStaticInputBypass(sizes, graph, input, *l2_size);
+    // Cache-resident FP32 calibrations require a proven working set; larger sets stay unknown.
+    if (!is_static_fp32_read || static_gm_bytes <= *l2_size) {
+      node.bypass_input_l2 = optimize::L2CacheHintManager::GetStaticInputBypass(sizes, graph, input, *l2_size);
+    }
   }
 }
 
@@ -244,7 +253,7 @@ static af::Status GenerateSingleModelInfoWithContext(const af::AscGraph &graph, 
     node_info.is_cv_ub_fusion = is_cv_ub_fusion;
   }
   if (gm_sizes != nullptr) {
-    FillInt64ReadCachePolicy(graph, *gm_sizes, tuning_space->node_infos);
+    FillReadCachePolicy(graph, *gm_sizes, tuning_space->node_infos);
   }
   // step2: get basic expr constraint
   att::GenerateTilingExpr tiling_expr(tuning_space);

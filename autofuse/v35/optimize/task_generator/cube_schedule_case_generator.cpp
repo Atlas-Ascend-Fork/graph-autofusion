@@ -971,13 +971,13 @@ Status RewriteCubeConsumerInput(const af::AscNodePtr &node, const af::AscNodePtr
                                 const af::AscNodePtr &load_node) {
   for (const auto &out_anchor : node->GetAllOutDataAnchors()) {
     GE_CHK_BOOL_EXEC(out_anchor != nullptr,
-                     REPORT_INNER_ERR_MSG("E18888", "out data anchor is null, node:%s.", node->GetName().c_str());
+                     REPORT_INNER_ERR_MSG("E19999", "out data anchor is null, node:%s.", node->GetName().c_str());
                      return af::GRAPH_FAILED, "[Check][Param] Out data anchor is null, node:%s",
                             node->GetName().c_str());
     for (const auto &peer_in_anchor : out_anchor->GetPeerInDataAnchors()) {
       GE_CHECK_NOTNULL(peer_in_anchor);
       GE_CHK_BOOL_EXEC(peer_in_anchor->GetOwnerNodeBarePtr() != nullptr,
-                       REPORT_INNER_ERR_MSG("E18888", "Peer in node:%s is null", node->GetName().c_str());
+                       REPORT_INNER_ERR_MSG("E19999", "Peer in node:%s is null", node->GetName().c_str());
                        return af::GRAPH_FAILED, "Peer in node:%s is null", node->GetName().c_str());
       if (peer_in_anchor->GetOwnerNodeBarePtr()->GetName() == cube_node->GetName()) {
         // remove src->dst

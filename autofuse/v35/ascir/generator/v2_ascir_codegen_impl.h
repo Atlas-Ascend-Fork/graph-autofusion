@@ -3368,7 +3368,53 @@ class SubAscIrCodegenImplV2 : public AscIrCodegenV2 {
   }
 };
 
-class AddAscIrCodegenImplV2 : public AscIrCodegenV2 {
+namespace {
+// v2 芯片的基础库中，标量版二元接口（Adds/Maxs/Mins）支持的 dtype；张量版接口在此基础上还支持
+// uint16、uint32。列表与基础库实现中的静态断言一致
+// （impl/basic_api/dav_3510/kernel_operator_vec_binary_scalar_impl.h）。
+bool IsV2ScalarBinaryDtypeSupported(const AscNode &node) {
+  static const std::set<ge::DataType> kSupportedDtypes{
+      ge::DataType::DT_INT8,  ge::DataType::DT_UINT8, ge::DataType::DT_FLOAT16,
+      ge::DataType::DT_BF16,  ge::DataType::DT_FLOAT, ge::DataType::DT_INT16,
+      ge::DataType::DT_INT32, ge::DataType::DT_INT64, ge::DataType::DT_UINT64};
+  AscNodeOutputs node_outputs = node.outputs;
+  return kSupportedDtypes.count(node_outputs[0].attr.dtype) > 0UL;
+}
+
+// 张量与标量运算改走张量版接口时，需要一块与输出等长的临时缓冲存放展开后的标量。
+// 两个输入都是标量时不经过张量版接口，无需申请
+std::vector<std::unique_ptr<TmpBufDesc>> CalcScalarBinaryTmpBufSize(const AscNode &node) {
+  const bool is_tensor_scalar_binary =
+      IsAnyInputNodeScalar(node) && !(IsNodeFirstInputScalar(node) && IsNodeSecondInputScalar(node));
+  if (!is_tensor_scalar_binary || IsV2ScalarBinaryDtypeSupported(node)) {
+    return {};
+  }
+  AscNodeOutputs node_outputs = node.outputs;
+  const auto &output = node_outputs[0].attr;
+  af::Expression elems = af::sym::kSymbolOne;
+  for (const auto &repeat : output.repeats) {
+    elems = elems * repeat;
+  }
+  std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_descs;
+  tmp_buf_descs.emplace_back(std::make_unique<TmpBufDesc>(TmpBufDesc{
+      af::sym::Align(elems * af::Symbol(static_cast<int64_t>(ge::GetSizeByDataType(output.dtype))), 32U), -1L}));
+  return tmp_buf_descs;
+}
+}  // namespace
+
+// 标量版接口的 dtype 支持范围小于算子登记范围的二元算子（v2 芯片）：dtype 不受支持时改走张量版接口，
+// 并申请存放展开后标量的临时缓冲
+class ScalarDtypeLimitedBinaryAscIrCodegenImplV2 : public AscIrCodegenV2 {
+ public:
+  [[nodiscard]] bool IsScalarInputDtypeSupported(const AscNode &node) const override {
+    return IsV2ScalarBinaryDtypeSupported(node);
+  }
+  [[nodiscard]] std::vector<std::unique_ptr<TmpBufDesc>> CalcTmpBufSize(const AscNode &node) override {
+    return CalcScalarBinaryTmpBufSize(node);
+  }
+};
+
+class AddAscIrCodegenImplV2 : public ScalarDtypeLimitedBinaryAscIrCodegenImplV2 {
  public:
   [[nodiscard]] std::string GetApiCallName() const override {
     return "BinaryApiCall";
@@ -3420,6 +3466,7 @@ class AddAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/kernel_operator_vec_binary_intf.h",
         "basic_api/kernel_operator_vec_binary_scalar_intf.h",
+        "basic_api/kernel_operator_vec_duplicate_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
     };
   }
@@ -3589,7 +3636,7 @@ class TrueDivAscIrCodegenImplV2 : public AscIrCodegenV2 {
   }
 };
 
-class MinimumAscIrCodegenImplV2 : public AscIrCodegenV2 {
+class MinimumAscIrCodegenImplV2 : public ScalarDtypeLimitedBinaryAscIrCodegenImplV2 {
  public:
   [[nodiscard]] std::string GetApiCallName() const override {
     return "BinaryApiCall";
@@ -3645,6 +3692,7 @@ class MinimumAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/kernel_operator_vec_binary_intf.h",
         "basic_api/kernel_operator_vec_binary_scalar_intf.h",
+        "basic_api/kernel_operator_vec_duplicate_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
     };
   }
@@ -3655,7 +3703,7 @@ class MinimumAscIrCodegenImplV2 : public AscIrCodegenV2 {
   }
 };
 
-class MaximumAscIrCodegenImplV2 : public AscIrCodegenV2 {
+class MaximumAscIrCodegenImplV2 : public ScalarDtypeLimitedBinaryAscIrCodegenImplV2 {
  public:
   [[nodiscard]] std::string GetApiCallName() const override {
     return "BinaryApiCall";
@@ -3713,6 +3761,7 @@ class MaximumAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/kernel_operator_vec_binary_intf.h",
         "basic_api/kernel_operator_vec_binary_scalar_intf.h",
+        "basic_api/kernel_operator_vec_duplicate_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
     };
   }

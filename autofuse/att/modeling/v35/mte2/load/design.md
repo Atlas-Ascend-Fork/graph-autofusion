@@ -28,6 +28,30 @@ UT 入口为 `UTestAscirPerfV2.TestSmallDmaCalibratedDomains`、`TestAlignedSing
 
 窄行 UT 为 `UTestAscirPerfV2.TestNarrowLoopLoadDescriptorDomain`。独立采样、冻结参数、域外尾块控制及复现索引见 [窄行报告](results/pr2921-d68/report.md)。
 
-上板采集与复现见 [DMA 建模采集工程](../../../../../tools/modeling/v35/dma/README.md)。
+上板采集、实验映射及离线复算见 [Load 批跑入口](../../../../../tools/modeling/v35/load/README.md)。
 
 较大稠密窄行普通 Load 使用独立拟合的 `AlignedDenseBulkPayload`，沿用相同公式。训练、留出、冻结后新增留出及普通 Load／LoopMode／NDDMA 对照见[报告](results/dense-bulk-v1/report.md)。其他 dtype、单行、跨距和 LoopMode 保持原模型。域内、边界及回退由 `TestAlignedDenseBulkLoadKeepsPhysicalDescriptorDomain` 覆盖。
+
+## FP32 Compact Load 工作集校准
+
+两条融合路径都可在搬入时整理成连续 UB，避免后续单独做 VEC 转置。
+
+| 合成图 | GM 单次搬运 | UB 视图与后续运算 |
+| --- | --- | --- |
+| 将 `[150,512,8]` 转成 `[512,150,8]` 后乘标量 | 128–192 行，每行 32 B，行距 16 KiB | 每行连续放入 UB，乘标量后写回 |
+| 将 `[19200,96]` 加 bias，再按三路各 32 元素重新排布 | 256–384 行，每行 128 B，行距 384 B | Compact 搬入数据，NDDMA 广播 bias，逐元素 Add 后写回 |
+
+估值只覆盖 Codegen 发出的单条 Compact Load、无额外硬件或软件循环、UB 无行间隙、
+60–64 个活跃核的情况。生产流程要求输入来自 Data，融合核的静态 GM 工作集可放入设备 L2，
+缓存策略已判定为默认 hint。工作集未知、超过容量或其他描述符沿用原有估值。
+
+用同一地址重复调用，按 `K=1,2,4,10` 的 MTE2 周期斜率拟合每次调用成本。
+令 `r` 为行数，32 B 行使用 `18.261 + 2.33367 × r` cycles，128 B 行使用
+`61.3204 + 2.56841 × r` cycles。对应留出点误差约 0.8% 和 0.7%。
+轮换 GM 地址的对照下，两个目标描述符分别约 1452、3480 cycles，表明公式依赖局部性。
+
+[批跑入口](../../../../../tools/modeling/v35/load/README.md)中的
+`compact_short_row` 和 `compact_packed_row` 分别读取
+[32 B 用例](cases-compact-short-row.csv)和 [128 B 用例](cases-compact-packed-row.csv)，
+完成写回校验、采集和拟合。[端到端脚本](../../../../../tools/modeling/v35/dma/reproduce_transpose_copy.py)
+使用 `sas_22a74` 和 `sas_f83` 验证原模型、PGO 和新默认的选择、精度和 kernel 耗时。

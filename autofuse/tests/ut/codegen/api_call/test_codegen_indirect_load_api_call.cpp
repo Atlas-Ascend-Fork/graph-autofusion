@@ -2186,10 +2186,10 @@ TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionEmbeddingDynamicEmitsDualOff
 
   // 动态符号步长 → 基础宽度为 u64。
   ASSERT_NE(def.find("struct IndirectLoadSimtBody_"), std::string::npos);
-  // 双发：u64/u32 两套 body 均存在（body 名 = 前缀 + 节点 valid name + 后缀）。
-  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_u64"), std::string::npos)
+  // 双发：u64/u32 两套 body 均存在（body 名 = 前缀 + 节点 valid name + 路由后缀 + 宽度后缀）。
+  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_gm_output_emb_u64"), std::string::npos)
       << "dual emission must define the uint64 body variant.";
-  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_gm_output_emb_u32"), std::string::npos)
       << "dual emission must define the uint32 body variant.";
 }
 
@@ -2316,9 +2316,9 @@ TEST(IndirectLoadApiCallTest, GenerateSimtEmbeddingInvocationSelectsOffsetWidthA
   }
   EXPECT_NE(result.find("indirect_load_simt_use_u32"), std::string::npos)
       << "dynamic embedding must pick the offset width at runtime.";
-  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_gm_output_emb_u32"), std::string::npos)
       << "the u32 instance must be instantiated at the call site.";
-  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_u64"), std::string::npos)
+  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_gm_output_emb_u64"), std::string::npos)
       << "the u64 fallback instance must be instantiated at the call site.";
   EXPECT_NE(result.find("<= 0x7FFFFFFFULL"), std::string::npos)
       << "the runtime guard must bound every view by INT32_MAX.";
@@ -2337,7 +2337,9 @@ TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionEmbeddingStaticKeepsSingleBo
   std::string def;
   GenerateSimtEmbeddingFuncDefinition(g, def);
 
-  EXPECT_EQ(def.find("IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_gm_output_emb"), std::string::npos)
+      << "static shapes must keep the single GM-output body.";
+  EXPECT_EQ(def.find("IndirectLoadSimtBody_indirect_load_gm_output_emb_u32"), std::string::npos)
       << "static shapes must not emit a dual body.";
   EXPECT_EQ(def.find("use_u32"), std::string::npos) << "static shapes must not emit a runtime width switch.";
 }
@@ -2410,7 +2412,7 @@ TEST(IndirectLoadApiCallTest, GenerateSimtEmbeddingDualOutputChainsStillDualEmit
   }
   EXPECT_NE(result.find("indirect_load_simt_use_u32"), std::string::npos)
       << "dual output chains must still dual emit (the per-chain span guard decides at runtime).";
-  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_gm_output_g2_emb_u32"), std::string::npos)
       << "the u32 instance must exist for dual-chain embedding.";
   // 两条 GM 链均须接线发射（tensor_id 2 与 12 的目标存在性；guard 逐链计项见上）。
   EXPECT_NE(result.find("global_2"), std::string::npos) << "the first GM chain must stay wired.";
@@ -2444,9 +2446,9 @@ TEST(IndirectLoadApiCallTest, GenerateSimtEmbeddingPostReduceStillDualEmits) {
         << "post-reduce must not affect the kEmbedding classification.";
     ASSERT_TRUE(semantic_meta.simt.has_post_reduce) << "the graph must lower as a post-reduce candidate.";
   }
-  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_u64"), std::string::npos)
+  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_post_reduce_emb_u64"), std::string::npos)
       << "post-reduce candidates must keep the uint64 body.";
-  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(def.find("struct IndirectLoadSimtBody_indirect_load_post_reduce_emb_u32"), std::string::npos)
       << "post-reduce candidates must dual emit (exclusion narrowed to prepass-active only).";
 }
 
@@ -2510,7 +2512,7 @@ TEST(IndirectLoadApiCallTest, GenerateSimtEmbeddingPaddedInputStillDualEmits) {
   ASSERT_EQ(call.Generate(tpipe, {outer_tb}, result), af::SUCCESS);
   EXPECT_NE(result.find("indirect_load_simt_use_u32"), std::string::npos)
       << "padded input must still dual emit (the true-span guard decides at runtime).";
-  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_u32"), std::string::npos)
+  EXPECT_NE(result.find("IndirectLoadSimtBody_indirect_load_gm_output_emb_u32"), std::string::npos)
       << "the u32 instance must exist for padded inputs.";
   // guard 表达式含物理行距因子：跨度 = (s0−1)×256 + (s1−1)×1 —— 256 字面量出现即证
   // 上界按 stride 计算（元素总数版本的乘积中不出现 256）。
@@ -2846,6 +2848,122 @@ TEST(IndirectLoadApiCallTest, GenerateSimtOutputMapsBroadcastLoadToColumn) {
 
 // A post-Reduce SIMT region still addresses every GM side load with the full logical
 // output_index, so a broadcast side-input view must keep its coordinate folding there.
+// 输出链的旁路 Load 经 Transpose 进入逐元素运算（前端 Load→Transpose→Broadcast→Mul 的形态）。
+// addend 的物理布局按 [z3, z2] 行主序存放；with_broadcast 时 z2 维为单例（零步长）。
+void SetSimtTransposedSideLoadView(ILTestGraph &g, bool with_broadcast) {
+  const auto producer = g.graph.FindNode("addend_load");
+  ASSERT_NE(producer, nullptr);
+  const af::Expression One = af::sym::kSymbolOne;
+  const af::Expression Zero = af::sym::kSymbolZero;
+  producer->outputs[0].attr.axis = {g.z3.id, g.z2.id};
+  producer->outputs[0].attr.repeats = {g.s3, with_broadcast ? One : g.s2};
+  producer->outputs[0].attr.strides = {with_broadcast ? One : g.s2, with_broadcast ? Zero : One};
+}
+
+// 在旁路 Load 之后插入轴重排节点：Transpose 把 Load 值直通到输出轴序 [z2, z3]（with_broadcast 时 z2 维
+// 仍为单例），Broadcast 把它对齐到输出形状 [s2, s3]。
+af::AscNodePtr AddSimtSideLoadRelayoutNode(ILTestGraph &g, bool is_transpose, bool with_broadcast,
+                                           ascir::TensorId tensor_id) {
+  const af::Expression One = af::sym::kSymbolOne;
+  const af::Expression Zero = af::sym::kSymbolZero;
+  const char *name = is_transpose ? "addend_transpose" : "addend_broadcast";
+  if (is_transpose) {
+    Transpose transpose(name);
+    g.graph.AddNode(transpose);
+  } else {
+    Broadcast broadcast(name);
+    g.graph.AddNode(broadcast);
+  }
+  const auto node = g.graph.FindNode(name);
+  EXPECT_NE(node, nullptr);
+  if (node == nullptr) {
+    return node;
+  }
+  node->attr.sched.axis = {g.z2.id, g.z3.id};
+  node->outputs[0].attr.dtype = ge::DT_FLOAT16;
+  node->outputs[0].attr.axis = {g.z2.id, g.z3.id};
+  node->outputs[0].attr.repeats = {with_broadcast && is_transpose ? One : g.s2, g.s3};
+  node->outputs[0].attr.strides = {is_transpose && with_broadcast ? Zero : g.s3, One};
+  node->outputs[0].attr.mem.tensor_id = tensor_id;
+  EXPECT_EQ(SetTemplateRole(node, TemplateRole::kSimtInlineTransform), af::SUCCESS);
+  return node;
+}
+
+void InsertSimtTransposedSideLoad(ILTestGraph &g, bool with_broadcast, ascir::TensorId transpose_id,
+                                  ascir::TensorId broadcast_id) {
+  ASSERT_NO_FATAL_FAILURE(SetSimtTransposedSideLoadView(g, with_broadcast));
+  const auto producer = g.graph.FindNode("addend_load");
+  const auto consumer = g.graph.FindNode("output_transform");
+  ASSERT_NE(producer, nullptr);
+  ASSERT_NE(consumer, nullptr);
+  af::AscNodePtr last = AddSimtSideLoadRelayoutNode(g, true, with_broadcast, transpose_id);
+  ASSERT_NE(last, nullptr);
+  ASSERT_EQ(af::GraphUtils::AddEdge(producer->GetOutDataAnchor(0), last->GetInDataAnchor(0)), af::SUCCESS);
+  if (with_broadcast) {
+    const auto broadcast = AddSimtSideLoadRelayoutNode(g, false, with_broadcast, broadcast_id);
+    ASSERT_NE(broadcast, nullptr);
+    ASSERT_EQ(af::GraphUtils::AddEdge(last->GetOutDataAnchor(0), broadcast->GetInDataAnchor(0)), af::SUCCESS);
+    last = broadcast;
+  }
+  ASSERT_EQ(af::GraphUtils::ReplaceEdgeSrc(producer->GetOutDataAnchor(0), consumer->GetInDataAnchor(1),
+                                           last->GetOutDataAnchor(0)),
+            af::SUCCESS);
+  ASSERT_EQ(af::AscGraphUtils::GetComputeGraph(g.graph)->TopologicalSorting(), af::SUCCESS);
+}
+
+// dense 等价判定：轴集合相同（或轴序不同）时看轴序，轴集合不同（合轴/拆轴后）时只比较元素总数。
+TEST(IndirectLoadApiCallTest, IsDenseEquivalentViewRejectsSameAxesInDifferentOrder) {
+  const af::Expression One = af::sym::kSymbolOne;
+  LogicalTensorView output;
+  output.axis_ids = {11, 12, 13};
+  output.sizes = {af::Symbol(2), af::Symbol(8), af::Symbol(4)};
+  output.strides = {af::Symbol(32), af::Symbol(4), One};
+
+  LogicalTensorView same_order = output;
+  EXPECT_TRUE(IsDenseEquivalentView(same_order, output));
+
+  LogicalTensorView transposed;
+  transposed.axis_ids = {12, 11, 13};
+  transposed.sizes = {af::Symbol(8), af::Symbol(2), af::Symbol(4)};
+  transposed.strides = {af::Symbol(8), af::Symbol(4), One};
+  EXPECT_FALSE(IsDenseEquivalentView(transposed, output));
+
+  // 轴集合不同（如调度期合轴）时不比较轴序，沿用元素总数判定。
+  LogicalTensorView merged;
+  merged.axis_ids = {21, 13};
+  merged.sizes = {af::Symbol(16), af::Symbol(4)};
+  merged.strides = {af::Symbol(4), One};
+  EXPECT_TRUE(IsDenseEquivalentView(merged, output));
+}
+
+// 转置视图自身稠密且元素总数与输出相同：不能按 dense 等价直接用 output_index 寻址，
+// 坐标须按轴 id 对齐（z2 取 Load 的第 1 维、z3 取第 0 维）。
+TEST(IndirectLoadApiCallTest, GenerateSimtSideLoadThroughTransposeAlignsCoordinatesByAxis) {
+  ILTestGraph g("simt_side_load_transpose", 2, 8, 2, 8);
+  BuildSimtPostReduceGraph(g);
+  ASSERT_NO_FATAL_FAILURE(InsertSimtTransposedSideLoad(g, false, 30, 31));
+  std::string definition;
+  GenerateSimtPostReduceFuncDefinitionFromGraph(g, definition);
+  EXPECT_EQ(definition.find("context.gm_9[output_index]"), std::string::npos);
+  // z2 维步长为 1，z3 维步长为 [z3, z2] 行主序的行宽 s2 = 2。
+  EXPECT_NE(definition.find("context.gm_9[index_coord_0 + index_coord_1 * 2]"), std::string::npos);
+  // z3 是 gather 轴且与输出同宽，复用 Policy 分解出的轴坐标。
+  EXPECT_NE(definition.find("index_coord_1 = coord_axis;"), std::string::npos);
+}
+
+// 转置视图的 z2 维为单例（经 Broadcast 对齐）：只有 z3 维参与寻址。
+TEST(IndirectLoadApiCallTest, GenerateSimtTransposedSideLoadWithSingletonAxisUsesGatherAxisCoordinate) {
+  ILTestGraph g("simt_side_load_transpose_singleton", 2, 8, 2, 8);
+  BuildSimtPostReduceGraph(g);
+  ASSERT_NO_FATAL_FAILURE(InsertSimtTransposedSideLoad(g, true, 30, 31));
+  std::string definition;
+  GenerateSimtPostReduceFuncDefinitionFromGraph(g, definition);
+  EXPECT_NE(definition.find("context.gm_9[index_coord_0]"), std::string::npos);
+  // 按位置错配时会把 z3 维（尺寸 8）配到输出首轴的步长上，退化成除模坐标。
+  EXPECT_NE(definition.find("index_coord_0 = coord_axis;"), std::string::npos);
+  EXPECT_EQ(definition.find("index_coord_0 = static_cast<"), std::string::npos);
+}
+
 TEST(IndirectLoadApiCallTest, GenerateSimtPostReduceMapsBroadcastLoadToColumn) {
   ILTestGraph g("simt_post_reduce_broadcast_offset", 2, 8, 2, 8);
   BuildSimtPostReduceGraph(g);
@@ -5296,7 +5414,7 @@ TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionSameNodeDistinctRoutesCoexis
   EXPECT_NE(source.find("struct IndirectLoadSimtContext_indirect_load_post_reduce"), std::string::npos);
   EXPECT_NE(source.find("struct IndirectLoadSimtBody_indirect_load_post_reduce"), std::string::npos);
   EXPECT_NE(source.find("struct IndirectLoadSimtContext_indirect_load_gm_output"), std::string::npos);
-  EXPECT_NE(source.find("struct IndirectLoadSimtBody_indirect_load_gm_output"), std::string::npos);
+  EXPECT_NE(source.find("struct IndirectLoadSimtBody_indirect_load_gm_output_rec"), std::string::npos);
 
   // 两条路由的 Context guard 名互不相同：后缀退化回常量时二者合一，第二条定义被
   // 同名 guard 整体抑制。
@@ -5313,19 +5431,116 @@ TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionSameNodeDistinctRoutesCoexis
   EXPECT_NE(post_reduce_guard, gm_output_guard);
 
   // 各路由 Body 的 using Context 指向各自同名 Context，不被统一或交叉引用。
-  EXPECT_NE(post_reduce_def.find("using Context = IndirectLoadSimtContext_indirect_load_post_reduce;"),
+  EXPECT_NE(post_reduce_def.find("using Context = IndirectLoadSimtContext_indirect_load_post_reduce_rec;"),
             std::string::npos);
-  EXPECT_NE(gm_output_def.find("using Context = IndirectLoadSimtContext_indirect_load_gm_output;"), std::string::npos);
-  EXPECT_EQ(post_reduce_def.find("using Context = IndirectLoadSimtContext_indirect_load_gm_output;"),
+  EXPECT_NE(gm_output_def.find("using Context = IndirectLoadSimtContext_indirect_load_gm_output_rec;"),
             std::string::npos);
-  EXPECT_EQ(gm_output_def.find("using Context = IndirectLoadSimtContext_indirect_load_post_reduce;"),
+  EXPECT_EQ(post_reduce_def.find("using Context = IndirectLoadSimtContext_indirect_load_gm_output_rec;"),
+            std::string::npos);
+  EXPECT_EQ(gm_output_def.find("using Context = IndirectLoadSimtContext_indirect_load_post_reduce_rec;"),
             std::string::npos);
 
   // Body guard 同样随路由区分，且 Context/Body guard 对齐同一路由名。
-  EXPECT_NE(post_reduce_def.find("#ifndef AUTOFUSE_INDIRECT_LOAD_SIMT_BODY_DEFINED_indirect_load_post_reduce"),
+  EXPECT_NE(post_reduce_def.find("#ifndef AUTOFUSE_INDIRECT_LOAD_SIMT_BODY_DEFINED_indirect_load_post_reduce_rec"),
             std::string::npos);
-  EXPECT_NE(gm_output_def.find("#ifndef AUTOFUSE_INDIRECT_LOAD_SIMT_BODY_DEFINED_indirect_load_gm_output"),
+  EXPECT_NE(gm_output_def.find("#ifndef AUTOFUSE_INDIRECT_LOAD_SIMT_BODY_DEFINED_indirect_load_gm_output_rec"),
             std::string::npos);
+}
+
+// SIMT body 定义中 OutputTargets 成员的地址空间（__ubuf__ / __gm__），未声明时返回空串。
+std::string SimtOutputTargetAddrSpace(const std::string &definition) {
+  const auto begin = definition.find("struct OutputTargets {");
+  if (begin == std::string::npos) {
+    return std::string();
+  }
+  const auto end = definition.find("};", begin);
+  const std::string body = definition.substr(begin, end == std::string::npos ? end : end - begin);
+  if (body.find("__ubuf__") != std::string::npos) {
+    return "__ubuf__";
+  }
+  return body.find("__gm__") != std::string::npos ? "__gm__" : "";
+}
+
+// SIMT body 定义中全部 include guard 的名字（#ifndef AUTOFUSE_INDIRECT_LOAD_SIMT_BODY_DEFINED_<name>）。
+std::vector<std::string> SimtBodyGuardNames(const std::string &definition) {
+  const std::string prefix = "#ifndef AUTOFUSE_INDIRECT_LOAD_SIMT_BODY_DEFINED_";
+  std::vector<std::string> guards;
+  for (size_t pos = definition.find(prefix); pos != std::string::npos;
+       pos = definition.find(prefix, pos + prefix.size())) {
+    const auto token_end = definition.find('\n', pos);
+    guards.emplace_back(definition.substr(pos + prefix.size(), token_end - pos - prefix.size()));
+  }
+  return guards;
+}
+
+// kEmbedding 形态的 post-Reduce 候选定义（IL(axis=0) → Add → Sum → store，UB 局部目标 + 归约尾链）。
+void GenerateSimtEmbeddingPostReduceFuncDefinition(ILTestGraph &g, std::string &definition) {
+  SimtCodegenContext context;
+  BuildSimtEmbeddingPostReduceGraph(g);
+  AnnotateSimtEmbeddingPostReduceTemplate(g.graph);
+  GenerateSimtFuncDefinitionFromGraph(g, definition);
+}
+
+// kEmbedding 形态的 UB 局部目标候选定义（边界化：value 直写 UB，无 post-Reduce，归约在别处）。
+void GenerateSimtEmbeddingUbTargetFuncDefinition(ILTestGraph &g, std::string &definition) {
+  SimtCodegenContext context;
+  BuildSimtEmbeddingGraph(g);
+  AnnotateSimtEmbeddingTemplate(g.graph);
+  auto il_node = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il_node, nullptr);
+  il_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  il_node->outputs[0].attr.que.id = af::kIdNone;
+  ASSERT_EQ(ascgen_utils::indirect_load::SetSimtBoundaryFusion(il_node, true), af::SUCCESS);
+  bool metadata_supported = false;
+  ASSERT_EQ(ascgen_utils::indirect_load::FinalizeLoweringMetadata(il_node, metadata_supported), af::SUCCESS);
+  ASSERT_TRUE(metadata_supported);
+  GenerateSimtFuncDefinitionFromGraph(g, definition);
+}
+
+// 同名节点三种输出路由候选在同源文件共存的守护测试（kEmbedding 路由）。路由后缀按
+// value 落点取值：post-Reduce（UB 局部目标 + 归约尾链）、UB 局部目标（无 post-Reduce，
+// 边界化/组成员按 tile 写回）、GM 直写，三者的 Context/OutputTargets/Store 定义互不相同。
+// 后缀若按 has_post_reduce_ 二分，UB 局部目标与 GM 直出同名，后者被同名 guard 整体抑制，
+// 其调用点以 __gm__ 指针初始化 __ubuf__ 成员（rand_fuzz_0030 设备侧编译失败根因）。
+TEST(IndirectLoadApiCallTest, GenerateFuncDefinitionSameNodeDistinctRoutesCoexistEmbedding) {
+  ILTestGraph post_reduce_graph("simt_embedding_route_post_reduce");
+  ILTestGraph ub_target_graph("simt_embedding_route_ub_target");
+  ILTestGraph gm_output_graph("simt_embedding_route_gm_output");
+  std::vector<std::pair<std::string, std::string>> routes;  // (路由后缀, 定义文本)
+  std::string definition;
+  GenerateSimtEmbeddingPostReduceFuncDefinition(post_reduce_graph, definition);
+  routes.emplace_back("post_reduce_emb", definition);
+  GenerateSimtEmbeddingUbTargetFuncDefinition(ub_target_graph, definition);
+  routes.emplace_back("ub_output_emb", definition);
+  GenerateSimtEmbeddingFuncDefinition(gm_output_graph, definition);
+  routes.emplace_back("gm_output_emb", definition);
+  // 模拟同一源文件：三条路由的候选依次发射。
+  std::string source;
+  std::vector<std::vector<std::string>> guards;
+  for (const auto &route : routes) {
+    source += route.second;
+    EXPECT_NE(route.second.find("struct IndirectLoadSimtContext_indirect_load_" + route.first), std::string::npos);
+    EXPECT_NE(route.second.find("struct IndirectLoadSimtBody_indirect_load_" + route.first), std::string::npos);
+    guards.emplace_back(SimtBodyGuardNames(route.second));
+    EXPECT_FALSE(guards.back().empty());
+  }
+  // 不再出现无路由后缀的裸名（kEmbedding 豁免已去除）。
+  EXPECT_EQ(source.find("struct IndirectLoadSimtContext_indirect_load {"), std::string::npos);
+  // value 落点：两条 UB 路由写 __ubuf__ 局部目标，GM 直出写 __gm__。
+  EXPECT_EQ(SimtOutputTargetAddrSpace(routes[0UL].second), std::string("__ubuf__"));
+  EXPECT_EQ(SimtOutputTargetAddrSpace(routes[1UL].second), std::string("__ubuf__"));
+  EXPECT_EQ(SimtOutputTargetAddrSpace(routes[2UL].second), std::string("__gm__"));
+  // 每条路由的 body guard 带自己的路由后缀，且任意两条路由的 guard 互不相交。
+  for (size_t i = 0UL; i < routes.size(); ++i) {
+    for (const auto &guard : guards[i]) {
+      EXPECT_EQ(guard.find("indirect_load_" + routes[i].first), 0UL) << guard;
+    }
+    for (size_t j = i + 1UL; j < routes.size(); ++j) {
+      EXPECT_EQ(std::find_first_of(guards[i].begin(), guards[i].end(), guards[j].begin(), guards[j].end()),
+                guards[i].end())
+          << routes[i].first << " must not share a body guard with " << routes[j].first;
+    }
+  }
 }
 
 // [边界化·语义名采集点] 边界化形态的最终 API feature 必须带 GatherOnly 维度，与全链折叠

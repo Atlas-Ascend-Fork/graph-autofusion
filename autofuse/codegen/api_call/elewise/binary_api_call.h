@@ -32,6 +32,8 @@ class BinaryApiCall final : public ApiCall {
  private:
   bool generalized_brc_inline_scene = false;
   std::vector<uint8_t> input_idx_2_brc_inline;
+  // 标量版接口（如 Adds）是否支持节点的 dtype，由算子实现按芯片登记；不支持时改走张量版接口
+  bool scalar_api_dtype_supported_ = true;
 };
 }  // namespace codegen
 #endif  // __AUTOFUSE_CLIP_BY_VALUE_API_CALL_H__

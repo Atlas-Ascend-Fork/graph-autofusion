@@ -31,3 +31,13 @@ The narrow-row UT is `UTestAscirPerfV2.TestNarrowLoopLoadDescriptorDomain`. For 
 For on-board collection and reproduction, see [the DMA modeling collection project](../../../../../tools/modeling/v35/dma/README_en.md).
 
 Larger dense narrow-row normal Loads use the independently fitted `AlignedDenseBulkPayload` and reuse the same formula. For training, holdout, newly added holdout after freezing, and the comparison among normal Load/LoopMode/NDDMA, see [the report](results/dense-bulk-v1/report_en.md). Other dtypes, single rows, spans, and LoopMode keep the original model. In-domain, boundary, and fallback cases are covered by `TestAlignedDenseBulkLoadKeepsPhysicalDescriptorDomain`.
+
+## FP32 Compact Load working-set calibration
+
+These two fusion paths pack data into UB during load, avoiding a separate VEC transpose. One transposes `[150,512,8]` to `[512,150,8]` before scalar multiplication (128–192 rows, 32 bytes per row, 16 KiB GM pitch); the other adds bias to `[19200,96]` and rearranges three 32-element lanes (256–384 rows, 128 bytes per row, 384-byte GM pitch).
+
+The estimates cover a single Codegen Compact Load, no extra hardware or software loop, packed UB rows, and 60–64 active cores. The source must be Data, the static GM working set must fit L2 and the resolved hint must be default. Unknown or oversized working sets and other descriptors retain the existing estimate.
+
+Using repeated calls to the same address, the slope of median MTE2 cycles for `K=1,2,4,10` gives per-call cost: `18.261 + 2.33367*r` cycles for 32-byte rows and `61.3204 + 2.56841*r` for 128-byte rows. Holdout errors are about 0.8% and 0.7%. Rotating GM addresses measured about 1452 and 3480 cycles for the target descriptors, showing the dependence on locality.
+
+The [Load batch runner](../../../../../tools/modeling/v35/load/README_en.md) maps `compact_short_row` and `compact_packed_row` to the [32 B](cases-compact-short-row.csv) and [128 B](cases-compact-packed-row.csv) cases for writeback checks, collection and fitting. [Reproduction](../../../../../tools/modeling/v35/dma/reproduce_transpose_copy.py) uses `sas_22a74` and `sas_f83` to compare selection, accuracy and kernel times.

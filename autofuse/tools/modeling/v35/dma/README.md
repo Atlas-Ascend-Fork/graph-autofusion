@@ -4,6 +4,7 @@
 原模型公式、采样角色与实测数据见 [Load 归档](../../../../att/modeling/v35/mte2/load/results/pr2921-d68/report.md)
 和 [Store 归档](../../../../att/modeling/v35/mte3/store/results/pr2921-d68/report.md)。
 其中训练、留出、已知候选和域外对照沿用归档标记，复采结果请写入独立目录。
+各 API 的批量实验名和命令见 [Load](../load/README.md) 与 [Store](../store/README.md)。
 
 ## 构建
 
@@ -126,3 +127,83 @@ python3 "$tool/fit_direct_store.py" "$work/samples.json" "$work/refit.json" --pl
 ## 稠密窄行普通 Load 对照
 
 `LoadAlignedDenseBulkPayload` 对应 `LOAD_NORMAL`。复用 `loop` 程序，原始三 API 对照、补充训练和冻结后留出分别用归档的 `api-controls.csv`、`extra-train.csv`、`frozen-holdout.csv`；不要用二维描述符代替硬件 LoopMode 的三轴输入。`summarize_nddma.py --samples-per-k 16` 可校验混合 API 的 launch/profile 配对并计算 K=1/2/4/10 斜率；默认仍为原 NDDMA 短窗口的 10 个有效样本。完整命令和结果见[报告](../../../../att/modeling/v35/mte2/load/results/dense-bulk-v1/report.md)。
+
+<a id="transpose-copy-reproduction"></a>
+
+## 转置与双缓冲搬运复现
+
+从仓库根目录运行 `python3 autofuse/tools/modeling/v35/load/run_models.py --list` 可以查看 Load 批跑实验。
+`padded` 和 `lanes` 从 [NDDMA 批跑入口](../nddma/README.md#batch-models)执行。
+
+### 模型、用例与脚本索引
+
+| 模型或搜索项 | 对应建模文档 | 用例 | 采集、汇总和拟合入口 |
+| --- | --- | --- | --- |
+| 批量平面转置 NDDMA | [NDDMA 专项记录](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_direct_store.md#nddma-transpose-tools) | [padded CSV](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_padded_cases.csv)，`afe9` | [collect.sh](collect.sh) 协议 `N` → [summarize_nddma.py](summarize_nddma.py) → [fit_transpose_copy.py](fit_transpose_copy.py) 输入 `padded.json` |
+| 对齐 lane 交换 NDDMA | [NDDMA 专项记录](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_direct_store.md#nddma-transpose-tools) | [lane CSV](../../../../att/modeling/v35/mte2/nddma/multi_dimensional/fp32_transpose_lanes_cases.csv)，`af67` | [collect.sh](collect.sh) 协议 `H` → [summarize_nddma.py](summarize_nddma.py) → [fit_transpose_copy.py](fit_transpose_copy.py) 输入 `lanes.json` |
+| 单轴整轴候选 | [搜索算法](../../../../../docs/zh/autofuse/design/features/auto_tiling.md#axis-partition-probe) | `bed7` | [reproduce_transpose_copy.py](reproduce_transpose_copy.py) 比较默认和独立 PGO 重放的 tiling。 |
+
+六个端到端用例共用 [reproduce_transpose_copy.py](reproduce_transpose_copy.py)。
+
+从仓库根运行。选择已安装对应版本 Autofusion 的 TorchAir 环境，加载 CANN 环境脚本，并确保设备空闲。下面命令使用相同设备锁，输出目录由 `mktemp` 创建。Python 3.9+ 可运行脚本，拟合另需 NumPy，绘图时需 Matplotlib。
+
+```bash
+source /path/to/cann/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+tool=autofuse/tools/modeling/v35/dma
+nddma_cases=autofuse/att/modeling/v35/mte2/nddma/multi_dimensional
+work=$(mktemp -d)
+lock=/path/to/device0.lock
+
+cmake -S "$tool" -B "$work/build" -DASC_DIR="$ASCEND_HOME_PATH/lib64/cmake" -DNPU_ARCH=dav-3510
+cmake --build "$work/build" --target att_dma_load_nddma -j 4
+
+bash "$tool/collect.sh" nddma_full_store "$work/build" "$nddma_cases/fp32_transpose_padded_cases.csv" N "$lock" "$work/padded"
+bash "$tool/collect.sh" nddma_full_store "$work/build" "$nddma_cases/fp32_transpose_lanes_cases.csv" H "$lock" "$work/lanes"
+
+python "$tool/summarize_nddma.py" "$nddma_cases/fp32_transpose_padded_cases.csv" "$work/padded" "$work/padded.json"
+python "$tool/summarize_nddma.py" "$nddma_cases/fp32_transpose_lanes_cases.csv" "$work/lanes" "$work/lanes.json"
+python "$tool/fit_transpose_copy.py" "$work/padded.json" "$work/lanes.json" "$work/fit.json"
+```
+
+full-store 使用 `N` 轮换源地址或 `H` 热地址复用，两者均用 normal L2 hint。两个清单只包含合成输入与训练、留出和对照的角色。拟合输出和 profiling 保存在 `$work`。
+
+端到端验证使用随机 FP32 输入。脚本检查精度、PGO 搜索记录以及每轮是否恰好执行一次融合核，输出每次迭代的 kernel 耗时中位数、完整 tiling 和选中 ELF 哈希。使用同一 Python 环境和同一套动态库做 PGO 重放。
+
+```bash
+for case in afe9 bed7 af67 sas_f83 sas_22a74 twin_893b; do
+    flock "$lock" python "$tool/reproduce_transpose_copy.py" "$case" default "$work/$case-default"
+    flock "$lock" python "$tool/reproduce_transpose_copy.py" "$case" pgo "$work/$case-pgo"
+    flock "$lock" python "$tool/reproduce_transpose_copy.py" "$case" pgo "$work/$case-replay" \
+        --replay-from "$work/$case-pgo"
+done
+```
+
+要对比修复前后，分别加载对应 Autofusion 包，各自运行 `default` 并指定不同输出目录。比较 `result.json` 的 `median_kernel_us`。重放比较前确保默认与 PGO 均通过精度，首次调用总耗时可单独查看。
+
+<a id="rerun-dma-model"></a>
+
+### 按模型重新采集和拟合
+
+[机器可读的模型映射](../../../../att/modeling/v35/common/transpose_copy/model_recipes.json)将代码符号、建模文档、合成描述符、采集协议和拟合输入对应起来；`case` 字段标识场景来源，不要求与网络片段脚本的参数对应。[`run_model.py`](run_model.py)复用上面的采集与拟合实现，一次跑一个场景。
+
+```bash
+python "$tool/run_model.py" padded --check
+python "$tool/run_model.py" lanes --build-dir "$work/build" --device-lock "$lock" --output "$work/lanes-model"
+```
+
+| 场景 | 验证用例 | 默认拟合式 |
+| --- | --- | --- |
+| `padded` | `afe9` | 每调用 MTE2 周期对每核载荷 KiB 的二次式 |
+| `lanes` | `af67` | 每调用 MTE2 周期对每核载荷 KiB 的线性式 |
+
+覆盖同一采集路径的新形态时，复制对应 CSV，添加 shape、GM/UB stride 和核数，并分别设置 `train` 和 `holdout`，然后传入 `--cases`。同一个物理描述符不得同时出现在训练和留出集合。探索新公式时可以通过 `--feature` 选择载荷、行数或核数，通过 `--degrees 0 1 2` 显式选择项。比如验证新的 lane 交换形态是否需要二次项：
+
+```bash
+python "$tool/run_model.py" lanes --cases "$work/lanes-new.csv" --degrees 0 1 2 \
+    --build-dir "$work/build" --device-lock "$lock" --output "$work/lanes-new"
+```
+
+`report.json` 输出可复制的公式、逐点结果、留出集平均绝对百分比误差和最大误差，并带上代码、文档、脚本、输入、样本及采集二进制的指纹。设备采集先校验写回精度，公式只使用训练点，复算会校验样本身份与 CSV 是否一致。实验产物保存在本地输出目录。验证生产默认时，继续使用上面的端到端入口比较固定 PGO 解。新增设备 API、访问协议或多变量模型时，需要为对应物理路径补采集与建模入口。
+
+`--check` 检查代码符号、文档路径、用例字段及数据角色的对应关系。模型的适用域、系数和性能需要通过实际采样、留出误差及生产选解验证。

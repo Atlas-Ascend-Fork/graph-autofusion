@@ -131,7 +131,7 @@ class FastGraphImpl {
     for (size_t i = 0UL; i < nodes.size(); i++) {
       auto node = nodes[i];
       if ((node == nullptr) || (node->GetOpDescBarePtr() == nullptr)) {
-        REPORT_INNER_ERR_MSG("E18888", "The node ptr or op_desc should not be null.");
+        REPORT_INNER_ERR_MSG("E19999", "The node ptr or op_desc should not be null.");
         GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr or op_desc should not be null.");
         return PARAM_INVALID;
       }
@@ -151,7 +151,7 @@ class FastGraphImpl {
     for (size_t i = 0UL; i < nodes.size(); i++) {
       auto node = nodes[i];
       if ((node == nullptr) || (node->GetOpDescBarePtr() == nullptr)) {
-        REPORT_INNER_ERR_MSG("E18888", "The node ptr or op_desc should not be null.");
+        REPORT_INNER_ERR_MSG("E19999", "The node ptr or op_desc should not be null.");
         GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr or op_desc should not be null.");
         return PARAM_INVALID;
       }
@@ -162,7 +162,7 @@ class FastGraphImpl {
 
   NodeT *AddInputNode(NodeT *const node) {
     if (node->GetExtendInfo() == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The node extend info should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The node extend info should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node extend info should not be null.");
       return nullptr;
     }
@@ -184,7 +184,7 @@ class FastGraphImpl {
 
   graphStatus RemoveInputNode(NodeT *const node) {
     if ((node == nullptr) || (node->GetExtendInfo() == nullptr)) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr should not be null, graph:%s.", name_.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "The node ptr should not be null, graph:%s.", name_.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr should not be null.");
       return GRAPH_FAILED;
     }
@@ -203,7 +203,7 @@ class FastGraphImpl {
 
   NodeT *AddOutputNodeByIndex(NodeT *const node, const int32_t index) {
     if ((node == nullptr) || (node->GetOpDescBarePtr() == nullptr) || node->GetExtendInfo() == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr or opdesc should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The node ptr or opdesc should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr or opdesc should not be null.");
       return nullptr;
     }
@@ -261,7 +261,7 @@ class FastGraphImpl {
 
   graphStatus RemoveOutputNode(const NodeT *const node) {
     if ((node == nullptr) || (node->GetExtendInfo() == nullptr)) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr should not be null, graph:%s.", name_.c_str());
+      REPORT_INNER_ERR_MSG("E19999", "The node ptr should not be null, graph:%s.", name_.c_str());
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr should not be null.");
       return GRAPH_FAILED;
     }
@@ -290,7 +290,7 @@ class FastGraphImpl {
   NodeT *AddNode(NodeT *const fast_node) {
     if ((fast_node == nullptr) || (fast_node->GetOpDescBarePtr() == nullptr) ||
         (fast_node->GetExtendInfo() == nullptr)) {
-      REPORT_INNER_ERR_MSG("E18888", "the node ptr or op desc ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "the node ptr or op desc ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr or op desc ptr should not be null.");
       return nullptr;
     }
@@ -319,7 +319,7 @@ class FastGraphImpl {
   NodeT *AddNodeFront(NodeT *const fast_node) {
     if ((fast_node == nullptr) || (fast_node->GetOpDescBarePtr() == nullptr) ||
         (fast_node->GetExtendInfo() == nullptr)) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr or op desc should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The node ptr or op desc should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr or op desc should not be null.");
       return nullptr;
     }
@@ -334,7 +334,7 @@ class FastGraphImpl {
 
     auto pos = nodes_.begin();
     if (*pos == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The node begin ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The node begin ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node begin ptr should not be null.");
       return nullptr;
     }
@@ -357,7 +357,7 @@ class FastGraphImpl {
 
   graphStatus RemoveJustNode(ListElement<NodeT> *node_ptr) {
     if ((node_ptr == nullptr) || (node_ptr->owner == nullptr)) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The node ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr should not be null.");
       return GRAPH_FAILED;
     }
@@ -382,7 +382,7 @@ class FastGraphImpl {
 
   graphStatus RecycleQuickNode(ListElement<NodeT> *const quick_node) {
     if (quick_node == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The node ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr should not be null.");
       return GRAPH_FAILED;
     }
@@ -397,7 +397,7 @@ class FastGraphImpl {
 
   graphStatus RecycleQuickEdge(ListElement<Edge<NodeT>> *const list_edge) {
     if (list_edge == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The edge ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The edge ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The edge ptr should not be null.");
       return GRAPH_FAILED;
     }
@@ -417,7 +417,7 @@ class FastGraphImpl {
 
   FastEdge *AddEdge(NodeT *const src, int32_t src_index, NodeT *const dst, int32_t dst_index) {
     if ((src == nullptr) || (dst == nullptr)) {
-      REPORT_INNER_ERR_MSG("E18888", "The node ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The node ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The node ptr should not be null.");
       return nullptr;
     }
@@ -425,7 +425,7 @@ class FastGraphImpl {
     auto io_index_valid_flag = ((src_index == kControlEdgeIndex) && (dst_index != kControlEdgeIndex)) ||
                                ((src_index != kControlEdgeIndex) && (dst_index == kControlEdgeIndex));
     if (io_index_valid_flag) {
-      REPORT_INNER_ERR_MSG("E18888", "Invalid index [%d]/[%d], both must be control or data.", src_index, dst_index);
+      REPORT_INNER_ERR_MSG("E19999", "Invalid index [%d]/[%d], both must be control or data.", src_index, dst_index);
       GELOGE(GRAPH_FAILED, "[check][index] Invalid index [%d]/[%d], both must be control or data.", src_index,
              dst_index);
       return nullptr;
@@ -440,7 +440,7 @@ class FastGraphImpl {
       free_edges_.erase(iter);
     }
     if (edge == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to malloc memory for edge.");
+      REPORT_INNER_ERR_MSG("E19999", "Failed to malloc memory for edge.");
       GELOGE(GRAPH_FAILED, "[malloc][edge] Failed to malloc memory for edge.");
       return nullptr;
     }
@@ -452,7 +452,7 @@ class FastGraphImpl {
 
     auto ret = src->RecordEdge(&FastGraphUtils::GetEdge(edge), DirectionType::kDirectionOutType);
     if (ret != GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to record edge in the output node.");
+      REPORT_INNER_ERR_MSG("E19999", "Failed to record edge in the output node.");
       GELOGE(GRAPH_FAILED, "[malloc][edge] Failed to record edge in the output node.");
       free_edges_.push_back(edge, ListMode::kFreeMode);
       return nullptr;
@@ -460,7 +460,7 @@ class FastGraphImpl {
 
     ret = dst->RecordEdge(&FastGraphUtils::GetEdge(edge), DirectionType::kDirectionInType);
     if (ret != GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to record edge in the input node.");
+      REPORT_INNER_ERR_MSG("E19999", "Failed to record edge in the input node.");
       GELOGE(GRAPH_FAILED, "[malloc][edge] Failed to record edge in the input node.");
       src->EraseEdge(&FastGraphUtils::GetEdge(edge), DirectionType::kDirectionOutType);
       free_edges_.push_back(edge, ListMode::kFreeMode);
@@ -476,7 +476,7 @@ class FastGraphImpl {
    */
   graphStatus RemoveEdge(ListElement<Edge<NodeT>> *const edge) {
     if (edge == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The edge ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The edge ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The edge ptr should not be null.");
       return GRAPH_FAILED;
     }
@@ -516,7 +516,7 @@ class FastGraphImpl {
     }
 
     if (quick_graph == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "Failed to create a subgraph.");
+      REPORT_INNER_ERR_MSG("E19999", "Failed to create a subgraph.");
       GELOGE(GRAPH_FAILED, "[Create][SubGraph] Failed to create a subgraph.");
       return nullptr;
     }
@@ -802,7 +802,7 @@ class FastGraphImpl {
     for (auto iter = other_graph.nodes_.begin(); iter != other_graph.nodes_.end(); ++iter) {
       auto origin_node = *iter;
       if (origin_node == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "The node is nullptr in src graph.");
+        REPORT_INNER_ERR_MSG("E19999", "The node is nullptr in src graph.");
         GELOGW("[DeepCopyNodes] The node is nullptr in src graph, skip it.");
         continue;
       }
@@ -821,7 +821,7 @@ class FastGraphImpl {
     ClearEdges();
     for (auto origin_edge : other_graph.edges_) {
       if (origin_edge == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "The edge is nullptr in src graph.");
+        REPORT_INNER_ERR_MSG("E19999", "The edge is nullptr in src graph.");
         GELOGW("[DeepCopyEdges] The edge is nullptr in src graph, skip it.");
         continue;
       }
@@ -859,7 +859,7 @@ class FastGraphImpl {
     for (auto iter = other_graph.sub_graphs_.begin(); iter != other_graph.sub_graphs_.end(); ++iter) {
       const ListElement<GraphT *> *origin_graph_listnode = *iter;
       if ((origin_graph_listnode == nullptr) || (origin_graph_listnode->data == nullptr)) {
-        REPORT_INNER_ERR_MSG("E18888", "The sub graph is nullptr in src graph.");
+        REPORT_INNER_ERR_MSG("E19999", "The sub graph is nullptr in src graph.");
         GELOGW("[DeepCopySubGraphs] The sub graph is nullptr in src graph, skip it.");
         continue;
       }
@@ -867,7 +867,7 @@ class FastGraphImpl {
       auto name = origin_graph_listnode->data->GetName();
       std::shared_ptr<GraphT> copy_sub_graph = std::make_shared<GraphT>(name);
       if (copy_sub_graph == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "Failed to new sub graph.");
+        REPORT_INNER_ERR_MSG("E19999", "Failed to new sub graph.");
         GELOGW("[DeepCopySubGraphs] Failed to new sub graph [%s], skip it.", name.c_str());
         continue;
       }
@@ -936,7 +936,7 @@ class FastGraphImpl {
 
   NodeT *CreateOneNode(const OpDescPtr &op, int64_t id) {
     if (op == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "The OpDesc ptr should not be null.");
+      REPORT_INNER_ERR_MSG("E19999", "The OpDesc ptr should not be null.");
       GELOGE(GRAPH_FAILED, "[Check][Param] The OpDesc ptr should not be null.");
       return nullptr;
     }
@@ -952,7 +952,7 @@ class FastGraphImpl {
     }
 
     if (node_ptr == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "create node failed.");
+      REPORT_INNER_ERR_MSG("E19999", "create node failed.");
       GELOGE(GRAPH_FAILED, "[Create][Node] node_ptr is NULL!!!");
       return nullptr;
     }

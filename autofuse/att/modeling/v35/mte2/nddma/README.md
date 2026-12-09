@@ -5,6 +5,8 @@
 实验按控制变量与参数继承关系规划，设计与过程按一维、二维、多维分类。
 [用例说明](cases.md)统一解释各阶段 CSV 的字段和数据口径。
 
+[FP32 三维 NDDMA 直接写回](multi_dimensional/fp32_transpose_direct_store.md)归档批量平面转置和对齐 lane 交换的独立设计及合成用例。
+
 当前实现还包含物理一维整 API 重拟合和二维 NG2 高核分段重拟合，选择条件与完整公式见
 [ATT 实际选择范围](summary.md#att-实际选择范围)。`parameters.json` 的顶层参数仍用于多维与保留 NG2，
 `calibrated_physical_1d` 用于物理一维；`ng2_model.json` 的 `calibrated_high_core` 用于 NG2 重拟合。

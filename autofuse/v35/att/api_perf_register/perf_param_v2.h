@@ -79,6 +79,12 @@ inline constexpr int32_t kLoadCompactWidePitchWidth = 128 / kFloat32Bytes;
 inline constexpr Range kLoadCompactScalarPitch{32, 64};
 inline constexpr Range kLoadCompactScalarRows{32, 128};
 inline constexpr Range kLoadCompactScalarCores{2, 6};
+// Packed FP32 Compact Load descriptors measured with repeated GM addresses.
+inline constexpr Range kLoadReusedCompactCores{60, 64};
+inline constexpr Range kLoadShortRowCompactPitch{4096, 4096};
+inline constexpr Range kLoadShortRowCompactRows{128, 192};
+inline constexpr Range kLoadPackedRowCompactPitch{96, 96};
+inline constexpr Range kLoadPackedRowCompactRows{256, 384};
 // FP32 physical GM row pitch in elements, covered by independent Compact Load samples.
 inline constexpr Range kLoadMergedCompactPitch{1966080, 2228224};
 inline constexpr Range kLoadWidePitchRows{256, 512};

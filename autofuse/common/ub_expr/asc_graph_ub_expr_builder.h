@@ -16,6 +16,9 @@
 
 namespace ascir {
 
+// 节点的输出中是否有分配在 UB 的 tensor（队列或缓冲区）。
+bool HasUbOutput(const af::AscNodePtr &node);
+
 class AscGraphUbExprBuilder {
  public:
   af::Status Build(const af::AscGraph &graph, UbExprContext &context, bool use_raw_tmp_size = false) const;

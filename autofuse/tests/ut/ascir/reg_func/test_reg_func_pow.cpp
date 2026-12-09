@@ -94,7 +94,8 @@ TEST_F(CalcPowTmpSizeTest, CalcPowTmpSize_ShouldReturnCorrectSize_WhenNodelsVali
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcPowTmpSize(*node);
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(af::Symbol(4) * s1 * s0, MAX_TMP_BUFFER_SIZE));
+  const Expression segment_bytes = sym::Align(af::Symbol(4) * s1 * s0, 32);
+  ASSERT_EQ(result[0]->size, sym::Min(af::Symbol(3) * segment_bytes, MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
@@ -155,7 +156,8 @@ TEST_F(CalcPowTmpSizeTest, CalcPowTmpSize_WhenInputsAreAllScalarOrUbScalar) {
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcPowTmpSize(*node);
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(af::Symbol(4) * s1 + af::Symbol(32 * 2), MAX_TMP_BUFFER_SIZE));
+  const Expression scratch_bytes = af::Symbol(3 * 32 * 4);
+  ASSERT_EQ(result[0]->size, sym::Min(af::Symbol(4) * s1 + af::Symbol(32 * 2) + scratch_bytes, MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 }  // namespace ascir

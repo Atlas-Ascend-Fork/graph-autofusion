@@ -39,7 +39,7 @@ bool SameCurrentAndOrigin(const GeTensorDescPtr &tensor_desc) {
 }  // namespace
 bool NodeShapeTransUtils::Init() {
   if (op_desc_ == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "op_desc_ is nullptr, check invalid.");
+    REPORT_INNER_ERR_MSG("E19999", "op_desc_ is nullptr, check invalid.");
     GELOGE(GRAPH_FAILED, "[Check][Param] input op_desc_ is nullptr!");
     return false;
   }
@@ -138,7 +138,7 @@ bool NodeShapeTransUtils::UpdateFormatAndShape() {
     const bool is_success =
         transformer::ExpandDimension(op_desc_->GetType(), ori_format, curr_format, i, infer_reshape_type, ori_shape);
     if (!is_success) {
-      REPORT_INNER_ERR_MSG("E18888", "ExpandDimension failed, op type:%s", op_desc_->GetType().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "ExpandDimension failed, op type:%s", op_desc_->GetType().c_str());
       GELOGE(GRAPH_FAILED, "[Call][ExpandDimension] failed, op type:%s", op_desc_->GetType().c_str());
       return false;
     }
@@ -163,7 +163,7 @@ bool NodeShapeTransUtils::UpdateFormatAndShape() {
     auto &ori_shape = tensor_desc_output->MutableShape();
     const auto curr_format = tensor_desc_output->GetFormat();
     if (curr_format != map_ori_format_out_[i]) {
-      REPORT_INNER_ERR_MSG("E18888",
+      REPORT_INNER_ERR_MSG("E19999",
                            "Node is %s, out tensor idx is %zu. format: %s, "
                            "recorded origin format: %s does not match",
                            op_desc_->GetName().c_str(), i, TypeUtils::FormatToSerialString(curr_format).c_str(),
@@ -195,7 +195,7 @@ bool NodeShapeTransUtils::UpdateFormatAndShape() {
     const bool is_success =
         transformer::ExpandDimension(op_desc_->GetType(), curr_format, saved_format, i, infer_reshape_type, ori_shape);
     if (!is_success) {
-      REPORT_INNER_ERR_MSG("E18888", "ExpandDimension failed, op type:%s.", op_desc_->GetType().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "ExpandDimension failed, op type:%s.", op_desc_->GetType().c_str());
       GELOGE(GRAPH_FAILED, "[Call][ExpandDimension] failed, op type:%s.", op_desc_->GetType().c_str());
       return false;
     }

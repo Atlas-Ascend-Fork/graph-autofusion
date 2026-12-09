@@ -22,6 +22,7 @@ LOAD_APIS = {
     "LoadAlignedSingleRow": "LOAD_NORMAL",
     "LoadAlignedDensePayload": "LOAD_NORMAL",
     "LoadAlignedDenseBulkPayload": "LOAD_NORMAL",
+    "LoadAlignedDenseWidePayload": "LOAD_NORMAL",
     "LoadAlignedWideGap": "LOAD_NORMAL",
     "LoadWidePitch128B": "LOAD_NORMAL",
     "LoadAlignedLoopPayload": "LOAD_NORMAL_LOOP2D",
@@ -67,7 +68,11 @@ def axis_string(values):
     return "x".join(map(str, values))
 
 
-def prepare(cases, model, policy, roles, point_limit):
+def factor_id(case_id):
+    return re.sub(r"[^a-zA-Z0-9_.-]", "_", case_id)
+
+
+def prepare(cases, model, policy, roles, point_limit, *, point_flush=1):
     result = []
     seen = set()
     for row in cases:
@@ -95,7 +100,7 @@ def prepare(cases, model, policy, roles, point_limit):
         if key in seen:
             continue
         seen.add(key)
-        case = re.sub(r"[^a-zA-Z0-9_.-]", "_", row["case_id"])
+        case = factor_id(row["case_id"])
         payload = math.prod(dims) * 4
         if model == STORE_MODEL:
             if (
@@ -142,7 +147,7 @@ def prepare(cases, model, policy, roles, point_limit):
                     payload,
                     gm_span,
                     ub_span,
-                    1,
+                    point_flush,
                     0,
                     0,
                 )

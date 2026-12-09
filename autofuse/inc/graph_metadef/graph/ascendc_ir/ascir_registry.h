@@ -119,6 +119,13 @@ class AscIrCodegen {
     (void)node;
     return std::vector<std::unique_ptr<TmpBufDesc>>();
   }
+  // 张量与标量运算时能否直接使用标量版接口（如 Adds）。默认可用；芯片基础库对标量版接口的 dtype
+  // 限制由对应芯片的实现重写。返回 false 时 codegen 先把标量 Duplicate 到临时缓冲，再调用张量版接口，
+  // 临时缓冲由该实现的 CalcTmpBufSize 申请
+  virtual bool IsScalarInputDtypeSupported(const AscNode &node) const {
+    (void)node;
+    return true;
+  }
   virtual std::string GetApiTilingTypeName() const {
     return "";
   }

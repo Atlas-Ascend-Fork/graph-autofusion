@@ -9,10 +9,14 @@
 // ui16 / ui32 的 tensor-scalar：`Adds` / `Maxs` / `Mins` 的连续 LocalTensor 接口不收这两种
 // 类型，改选 `*.tensor_scalar.extend_reg_base`，发 fork 的 reg 侧包装 `AddsExtend` / `MaxsExtend` /
 // `MinsExtend`（`api_regbase/scalar_add.h` 等三个头），接法与 `floor_div.tensor.extend_reg_base`
-// 相同。包装不收 tmp buffer、三个算子都可交换，实参恒是 `(dst, src, scalar, count)`：标量在
+// 相同。三个算子都可交换，实参恒是 `(dst, src, scalar, count)`：标量在
 // 第二个操作数的位置。Maximum 的两个函数把标量写在左操作数（scalarOperand 是 "any"），另外
 // 两个 op 写在右侧，两个方向各钉一遍。mem 侧没有这两种类型的标量实现。
 //
+// 包装的调用不收 tmp buffer，但调度照分：legacy 的 v2 实现在这两种 dtype 上把标量 `Duplicate`
+// 到一块与输出等长的 tmp buffer 再调张量版接口。登记是 `TmpBufferUse::Unused`，所以每个 op 都带
+// `tmp(%tmp)`：函数签名里有 %tmp，调用里没有它，与比较算子的 reg 侧同一档，见
+// `afir-compare-reg-base-extension-api.mlir`。
 // 包装里的循环不在这条流水线的产物里——头是按文本内联进最终 kernel 的，`ascir-translate` 的
 // 输出只有调用。循环的形状（寄存器声明在循环外、uint16_t 归纳变量、每轮一次掩码更新、一进
 // 一出）由 e2e 用例 `load_unsigned_scalar_arithmetic_reg_base_store` 对着内联了包装头的 kernel 钉住。
@@ -29,90 +33,108 @@
 // IR-LABEL: func.func @add_ui16
 // IR: ascendc.adds_extend_reg_base %arg2, %arg0, %arg1, {{.*}} : !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui16>, ui16, i32
 // CPP-LABEL: void add_ui16(
-// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]], uint16_t [[SC:v[0-9]+]], AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]], uint16_t [[SC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: AddsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @add_ui16(%lhs: !ascendc.local_tensor<?xui16>, %rhs: ui16, %out: !ascendc.local_tensor<?xui16>) {
-  %0 = afir.add %lhs, %rhs outs(%out) {
+func.func @add_ui16(%lhs: !ascendc.local_tensor<?xui16>, %rhs: ui16, %out: !ascendc.local_tensor<?xui16>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
+  %0 = afir.add %lhs, %rhs outs(%out) tmp(%tmp) {
     afir.operand_descs = [#src, #scalar],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (!ascendc.local_tensor<?xui16>, ui16), !ascendc.local_tensor<?xui16> -> !ascendc.local_tensor<?xui16>
+  } : (!ascendc.local_tensor<?xui16>, ui16), !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui16>
   return
 }
 
 // IR-LABEL: func.func @add_ui32
 // IR: ascendc.adds_extend_reg_base %arg2, %arg0, %arg1, {{.*}} : !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui32>, ui32, i32
 // CPP-LABEL: void add_ui32(
-// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]], uint32_t [[SC:v[0-9]+]], AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]], uint32_t [[SC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: AddsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @add_ui32(%lhs: !ascendc.local_tensor<?xui32>, %rhs: ui32, %out: !ascendc.local_tensor<?xui32>) {
-  %0 = afir.add %lhs, %rhs outs(%out) {
+func.func @add_ui32(%lhs: !ascendc.local_tensor<?xui32>, %rhs: ui32, %out: !ascendc.local_tensor<?xui32>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
+  %0 = afir.add %lhs, %rhs outs(%out) tmp(%tmp) {
     afir.operand_descs = [#src, #scalar],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (!ascendc.local_tensor<?xui32>, ui32), !ascendc.local_tensor<?xui32> -> !ascendc.local_tensor<?xui32>
+  } : (!ascendc.local_tensor<?xui32>, ui32), !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui32>
   return
 }
 
 // IR-LABEL: func.func @maximum_ui16
 // IR: ascendc.maxs_extend_reg_base %arg2, %arg0, %arg1, {{.*}} : !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui16>, ui16, i32
 // CPP-LABEL: void maximum_ui16(
-// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]], uint16_t [[SC:v[0-9]+]], AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]], uint16_t [[SC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: MaxsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @maximum_ui16(%lhs: !ascendc.local_tensor<?xui16>, %rhs: ui16, %out: !ascendc.local_tensor<?xui16>) {
-  %0 = afir.maximum %rhs, %lhs outs(%out) {
+func.func @maximum_ui16(%lhs: !ascendc.local_tensor<?xui16>, %rhs: ui16, %out: !ascendc.local_tensor<?xui16>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
+  %0 = afir.maximum %rhs, %lhs outs(%out) tmp(%tmp) {
     afir.operand_descs = [#scalar, #src],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (ui16, !ascendc.local_tensor<?xui16>), !ascendc.local_tensor<?xui16> -> !ascendc.local_tensor<?xui16>
+  } : (ui16, !ascendc.local_tensor<?xui16>), !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui16>
   return
 }
 
 // IR-LABEL: func.func @maximum_ui32
 // IR: ascendc.maxs_extend_reg_base %arg2, %arg0, %arg1, {{.*}} : !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui32>, ui32, i32
 // CPP-LABEL: void maximum_ui32(
-// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]], uint32_t [[SC:v[0-9]+]], AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]], uint32_t [[SC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: MaxsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @maximum_ui32(%lhs: !ascendc.local_tensor<?xui32>, %rhs: ui32, %out: !ascendc.local_tensor<?xui32>) {
-  %0 = afir.maximum %rhs, %lhs outs(%out) {
+func.func @maximum_ui32(%lhs: !ascendc.local_tensor<?xui32>, %rhs: ui32, %out: !ascendc.local_tensor<?xui32>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
+  %0 = afir.maximum %rhs, %lhs outs(%out) tmp(%tmp) {
     afir.operand_descs = [#scalar, #src],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (ui32, !ascendc.local_tensor<?xui32>), !ascendc.local_tensor<?xui32> -> !ascendc.local_tensor<?xui32>
+  } : (ui32, !ascendc.local_tensor<?xui32>), !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui32>
   return
 }
 
 // IR-LABEL: func.func @minimum_ui16
 // IR: ascendc.mins_extend_reg_base %arg2, %arg0, %arg1, {{.*}} : !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui16>, ui16, i32
 // CPP-LABEL: void minimum_ui16(
-// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]], uint16_t [[SC:v[0-9]+]], AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]], uint16_t [[SC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: MinsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @minimum_ui16(%lhs: !ascendc.local_tensor<?xui16>, %rhs: ui16, %out: !ascendc.local_tensor<?xui16>) {
-  %0 = afir.minimum %lhs, %rhs outs(%out) {
+func.func @minimum_ui16(%lhs: !ascendc.local_tensor<?xui16>, %rhs: ui16, %out: !ascendc.local_tensor<?xui16>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
+  %0 = afir.minimum %lhs, %rhs outs(%out) tmp(%tmp) {
     afir.operand_descs = [#src, #scalar],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (!ascendc.local_tensor<?xui16>, ui16), !ascendc.local_tensor<?xui16> -> !ascendc.local_tensor<?xui16>
+  } : (!ascendc.local_tensor<?xui16>, ui16), !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui16>
   return
 }
 
 // IR-LABEL: func.func @minimum_ui32
 // IR: ascendc.mins_extend_reg_base %arg2, %arg0, %arg1, {{.*}} : !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui32>, ui32, i32
 // CPP-LABEL: void minimum_ui32(
-// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]], uint32_t [[SC:v[0-9]+]], AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]], uint32_t [[SC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: MinsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @minimum_ui32(%lhs: !ascendc.local_tensor<?xui32>, %rhs: ui32, %out: !ascendc.local_tensor<?xui32>) {
-  %0 = afir.minimum %lhs, %rhs outs(%out) {
+func.func @minimum_ui32(%lhs: !ascendc.local_tensor<?xui32>, %rhs: ui32, %out: !ascendc.local_tensor<?xui32>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
+  %0 = afir.minimum %lhs, %rhs outs(%out) tmp(%tmp) {
     afir.operand_descs = [#src, #scalar],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (!ascendc.local_tensor<?xui32>, ui32), !ascendc.local_tensor<?xui32> -> !ascendc.local_tensor<?xui32>
+  } : (!ascendc.local_tensor<?xui32>, ui32), !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui32>
   return
 }
 
@@ -123,17 +145,20 @@ func.func @minimum_ui32(%lhs: !ascendc.local_tensor<?xui32>, %rhs: ui32, %out: !
 // IR-NEXT: "emitc.constant"() <{value = 3 : ui32}> : () -> ui32
 // IR: ascendc.adds_extend_reg_base %arg1, %arg0, {{.*}}, {{.*}} : !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui32>, ui32, i32
 // CPP-LABEL: void add_ui32_literal(
-// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]], AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint32_t> [[SRC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint32_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: constexpr uint32_t [[SC:v[0-9]+]] = 3;
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: AddsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @add_ui32_literal(%lhs: !ascendc.local_tensor<?xui32>, %out: !ascendc.local_tensor<?xui32>) {
+func.func @add_ui32_literal(%lhs: !ascendc.local_tensor<?xui32>, %out: !ascendc.local_tensor<?xui32>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
   %k = afir.scalar {value = 3 : ui32} : ui32
-  %0 = afir.add %lhs, %k outs(%out) {
+  %0 = afir.add %lhs, %k outs(%out) tmp(%tmp) {
     afir.operand_descs = [#src, #scalar],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (!ascendc.local_tensor<?xui32>, ui32), !ascendc.local_tensor<?xui32> -> !ascendc.local_tensor<?xui32>
+  } : (!ascendc.local_tensor<?xui32>, ui32), !ascendc.local_tensor<?xui32>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui32>
   return
 }
 
@@ -141,17 +166,20 @@ func.func @add_ui32_literal(%lhs: !ascendc.local_tensor<?xui32>, %out: !ascendc.
 // IR-NEXT: "emitc.constant"() <{value = 7 : ui16}> : () -> ui16
 // IR: ascendc.maxs_extend_reg_base %arg1, %arg0, {{.*}}, {{.*}} : !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui16>, ui16, i32
 // CPP-LABEL: void maximum_ui16_literal(
-// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]], AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]])
+// CPP: AscendC::LocalTensor<uint16_t> [[SRC:v[0-9]+]],
+// CPP: AscendC::LocalTensor<uint16_t> [[DST:v[0-9]+]], AscendC::LocalTensor<uint8_t> {{v[0-9]+}})
 // CPP-NEXT: constexpr uint16_t [[SC:v[0-9]+]] = 7;
 // CPP-NEXT: int32_t v{{[0-9]+}} = [[DST]].GetSize();
 // CPP-NEXT: MaxsExtend([[DST]], [[SRC]], [[SC]], static_cast<uint32_t>(v{{[0-9]+}}));
 // CPP-NEXT: return;
-func.func @maximum_ui16_literal(%lhs: !ascendc.local_tensor<?xui16>, %out: !ascendc.local_tensor<?xui16>) {
+func.func @maximum_ui16_literal(%lhs: !ascendc.local_tensor<?xui16>, %out: !ascendc.local_tensor<?xui16>,
+                    %tmp: !ascendc.local_tensor<?xui8>) {
   %k = afir.scalar {value = 7 : ui16} : ui16
-  %0 = afir.maximum %k, %lhs outs(%out) {
+  %0 = afir.maximum %k, %lhs outs(%out) tmp(%tmp) {
     afir.operand_descs = [#scalar, #src],
     afir.destination_descs = [#dst], afir.result_descs = [#dst]
-  } : (ui16, !ascendc.local_tensor<?xui16>), !ascendc.local_tensor<?xui16> -> !ascendc.local_tensor<?xui16>
+  } : (ui16, !ascendc.local_tensor<?xui16>), !ascendc.local_tensor<?xui16>, !ascendc.local_tensor<?xui8>
+      -> !ascendc.local_tensor<?xui16>
   return
 }
 

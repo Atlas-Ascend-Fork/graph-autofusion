@@ -72,3 +72,5 @@ The mathematical source is [nddma_model.cpp](../../../../../v35/att/api_perf_reg
 Model code is unchanged. Collection and fitting code is in [NDDMA tools](../../../../../tools/modeling/v35/nddma/README_en.md).
 Base experiment plans lack a complete independent measurement snapshot. Accuracy conclusions for additions
 apply only to the descriptors and environments declared in each run.
+
+The [FP32 3D NDDMA direct-store models](multi_dimensional/fp32_transpose_direct_store_en.md) document batched plane transpose and aligned lane swap with synthetic inputs.

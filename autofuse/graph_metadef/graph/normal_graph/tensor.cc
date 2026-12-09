@@ -157,7 +157,7 @@ class TensorImpl {
       const size_t total_size = data.size() + sizeof(StringHead) + 1U;
       const std::unique_ptr<char_t[]> buff = ComGraphMakeUnique<char_t[]>(total_size);
       if (buff == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "allocate string raw data buff failed, size:%zu bytes", total_size);
+        REPORT_INNER_ERR_MSG("E19999", "allocate string raw data buff failed, size:%zu bytes", total_size);
         GELOGE(ge::GRAPH_FAILED, "[New][Buffer] allocate string raw data buff failed");
         return ge::GRAPH_FAILED;
       }
@@ -169,7 +169,7 @@ class TensorImpl {
       string_head->len = static_cast<int64_t>(data.size());
       const int32_t memcpy_ret = memcpy_s(raw_data, total_size - sizeof(StringHead), data.c_str(), data.size() + 1U);
       if (memcpy_ret != EOK) {
-        REPORT_INNER_ERR_MSG("E18888", "memcpy data failed, ret:%d, size:%zu bytes.", memcpy_ret, data.size() + 1U);
+        REPORT_INNER_ERR_MSG("E19999", "memcpy data failed, ret:%d, size:%zu bytes.", memcpy_ret, data.size() + 1U);
         GELOGE(ge::GRAPH_FAILED, "[Copy][Data] failed, ret:%d", memcpy_ret);
         return ge::GRAPH_FAILED;
       }
@@ -181,7 +181,7 @@ class TensorImpl {
 
   graphStatus SetData(const std::vector<std::string> &data) {
     if (data.empty()) {
-      REPORT_INNER_ERR_MSG("E18888", "there is no data, please check the input variable");
+      REPORT_INNER_ERR_MSG("E19999", "there is no data, please check the input variable");
       GELOGE(ge::GRAPH_FAILED, "[Check][Param] there is no data, please check the input variable");
       return ge::GRAPH_FAILED;
     }
@@ -195,7 +195,7 @@ class TensorImpl {
 
     const std::unique_ptr<char_t[]> buff = ComGraphMakeUnique<char_t[]>(total_size);
     if (buff == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "allocate string raw data buff failed, size:%zu bytes", total_size);
+      REPORT_INNER_ERR_MSG("E19999", "allocate string raw data buff failed, size:%zu bytes", total_size);
       GELOGE(ge::GRAPH_FAILED, "[New][Buffer] allocate string raw data buff failed");
       return ge::GRAPH_FAILED;
     }
@@ -207,7 +207,7 @@ class TensorImpl {
       PtrAdd<StringHead>(string_head, data.size(), i)->addr = static_cast<int64_t>(ptr_size);
       PtrAdd<StringHead>(string_head, data.size(), i)->len = static_cast<int64_t>(data[i].size());
       if (total_size < ptr_size) {
-        REPORT_INNER_ERR_MSG("E18888", "Subtraction invalid, total_size:%zu, ptr_size:%" PRIu64, total_size, ptr_size);
+        REPORT_INNER_ERR_MSG("E19999", "Subtraction invalid, total_size:%zu, ptr_size:%" PRIu64, total_size, ptr_size);
         GELOGE(ge::GRAPH_FAILED, "[Check][Param] Subtraction invalid, total_size: %zu, ptr_size: %" PRIu64, total_size,
                ptr_size);
         return ge::GRAPH_FAILED;
@@ -311,7 +311,7 @@ int64_t Shape::GetShapeSize() const {
       }
 
       if (!Int64MulNotOverflow(size, i)) {
-        REPORT_INNER_ERR_MSG("E18888",
+        REPORT_INNER_ERR_MSG("E19999",
                              "mul overflow: size=%" PRId64 " * i=%" PRId64 " exceeds max int64 value %" PRId64, size, i,
                              INT64_MAX);
         GELOGE(ge::GRAPH_FAILED,
@@ -394,7 +394,7 @@ graphStatus TensorDesc::SetUnknownDimNumShape() {
     impl->shape_ = Shape({UNKNOWN_DIM_NUM});
     return GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "Set unknown shape failed, because no impl class!");
+  REPORT_INNER_ERR_MSG("E19999", "Set unknown shape failed, because no impl class!");
   GELOGE(ge::GRAPH_FAILED, "[Set][UnknownDimNumShape] failed, because no impl class!");
   return ge::GRAPH_FAILED;
 }
@@ -405,7 +405,7 @@ graphStatus TensorDesc::SetShapeRange(const std::vector<std::pair<int64_t, int64
     impl->range_ = range;
     return GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "SetShapeRange failed! impl is nullptr!");
+  REPORT_INNER_ERR_MSG("E19999", "SetShapeRange failed! impl is nullptr!");
   GELOGE(ge::GRAPH_FAILED, "[Set][ShapeRange] failed! impl is nullptr!");
   return ge::GRAPH_FAILED;
 }
@@ -414,7 +414,7 @@ graphStatus TensorDesc::GetShapeRange(std::vector<std::pair<int64_t, int64_t>> &
     range = impl->range_;
     return GRAPH_SUCCESS;
   }
-  REPORT_INNER_ERR_MSG("E18888", "impl is nullptr! check invalid");
+  REPORT_INNER_ERR_MSG("E19999", "impl is nullptr! check invalid");
   GELOGE(ge::GRAPH_FAILED, "[Check][Param] impl is nullptr! check invalid");
   return ge::GRAPH_FAILED;
 }
@@ -739,7 +739,7 @@ graphStatus Tensor::SetData(const std::vector<AscendString> &ascend_strings) {
     std::vector<std::string> tensor_data;
     for (auto &data : ascend_strings) {
       if (data.GetString() == nullptr) {
-        REPORT_INNER_ERR_MSG("E18888", "Data is nullptr. check invalid");
+        REPORT_INNER_ERR_MSG("E19999", "Data is nullptr. check invalid");
         GELOGE(ge::GRAPH_FAILED, "[Check][Param] Data is nullptr.");
         return ge::GRAPH_FAILED;
       }
@@ -970,13 +970,13 @@ GeTensorDesc TensorAdapter::TensorDesc2GeTensorDesc(const TensorDesc &tensor_des
   std::vector<std::pair<int64_t, int64_t>> shape_range;
   auto status = tensor_desc.GetShapeRange(shape_range);
   if (status != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Get shape range failed! ret:%u", status);
+    REPORT_INNER_ERR_MSG("E19999", "Get shape range failed! ret:%u", status);
     GELOGE(ge::GRAPH_FAILED, "[Get][ShapeRange] failed! ret:%u", status);
     return ge_tensor_desc;
   }
   status = ge_tensor_desc.SetShapeRange(shape_range);
   if (status != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Set shape range failed! ret:%u", status);
+    REPORT_INNER_ERR_MSG("E19999", "Set shape range failed! ret:%u", status);
     GELOGE(ge::GRAPH_FAILED, "[Set][ShapeRange] failed! ret:%u", status);
     return ge_tensor_desc;
   }
@@ -1000,13 +1000,13 @@ TensorDesc TensorAdapter::GeTensorDesc2TensorDesc(const GeTensorDesc &ge_tensor_
   std::vector<std::pair<int64_t, int64_t>> shape_range;
   auto status = ge_tensor_desc.GetShapeRange(shape_range);
   if (status != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Get shape range failed! ret:%u", status);
+    REPORT_INNER_ERR_MSG("E19999", "Get shape range failed! ret:%u", status);
     GELOGE(ge::GRAPH_FAILED, "[Get][ShapeRange] failed! ret:%u", status);
     return tensor_desc;
   }
   status = tensor_desc.SetShapeRange(shape_range);
   if (status != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Set shape range failed! ret:%u", status);
+    REPORT_INNER_ERR_MSG("E19999", "Set shape range failed! ret:%u", status);
     GELOGE(ge::GRAPH_FAILED, "[Set][ShapeRange] failed! ret:%u", status);
     return tensor_desc;
   }

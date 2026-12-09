@@ -1,0 +1,23 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
+
+"""FP16 two-level sparse NDDMA residual scaling."""
+
+from ._sparse import sparse_residual_commands
+
+
+def commands(args, output):
+    return sparse_residual_commands(
+        args,
+        output,
+        "fp16_two_level_sparse",
+        (("normal", "cases-fp16-two-level-sparse.csv", "N"),),
+        collector="nddma",
+        pool_gib=4,
+    )

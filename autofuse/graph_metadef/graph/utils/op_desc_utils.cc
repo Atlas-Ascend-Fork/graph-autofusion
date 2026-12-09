@@ -58,7 +58,7 @@ GeTensorPtr OpDescUtils::MutableWeights(OpDesc &op_desc) {
 
 GE_FUNC_HOST_VISIBILITY GeTensorPtr OpDescUtils::MutableWeights(const OpDescPtr op_desc) {
   if (op_desc == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "op_desc is null, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "op_desc is null, check invalid");
     GELOGE(GRAPH_FAILED, "[Check][Param] op_desc is null");
     return nullptr;
   }
@@ -67,7 +67,7 @@ GE_FUNC_HOST_VISIBILITY GeTensorPtr OpDescUtils::MutableWeights(const OpDescPtr 
 
 graphStatus OpDescUtils::SetWeights(OpDesc &op_desc, const GeTensorPtr weight) {
   if (weight == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "weight is null, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "weight is null, check invalid");
     GELOGE(GRAPH_FAILED, "[Check][Param] weight is null");
     return GRAPH_FAILED;
   }
@@ -126,7 +126,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<NodePtr> OpDescUtils:
 graphStatus OpDescUtils::SetNoneConstNodeWeights(Node &node, const std::vector<GeTensorPtr> &weights) {
   const auto input_nodes = GetConstInputs(node);
   if (weights.size() < input_nodes.size()) {
-    REPORT_INNER_ERR_MSG("E18888", "weights count:%zu can't be less than const input count:%zu, node:%s(%s)",
+    REPORT_INNER_ERR_MSG("E19999", "weights count:%zu can't be less than const input count:%zu, node:%s(%s)",
                          weights.size(), input_nodes.size(), node.GetName().c_str(), node.GetType().c_str());
     GELOGE(GRAPH_FAILED, "[Check][Param] weights count:%zu can't be less than const input count:%zu", weights.size(),
            input_nodes.size());
@@ -141,7 +141,7 @@ graphStatus OpDescUtils::SetNoneConstNodeWeights(Node &node, const std::vector<G
   for (size_t i = 0UL; i < input_nodes.size(); ++i) {
     if (input_nodes[i]->GetOpDesc() != nullptr) {
       if (SetWeights(input_nodes[i]->GetOpDesc(), copy_weights[i]) != GRAPH_SUCCESS) {
-        REPORT_INNER_ERR_MSG("E18888", "set weights failed, node:%s(%s)", input_nodes[i]->GetName().c_str(),
+        REPORT_INNER_ERR_MSG("E19999", "set weights failed, node:%s(%s)", input_nodes[i]->GetName().c_str(),
                              input_nodes[i]->GetType().c_str());
         GELOGE(GRAPH_FAILED, "[Set][Weights] failed, node:%s(%s)", input_nodes[i]->GetName().c_str(),
                input_nodes[i]->GetType().c_str());
@@ -158,14 +158,14 @@ graphStatus OpDescUtils::SetNoneConstNodeWeights(Node &node, const std::vector<G
 
     const auto owner_graph = node.GetOwnerComputeGraph();
     if (owner_graph == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "node's graph is empty, node name: %s", node.GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "node's graph is empty, node name: %s", node.GetName().c_str());
       GELOGE(GRAPH_FAILED, "[Get][Graph] node's graph is empty, name: %s", node.GetName().c_str());
       return GRAPH_PARAM_INVALID;
     }
     const auto const_node = owner_graph->AddNodeFront(const_opdesc);
     GE_CHK_BOOL_EXEC(
         node.AddLinkFrom(const_node) == GRAPH_SUCCESS,
-        REPORT_INNER_ERR_MSG("E18888", "node:%s add link failed.", node.GetName().c_str());
+        REPORT_INNER_ERR_MSG("E19999", "node:%s add link failed.", node.GetName().c_str());
         GELOGE(GRAPH_FAILED, "[Invoke][AddLinkFrom] graph add link failed! node:%s", node.GetName().c_str());
         return GRAPH_FAILED);
     const std::vector<NodePtr> original_nodes;
@@ -177,7 +177,7 @@ graphStatus OpDescUtils::SetNoneConstNodeWeights(Node &node, const std::vector<G
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<GeTensorPtr> OpDescUtils::MutableWeights(const Node &node) {
   std::vector<GeTensorPtr> ret;
   auto op_desc = node.GetOpDesc();
-  GE_CHK_BOOL_EXEC(op_desc != nullptr, REPORT_INNER_ERR_MSG("E18888", "param node's op_desc is nullptr.");
+  GE_CHK_BOOL_EXEC(op_desc != nullptr, REPORT_INNER_ERR_MSG("E19999", "param node's op_desc is nullptr.");
                    return ret, "[Check][Param] op_desc is nullptr!");
   // Const operator, take the weight directly
   if ((op_desc->GetType() == CONSTANT) || (op_desc->GetType() == CONSTANTOP)) {
@@ -216,7 +216,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<GeTensorPtr> OpDescUt
   for (const auto &input_node : input_nodes) {
     const auto temp_weight = MutableWeights(input_node->GetOpDesc());
     if (temp_weight == nullptr) {
-      REPORT_INNER_ERR_MSG("E18888", "const op's weight is null, name: %s", input_node->GetName().c_str());
+      REPORT_INNER_ERR_MSG("E19999", "const op's weight is null, name: %s", input_node->GetName().c_str());
       GELOGE(GRAPH_FAILED, "[Invoke][MutableWeights] const op's weight is null, name: %s",
              input_node->GetName().c_str());
       return std::vector<GeTensorPtr>();
@@ -230,7 +230,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<GeTensorPtr> OpDescUt
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<GeTensorPtr> OpDescUtils::MutableWeights(
     const NodePtr node) {
   if (node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "node is nullptr, check invalid");
+    REPORT_INNER_ERR_MSG("E19999", "node is nullptr, check invalid");
     GELOGE(GRAPH_FAILED, "[Check][Param] Node is nullptr");
     return std::vector<GeTensorPtr>();
   }
@@ -239,7 +239,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY std::vector<GeTensorPtr> OpDescUt
 
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 OpDescUtils::SetWeights(Node &node, const std::vector<GeTensorPtr> &weights) {
-  GE_CHK_BOOL_EXEC(node.GetOpDesc() != nullptr, REPORT_INNER_ERR_MSG("E18888", "opdesc of node is nullptr.");
+  GE_CHK_BOOL_EXEC(node.GetOpDesc() != nullptr, REPORT_INNER_ERR_MSG("E19999", "opdesc of node is nullptr.");
                    return GRAPH_PARAM_INVALID, "[Check][Param] node.GetOpDesc is nullptr!");
   if (node.GetOpDesc()->GetType() == CONSTANT) {
     if (weights.size() == CONST_OP_NORMAL_WEIGHT_SIZE) {

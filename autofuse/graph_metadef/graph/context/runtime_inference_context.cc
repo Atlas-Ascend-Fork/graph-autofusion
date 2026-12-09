@@ -37,7 +37,7 @@ graphStatus RuntimeInferenceContext::SetTensor(int64_t node_id, int32_t output_i
 
 graphStatus RuntimeInferenceContext::GetTensor(const int64_t node_id, int32_t output_id, GeTensorPtr &tensor) const {
   if (output_id < 0) {
-    REPORT_INNER_ERR_MSG("E18888", "Invalid output index: %d, expected a non-negative value.", output_id);
+    REPORT_INNER_ERR_MSG("E19999", "Invalid output index: %d, expected a non-negative value.", output_id);
     GELOGE(GRAPH_PARAM_INVALID, "[Check][Param] Invalid output index: %d, expected a non-negative value.", output_id);
     return GRAPH_PARAM_INVALID;
   }

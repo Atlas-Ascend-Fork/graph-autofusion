@@ -30,6 +30,9 @@ add_executable(codegen_st
         # concat small-tail 可行性回退（IsSmallTailTmpBufSufficient / GenerateSmallTailFallback 路径）用例由 UT 维护，
         # ST 复用以满足 ST 增量覆盖率门禁。
         ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_concat_api_call.cpp
+        # 标量版接口不支持 dtype 时的标量展开分支（Duplicate + 张量版接口，含 CV UBFuse 按行调用）
+        # 用例由 UT 维护，ST 复用以满足 ST 增量覆盖率门禁。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_binary_scalar_dtype.cpp
         # py_module 的空指针/引用计数/生命周期分支用例由 UT 维护，ST 复用同一组用例，
         # 保证 ST 增量覆盖率覆盖 pyascir.cpp / pyascir_types.cpp 的异常分支。
         ${CODE_ROOT_DIR}/tests/ut/py_module/test_py_module.cpp

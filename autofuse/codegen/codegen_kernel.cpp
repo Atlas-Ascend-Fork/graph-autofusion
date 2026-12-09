@@ -3556,6 +3556,11 @@ Status Kernel::ParseGraph(const ascir::ImplGraph &graph, const ascir::FusedSched
 
   for (auto node : graph.GetAllNodes()) {
     if (IsOps<Scalar>(node) || IsOps<IndexExpr>(node)) {
+      // SIMT 求值器内联发射的 Scalar（ShouldSkipTpipeTensorCollection）不物化为张量、无全局常量，
+      // 故不纳入全局常量收集；其余常量在全局常量缺失时仍按错误处理（保留原健壮性断言）。
+      if (ascgen_utils::indirect_load::ShouldSkipTpipeTensorCollection(node)) {
+        continue;
+      }
       kernel.constant_tensors.emplace_back(node->outputs[0].attr.mem.tensor_id);
     }
   }
@@ -3696,9 +3701,8 @@ Status Kernel::ParseGraph(const ascir::ImplGraph &graph, const ascir::FusedSched
   GE_CHK_STATUS_RET(kernel.InitL2CacheHintInfo(fused_schedule_result, graph), "Init L2 cache hint failed");
   if (IsCVFusionUBGraph(graph, kernel.tpipe.cv_fusion_type)) {
     GE_CHK_STATUS_RET(kernel.tpipe.GetCVFusionCubeOutputUBTensorIdAndQueId(graph), "get cube output tensor id failed");
-    kernel.tpipe.cv_n_batch = (kernel.tpipe.is_inductor || IsFrontendStaticSchedResult(fused_schedule_result) ||
-                               HasOnlyBmmNBroadcast(fused_schedule_result)) &&
-                              kernel.tpipe.cv_output_broadcast && UseCvNRowBatch(fused_schedule_result);
+    // Keep the Vector row layout consistent with Host tiling for dynamic GE MM as well.
+    kernel.tpipe.cv_n_batch = kernel.tpipe.cv_output_broadcast && UseCvNRowBatch(fused_schedule_result);
   }
   // Parse for loop
   return kernel.root_loop.ConstructFromNodes(graph.GetAllNodes(), kernel.tiler, kernel.tpipe);

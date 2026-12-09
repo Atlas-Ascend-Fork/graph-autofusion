@@ -154,7 +154,7 @@ cmake --build build --target test_codegen -j 8
 - 新环境若安装到临时 overlay，必须保证 `<autofuse-prefix>/tools/bisheng_compiler/bin/bisheng` 可用；如果 graph_autofusion run 包不携带 `tools/`，可在临时 overlay 中把 `tools` 指向所选 CANN Toolkit 的 `tools`，并在 summary 中记录。
 - AscendC 编译需要 CANN host/device include 路径，runner 会注入并记录 `CPLUS_INCLUDE_PATH` / `C_INCLUDE_PATH`，至少覆盖 `x86_64-linux/asc/include/utils/tiling/platform`、`x86_64-linux/pkg_inc/base`、`x86_64-linux/include/base`、`x86_64-linux/include`，以及 `ops_nn/ascendc/common` 和包含 `arch35/mat_mul_tiling_data.h` 的 `mat_mul_v3` 父目录；缺这些目录会在 MatMul CV 编译阶段报 `fatal error: 'arch35/mat_mul_tiling_data.h' file not found` 或 `fatal error: 'cmct/block/block_scheduler_policy.h' file not found`。
 
-新环境最小演练命令：
+新环境最小演练命令。为每次调用选择不同且尚不存在的 `--run-dir`；同一阶段重试也用新目录，避免覆盖已有的环境快照、日志和失败产物：
 
 ```bash
 python <skill>/scripts/run_inductor_cv_matrix.py \
@@ -162,7 +162,7 @@ python <skill>/scripts/run_inductor_cv_matrix.py \
   --cann-toolkit <CANN_TOOLKIT> \
   --torchair-experimental <torchair>/experimental \
   --autofuse-prefix <graph-autofusion-overlay-or-install-root> \
-  --run-dir <repo>/temp/inductor_cv_validation/<timestamp> \
+  --run-dir <repo>/temp/inductor_cv_validation/<env-probe-id> \
   --mode env-probe
 
 python <skill>/scripts/run_inductor_cv_matrix.py \
@@ -170,7 +170,7 @@ python <skill>/scripts/run_inductor_cv_matrix.py \
   --cann-toolkit <CANN_TOOLKIT> \
   --torchair-experimental <torchair>/experimental \
   --autofuse-prefix <graph-autofusion-overlay-or-install-root> \
-  --run-dir <repo>/temp/inductor_cv_validation/<timestamp> \
+  --run-dir <repo>/temp/inductor_cv_validation/<dry-run-id> \
   --mode dry-run
 
 python <skill>/scripts/run_inductor_cv_matrix.py \
@@ -178,7 +178,7 @@ python <skill>/scripts/run_inductor_cv_matrix.py \
   --cann-toolkit <CANN_TOOLKIT> \
   --torchair-experimental <torchair>/experimental \
   --autofuse-prefix <graph-autofusion-overlay-or-install-root> \
-  --run-dir <repo>/temp/inductor_cv_validation/<timestamp> \
+  --run-dir <repo>/temp/inductor_cv_validation/<run-id> \
   --mode run
 ```
 

@@ -1,0 +1,6 @@
+factor_id,experiment,role,dtype,dtype_size,block_dim,api,dims,gm_or_input_strides,ub_or_output_strides,compact_packed,point_flush,nd_dci,packing_extra
+compact_narrow_train_1,sas_compact_narrow,train,float32,4,64,LOAD,128x8,4096x1,8x1,1,0,0,0
+compact_narrow_train_2,sas_compact_narrow,train,float32,4,60,LOAD,160x8,4096x1,8x1,1,0,0,0
+compact_narrow_train_3,sas_compact_narrow,train,float32,4,64,LOAD,192x8,4096x1,8x1,1,0,0,0
+compact_narrow_holdout,sas_compact_narrow,holdout,float32,4,62,LOAD,144x8,4096x1,8x1,1,0,0,0
+compact_narrow_target,sas_compact_narrow,known,float32,4,64,LOAD,150x8,4096x1,8x1,1,0,0,0

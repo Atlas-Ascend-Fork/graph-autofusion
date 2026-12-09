@@ -119,6 +119,7 @@ inline constexpr char kReuseSrc[] = "ReuseSrc";
 inline constexpr char kNoReuseSrc[] = "NoReuseSrc";
 inline constexpr char kOrdered64[] = "Ordered64";
 inline constexpr char kMultiRound[] = "MultiRound";
+inline constexpr char kScalarExpand[] = "ScalarExpand";
 inline constexpr char kInner[] = "Inner";
 inline constexpr char kTotalSuffix[] = "/Total";
 inline constexpr char kSimdPrefix[] = "SIMD/";

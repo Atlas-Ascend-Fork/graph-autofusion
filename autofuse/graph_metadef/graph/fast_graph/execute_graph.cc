@@ -264,7 +264,7 @@ void ExecuteGraph::RemoveNodeFromNodesFree(const FastNode *const fast_node) cons
 
 FastNode *ExecuteGraph::AddNode(FastNode *fast_node) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return nullptr;
   }
@@ -279,7 +279,7 @@ FastNode *ExecuteGraph::AddNodeFront(const OpDescPtr &op) {
 
 FastNode *ExecuteGraph::AddNodeFront(FastNode *const fast_node) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return nullptr;
   }
@@ -290,7 +290,7 @@ FastNode *ExecuteGraph::AddNodeFront(FastNode *const fast_node) {
 
 graphStatus ExecuteGraph::RemoveJustNode(const FastNode *const fast_node) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return GRAPH_FAILED;
   }
@@ -299,7 +299,7 @@ graphStatus ExecuteGraph::RemoveJustNode(const FastNode *const fast_node) {
 
 FastEdge *ExecuteGraph::AddEdge(FastNode *const src, int32_t src_index, FastNode *const dst, int32_t dst_index) {
   if ((src == nullptr) || (dst == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return nullptr;
   }
@@ -313,7 +313,7 @@ FastEdge *ExecuteGraph::AddEdge(FastNode *const src, int32_t src_index, FastNode
 
 graphStatus ExecuteGraph::RemoveEdge(const FastEdge *const edge) {
   if (edge == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The edge is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The edge is nullptr.");
     GE_LOGE("[Check][Param] The edge is nullptr.");
     return GRAPH_FAILED;
   }
@@ -334,7 +334,7 @@ void ExecuteGraph::SetParentNode(FastNode *const node) {
 
 ExecuteGraph *ExecuteGraph::AddSubGraph(const std::shared_ptr<ExecuteGraph> &sub_graph) {
   if (sub_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Try to add a null subgraph");
+    REPORT_INNER_ERR_MSG("E19999", "Try to add a null subgraph");
     GE_LOGE("[Check][Param] Try to add a null subgraph");
     return nullptr;
   }
@@ -350,7 +350,7 @@ ExecuteGraph *ExecuteGraph::AddSubGraph(const std::shared_ptr<ExecuteGraph> &sub
 
 graphStatus ExecuteGraph::RemoveSubGraph(const ExecuteGraph *const sub_graph) {
   if (sub_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Try to add a null subgraph");
+    REPORT_INNER_ERR_MSG("E19999", "Try to add a null subgraph");
     GE_LOGE("[Check][Param] Try to add a null subgraph");
     return GRAPH_PARAM_INVALID;
   }
@@ -360,7 +360,7 @@ graphStatus ExecuteGraph::RemoveSubGraph(const ExecuteGraph *const sub_graph) {
 
 ExecuteGraph *ExecuteGraph::AddSubGraph(const std::shared_ptr<ExecuteGraph> &sub_graph_ptr, const std::string &name) {
   if (sub_graph_ptr == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Try to add a null subgraph, name %s", name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Try to add a null subgraph, name %s", name.c_str());
     GE_LOGE("[Check][Param] Try to add a null subgraph, name %s", name.c_str());
     return nullptr;
   }
@@ -368,20 +368,20 @@ ExecuteGraph *ExecuteGraph::AddSubGraph(const std::shared_ptr<ExecuteGraph> &sub
   auto sub_graph = sub_graph_ptr.get();
   const auto parent_graph = sub_graph->GetParentGraphBarePtr();
   if (parent_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Try to add subgraph without parent graph, name %s", name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Try to add subgraph without parent graph, name %s", name.c_str());
     GE_LOGE("[Get][Graph] Try to add subgraph without parent graph, name %s", name.c_str());
     return nullptr;
   }
 
   const auto parent_node = sub_graph->GetParentNodeBarePtr();
   if ((parent_node == nullptr) || (parent_node->GetExtendInfo() == nullptr)) {
-    REPORT_INNER_ERR_MSG("E18888", "Try to add a subgraph without parent node, name %s", name.c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Try to add a subgraph without parent node, name %s", name.c_str());
     GE_LOGE("[Get][Node] Try to add a subgraph without parent node, name %s", name.c_str());
     return nullptr;
   }
 
   if (parent_node->GetExtendInfo()->GetOwnerGraphBarePtr() != parent_graph) {
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "Try to add a subgraph which parent node's graph is not equal to "
                          "the subgraph's parent graph, subgraph name %s, parent node name %s",
                          sub_graph->GetName().c_str(), parent_graph->GetName().c_str());
@@ -398,7 +398,7 @@ ExecuteGraph *ExecuteGraph::AddSubGraph(const std::shared_ptr<ExecuteGraph> &sub
   }
 
   if (names_to_subgraph_.find(sub_graph->GetName()) != names_to_subgraph_.end()) {
-    REPORT_INNER_ERR_MSG("E18888", "The subgraph %s already exists", GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "The subgraph %s already exists", GetName().c_str());
     GE_LOGE("[Check][Param] The subgraph %s already exists", GetName().c_str());
     return nullptr;
   }
@@ -460,7 +460,7 @@ std::vector<ExecuteGraph *> ExecuteGraph::GetAllSubgraphs() const {
 
 FastNode *ExecuteGraph::AddInputNode(FastNode *fast_node) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return nullptr;
   }
@@ -471,7 +471,7 @@ FastNode *ExecuteGraph::AddInputNode(FastNode *fast_node) {
 
 graphStatus ExecuteGraph::RemoveInputNode(FastNode *const fast_node) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return GRAPH_FAILED;
   }
@@ -481,7 +481,7 @@ graphStatus ExecuteGraph::RemoveInputNode(FastNode *const fast_node) {
 
 FastNode *ExecuteGraph::AddOutputNodeByIndex(FastNode *const fast_node, int32_t index) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return nullptr;
   }
@@ -492,7 +492,7 @@ FastNode *ExecuteGraph::AddOutputNodeByIndex(FastNode *const fast_node, int32_t 
 
 graphStatus ExecuteGraph::RemoveOutputNode(const FastNode *const fast_node) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return GRAPH_FAILED;
   }
@@ -764,7 +764,7 @@ graphStatus ExecuteGraph::TopologicalSortingGraph(const ExecuteGraph *const exec
     for (auto &node : node_vec) {
       (void)itered_nodes_set.insert(node);
     }
-    REPORT_INNER_ERR_MSG("E18888",
+    REPORT_INNER_ERR_MSG("E19999",
                          "Failed to do topo sorting total %zu, iterated %zu, a closed loop exists in graph:%s",
                          GetDirectNodesSize(), node_vec.size(), GetName().c_str());
     GELOGW("[Check][Param] Failed to do topo sorting total %zu, iterated %zu, a closed loop exists in graph.",
@@ -835,7 +835,7 @@ std::vector<FastNode *> ExecuteGraph::AllGraphNodes(std::vector<std::shared_ptr<
 graphStatus ExecuteGraph::TopologicalSorting() {
   auto ret = TopologicalSortingGraph(this, false);
   if (ret != GRAPH_SUCCESS) {
-    REPORT_INNER_ERR_MSG("E18888", "Graph [%s] topological sort failed, saved to file black_box", GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Graph [%s] topological sort failed, saved to file black_box", GetName().c_str());
     GELOGE(GRAPH_FAILED, "[Sort][Graph] Graph [%s] topological sort failed, saved to file black_box",
            GetName().c_str());
     return ret;
@@ -852,7 +852,7 @@ graphStatus ExecuteGraph::TopologicalSorting() {
     GE_CHECK_NOTNULL(FastGraphUtils::GetGraph(sub_graph));
     ret = FastGraphUtils::GetGraph(sub_graph)->TopologicalSortingGraph(FastGraphUtils::GetGraph(sub_graph), false);
     if (ret != GRAPH_SUCCESS) {
-      REPORT_INNER_ERR_MSG("E18888", "Sub graph[%s] topological sort failed, saved to file black_box",
+      REPORT_INNER_ERR_MSG("E19999", "Sub graph[%s] topological sort failed, saved to file black_box",
                            FastGraphUtils::GetGraph(sub_graph)->GetName().c_str());
       GELOGE(GRAPH_FAILED, "[Sort][Graph] Sub graph[%s] topological sort failed, saved to file black_box",
              FastGraphUtils::GetGraph(sub_graph)->GetName().c_str());
@@ -904,7 +904,7 @@ ExecuteGraph *ExecuteGraph::GetParentGraphBarePtr(void) {
 
 graphStatus ExecuteGraph::RecycleQuickEdge(const FastEdge *const fast_edge) {
   if (fast_edge == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The edge is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The edge is nullptr.");
     GE_LOGE("[Check][Param] The edge is nullptr.");
     return GRAPH_FAILED;
   }
@@ -913,7 +913,7 @@ graphStatus ExecuteGraph::RecycleQuickEdge(const FastEdge *const fast_edge) {
 
 graphStatus ExecuteGraph::RecycleQuickNode(const FastNode *const fast_node) {
   if (fast_node == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The node is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The node is nullptr.");
     GE_LOGE("[Check][Param] The node is nullptr.");
     return GRAPH_FAILED;
   }
@@ -964,7 +964,7 @@ bool ExecuteGraph::CheckEdgeIsInGraph(const FastEdge *const edge) const {
 
 graphStatus ExecuteGraph::MoveEdgeToGraph(const FastEdge *const edge) {
   if (edge == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "The edge is nullptr.");
+    REPORT_INNER_ERR_MSG("E19999", "The edge is nullptr.");
     GE_LOGE("[Check][Param] The edge is nullptr.");
     return GRAPH_FAILED;
   }

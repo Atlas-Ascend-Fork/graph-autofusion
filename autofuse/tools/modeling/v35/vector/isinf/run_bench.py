@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
+
 """
 IsInf perf bench 运行工具：编译、从 cases.csv 读取用例、批量运行、采集数据到 samples.csv。
 
@@ -48,20 +57,18 @@ def sh(cmd, cwd=None):
     return proc.stdout
 
 
-def build(run_mode, arch, jobs):
+def build(run_mode, arch, jobs, build_dir):
     if not os.environ.get("ASCEND_HOME_PATH"):
         raise RuntimeError(
             "ASCEND_HOME_PATH is not set, run: source ${ASCEND_HOME_PATH}/set_env.sh"
         )
-    build_dir = "build" if run_mode == "npu" else "build_cpu"
-    build_dir = os.path.join(SCRIPT_DIR, build_dir)
     os.makedirs(build_dir, exist_ok=True)
     sh(
         [
             "cmake",
             "-DCMAKE_ASC_RUN_MODE={}".format(run_mode),
             "-DCMAKE_ASC_ARCHITECTURES={}".format(arch),
-            "..",
+            SCRIPT_DIR,
         ],
         cwd=build_dir,
     )
@@ -249,6 +256,11 @@ def main():
         default=os.path.join(SCRIPT_DIR, "cases.csv"),
         help="cases csv, columns: combo,count,repeat,loop_count",
     )
+    parser.add_argument(
+        "--check-cases",
+        action="store_true",
+        help="check descriptors without running a bench",
+    )
     parser.add_argument("--output", default="samples.csv")
     parser.add_argument(
         "--profile-dir",
@@ -261,6 +273,9 @@ def main():
         help="profiling batch id, default run_YYYYmmdd_HHMMSS; "
         "profiling data goes to {profile-dir}/{run-id}/{combo}_{count}/",
     )
+    parser.add_argument(
+        "--build-dir", help="directory for building or locating the bench"
+    )
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
@@ -270,13 +285,21 @@ def main():
     cases = load_cases(args.cases)
     print("loaded {} cases from {}".format(len(cases), args.cases))
 
+    if args.check_cases:
+        return
+
+    default_build = "build" if args.run_mode == "npu" else "build_cpu"
+    build_dir = (
+        os.path.abspath(args.build_dir)
+        if args.build_dir
+        else os.path.join(SCRIPT_DIR, default_build)
+    )
     if args.skip_build:
-        build_dir = "build" if args.run_mode == "npu" else "build_cpu"
-        exe = os.path.join(SCRIPT_DIR, build_dir, BENCH_NAME)
+        exe = os.path.join(build_dir, BENCH_NAME)
         if not os.path.isfile(exe):
             raise SystemExit("bench binary not found: {}".format(exe))
     else:
-        exe = build(args.run_mode, args.arch, args.jobs)
+        exe = build(args.run_mode, args.arch, args.jobs, build_dir)
 
     run_id = args.run_id
     if args.run_mode == "cpu":

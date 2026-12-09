@@ -16,6 +16,7 @@
 #include "common_utils.h"
 #include "v35/att/api_perf_register/nddma_model.h"
 #include "../../../../att/gen_model_info/api_perf_register/nddma_test_utils.h"
+#include "../../../../att/gen_model_info/api_perf_register/perf_scenario_utils.h"
 
 namespace att {
 namespace {
@@ -509,6 +510,112 @@ TEST(NddmaModelV2, JointlyContiguousAxesMatchDirect1DCost) {
       EXPECT_EQ(actual.model_name, "NDDMA_1D_MULTICORE_V2");
       EXPECT_EQ(actual.effective_rank, 3U);  // Cost normalization preserves the actual API identity.
     }
+  }
+}
+
+TEST(NddmaModelV2, BoundsBatchedTransposeDirectStoreCalibration) {
+  NddmaDescriptorInfo descriptor{{CreateExpr(8), CreateExpr(64), CreateExpr(39)},
+                                 {CreateExpr(2496), CreateExpr(1), CreateExpr(64)},
+                                 {CreateExpr(2560), CreateExpr(40), CreateExpr(1)},
+                                 {0, 1, 2}};
+  NddmaModelResult result;
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(64), result, true), af::SUCCESS);
+  ASSERT_TRUE(result.selected);
+  EXPECT_EQ(result.model_name, "NDDMA_ND_FP32_BATCHED_PADDED_TRANSPOSE");
+  const double fitted_cycles = GetNddmaConstCycles(result.cycles);
+  EXPECT_NEAR(fitted_cycles, 8734.0666, 0.01);
+  EXPECT_LT(std::abs(fitted_cycles - 9310.3) / 9310.3, 0.07);
+
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(32), result, true), af::SUCCESS);
+  EXPECT_NE(result.model_name, "NDDMA_ND_FP32_BATCHED_PADDED_TRANSPOSE");
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(64), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, "NDDMA_ND_FP32_BATCHED_PADDED_TRANSPOSE");
+}
+
+TEST(NddmaModelV2, KeepsPageAlignedLaneSwapOutsideCalibration) {
+  NddmaDescriptorInfo descriptor{{CreateExpr(150), CreateExpr(8), CreateExpr(8)},
+                                 {CreateExpr(8), CreateExpr(1200), CreateExpr(1)},
+                                 {CreateExpr(64), CreateExpr(8), CreateExpr(1)},
+                                 {0, 1, 2}};
+  NddmaModelResult result;
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(62), result, true), af::SUCCESS);
+  ASSERT_TRUE(result.selected);
+  EXPECT_EQ(result.model_name, "NDDMA_ND_FP32_ALIGNED_LANE_SWAP");
+  EXPECT_NEAR(GetNddmaConstCycles(result.cycles), 2176.2, 0.1);
+
+  descriptor.input_strides[1] = CreateExpr(1024);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(62), result, true), af::SUCCESS);
+  EXPECT_NE(result.model_name, "NDDMA_ND_FP32_ALIGNED_LANE_SWAP");
+}
+
+struct DirectFitSample {
+  NddmaDescriptorInfo descriptor;
+  const char *symbol;
+  const char *model;
+  int inside;
+  int outside;
+  bool direct_store;
+};
+std::vector<DirectFitSample> DirectFitSamples() {
+  return {
+      {{{CreateExpr(8), CreateExpr(64), CreateExpr(39)},
+        {CreateExpr(2496), CreateExpr(1), CreateExpr(64)},
+        {CreateExpr(2560), CreateExpr(40), CreateExpr(1)},
+        {0, 1, 2}},
+       "nddma_fp32_batched_padded_transpose",
+       "NDDMA_ND_FP32_BATCHED_PADDED_TRANSPOSE",
+       64,
+       32,
+       true},
+      {{{CreateExpr(150), CreateExpr(8), CreateExpr(8)},
+        {CreateExpr(8), CreateExpr(1200), CreateExpr(1)},
+        {CreateExpr(64), CreateExpr(8), CreateExpr(1)},
+        {0, 1, 2}},
+       "nddma_fp32_aligned_lane_swap",
+       "NDDMA_ND_FP32_ALIGNED_LANE_SWAP",
+       62,
+       32,
+       true},
+  };
+}
+
+TEST(NddmaModelV2, SymbolicCoreDirectFitsPruneStaticOutOfDomain) {
+  const auto samples = DirectFitSamples();
+  const auto cores = CreateExpr("block_dim");
+  for (const auto &sample : samples) {
+    SCOPED_TRACE(sample.symbol);
+    NddmaModelResult result;
+    ASSERT_EQ(EvaluateNddmaModel(sample.descriptor, "float32", cores, result, sample.direct_store), af::SUCCESS);
+    const auto it = result.ternary_ops.find(CreateExpr(sample.symbol));
+    ASSERT_NE(it, result.ternary_ops.end());
+    EXPECT_NE(result.model_name.find("NDDMA_RUNTIME_DISPATCH["), std::string::npos);
+    EXPECT_NE(result.model_name.find(sample.model), std::string::npos);
+    const auto guard = it->second.DeepCopyIfCase();
+    ASSERT_NE(guard, nullptr);
+    ASSERT_NE(guard->GetChoiceA(), nullptr);
+    ASSERT_NE(guard->GetChoiceB(), nullptr);
+    EXPECT_NE(guard->GetChoiceA()->GetExpr(), guard->GetChoiceB()->GetExpr());
+    for (const auto core : {sample.inside, sample.outside}) {
+      const auto condition = guard->GetCondLeft().Replace({{cores, CreateExpr(core)}});
+      EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(condition, af::sym::kSymbolZero),
+                core == sample.inside ? af::TriBool::kTrue : af::TriBool::kFalse);
+      PerfOutputInfo symbolic_perf;
+      symbolic_perf.pipe_res[PipeType::AIV_MTE2] = result.cycles;
+      symbolic_perf.ternary_ops = result.ternary_ops;
+      NddmaModelResult fixed;
+      ASSERT_EQ(EvaluateNddmaModel(sample.descriptor, "float32", CreateExpr(core), fixed, sample.direct_store),
+                af::SUCCESS);
+      PerfOutputInfo fixed_perf;
+      fixed_perf.pipe_res[PipeType::AIV_MTE2] = fixed.cycles;
+      fixed_perf.ternary_ops = fixed.ternary_ops;
+      EXPECT_NEAR(perf_scenario::EvaluatePipeCycles(symbolic_perf, PipeType::AIV_MTE2, {{cores, CreateExpr(core)}}),
+                  perf_scenario::EvaluatePipeCycles(fixed_perf, PipeType::AIV_MTE2, {}), 0.01);
+    }
+    auto invalid = sample.descriptor;
+    invalid.output_strides[0] = CreateExpr(9999);
+    ASSERT_EQ(EvaluateNddmaModel(invalid, "float32", cores, result, sample.direct_store), af::SUCCESS);
+    EXPECT_EQ(result.ternary_ops.count(CreateExpr(sample.symbol)), 0U);
+    EXPECT_EQ(result.model_name.find(sample.model), std::string::npos);
   }
 }
 

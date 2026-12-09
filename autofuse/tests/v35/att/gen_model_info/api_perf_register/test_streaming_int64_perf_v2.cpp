@@ -195,6 +195,72 @@ TEST_F(StreamingInt64PerfV2, StreamingInt64DataLoadKeepsLegacyWhenCachePolicyIsR
   EXPECT_FALSE(HasModelVariable(model, "LoadAlignedDenseInt64"));
 }
 
+void CheckFp32CachePolicy(::ascir::FusedScheduledResult &schedule, const Expr &bytes, int64_t kL2Bytes) {
+  const auto scheduled_load =
+      schedule.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0].FindNode("load");
+  ASSERT_NE(scheduled_load, nullptr);
+  ASSERT_NE(codegen::CodegenApiParam::TryGetNodeApiParam(scheduled_load), nullptr);
+  for (const auto total : {kL2Bytes, kL2Bytes + 1}) {
+    schedule.gm_tensor_sizes = {CreateExpr(total), total, {bytes}, {bytes}};
+    FusedParsedScheduleResult models;
+    ASSERT_EQ(GetModelInfoMap(schedule, {}, models, true), af::SUCCESS);
+    const auto &model = models.at(0).at(0).groups_tiling_model_info.at(0).at(0);
+    EXPECT_EQ(HasModelVariable(model, "load_compact_short_row_node"), total <= kL2Bytes) << ModelVariables(model);
+  }
+}
+
+TEST_F(StreamingInt64PerfV2, Fp32GraphReadUsesCacheResidentCalibrationOnlyWithinL2) {
+  namespace ascir = af::ascir;
+  using namespace af::ascir::cg;
+  constexpr int64_t kL2Bytes = 128 * 1024 * 1024;
+  ge::PlatformInfo platform{soc_perf_test::kV35NpuArch, 64, 253952, kL2Bytes};
+  ASSERT_EQ(ge::PlatformContext::GetInstance().SetPlatformTarget(platform, soc_perf_test::kSocEmpty), af::SUCCESS);
+  af::AscGraph graph("fp32_compact_cache_policy");
+  const auto rows = graph.CreateAxis("rows", CreateExpr(192));
+  const auto width = graph.CreateAxis("width", CreateExpr(8));
+  auto [row_tiles, tile_rows] = graph.TileSplit(rows.id);
+  auto [blocks, tiles_per_block] = graph.BlockSplit(row_tiles->id);
+  auto data = graph.CreateContiguousData("input", ge::DT_FLOAT, {rows, width}, 0);
+  *data.strides = {CreateExpr(4096), af::sym::kSymbolOne};
+  LOOP(*blocks) {
+    LOOP(*tiles_per_block) {
+      auto load = Load("load", data).TQue(af::Position::kPositionVecIn, 1, 2);
+      auto store = Store("store", load);
+      load.dtype = ge::DT_FLOAT;
+      store.dtype = ge::DT_FLOAT;
+      const auto rows_per_block = tiles_per_block->size * tile_rows->size;
+      for (auto *tensor : {&load, &store}) {
+        *tensor->axis = {blocks->id, tiles_per_block->id, tile_rows->id, width.id};
+        *tensor->vectorized_axis = {tile_rows->id, width.id};
+        *tensor->repeats = {rows.size / rows_per_block, tiles_per_block->size, tile_rows->size, width.size};
+        *tensor->strides = {rows_per_block * width.size, tile_rows->size * width.size, width.size, af::sym::kSymbolOne};
+      }
+      (void)Output("output", store);
+    }
+  }
+  GraphConstructUtils::UpdateGraphVectorizedStride(graph);
+  const auto load_node = graph.FindNode("load");
+  ASSERT_NE(load_node, nullptr);
+  load_node->outputs[0].attr.strides[2] = CreateExpr(4096);
+  load_node->outputs[0].attr.vectorized_strides = {CreateExpr(8), af::sym::kSymbolOne};
+  const auto api = std::make_shared<codegen::CodegenApiParam>();
+  api->template_params = {"float", "AscendC::PaddingMode::Compact"};
+  auto &copy = api->specific_params.emplace<codegen::DmaSpecificParams>().data_copy_params;
+  const auto combined = [](const Expr &value) {
+    return codegen::CombinedExpression(codegen::ExpressionItem(value, codegen::ExpressionConvertMethod::kActualSize));
+  };
+  copy.valid = true;
+  copy.block_count = combined(tile_rows->size);
+  copy.block_len = combined(width.size);
+  copy.src_stride = combined(CreateExpr(4088));
+  copy.dst_stride = combined(af::sym::kSymbolZero);
+  ASSERT_EQ(codegen::CodegenApiParam::Register(load_node, api), af::SUCCESS);
+  const Expr bytes = CreateExpr(kL2Bytes / 2);
+  ::ascir::FusedScheduledResult schedule;
+  schedule.node_idx_to_scheduled_results = {{MakeStreamingLoadResult(graph)}};
+  CheckFp32CachePolicy(schedule, bytes, kL2Bytes);
+}
+
 TEST_F(StreamingInt64PerfV2, StreamingWorkingSetValidatesRuntimeTargetAndL2Size) {
   ge::PlatformInfo platform;
   platform.soc_ver = soc_perf_test::kV35NpuArch;
