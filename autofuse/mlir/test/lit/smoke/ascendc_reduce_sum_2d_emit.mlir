@@ -29,7 +29,7 @@ func.func @reduce_sum_2d_ar(%dst: !ascendc.local_tensor<4x1xf32>, %src: !ascendc
 
 // 两项都要带 `static_cast<uint32_t>`，少一项就不是合法的 C++11。
 // CHECK-LABEL: reduce_sum_2d_ar
-// CHECK: uint32_t {{[a-zA-Z0-9_]+}}_reduce_shape[] = {static_cast<uint32_t>({{[a-zA-Z0-9_]+}}), static_cast<uint32_t>({{[a-zA-Z0-9_]+}})};
+// CHECK: uint32_t tmp_reduce_shape[] = {static_cast<uint32_t>({{[a-zA-Z0-9_]+}}), static_cast<uint32_t>({{[a-zA-Z0-9_]+}})};
 // CHECK: ReduceSum<float, AscendC::Pattern::Reduce::AR, false>
 
 // -----
@@ -43,5 +43,5 @@ func.func @reduce_sum_2d_ra(%dst: !ascendc.local_tensor<1x8xf32>, %src: !ascendc
 }
 
 // CHECK-LABEL: reduce_sum_2d_ra
-// CHECK: uint32_t {{[a-zA-Z0-9_]+}}_reduce_shape[] = {static_cast<uint32_t>({{[a-zA-Z0-9_]+}}), static_cast<uint32_t>({{[a-zA-Z0-9_]+}})};
+// CHECK: uint32_t tmp_reduce_shape[] = {static_cast<uint32_t>({{[a-zA-Z0-9_]+}}), static_cast<uint32_t>({{[a-zA-Z0-9_]+}})};
 // CHECK: ReduceSum<float, AscendC::Pattern::Reduce::RA, false>

@@ -20,9 +20,11 @@ using namespace mlir::ascendc;
 
 // Emits:
 //
-//   uint32_t <dst>_reduce_shape[] = {a, r};
-//   AscendC::ReduceSum<T, AscendC::Pattern::Reduce::AR, false>(
-//       dst, src, sharedTmpBuffer, <dst>_reduce_shape, false);
+//   {
+//       uint32_t tmp_reduce_shape[] = {a, r};
+//       AscendC::ReduceSum<T, AscendC::Pattern::Reduce::AR, false>(
+//           dst, src, sharedTmpBuffer, tmp_reduce_shape, false);
+//   }
 //
 // The shape array has to be a real `uint32_t[]` lvalue because the API takes
 // `const uint32_t srcShape[]` (reduce.h:233) — same situation as Broadcast's two
@@ -39,7 +41,12 @@ template <typename OpT> LogicalResult printReduce2DL2(CodeEmitter& emitter, OpT 
 
     auto dstTy = cast<LocalTensorType>(op.getDst().getType());
     auto dstName = emitter.getOrCreateName(op.getDst());
-    auto shapeName = (dstName + "_reduce_shape").str();
+    constexpr auto shapeName = "tmp_reduce_shape";
+
+    // A destination may be reused by later reductions in the same block.
+    // Keep each call's shape declaration local to that call.
+    os << "{\n";
+    os.indent();
 
     // 每一项都要 `static_cast<uint32_t>`：`srcShape` 在 ODS 上是 `Variadic<I32>`，而 MLIR 的
     // `i32` 是 signless，`CodeEmitter::shouldMapToUnsigned` 把 signless 与 signed 一并映射成
@@ -65,7 +72,8 @@ template <typename OpT> LogicalResult printReduce2DL2(CodeEmitter& emitter, OpT 
     os << ", " << ascNamespace << "::Pattern::Reduce::" << (op.isARLayout() ? "AR" : "RA") << ", "
        << (op.getIsReuseSource() ? "true" : "false") << ">(" << dstName << ", "
        << emitter.getOrCreateName(op.getSrc()) << ", " << emitter.getOrCreateName(op.getSharedTmpBuffer()) << ", "
-       << shapeName << ", " << (op.getSrcInnerPad() ? "true" : "false") << ")";
+       << shapeName << ", " << (op.getSrcInnerPad() ? "true" : "false") << ");\n";
+    os.unindent() << "}";
 
     return success();
 }
