@@ -1044,57 +1044,75 @@ Status Scheduler::TileSplit() {
                         node->GetNamePtr());
     }
 
-    auto axes = node->attr.sched.axis;
-    const auto &n_group = this->axes_group_.n_group;
+    GE_CHK_STATUS_RET(WriteBackNodeVectorizedView(node, sorted_node_vectorized_axes, has_reduce),
+                      "Failed to write back vectorized view for node[%s].", node->GetNamePtr());
+  }
+  return af::SUCCESS;
+}
 
-    auto node_vectorized_axes = sorted_node_vectorized_axes;
-    if (reduce_template_ != optimize::ReduceTemplateType::kAllLoad) {
-      for (int64_t axis_id : axes) {
-        if (std::find(n_group.begin(), n_group.end(), axis_id) != n_group.end()) {
-          node_vectorized_axes.push_back(axis_id);
-        }
+// [节点级向量化视图回写] TileSplit 的逐节点尾段：按模板向量化轴 + 本节点归约组轴求交推导各输出
+// 的 vectorized 视图（规则与分支注释见函数体）。独立成方法以控制 TileSplit 体量。
+Status Scheduler::WriteBackNodeVectorizedView(const af::AscNodePtr &node,
+                                              const std::vector<ascir::AxisId> &sorted_node_vectorized_axes,
+                                              bool has_reduce) {
+  // [L3 UB 归并（无共享 Reduce）组员] 可求解多行 tile 时成员 value 视图须含 TileInner（k）
+  const bool solved_tile_ub_merge = GetSolvedTileInnerAxis() != af::kIdNone;
+  auto axes = node->attr.sched.axis;
+  const auto &n_group = this->axes_group_.n_group;
+
+  auto node_vectorized_axes = sorted_node_vectorized_axes;
+  if (reduce_template_ != optimize::ReduceTemplateType::kAllLoad) {
+    for (int64_t axis_id : axes) {
+      if (std::find(n_group.begin(), n_group.end(), axis_id) != n_group.end()) {
+        node_vectorized_axes.push_back(axis_id);
       }
     }
+  }
 
-    // [节点级向量化视图推导] 任何节点输出的 vectorized_axis 必须是该节点自身 attr.axis 的
-    // 子集、由该节点自己的视图语义决定——全图级列表（含模板轴/求解 TileInner）直接整块回
-    // 写会把已被 merge/reduce 收缩掉的陈旧轴 id 写进输出视图（ReduceAlignmentInferFunc 取
-    // .back() 后 find 不到即硬断言），同时冲掉 MergeContinuousAxis 已完成的节点级重映射。
-    // 推导规则：求交保序（仅去陈旧轴，不过滤归约轴——reduce 输出的归约轴 stride=0 是合法
-    // 视图，ReduceAlignmentInferFunc 用 .back() 的 stride 判定对齐类型，过滤会改变下游语义）；
-    // 空则按视图重播种（单位 stride 轴优先，否则最后的非零 stride 轴）。排序条件保持图级
-    // has_reduce（既有行为不变）。
-    for (auto &output : node->outputs()) {
-      if (indirect_load_info_.active &&
-          ascgen_utils::indirect_load::GetTemplateBehavior(node).preserves_vectorized_axis) {
-        // [组成员 value tensor 的 k×R 窗口] 单 gather 的 IL 输出经输出重定向绑定为普通节点
-        // 的输出 tensor（redirected id），全局写入把 [k, R]（含求解 TileInner）写进该 tensor
-        // 视图、actual_size = k × R；多 gather 组员无此绑定（自身输出即 value tensor，被
-        // preserves 跳过）——有共享 Reduce 终端的组员在此显式补写（镜像重定向效果）。无
-        // Reduce 的组员保持空视图（codegen 整核调用形态不依赖向量化视图）。
-        // 无条件覆盖（不做 already_written 判定）：任务生成期的 SeedGroupMemberValue
-        // VectorizedViews 已写入 R 轴，这些轴在全局列表中会导致守卫恒 true，但调度期
-        // 求解出的 TileInner（k）尚未在视图内——必须覆盖写入才能使 actual_size = k×R。
-        // 覆盖值与 value 视图 attr.axis 求交（DeriveNodeVectorizedAxes）：过滤已被
-        // merge/reduce 收缩的陈旧轴、保持全局相对序，保证 vectorized ⊆ axis 且
-        // strides 与 vectorized_axis 一一对应；ApplyTiling 已先于本分支对该节点执行过
-        // ApplySplit，TileInner 必在 value 视图内，求交不会丢 k。
-        if (ascgen_utils::indirect_load::IsSimtGroupMember(node) &&
-            ascgen_utils::indirect_load::GetPostReduceConsumer(node) != nullptr && !node_vectorized_axes.empty()) {
-          auto &value = output->attr;
-          value.vectorized_axis = DeriveNodeVectorizedAxes(value, node_vectorized_axes);
-          value.vectorized_strides = CollectVectorizedStrides(value);
-        }
-        continue;
+  // [节点级向量化视图推导] 任何节点输出的 vectorized_axis 必须是该节点自身 attr.axis 的
+  // 子集、由该节点自己的视图语义决定——全图级列表（含模板轴/求解 TileInner）直接整块回
+  // 写会把已被 merge/reduce 收缩掉的陈旧轴 id 写进输出视图（ReduceAlignmentInferFunc 取
+  // .back() 后 find 不到即硬断言），同时冲掉 MergeContinuousAxis 已完成的节点级重映射。
+  // 推导规则：求交保序（仅去陈旧轴，不过滤归约轴——reduce 输出的归约轴 stride=0 是合法
+  // 视图，ReduceAlignmentInferFunc 用 .back() 的 stride 判定对齐类型，过滤会改变下游语义）；
+  // 空则按视图重播种（单位 stride 轴优先，否则最后的非零 stride 轴）。排序条件保持图级
+  // has_reduce（既有行为不变）。
+  for (auto &output : node->outputs()) {
+    if (indirect_load_info_.active &&
+        ascgen_utils::indirect_load::GetTemplateBehavior(node).preserves_vectorized_axis) {
+      // [组成员 value tensor 的 k×R 窗口] 单 gather 的 IL 输出经输出重定向绑定为普通节点
+      // 的输出 tensor（redirected id），全局写入把 [k, R]（含求解 TileInner）写进该 tensor
+      // 视图、actual_size = k × R；多 gather 组员无此绑定（自身输出即 value tensor，被
+      // preserves 跳过）——有共享 Reduce 终端的组员在此显式补写（镜像重定向效果）。无
+      // Reduce 的组员：固定单行 tile 的 L2 寄存器归并为整核调用形态、不依赖向量化视图；可求解
+      // 多行 tile 的 L3 UB 归并见下方判据
+      // 无条件覆盖（不做 already_written 判定）：任务生成期的 SeedGroupMemberValue
+      // VectorizedViews 已写入 R 轴，这些轴在全局列表中会导致守卫恒 true，但调度期
+      // 求解出的 TileInner（k）尚未在视图内——必须覆盖写入才能使 actual_size = k×R。
+      // 覆盖值与 value 视图 attr.axis 求交（DeriveNodeVectorizedAxes）：过滤已被
+      // merge/reduce 收缩的陈旧轴、保持全局相对序，保证 vectorized ⊆ axis 且
+      // strides 与 vectorized_axis 一一对应；ApplyTiling 已先于本分支对该节点执行过
+      // ApplySplit，TileInner 必在 value 视图内，求交不会丢 k。
+      // [L3 UB 归并（无共享 Reduce）+ 可求解多行 tile] codegen 同样逐 tile 消费 value 的向量化
+      // 视图（actual_size = k × R），与有共享 Reduce 的组员同构补写；固定单行 tile 的 L2
+      // 寄存器归并（整核调用，不依赖视图）保持原样
+      const bool per_tile_member_view =
+          ascgen_utils::indirect_load::GetPostReduceConsumer(node) != nullptr || solved_tile_ub_merge;
+      if (ascgen_utils::indirect_load::IsSimtGroupMember(node) && per_tile_member_view &&
+          !node_vectorized_axes.empty()) {
+        auto &value = output->attr;
+        value.vectorized_axis = DeriveNodeVectorizedAxes(value, node_vectorized_axes);
+        value.vectorized_strides = CollectVectorizedStrides(value);
       }
-      output->attr.vectorized_axis = DeriveNodeVectorizedAxes(output->attr, node_vectorized_axes);
-      if (!has_reduce) {
-        auto tensor_axis = output->attr.axis;
-        std::sort(output->attr.vectorized_axis.begin(), output->attr.vectorized_axis.end(),
-                  [&tensor_axis](const int64_t &lhs, const int64_t &rhs) {
-                    return CompareByOrderInTensorAxis(lhs, rhs, tensor_axis);
-                  });
-      }
+      continue;
+    }
+    output->attr.vectorized_axis = DeriveNodeVectorizedAxes(output->attr, node_vectorized_axes);
+    if (!has_reduce) {
+      auto tensor_axis = output->attr.axis;
+      std::sort(output->attr.vectorized_axis.begin(), output->attr.vectorized_axis.end(),
+                [&tensor_axis](const int64_t &lhs, const int64_t &rhs) {
+                  return CompareByOrderInTensorAxis(lhs, rhs, tensor_axis);
+                });
     }
   }
   return af::SUCCESS;
