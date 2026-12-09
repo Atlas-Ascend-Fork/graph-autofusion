@@ -17,6 +17,7 @@ inline __aicore__ void ReciprocalExtend(const AscendC::LocalTensor<T> &dst, cons
   LocalTensor<T> ones = tmp_buf.template ReinterpretCast<T>();
   uint32_t one_blk_num = KernelUtils::BlkSize<T>();
   Duplicate(ones, (T)1.0, one_blk_num);
+  AscendC::PipeBarrier<PIPE_V>();
 
   // Prepare binary repeat params for div operation
   BinaryRepeatParams div_repeat;
