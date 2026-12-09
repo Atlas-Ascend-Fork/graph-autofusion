@@ -61,6 +61,36 @@
 
 namespace {
 
+// 走一遍 bridge，把「建没建出来、是不是能力不足、诊断说了什么」一起带回来。context 由
+// 调用方持有：模块不能比它的 context 活得久。
+struct BridgeOutcome {
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+  std::string message;
+  bool shortfall = false;
+};
+
+BridgeOutcome BridgeSingleGraph(mlir::MLIRContext &context, af::AscGraph graph, const std::string &name) {
+  ascir::ScheduleGroup group;
+  group.impl_graphs.push_back(std::move(graph));
+  ascir::ScheduledResult scheduled;
+  scheduled.schedule_groups.push_back(std::move(group));
+  ascir::FusedScheduledResult fusedResult;
+  fusedResult.fused_graph_name = name.c_str();
+  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduled)}};
+
+  BridgeOutcome outcome;
+  mlir::afir::CapabilityShortfallObserver observer(context);
+  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
+    llvm::raw_string_ostream output(outcome.message);
+    diagnostic.print(output);
+    return mlir::failure();
+  });
+  outcome.module =
+      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
+  outcome.shortfall = observer.sawShortfall();
+  return outcome;
+}
+
 bool HasStructField(mlir::emitasc::PyStructType schema, llvm::StringRef name) {
   for (mlir::Attribute field : schema.getNamesAttr()) {
     if (mlir::cast<mlir::StringAttr>(field).getValue() == name) {
@@ -1270,16 +1300,9 @@ TEST(ScheduleToAfirTest, BuildsIntIrAttrWithTheTypeOdsRequires) {
 // 而 `Scalar` 节点这两个字段是默认值。
 TEST(ScheduleToAfirTest, BridgesAGraphContainingAScalarNode) {
   mlir::MLIRContext context;
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "elewise_scalar";
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(MakeScalarGraph());
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
-
-  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0);
-  ASSERT_TRUE(module);
+  auto outcome = BridgeSingleGraph(context, MakeScalarGraph(), "elewise_scalar");
+  auto &module = outcome.module;
+  ASSERT_TRUE(module) << outcome.message;
 
   // 字面量到了 MLIR 这边是一个 f16 常量，不是一串文本、不是 0。
   unsigned constantCount = 0;
@@ -1308,16 +1331,9 @@ TEST(ScheduleToAfirTest, BridgesAGraphContainingAScalarNode) {
 // 才看得出来，而且看到的是别的症状（形参类型序列不对、或者干脆链不上）。
 TEST(ScheduleToAfirTest, BridgesAGraphContainingAScalarDataNode) {
   mlir::MLIRContext context;
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "elewise_scalar_data";
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(MakeScalarDataGraph(/*scalarIndex=*/1));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
-
-  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0);
-  ASSERT_TRUE(module);
+  auto outcome = BridgeSingleGraph(context, MakeScalarDataGraph(/*scalarIndex=*/1), "elewise_scalar_data");
+  auto &module = outcome.module;
+  ASSERT_TRUE(module) << outcome.message;
 
   mlir::func::FuncOp kernel;
   for (mlir::func::FuncOp function : module->getOps<mlir::func::FuncOp>()) {
@@ -1378,15 +1394,8 @@ TEST(ScheduleToAfirTest, BridgesAGraphContainingAScalarDataNode) {
 // 不是两个各自合法的参数。不报的话主机侧两个实参会挤到同一个位置上。
 TEST(ScheduleToAfirTest, RejectsScalarDataSharingAnIndexWithAData) {
   mlir::MLIRContext context;
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "elewise_scalar_data";
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(MakeScalarDataGraph(/*scalarIndex=*/0));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
-
-  EXPECT_FALSE(mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0));
+  auto outcome = BridgeSingleGraph(context, MakeScalarDataGraph(/*scalarIndex=*/0), "elewise_scalar_data");
+  EXPECT_FALSE(outcome.module);
 }
 
 // `IndexExpr` 与 `Scalar` 落在同一处——一个有类型的常量，不产生 kernel 形参。
@@ -1395,16 +1404,9 @@ TEST(ScheduleToAfirTest, RejectsScalarDataSharingAnIndexWithAData) {
 // `AppendConstTensorInit` 在 kernel 顶部物化，而那一处跑在 `root_loop.Generate` 之前。
 TEST(ScheduleToAfirTest, FoldsAConstantIndexExprIntoATypedConstant) {
   mlir::MLIRContext context;
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "elewise_index_expr";
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(MakeIndexExprGraph("2"));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
-
-  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0);
-  ASSERT_TRUE(module);
+  auto outcome = BridgeSingleGraph(context, MakeIndexExprGraph("2"), "elewise_index_expr");
+  auto &module = outcome.module;
+  ASSERT_TRUE(module) << outcome.message;
 
   mlir::func::FuncOp kernel;
   for (mlir::func::FuncOp function : module->getOps<mlir::func::FuncOp>()) {
@@ -1445,16 +1447,9 @@ TEST(ScheduleToAfirTest, FoldsAConstantIndexExprIntoATypedConstant) {
 // 再 `sitofp`，因为 `sitofp` 不收 `index`。
 TEST(ScheduleToAfirTest, MaterializesASymbolicIndexExprInTheSizePrologue) {
   mlir::MLIRContext context;
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "elewise_index_expr";
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(MakeIndexExprGraph("s0 + 2", /*dynamicShape=*/true));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
-
-  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0);
-  ASSERT_TRUE(module);
+  auto outcome = BridgeSingleGraph(context, MakeIndexExprGraph("s0 + 2", /*dynamicShape=*/true), "elewise_index_expr");
+  auto &module = outcome.module;
+  ASSERT_TRUE(module) << outcome.message;
 
   // 自由符号取成了 `afir.tiling_param "s0"`，不是被当成常量折掉。
   unsigned tilingParams = 0;
@@ -1511,16 +1506,9 @@ TEST(ScheduleToAfirTest, MaterializesUnsignedSymbolicIndexExprWithUnrealizedCast
   graph.SetTilingKey(0);
 
   mlir::MLIRContext context;
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "elewise_unsigned_index_expr";
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  fusedResult.node_idx_to_scheduled_results = {{scheduled}};
-
-  auto module = mlir::afir::bridge::PlanToAfir(context, fusedResult, scheduled, 0, 0);
-  ASSERT_TRUE(module);
+  auto outcome = BridgeSingleGraph(context, std::move(graph), "elewise_unsigned_index_expr");
+  auto &module = outcome.module;
+  ASSERT_TRUE(module) << outcome.message;
 
   unsigned castCount = 0;
   module->walk([&](mlir::UnrealizedConversionCastOp castOp) {
@@ -2407,16 +2395,10 @@ TEST(ScheduleToAfirTest, SharedExternalInputPreservesIndependentLoads) {
   graph.FindNode("load_copy")->outputs()[0]->attr.vectorized_axis = {0, 1};
   graph.FindNode("load_x")->outputs()[0]->attr.vectorized_strides = {af::Symbol(8), af::Symbol(1)};
   graph.FindNode("load_copy")->outputs()[0]->attr.vectorized_strides = {af::Symbol(16), af::Symbol(1)};
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fused;
-  fused.fused_graph_name = "shared_external_input";
-  fused.node_idx_to_scheduled_results = {{scheduled}};
   mlir::MLIRContext context;
-  auto module = mlir::afir::bridge::PlanToAfir(context, fused, scheduled, 0, 0);
-  ASSERT_TRUE(module);
+  auto outcome = BridgeSingleGraph(context, std::move(graph), "shared_external_input");
+  auto &module = outcome.module;
+  ASSERT_TRUE(module) << outcome.message;
   auto function = *module->getOps<mlir::func::FuncOp>().begin();
   ASSERT_EQ(function.getNumArguments(), 2U);  // One external input and one output.
   llvm::SmallVector<mlir::afir::LoadOp> loads;
@@ -2443,20 +2425,10 @@ TEST(ScheduleToAfirTest, RejectsSharedExternalInputWithIncompatibleDtype) {
                    .Output("out_copy", "store_copy", 1, af::DT_FLOAT)
                    .Build();
   AssignTensorIds(graph);
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fused;
-  fused.fused_graph_name = "conflicting_external_input";
-  fused.node_idx_to_scheduled_results = {{scheduled}};
   mlir::MLIRContext context;
-  std::string message;
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(message);
-    diagnostic.print(output);
-  });
-  EXPECT_FALSE(mlir::afir::bridge::PlanToAfir(context, fused, scheduled, 0, 0));
+  auto outcome = BridgeSingleGraph(context, std::move(graph), "conflicting_external_input");
+  const auto &message = outcome.message;
+  EXPECT_FALSE(outcome.module);
   EXPECT_NE(message.find("BindingConflict: input 0"), std::string::npos) << message;
 }
 
@@ -2474,24 +2446,10 @@ TEST(ScheduleToAfirTest, RejectsDuplicateOutputIoIndex) {
                    .Build();
   AssignTensorIds(graph);
 
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduledResult;
-  scheduledResult.schedule_groups.push_back(std::move(group));
-
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "duplicate_output_index";
-  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduledResult)}};
-
   mlir::MLIRContext context;
-  std::string message;
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(message);
-    diagnostic.print(output);
-  });
-  auto module =
-      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
-  EXPECT_FALSE(module);
+  auto outcome = BridgeSingleGraph(context, std::move(graph), "duplicate_output_index");
+  const auto &message = outcome.message;
+  EXPECT_FALSE(outcome.module);
   EXPECT_NE(message.find("duplicate output index"), std::string::npos);
 }
 
@@ -2681,13 +2639,7 @@ TEST(ScheduleToAfirTest, IndependentQueueMembersMayHaveDifferentViews) {
   EXPECT_NE(message.find("BindingConflict"), std::string::npos) << message;
 }
 
-// 非队列 buffer 上「广播 tile + full-shape tile」是时间复用，不是资源冲突。
-//
-// 这与上一条队列用例只差 `alloc_type` / `buf.id`：`reuse_id = -1` 的两个成员都属于
-// 同一个非队列 `b<id>`，materializer 现在按各自 `view.offset` 起算，偏移都是 0，也就是
-// 先后写同一份存储。diamond 图 `brc -> add -> {abs, neg} -> add -> store` 在真实 Inductor
-// 上正是这个形状；若这里仍拒收，strict MLIR route 会在编译期直接失败。
-TEST(ScheduleToAfirTest, BroadcastTileSharingNonQueueBufferIsSupported) {
+af::AscGraph MakeSharedBufferBroadcastTileGraph() {
   auto graph = af::testing::AscGraphBuilder("shared_buffer_broadcast_tile")
                    .Loops({af::testing::Sym(8), af::testing::Sym(8)})
                    .Data("x", 0, af::DT_FLOAT16)
@@ -2744,24 +2696,20 @@ TEST(ScheduleToAfirTest, BroadcastTileSharingNonQueueBufferIsSupported) {
       }
     }
   }
+  return graph;
+}
 
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduledResult;
-  scheduledResult.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "shared_buffer_broadcast_tile";
-  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduledResult)}};
-
+// 非队列 buffer 上「广播 tile + full-shape tile」是时间复用，不是资源冲突。
+//
+// 这与上一条队列用例只差 `alloc_type` / `buf.id`：`reuse_id = -1` 的两个成员都属于
+// 同一个非队列 `b<id>`，materializer 现在按各自 `view.offset` 起算，偏移都是 0，也就是
+// 先后写同一份存储。diamond 图 `brc -> add -> {abs, neg} -> add -> store` 在真实 Inductor
+// 上正是这个形状；若这里仍拒收，strict MLIR route 会在编译期直接失败。
+TEST(ScheduleToAfirTest, BroadcastTileSharingNonQueueBufferIsSupported) {
   mlir::MLIRContext context;
-  std::string message;
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(message);
-    diagnostic.print(output);
-    return mlir::failure();
-  });
-  auto module =
-      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
+  auto outcome = BridgeSingleGraph(context, MakeSharedBufferBroadcastTileGraph(), "shared_buffer_broadcast_tile");
+  const auto &message = outcome.message;
+  auto &module = outcome.module;
   ASSERT_TRUE(module) << message;
   EXPECT_EQ(message.find("BindingConflict"), std::string::npos) << message;
   EXPECT_EQ(message.find("broadcast tile and a full-shape tile"), std::string::npos) << message;
@@ -2819,24 +2767,9 @@ InnerBroadcastPlanOutcome RunSharedBufferInnerBroadcastPlan(const std::string &n
     }
   }
 
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduledResult;
-  scheduledResult.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = name.c_str();
-  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduledResult)}};
-
   mlir::MLIRContext context;
-  std::string message;
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(message);
-    diagnostic.print(output);
-    return mlir::failure();
-  });
-  auto module =
-      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
-  return {static_cast<bool>(module), message};
+  auto outcome = BridgeSingleGraph(context, std::move(graph), name);
+  return {static_cast<bool>(outcome.module), std::move(outcome.message)};
 }
 
 // 内层广播会让小 tile 的外层行距也变成 1，而 full-shape tile 的外层行距是 128。
@@ -2899,23 +2832,10 @@ TEST(ScheduleToAfirTest, IndependentBufferMembersWithoutBroadcastMayHaveDifferen
     }
   }
 
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduledResult;
-  scheduledResult.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "shared_buffer_outer_stride_mismatch";
-  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduledResult)}};
-
   mlir::MLIRContext context;
-  std::string message;
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(message);
-    diagnostic.print(output);
-    return mlir::failure();
-  });
-  auto module =
-      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
+  auto outcome = BridgeSingleGraph(context, std::move(graph), "shared_buffer_outer_stride_mismatch");
+  const auto &message = outcome.message;
+  auto &module = outcome.module;
   EXPECT_TRUE(module) << message;
   EXPECT_EQ(message.find("BindingConflict"), std::string::npos) << message;
 }
@@ -2980,24 +2900,9 @@ InnerBroadcastPlanOutcome RunSharedBufferVectorizedPitchPlan(const std::string &
     }
   }
 
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduledResult;
-  scheduledResult.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = name.c_str();
-  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduledResult)}};
-
   mlir::MLIRContext context;
-  std::string message;
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(message);
-    diagnostic.print(output);
-    return mlir::failure();
-  });
-  auto module =
-      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
-  return {static_cast<bool>(module), message};
+  auto outcome = BridgeSingleGraph(context, std::move(graph), name);
+  return {static_cast<bool>(outcome.module), std::move(outcome.message)};
 }
 
 // 同一逻辑 tile 的 padded / unpadded vectorized pitch 是独立于 broadcast 的合法时间复用：
@@ -3092,27 +2997,13 @@ TEST(ScheduleToAfirTest, StoreElementTypeMismatchIsCapabilityShortfallNotHardFai
   AssignTensorIds(graph);
   graph.SetTilingKey(0);
 
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduledResult;
-  scheduledResult.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "store_dtype_mismatch";
-  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduledResult)}};
-
   mlir::MLIRContext context;
-  mlir::afir::CapabilityShortfallObserver observer(context);
-  std::string message;
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(message);
-    diagnostic.print(output);
-    return mlir::failure();
-  });
-  const bool built = static_cast<bool>(
-      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0));
+  auto outcome = BridgeSingleGraph(context, std::move(graph), "store_dtype_mismatch");
+  const auto &message = outcome.message;
+  const bool built = static_cast<bool>(outcome.module);
 
   EXPECT_FALSE(built);
-  EXPECT_TRUE(observer.sawShortfall()) << message;
+  EXPECT_TRUE(outcome.shortfall) << message;
   EXPECT_NE(message.find("transfers between"), std::string::npos) << message;
 }
 
@@ -4449,36 +4340,6 @@ af::AscGraph MakeCompareGraph(const CompareWithDtype compare, af::DataType resul
   return graph;
 }
 
-// 走一遍 bridge，把「建没建出来、是不是能力不足、诊断说了什么」一起带回来。context 由
-// 调用方持有：模块不能比它的 context 活得久。
-struct BridgeOutcome {
-  mlir::OwningOpRef<mlir::ModuleOp> module;
-  std::string message;
-  bool shortfall = false;
-};
-
-BridgeOutcome BridgeSingleGraph(mlir::MLIRContext &context, af::AscGraph graph) {
-  ascir::ScheduleGroup group;
-  group.impl_graphs.push_back(std::move(graph));
-  ascir::ScheduledResult scheduled;
-  scheduled.schedule_groups.push_back(std::move(group));
-  ascir::FusedScheduledResult fusedResult;
-  fusedResult.fused_graph_name = "bool_compare";
-  fusedResult.node_idx_to_scheduled_results = {{std::move(scheduled)}};
-
-  BridgeOutcome outcome;
-  mlir::afir::CapabilityShortfallObserver observer(context);
-  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diagnostic) {
-    llvm::raw_string_ostream output(outcome.message);
-    diagnostic.print(output);
-    return mlir::failure();
-  });
-  outcome.module =
-      mlir::afir::bridge::PlanToAfir(context, fusedResult, fusedResult.node_idx_to_scheduled_results[0][0], 0, 0);
-  outcome.shortfall = observer.sawShortfall();
-  return outcome;
-}
-
 mlir::func::FuncOp FindKernelBody(mlir::ModuleOp module) {
   mlir::func::FuncOp kernel;
   for (mlir::func::FuncOp function : module.getOps<mlir::func::FuncOp>()) {
@@ -4569,7 +4430,7 @@ TEST(ScheduleToAfirTest, NormalizesBoolComparisonOutputsToUint8Bytes) {
   for (const auto &[nodeType, compare] : kComparisonFamily) {
     SCOPED_TRACE(nodeType);
     mlir::MLIRContext context;
-    const auto outcome = BridgeSingleGraph(context, MakeCompareGraph(compare, af::DT_BOOL));
+    const auto outcome = BridgeSingleGraph(context, MakeCompareGraph(compare, af::DT_BOOL), "bool_compare");
     // 建得出来还不够，得是「没回落」：回落时 `PlanToAfir` 返回空，而下面每一条断言在空
     // 模块上都不会跑。
     ASSERT_TRUE(outcome.module) << outcome.message;
@@ -4631,8 +4492,8 @@ TEST(ScheduleToAfirTest, BoolAndUint8ComparisonGraphsProduceTheSameAfir) {
     SCOPED_TRACE(nodeType);
     mlir::MLIRContext boolContext;
     mlir::MLIRContext uint8Context;
-    const auto asBool = BridgeSingleGraph(boolContext, MakeCompareGraph(compare, af::DT_BOOL));
-    const auto asUint8 = BridgeSingleGraph(uint8Context, MakeCompareGraph(compare, af::DT_UINT8));
+    const auto asBool = BridgeSingleGraph(boolContext, MakeCompareGraph(compare, af::DT_BOOL), "bool_compare");
+    const auto asUint8 = BridgeSingleGraph(uint8Context, MakeCompareGraph(compare, af::DT_UINT8), "bool_compare");
     ASSERT_TRUE(asBool.module) << asBool.message;
     ASSERT_TRUE(asUint8.module) << asUint8.message;
     EXPECT_EQ(ModuleText(*asBool.module), ModuleText(*asUint8.module));
@@ -4643,7 +4504,7 @@ TEST(ScheduleToAfirTest, BoolAndUint8ComparisonGraphsProduceTheSameAfir) {
 // （`Condition.td` 里是 `[UI8]`），所以这条链整张建得出来，输出仍是 f32。
 TEST(ScheduleToAfirTest, NormalizesBoolComparisonFeedingASelect) {
   mlir::MLIRContext context;
-  const auto outcome = BridgeSingleGraph(context, MakeBoolComparisonSelectGraph());
+  const auto outcome = BridgeSingleGraph(context, MakeBoolComparisonSelectGraph(), "bool_compare");
   ASSERT_TRUE(outcome.module) << outcome.message;
   EXPECT_FALSE(outcome.shortfall) << outcome.message;
   ASSERT_TRUE(succeeded(mlir::verify(*outcome.module)));
@@ -4681,13 +4542,45 @@ TEST(ScheduleToAfirTest, BoolOutsideTheComparisonFamilyStillFallsBack) {
 
   // 一、bool 的图输入：没有比较节点可归。
   mlir::MLIRContext inputContext;
-  expectFallback(BridgeSingleGraph(inputContext, MakeBoolInputGraph()));
+  expectFallback(BridgeSingleGraph(inputContext, MakeBoolInputGraph(), "bool_compare"));
 
   // 二、比较结果再过一个输出也是 bool 的节点：归一化只顺着 Store / Output 往下传，
   //    到 `LogicalNot` 这一步就停了。
   mlir::MLIRContext consumerContext;
-  expectFallback(BridgeSingleGraph(consumerContext, MakeBoolComparisonConsumerGraph()));
+  expectFallback(BridgeSingleGraph(consumerContext, MakeBoolComparisonConsumerGraph(), "bool_compare"));
 }
+
+namespace {
+namespace semantic = ascgen_utils::template_semantic;
+
+void ExpectMeanDomain(mlir::afir::MeanOp mean, llvm::StringRef expectedSize) {
+  auto domain = mean->getAttrOfType<mlir::afir::ReductionDomainAttr>(mlir::afir::kReductionDomainAttrName);
+  ASSERT_TRUE(domain);
+  ASSERT_EQ(domain.getSizes().size(), 1U);
+  EXPECT_EQ(domain.getSizes().front().getValue().getValue(), expectedSize);
+}
+
+struct CompletionIdentityCase {
+  const char *strategy;
+  const char *role;
+};
+constexpr CompletionIdentityCase kCompletionIdentityCases[] = {
+    {semantic::kReduceCommon, ""},
+    {semantic::kReduceAllLoad, ""},
+    {semantic::kReduceNormRecompute, ""},
+    {semantic::kReduceRCore, semantic::kReducePhase1},
+    {semantic::kReduceRCore, "Reduce/RCore/Phase1/Norm+Inline"},
+    {semantic::kReduceRCore, semantic::kReducePhase2},
+    {semantic::kReduceRCore, "Reduce/RCore/Phase2/Norm"},
+    {semantic::kReduceRCore, "Reduce/RCore/Phase2+Inline"},
+    {"", ""},
+    {"Unknown", ""},
+    {semantic::kReduceRCore, "Reduce/RCore/Phase20"},
+    {semantic::kReduceCommon, semantic::kReducePhase1},
+    {semantic::kReduceAllLoad, "Reduce/RCore/Phase1/Norm"},
+    {semantic::kReduceNormRecompute, "Reduce/RCore/Phase1+Inline"},
+};
+}  // namespace
 
 // The denominator follows original axes, independently of diagnostic strategy
 // names or phase labels on workspace producers.
@@ -4702,7 +4595,6 @@ TEST(ScheduleToAfirTest, CrossStageMeanDomainIsIndependentOfCompletionIdentity) 
   optimize::Optimizer optimizer(optimize::OptimizerOptions{});
   ascir::FusedScheduledResult fused;
   ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
-  namespace semantic = ascgen_utils::template_semantic;
   ascir::ScheduledResult *common = nullptr;
   for (auto &plans : fused.node_idx_to_scheduled_results) {
     for (auto &plan : plans) {
@@ -4717,27 +4609,7 @@ TEST(ScheduleToAfirTest, CrossStageMeanDomainIsIndependentOfCompletionIdentity) 
   }
   ASSERT_NE(common, nullptr);
   ASSERT_GT(common->schedule_groups.size(), 1U);
-  struct Case {
-    const char *strategy;
-    const char *role;
-  };
-  const Case cases[] = {
-      {semantic::kReduceCommon, ""},
-      {semantic::kReduceAllLoad, ""},
-      {semantic::kReduceNormRecompute, ""},
-      {semantic::kReduceRCore, semantic::kReducePhase1},
-      {semantic::kReduceRCore, "Reduce/RCore/Phase1/Norm+Inline"},
-      {semantic::kReduceRCore, semantic::kReducePhase2},
-      {semantic::kReduceRCore, "Reduce/RCore/Phase2/Norm"},
-      {semantic::kReduceRCore, "Reduce/RCore/Phase2+Inline"},
-      {"", ""},
-      {"Unknown", ""},
-      {semantic::kReduceRCore, "Reduce/RCore/Phase20"},
-      {semantic::kReduceCommon, semantic::kReducePhase1},
-      {semantic::kReduceAllLoad, "Reduce/RCore/Phase1/Norm"},
-      {semantic::kReduceNormRecompute, "Reduce/RCore/Phase1+Inline"},
-  };
-  for (const auto &test : cases) {
+  for (const auto &test : kCompletionIdentityCases) {
     SCOPED_TRACE(std::string(test.strategy) + " | " + test.role);
     common->semantic_name = test.strategy;
     for (auto &group : common->schedule_groups) {
@@ -4751,10 +4623,7 @@ TEST(ScheduleToAfirTest, CrossStageMeanDomainIsIndependentOfCompletionIdentity) 
     size_t means = 0;
     module->walk([&](mlir::afir::MeanOp mean) {
       ++means;
-      auto domain = mean->getAttrOfType<mlir::afir::ReductionDomainAttr>(mlir::afir::kReductionDomainAttrName);
-      ASSERT_TRUE(domain);
-      ASSERT_EQ(domain.getSizes().size(), 1U);
-      EXPECT_EQ(domain.getSizes().front().getValue().getValue(), "1024");
+      ExpectMeanDomain(mean, "1024");
     });
     EXPECT_GT(means, 0U);
   }
@@ -4787,10 +4656,7 @@ TEST(ScheduleToAfirTest, SplitMeanCarriesGlobalDenominatorOnlyInFirstPhase) {
       size_t sums = 0;
       module->walk([&](mlir::afir::MeanOp mean) {
         ++means;
-        auto domain = mean->getAttrOfType<mlir::afir::ReductionDomainAttr>(mlir::afir::kReductionDomainAttrName);
-        ASSERT_TRUE(domain);
-        ASSERT_EQ(domain.getSizes().size(), 1U);
-        EXPECT_EQ(domain.getSizes().front().getValue().getValue(), "131073");
+        ExpectMeanDomain(mean, "131073");
       });
       module->walk([&](mlir::afir::SumOp sum) {
         ++sums;
