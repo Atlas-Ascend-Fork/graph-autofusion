@@ -389,7 +389,7 @@ module @tile_placement_coverage attributes {
     %a1 = memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 1, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x1x1xf32, #afir.space<ub>>
     %l1 = afir.load %arg1 outs(%a1) {
       afir.destination_descs = [#desc3], afir.operand_descs = [#desc0], afir.result_descs = [#desc3],
-      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4, exec_condition = cache_block_split_fused_brc_axis>,
       afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">],
       indexing_maps = [#map, #map1]
     } : memref<f32, #afir.space<gm>>, memref<1x1x1x1x1xf32, #afir.space<ub>> -> memref<1x1x1x1x1xf32, #afir.space<ub>>

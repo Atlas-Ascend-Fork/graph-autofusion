@@ -9,14 +9,19 @@
 // RUN: af-opt --afir-kernel-body-signature --afir-loop-generate %s | FileCheck %s
 
 // The scheduler places each subtraction outside the tile loop of its streaming
-// input. The max must complete in a separate loop before reloading the input.
+// input. The first load is shared with max, so the first subtraction needs a
+// distinct reload after max completes. The second subtraction moves a private load.
 // CHECK-LABEL: func.func private @stage0_template0
+// CHECK: %[[LOAD_BUF:[^ ]+]] = memref.alloc{{.*}}buffer_id = 0, reuse_id = 0,
+// CHECK: %[[RELOAD_BUF:[^ ]+]] = memref.alloc{{.*}}buffer_id = 0, reuse_id = {{[1-9][0-9]*}},
 // CHECK: scf.for
 // CHECK: scf.for
-// CHECK: afir.max
+// CHECK: %[[MAX_TILE:[^ ]+]] = afir.load {{[^ ]+}} outs(%[[LOAD_BUF]])
+// CHECK: afir.max %[[MAX_TILE]] outs(%[[MAX_DST:[^)]+]])
+// CHECK: } {afir.axis_binding = #afir.axis_binding<axis = 4, role = loop>}
 // CHECK: scf.for
-// CHECK: %[[TILE:.*]] = afir.load
-// CHECK: afir.sub %[[TILE]], %{{.*}}
+// CHECK: %[[TILE:[^ ]+]] = afir.load {{[^ ]+}} outs(%[[RELOAD_BUF]])
+// CHECK: afir.sub %[[TILE]], %[[MAX_DST]]
 // CHECK: afir.exp
 // CHECK: afir.sum
 // CHECK: afir.ln
@@ -63,7 +68,6 @@ module @streaming_subtraction attributes {
     %3 = afir.tiling_param "b3_size" : index
     %4 = afir.tiling_param "a0t_size" : index
     %5 = afir.symbolic_eval %4 {expr = #afir.expr<"(22319 / (__arg0))">} : (index) -> index
-    %6 = afir.symbolic_eval %4 {expr = #afir.expr<"(22319 / (__arg0))">} : (index) -> index
     %7 = afir.symbolic_eval %4 {expr = #afir.expr<"(22319 / (__arg0))">} : (index) -> index
     %8 = afir.symbolic_eval %4 {expr = #afir.expr<"(22319 / (__arg0))">} : (index) -> index
     %9 = afir.symbolic_eval %4 {expr = #afir.expr<"(22319 / (__arg0))">} : (index) -> index
@@ -86,16 +90,9 @@ module @streaming_subtraction attributes {
       afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
       afir.scratch_roles = ["api_scratch", "round_result"],
       afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">]} : memref<1x1x1x?x?xf32, #afir.space<ub>>, memref<1x1x1x1x1xf32, #afir.space<ub>>, scratch(memref<?xui8, #afir.space<ub>>, memref<?xui8, #afir.space<ub>>) -> memref<1x1x1x1x1xf32, #afir.space<ub>>
-    %alloc_3 = memref.alloc(%6, %4) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 1, reuse_id = 2, slot_count = 2, queue_depth = 2, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf32, #afir.space<ub>>
-    %15 = afir.load %arg0 outs(%alloc_3) {afir.destination_descs = [#desc2],
-      afir.operand_descs = [#desc0],
-      afir.result_descs = [#desc2],
-      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
-      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"(22319 / (a0t_size))">, #afir.expr<"a0t_size">],
-      indexing_maps = [#map, #map1]} : memref<f32, #afir.space<gm>>, memref<1x1x1x?x?xf32, #afir.space<ub>> -> memref<1x1x1x?x?xf32, #afir.space<ub>>
     %alloc_4 = memref.alloc(%7, %4) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 5, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf32, #afir.space<ub>>
     %alloc_5 = memref.alloc(%3) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 3, size_from_resource = true, alignment_bytes = 32, life_time_axis_id = -1>} : memref<?xui8, #afir.space<ub>>
-    %16 = afir.sub %15, %14 outs(%alloc_4) tmp(%alloc_5) {afir.destination_descs = [#desc2],
+    %16 = afir.sub %13, %14 outs(%alloc_4) tmp(%alloc_5) {afir.destination_descs = [#desc2],
       afir.operand_descs = [#desc2, #desc3],
       afir.result_descs = [#desc2],
       afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 7>,

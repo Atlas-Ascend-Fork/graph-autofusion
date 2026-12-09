@@ -370,7 +370,7 @@ class FunctionLoopGenerator {
 
   static bool isStreamingBinaryOp(Operation *op) {
     return isa_and_nonnull<afir::AddOp, afir::SubOp, afir::MulOp, afir::DivOp, afir::TrueDivOp, afir::MinimumOp,
-                           afir::MaximumOp, afir::EqOp>(op);
+                           afir::MaximumOp, afir::EqOp, afir::GeOp>(op);
   }
 
   static void removeEmptyLoopNode(LoopTreeNode *node) {
@@ -387,9 +387,24 @@ class FunctionLoopGenerator {
            axes.take_front(std::distance(axes.begin(), std::next(outer))) == path.drop_back();
   }
 
+  // 可随消费者在 tile 循环之间迁移的一元算子：沿 tile 轴逐元素映射，且一轮算完。
+  // 排除项按接口问，不按算子名单给——名单是黑名单，新增一个搬运算子不改这里会被静默放行：
+  // 带显式下标映射的搬运算子（load/store/nddma/transpose）由 AFIRDataMoveInterface 认，
+  // 输入与结果形状不一致的广播由 AFIRBroadcastInterface 认。归约要跨轮累加，必须按 op
+  // 身份排除——`afir.reduction_domain` 是可选属性，缺了它的归约同样不能迁移。二元算子
+  // 另有专门的放置路径。tmp 缓冲不影响迁移：它随 op 一起走，与 destination 同理。
+  static bool isUnaryStreamingTileOp(Operation *op) {
+    if (!op || isa<afir::AFIRDataMoveInterface, afir::AFIRBroadcastInterface>(op) || isReduceOp(op) ||
+        isStreamingBinaryOp(op) || op->hasAttr(afir::kReductionDomainAttrName) || op->getNumResults() != 1) {
+      return false;
+    }
+    auto partition = afir::getOperandPartition(op);
+    return succeeded(partition) && partition->inputCount == 1 && partition->destinationCount == 1;
+  }
+
   bool canStreamBinaryInput(Operation *producer, LoopTreeNode *producerScope, LoopTreeNode *current) {
-    if (!producerScope ||
-        (!isa_and_nonnull<afir::LoadOp, afir::CastOp, afir::ExpOp>(producer) && !isStreamingBinaryOp(producer))) {
+    if (!producerScope || (!isa_and_nonnull<afir::LoadOp>(producer) && !isUnaryStreamingTileOp(producer) &&
+                           !isStreamingBinaryOp(producer))) {
       return false;
     }
     return producerScope == current || isPrecedingSiblingLoop(producerScope, current);
@@ -428,11 +443,15 @@ class FunctionLoopGenerator {
     if (!inputs || inputs.size() != values.size() || !outputs || outputs.size() != 1) {
       return;
     }
-    if (isNextScheduledLoop(sched, currentPath) &&
-        graphAxesById.lookup(currentPath.back()).getAxisType() == afir::AxisType::TileOuter &&
-        tileAxisStride(outputs[0], currentPath.back()) == AxisStride::Streaming) {
-      placeStreamingBinaryInTile(op, loopNodeStack.back(), sched, values, inputs, currentPath.back());
-      return;
+    if (isNextScheduledLoop(sched, currentPath)) {
+      const int64_t axisId = currentPath.back();
+      const auto type = graphAxesById.lookup(axisId).getAxisType();
+      if ((type == afir::AxisType::TileOuter || type == afir::AxisType::Merged) &&
+          streamingLoopStride(outputs[0], axisId) == AxisStride::Streaming) {
+        placeStreamingBinaryInTile(op, loopNodeStack.back(), sched, values, inputs, axisId,
+                                   /*requiresCompletedReduction=*/type == afir::AxisType::Merged);
+        return;
+      }
     }
     if (auto nextAxis = findPoppedTileAxis(sched, currentPath);
         nextAxis && tileAxisStride(outputs[0], *nextAxis) == AxisStride::Streaming) {
@@ -510,18 +529,18 @@ class FunctionLoopGenerator {
   }
 
   void placeStreamingBinaryInTile(Operation &op, LoopTreeNode *&current, afir::ScheduleAttr sched, ValueRange values,
-                                  ArrayAttr inputs, int64_t axisId) {
+                                  ArrayAttr inputs, int64_t axisId, bool requiresCompletedReduction) {
     for (auto [index, value] : llvm::enumerate(values)) {
       Operation *producer = value.getDefiningOp();
       const size_t other = values.size() - 1 - index;
       auto *producerScope = operationPlacement.lookup(producer);
       // 仅当本操作数沿当前 tile 轴流式变化且来源可安全落入本 tile 循环时，才把二元算子拉入该循环。
       if (!hasMatchingExecCondition(producer, sched) || !canStreamBinaryInput(producer, producerScope, current) ||
-          tileAxisStride(inputs[index], axisId) != AxisStride::Streaming) {
+          streamingLoopStride(inputs[index], axisId) != AxisStride::Streaming) {
         continue;
       }
       Operation *otherProducer = values[other].getDefiningOp();
-      const auto otherStride = tileAxisStride(inputs[other], axisId);
+      const auto otherStride = streamingLoopStride(inputs[other], axisId);
       const bool otherInSameLoop = operationPlacement.lookup(otherProducer) == current;
       // 若另一操作数同样按 tile 轴流式变化，必须在同一循环中定义，否则仍会跨循环引用。
       if (otherStride == AxisStride::Streaming && !otherInSameLoop) {
@@ -531,6 +550,11 @@ class FunctionLoopGenerator {
       // 再开兄弟循环重载流式输入并消费归约结果，避免读到未累加完成的中间值。
       const bool needsCompletedReduction =
           otherStride == AxisStride::Invariant && otherInSameLoop && !isa<afir::LoadOp>(otherProducer);
+      // 合并轴可能同时含有并行轴和归约轴。仅复用已完成归约的分离路径，
+      // 由 separateCompletedReduction 证明整个合并轴都参与累加。
+      if (requiresCompletedReduction && !needsCompletedReduction) {
+        continue;
+      }
       if (otherStride == AxisStride::Unknown || (producerScope != current && !needsCompletedReduction) ||
           (needsCompletedReduction && !separateCompletedReduction(op, producer, otherProducer, current))) {
         return;
@@ -607,7 +631,7 @@ class FunctionLoopGenerator {
       inputsOut.push_back(input);
       return success();
     }
-    if (isa<afir::CastOp, afir::ExpOp>(node)) {
+    if (isUnaryStreamingTileOp(node)) {
       Operation *input = node->getOperand(0).getDefiningOp();
       if (!input) {
         return failure();
@@ -725,7 +749,7 @@ class FunctionLoopGenerator {
     auto first = llvm::find_if(current->items, [&](const auto &item) { return item.operation == chain->front(); });
     if (first == current->items.end() ||
         !llvm::all_of(llvm::make_range(first, std::prev(current->items.end())), [](const LoopTreeItem &item) {
-          return isa_and_nonnull<afir::LoadOp, afir::CastOp, afir::PowOp, afir::ExpOp>(item.operation) ||
+          return isa_and_nonnull<afir::LoadOp, afir::PowOp>(item.operation) || isUnaryStreamingTileOp(item.operation) ||
                  isStreamingBinaryOp(item.operation);
         })) {
       return failure();
@@ -896,26 +920,30 @@ class FunctionLoopGenerator {
   }
 
   bool separateCompletedReduction(Operation &consumer, Operation *producer, Operation *reduce, LoopTreeNode *&current) {
+    if (!isReduceOp(reduce)) {
+      return false;
+    }
     auto accumulation = afir::analyzeReduceAccumulation(reduce);
     if (failed(accumulation) || !llvm::is_contained(accumulation->accumulationAxes, current->axisId)) {
       return false;
     }
     auto tile = getStreamingTileOperations(producer, reduce, &consumer, current);
-    if (failed(tile)) {
-      return false;
-    }
     LoopTreeNode *previous = operationPlacement.lookup(producer);
-    if (hasConflictingNonQueueUbReuse(*tile, consumer, reduce, previous, current)) {
+    auto *parent = current->parent;
+    auto next = std::make_unique<LoopTreeNode>(current->axisId, parent);
+    if (succeeded(tile)) {
+      if (hasConflictingNonQueueUbReuse(*tile, consumer, reduce, previous, current)) {
+        return false;
+      }
+      for (Operation *operation : *tile) {
+        next->items.emplace_back(operation);
+        operationPlacement[operation] = next.get();
+      }
+      llvm::erase_if(previous->items, [&](const auto &item) { return llvm::is_contained(*tile, item.operation); });
+      removeEmptyLoopNode(previous);
+    } else if (!reloadSharedReductionInput(consumer, producer, previous, current, next.get())) {
       return false;
     }
-    LoopTreeNode *parent = current->parent;
-    auto next = std::make_unique<LoopTreeNode>(current->axisId, parent);
-    for (Operation *operation : *tile) {
-      next->items.emplace_back(operation);
-      operationPlacement[operation] = next.get();
-    }
-    llvm::erase_if(previous->items, [&](const auto &item) { return llvm::is_contained(*tile, item.operation); });
-    removeEmptyLoopNode(previous);
     current = next.get();
     parent->items.emplace_back(std::move(next));
     return true;
@@ -937,6 +965,31 @@ class FunctionLoopGenerator {
       return AxisStride::Unknown;
     }
     return afir::isZeroExpr(stride) ? AxisStride::Invariant : AxisStride::Streaming;
+  }
+
+  // Merged loop indices are decomposed into source indices when emitted. A
+  // descriptor with no merged-axis entry is invariant only if every source
+  // has zero stride; missing source metadata cannot prove either placement.
+  AxisStride streamingLoopStride(Attribute attr, int64_t axisId) {
+    const AxisStride direct = tileAxisStride(attr, axisId);
+    if (direct != AxisStride::Unknown) {
+      return direct;
+    }
+    auto axis = graphAxesById.lookup(axisId);
+    if (!axis || axis.getAxisType() != afir::AxisType::Merged || axis.getFrom().empty()) {
+      return AxisStride::Unknown;
+    }
+    AxisStride combined = AxisStride::Invariant;
+    for (int64_t sourceId : axis.getFrom()) {
+      const AxisStride source = tileAxisStride(attr, sourceId);
+      if (source == AxisStride::Unknown) {
+        return AxisStride::Unknown;
+      }
+      if (source == AxisStride::Streaming) {
+        combined = AxisStride::Streaming;
+      }
+    }
+    return combined;
   }
 
   // Two tile broadcasts feeding the same minimum must stay in the same
@@ -1048,24 +1101,47 @@ class FunctionLoopGenerator {
            load->getAttr(afir::kSchedAttrName) == schedule;
   }
 
-  void cloneComparisonTileInput(OpOperand &operand, afir::LoadOp load, afir::CastOp cast, afir::ScheduleAttr schedule,
-                                LoopTreeNode *scope) {
-    if (!load.getDestination() || !cast.getDestination()) {
-      return;
+  // A read-only GM tile can be loaded again after the reduction. Keep the
+  // original load for its in-loop users, with an independent reuse ID for the reload.
+  bool reloadSharedReductionInput(Operation &consumer, Operation *producer, LoopTreeNode *previous,
+                                  LoopTreeNode *current, LoopTreeNode *next) {
+    auto load = dyn_cast_or_null<afir::LoadOp>(producer);
+    if (!load || previous != current || !isReadOnlyKernelInput(load.getInput())) {
+      return false;
     }
-    auto loadAlloc = load.getDestination().getDefiningOp<memref::AllocOp>();
-    auto castAlloc = cast.getDestination().getDefiningOp<memref::AllocOp>();
-    if (!loadAlloc || !castAlloc || !loadAlloc.getResult().hasOneUse() || !castAlloc.getResult().hasOneUse()) {
-      return;
+    auto schedule = load->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
+    auto alloc = getPrivateQueueAlloc(load.getDestination());
+    if (!schedule || schedule.getExecCondition() != afir::ExecCondition::NoCache || !alloc ||
+        !llvm::any_of(load.getResult().getUsers(),
+                      [&](Operation *user) { return operationPlacement.lookup(user) == current; }) ||
+        !reserveQueueReuseIds(1)) {
+      return false;
     }
-    auto loadBuffer = afir::getBufferDescAttr(loadAlloc.getResult());
-    auto castBuffer = afir::getBufferDescAttr(castAlloc.getResult());
+    OpBuilder cloner(&consumer);
+    IRMapping mapping;
+    cloneQueueAlloc(alloc, cloner, mapping);
+    cloneTileOperation(producer, schedule, next, cloner, mapping);
+    for (OpOperand &operand : consumer.getOpOperands().take_front(kBinaryInputCount)) {
+      if (operand.get() == load.getResult()) {
+        operand.set(mapping.lookup(load.getResult()));
+      }
+    }
+    return true;
+  }
+
+  static memref::AllocOp getPrivateQueueAlloc(Value destination) {
+    auto alloc = destination ? destination.getDefiningOp<memref::AllocOp>() : memref::AllocOp{};
+    if (!alloc || !destination.hasOneUse()) {
+      return {};
+    }
+    auto buffer = afir::getBufferDescAttr(destination);
     // 物化侧仅对队列资源按 reuse_id 分配独立 slot；普通 UB 资源忽略 reuse_id 且直接复用同一块
-    // raw 存储。非队列缓冲若强行克隆会导致两处循环同址覆盖，因此直接放弃克隆并交由作用域校验报错。
-    if (!loadBuffer || !castBuffer || !afir::isCanonicalQueueResource(loadBuffer) ||
-        !afir::isCanonicalQueueResource(castBuffer)) {
-      return;
-    }
+    // raw 存储。非队列缓冲若强行克隆会导致两处循环同址覆盖，因此这里返回空、放弃克隆，
+    // 交由作用域校验报错。
+    return buffer && afir::isCanonicalQueueResource(buffer) ? alloc : memref::AllocOp{};
+  }
+
+  bool reserveQueueReuseIds(int64_t count) {
     if (!hasMaxReuseId) {
       maxReuseId = 0;
       func.walk([&](memref::AllocOp alloc) {
@@ -1075,28 +1151,41 @@ class FunctionLoopGenerator {
       });
       hasMaxReuseId = true;
     }
-    if (maxReuseId > std::numeric_limits<int64_t>::max() - kClonedAllocCount) {
+    return maxReuseId <= std::numeric_limits<int64_t>::max() - count;
+  }
+
+  void cloneQueueAlloc(memref::AllocOp alloc, OpBuilder &cloner, IRMapping &mapping) {
+    auto buffer = afir::getBufferDescAttr(alloc.getResult());
+    Operation *copy = cloner.clone(*alloc, mapping);
+    auto desc =
+        afir::BufferDescAttr::get(context, buffer.getSpace(), buffer.getBufferId(), ++maxReuseId, buffer.getSlotCount(),
+                                  buffer.getQueueDepth(), buffer.getSizeBytesExpr(), buffer.getSizeFromResource(),
+                                  buffer.getAlignmentBytes(), buffer.getLifeTimeAxisId());
+    afir::setBufferDescAttr(copy, desc);
+  }
+
+  void cloneTileOperation(Operation *node, afir::ScheduleAttr schedule, LoopTreeNode *scope, OpBuilder &cloner,
+                          IRMapping &mapping) {
+    Operation *copy = cloner.clone(*node, mapping);
+    copy->setAttr(afir::kSchedAttrName, schedule);
+    scope->items.emplace_back(copy);
+    operationPlacement[copy] = scope;
+    scheduledOperations.insert(copy);
+  }
+
+  void cloneComparisonTileInput(OpOperand &operand, afir::LoadOp load, afir::CastOp cast, afir::ScheduleAttr schedule,
+                                LoopTreeNode *scope) {
+    auto loadAlloc = getPrivateQueueAlloc(load.getDestination());
+    auto castAlloc = getPrivateQueueAlloc(cast.getDestination());
+    if (!loadAlloc || !castAlloc || !reserveQueueReuseIds(kClonedAllocCount)) {
       return;
     }
-
     OpBuilder cloner(operand.getOwner());
     IRMapping mapping;
-    for (memref::AllocOp alloc : {loadAlloc, castAlloc}) {
-      auto buffer = afir::getBufferDescAttr(alloc.getResult());
-      Operation *copy = cloner.clone(*alloc, mapping);
-      auto desc = afir::BufferDescAttr::get(context, buffer.getSpace(), buffer.getBufferId(), ++maxReuseId,
-                                            buffer.getSlotCount(), buffer.getQueueDepth(), buffer.getSizeBytesExpr(),
-                                            buffer.getSizeFromResource(), buffer.getAlignmentBytes(),
-                                            buffer.getLifeTimeAxisId());
-      afir::setBufferDescAttr(copy, desc);
-    }
-    for (Operation *node : {load.getOperation(), cast.getOperation()}) {
-      Operation *copy = cloner.clone(*node, mapping);
-      copy->setAttr(afir::kSchedAttrName, schedule);
-      scope->items.emplace_back(copy);
-      operationPlacement[copy] = scope;
-      scheduledOperations.insert(copy);
-    }
+    cloneQueueAlloc(loadAlloc, cloner, mapping);
+    cloneQueueAlloc(castAlloc, cloner, mapping);
+    cloneTileOperation(load, schedule, scope, cloner, mapping);
+    cloneTileOperation(cast, schedule, scope, cloner, mapping);
     operand.set(mapping.lookup(cast.getResult()));
   }
 
@@ -1152,8 +1241,7 @@ class FunctionLoopGenerator {
       return true;
     }
     auto consumerSchedule = consumer.getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
-    return isa<afir::BroadcastOp>(consumer) && consumerSchedule &&
-           loadSchedule.getExecCondition() == consumerSchedule.getExecCondition();
+    return consumerSchedule && loadSchedule.getExecCondition() == consumerSchedule.getExecCondition();
   }
 
   LogicalResult buildLoopTree(Block &block) {
