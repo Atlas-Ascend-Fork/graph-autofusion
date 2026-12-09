@@ -170,11 +170,20 @@ Status BufQueAllocator::AllocBufQueForSingleImplGraph(af::AscGraph &impl_graph, 
     AllocateWithinGroup(impl_graph, total_vecin_nums, total_vecout_nums, is_reduce_mem_reuse);
   }
 
-  // 超过限制存在kernel卡死风险
-  GE_CHK_BOOL_ONLY_LOG(
-      total_vecin_nums <= max_que_num && total_vecout_nums <= max_que_num,
-      "Graph [%s] still exceeds queue limits after lifetime adjustment: vecin=%zu, vecout=%zu, may be error.",
-      impl_graph.GetName().c_str(), total_vecin_nums, total_vecout_nums);
+  // 超过限制存在kernel卡死风险，退化为单缓冲队列，确保各类事件等待/释放点可以收敛。
+  if (total_vecin_nums > max_que_num || total_vecout_nums > max_que_num) {
+    GELOGW(
+        "Graph [%s] still exceeds queue limits after lifetime adjustment: vecin=%zu, vecout=%zu, limit=%zu. "
+        "Use single-buffer queues to limit outstanding events.",
+        impl_graph.GetName().c_str(), total_vecin_nums, total_vecout_nums, max_que_num);
+    for (const auto &node : impl_graph.GetAllNodes()) {
+      for (auto &output : node->outputs()) {
+        if (output->attr.mem.alloc_type == af::AllocType::kAllocTypeQueue) {
+          output->attr.que.buf_num = 1;
+        }
+      }
+    }
+  }
   return af::SUCCESS;
 }
 
