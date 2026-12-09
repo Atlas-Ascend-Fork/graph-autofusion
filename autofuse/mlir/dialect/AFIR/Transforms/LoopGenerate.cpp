@@ -387,14 +387,19 @@ class FunctionLoopGenerator {
            axes.take_front(std::distance(axes.begin(), std::next(outer))) == path.drop_back();
   }
 
+  // 可随消费者在 tile 循环之间迁移的一元算子：沿 tile 轴逐元素映射，且一轮算完。
+  // 排除项按接口问，不按算子名单给——名单是黑名单，新增一个搬运算子不改这里会被静默放行：
+  // 带显式下标映射的搬运算子（load/store/nddma/transpose）由 AFIRDataMoveInterface 认，
+  // 输入与结果形状不一致的广播由 AFIRBroadcastInterface 认。归约要跨轮累加，必须按 op
+  // 身份排除——`afir.reduction_domain` 是可选属性，缺了它的归约同样不能迁移。二元算子
+  // 另有专门的放置路径。tmp 缓冲不影响迁移：它随 op 一起走，与 destination 同理。
   static bool isUnaryStreamingTileOp(Operation *op) {
-    if (!op || isa<afir::LoadOp, afir::BroadcastOp, afir::PowOp>(op) || isStreamingBinaryOp(op) ||
-        op->hasAttr(afir::kReductionDomainAttrName) || op->getNumResults() != 1) {
+    if (!op || isa<afir::AFIRDataMoveInterface, afir::AFIRBroadcastInterface>(op) || isReduceOp(op) ||
+        isStreamingBinaryOp(op) || op->hasAttr(afir::kReductionDomainAttrName) || op->getNumResults() != 1) {
       return false;
     }
     auto partition = afir::getOperandPartition(op);
-    return succeeded(partition) && partition->inputCount == 1 && partition->destinationCount == 1 &&
-           partition->tmpBufferCount == 0;
+    return succeeded(partition) && partition->inputCount == 1 && partition->destinationCount == 1;
   }
 
   bool canStreamBinaryInput(Operation *producer, LoopTreeNode *producerScope, LoopTreeNode *current) {
@@ -1130,7 +1135,9 @@ class FunctionLoopGenerator {
       return {};
     }
     auto buffer = afir::getBufferDescAttr(destination);
-    // Only queue resources get independent slot lifetimes per reuse ID.
+    // 物化侧仅对队列资源按 reuse_id 分配独立 slot；普通 UB 资源忽略 reuse_id 且直接复用同一块
+    // raw 存储。非队列缓冲若强行克隆会导致两处循环同址覆盖，因此这里返回空、放弃克隆，
+    // 交由作用域校验报错。
     return buffer && afir::isCanonicalQueueResource(buffer) ? alloc : memref::AllocOp{};
   }
 
