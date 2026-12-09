@@ -36,6 +36,9 @@ add_executable(codegen_st
         # py_module 的空指针/引用计数/生命周期分支用例由 UT 维护，ST 复用同一组用例，
         # 保证 ST 增量覆盖率覆盖 pyascir.cpp / pyascir_types.cpp 的异常分支。
         ${CODE_ROOT_DIR}/tests/ut/py_module/test_py_module.cpp
+        # 浅层 double-tile 场景 fused broadcast 声明用例由 UT 维护，ST 复用以覆盖
+        # codegen_kernel_loop.cpp GenerateEnCacheCondition 的浅层广播声明路径。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_shallow_double_tile.cpp
 )
 target_compile_definitions(codegen_st PRIVATE
         CMAKE_BINARY_DIR="${CMAKE_BINARY_DIR}"
