@@ -99,6 +99,7 @@ class ConcatFusionCaseGenerator : public FusionCaseGenerator {
   bool convert_to_store_ = false;
   bool split_concat_ = false;
   bool has_recompute_ = false;
+  bool has_dyn_small_tail_ = false;
 };
 }  // namespace optimize
 
