@@ -2215,6 +2215,14 @@ bool IsDenseEquivalentView(const LogicalTensorView &load_view, const LogicalTens
   if (load_view.sizes.size() != load_view.strides.size() || output_view.sizes.size() != output_view.strides.size()) {
     return false;
   }
+  // 两侧 axis_ids 齐备且为同一组轴时轴序必须一致：转置视图（Load→Transpose）即使自身稠密、
+  // 元素总数与输出相同，直接用 output_index 寻址读到的也是转置前的元素。轴集合不同（调度期
+  // 合轴/拆轴后的视图）不在此判定，沿用下方的稠密与元素总数比较。
+  if (load_view.axis_ids.size() == load_view.sizes.size() && output_view.axis_ids.size() == output_view.sizes.size() &&
+      load_view.sizes.size() == output_view.sizes.size() && load_view.axis_ids != output_view.axis_ids &&
+      std::is_permutation(load_view.axis_ids.begin(), load_view.axis_ids.end(), output_view.axis_ids.begin())) {
+    return false;
+  }
   af::Expression load_total = af::sym::kSymbolOne;
   af::Expression expected_stride = af::sym::kSymbolOne;
   bool has_dense_tail = false;

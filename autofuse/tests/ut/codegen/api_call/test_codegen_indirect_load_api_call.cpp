@@ -2848,6 +2848,122 @@ TEST(IndirectLoadApiCallTest, GenerateSimtOutputMapsBroadcastLoadToColumn) {
 
 // A post-Reduce SIMT region still addresses every GM side load with the full logical
 // output_index, so a broadcast side-input view must keep its coordinate folding there.
+// 输出链的旁路 Load 经 Transpose 进入逐元素运算（前端 Load→Transpose→Broadcast→Mul 的形态）。
+// addend 的物理布局按 [z3, z2] 行主序存放；with_broadcast 时 z2 维为单例（零步长）。
+void SetSimtTransposedSideLoadView(ILTestGraph &g, bool with_broadcast) {
+  const auto producer = g.graph.FindNode("addend_load");
+  ASSERT_NE(producer, nullptr);
+  const af::Expression One = af::sym::kSymbolOne;
+  const af::Expression Zero = af::sym::kSymbolZero;
+  producer->outputs[0].attr.axis = {g.z3.id, g.z2.id};
+  producer->outputs[0].attr.repeats = {g.s3, with_broadcast ? One : g.s2};
+  producer->outputs[0].attr.strides = {with_broadcast ? One : g.s2, with_broadcast ? Zero : One};
+}
+
+// 在旁路 Load 之后插入轴重排节点：Transpose 把 Load 值直通到输出轴序 [z2, z3]（with_broadcast 时 z2 维
+// 仍为单例），Broadcast 把它对齐到输出形状 [s2, s3]。
+af::AscNodePtr AddSimtSideLoadRelayoutNode(ILTestGraph &g, bool is_transpose, bool with_broadcast,
+                                           ascir::TensorId tensor_id) {
+  const af::Expression One = af::sym::kSymbolOne;
+  const af::Expression Zero = af::sym::kSymbolZero;
+  const char *name = is_transpose ? "addend_transpose" : "addend_broadcast";
+  if (is_transpose) {
+    Transpose transpose(name);
+    g.graph.AddNode(transpose);
+  } else {
+    Broadcast broadcast(name);
+    g.graph.AddNode(broadcast);
+  }
+  const auto node = g.graph.FindNode(name);
+  EXPECT_NE(node, nullptr);
+  if (node == nullptr) {
+    return node;
+  }
+  node->attr.sched.axis = {g.z2.id, g.z3.id};
+  node->outputs[0].attr.dtype = ge::DT_FLOAT16;
+  node->outputs[0].attr.axis = {g.z2.id, g.z3.id};
+  node->outputs[0].attr.repeats = {with_broadcast && is_transpose ? One : g.s2, g.s3};
+  node->outputs[0].attr.strides = {is_transpose && with_broadcast ? Zero : g.s3, One};
+  node->outputs[0].attr.mem.tensor_id = tensor_id;
+  EXPECT_EQ(SetTemplateRole(node, TemplateRole::kSimtInlineTransform), af::SUCCESS);
+  return node;
+}
+
+void InsertSimtTransposedSideLoad(ILTestGraph &g, bool with_broadcast, ascir::TensorId transpose_id,
+                                  ascir::TensorId broadcast_id) {
+  ASSERT_NO_FATAL_FAILURE(SetSimtTransposedSideLoadView(g, with_broadcast));
+  const auto producer = g.graph.FindNode("addend_load");
+  const auto consumer = g.graph.FindNode("output_transform");
+  ASSERT_NE(producer, nullptr);
+  ASSERT_NE(consumer, nullptr);
+  af::AscNodePtr last = AddSimtSideLoadRelayoutNode(g, true, with_broadcast, transpose_id);
+  ASSERT_NE(last, nullptr);
+  ASSERT_EQ(af::GraphUtils::AddEdge(producer->GetOutDataAnchor(0), last->GetInDataAnchor(0)), af::SUCCESS);
+  if (with_broadcast) {
+    const auto broadcast = AddSimtSideLoadRelayoutNode(g, false, with_broadcast, broadcast_id);
+    ASSERT_NE(broadcast, nullptr);
+    ASSERT_EQ(af::GraphUtils::AddEdge(last->GetOutDataAnchor(0), broadcast->GetInDataAnchor(0)), af::SUCCESS);
+    last = broadcast;
+  }
+  ASSERT_EQ(af::GraphUtils::ReplaceEdgeSrc(producer->GetOutDataAnchor(0), consumer->GetInDataAnchor(1),
+                                           last->GetOutDataAnchor(0)),
+            af::SUCCESS);
+  ASSERT_EQ(af::AscGraphUtils::GetComputeGraph(g.graph)->TopologicalSorting(), af::SUCCESS);
+}
+
+// dense 等价判定：轴集合相同（或轴序不同）时看轴序，轴集合不同（合轴/拆轴后）时只比较元素总数。
+TEST(IndirectLoadApiCallTest, IsDenseEquivalentViewRejectsSameAxesInDifferentOrder) {
+  const af::Expression One = af::sym::kSymbolOne;
+  LogicalTensorView output;
+  output.axis_ids = {11, 12, 13};
+  output.sizes = {af::Symbol(2), af::Symbol(8), af::Symbol(4)};
+  output.strides = {af::Symbol(32), af::Symbol(4), One};
+
+  LogicalTensorView same_order = output;
+  EXPECT_TRUE(IsDenseEquivalentView(same_order, output));
+
+  LogicalTensorView transposed;
+  transposed.axis_ids = {12, 11, 13};
+  transposed.sizes = {af::Symbol(8), af::Symbol(2), af::Symbol(4)};
+  transposed.strides = {af::Symbol(8), af::Symbol(4), One};
+  EXPECT_FALSE(IsDenseEquivalentView(transposed, output));
+
+  // 轴集合不同（如调度期合轴）时不比较轴序，沿用元素总数判定。
+  LogicalTensorView merged;
+  merged.axis_ids = {21, 13};
+  merged.sizes = {af::Symbol(16), af::Symbol(4)};
+  merged.strides = {af::Symbol(4), One};
+  EXPECT_TRUE(IsDenseEquivalentView(merged, output));
+}
+
+// 转置视图自身稠密且元素总数与输出相同：不能按 dense 等价直接用 output_index 寻址，
+// 坐标须按轴 id 对齐（z2 取 Load 的第 1 维、z3 取第 0 维）。
+TEST(IndirectLoadApiCallTest, GenerateSimtSideLoadThroughTransposeAlignsCoordinatesByAxis) {
+  ILTestGraph g("simt_side_load_transpose", 2, 8, 2, 8);
+  BuildSimtPostReduceGraph(g);
+  ASSERT_NO_FATAL_FAILURE(InsertSimtTransposedSideLoad(g, false, 30, 31));
+  std::string definition;
+  GenerateSimtPostReduceFuncDefinitionFromGraph(g, definition);
+  EXPECT_EQ(definition.find("context.gm_9[output_index]"), std::string::npos);
+  // z2 维步长为 1，z3 维步长为 [z3, z2] 行主序的行宽 s2 = 2。
+  EXPECT_NE(definition.find("context.gm_9[index_coord_0 + index_coord_1 * 2]"), std::string::npos);
+  // z3 是 gather 轴且与输出同宽，复用 Policy 分解出的轴坐标。
+  EXPECT_NE(definition.find("index_coord_1 = coord_axis;"), std::string::npos);
+}
+
+// 转置视图的 z2 维为单例（经 Broadcast 对齐）：只有 z3 维参与寻址。
+TEST(IndirectLoadApiCallTest, GenerateSimtTransposedSideLoadWithSingletonAxisUsesGatherAxisCoordinate) {
+  ILTestGraph g("simt_side_load_transpose_singleton", 2, 8, 2, 8);
+  BuildSimtPostReduceGraph(g);
+  ASSERT_NO_FATAL_FAILURE(InsertSimtTransposedSideLoad(g, true, 30, 31));
+  std::string definition;
+  GenerateSimtPostReduceFuncDefinitionFromGraph(g, definition);
+  EXPECT_NE(definition.find("context.gm_9[index_coord_0]"), std::string::npos);
+  // 按位置错配时会把 z3 维（尺寸 8）配到输出首轴的步长上，退化成除模坐标。
+  EXPECT_NE(definition.find("index_coord_0 = coord_axis;"), std::string::npos);
+  EXPECT_EQ(definition.find("index_coord_0 = static_cast<"), std::string::npos);
+}
+
 TEST(IndirectLoadApiCallTest, GenerateSimtPostReduceMapsBroadcastLoadToColumn) {
   ILTestGraph g("simt_post_reduce_broadcast_offset", 2, 8, 2, 8);
   BuildSimtPostReduceGraph(g);
