@@ -570,6 +570,7 @@ TEST_F(TestApiCompareV2UT, CompareV2_Ne_input_tensor_int32_output_uint8) {
 // 场景2.1：NE-float 多行，行宽为 2 个整 repeat，以及 1 个整 repeat 加余数
 TEST_F(TestApiCompareV2UT, CompareV2_Ne_input_tensor_float_multi_repeat_row_output_uint8) {
   TensorCompareV2NeMultiRepeatRowTest<float>(2 * ONE_REPEAT_BYTE_SIZE / sizeof(float));
+  TensorCompareV2NeMultiRepeatRowTest<float>(5 * ONE_REPEAT_BYTE_SIZE / sizeof(float) + ONE_BLK_SIZE / sizeof(float));
   TensorCompareV2NeMultiRepeatRowTest<float>(ONE_REPEAT_BYTE_SIZE / sizeof(float) + ONE_BLK_SIZE / sizeof(float));
 }
 
