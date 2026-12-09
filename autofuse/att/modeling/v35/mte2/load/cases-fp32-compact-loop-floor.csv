@@ -1,0 +1,13 @@
+factor_id,experiment,role,dtype,dtype_size,block_dim,api,api_rank,dims,gm_or_input_strides,ub_or_output_strides,bytes_per_call,input_span_bytes,output_span_bytes,point_flush,nd_dci,packing_extra,grid_cols,core_tiles,source_plane,grid_row_step_elements
+train-small,fp32_compact_loop_floor,train,float32,4,32,LOAD_COMPACT_LOOP1,3,16x16x2,640576x64x1,32x2x1,2048,38438408,2048,0,0,0,4,128,2,1024
+train-narrow-pitch,fp32_compact_loop_floor,train,float32,4,32,LOAD_COMPACT_LOOP1,3,64x12x2,640576x32x1,24x2x1,6144,161426568,6144,0,0,0,4,128,2,384
+train-wide-pitch,fp32_compact_loop_floor,train,float32,4,64,LOAD_COMPACT_LOOP1,3,64x24x4,640576x128x1,96x4x1,24576,161436944,24576,0,0,0,4,128,4,3072
+train-long-loop,fp32_compact_loop_floor,train,float32,4,64,LOAD_COMPACT_LOOP1,3,128x24x2,640576x64x1,48x2x1,24576,325418504,24576,0,0,0,4,128,2,1536
+train-many-rows,fp32_compact_loop_floor,train,float32,4,64,LOAD_COMPACT_LOOP1,3,128x48x2,640576x64x1,96x2x1,49152,325424648,49152,0,0,0,4,128,2,3072
+holdout-row-count,fp32_compact_loop_floor,holdout,float32,4,64,LOAD_COMPACT_LOOP1,3,64x39x2,640576x64x1,80x2x1,19968,161434888,20472,0,0,0,4,128,2,2496
+holdout-core-count,fp32_compact_loop_floor,holdout,float32,4,32,LOAD_COMPACT_LOOP1,3,128x32x2,640576x64x1,64x2x1,32768,325420552,32768,0,0,0,4,128,2,2048
+holdout-width,fp32_compact_loop_floor,holdout,float32,4,32,LOAD_COMPACT_LOOP1,3,64x24x8,640576x64x1,192x8x1,49152,161431072,49152,0,0,0,4,128,8,1536
+holdout-single-fp32,fp32_compact_loop_floor,holdout,float32,4,48,LOAD_COMPACT_LOOP1,3,128x32x1,640576x128x1,32x1x1,16384,325428484,16384,0,0,0,4,128,2,4096
+reference,fp32_compact_loop_floor,known,float32,4,64,LOAD_COMPACT_LOOP1,3,128x39x2,640576x64x1,80x2x1,39936,325422344,40952,0,0,0,4,128,2,2496
+control-wide-row,fp32_compact_loop_floor,control,float32,4,64,LOAD_COMPACT_LOOP1,3,64x12x16,640576x128x1,192x16x1,49152,161430848,49152,0,0,0,4,128,16,1536
+control-packed-gm,fp32_compact_loop_floor,control,float32,4,64,LOAD_COMPACT_LOOP1,3,64x16x8,640576x8x1,128x8x1,32768,161425664,32768,0,0,0,4,128,8,128
