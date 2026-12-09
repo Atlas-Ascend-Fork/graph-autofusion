@@ -92,7 +92,7 @@ inline __aicore__ void Duplicate(const AscendC::LocalTensor<uint8_t> &dst, uint8
   tmp_src <<= 8;
   tmp_src |= src;
   const AscendC::LocalTensor<uint16_t> tmp_dst = dst.ReinterpretCast<uint16_t>();
-  Duplicate(tmp_dst, tmp_src, static_cast<int32_t>(dst.GetSize() + 1) / 2);
+  Duplicate(tmp_dst, tmp_src, static_cast<int32_t>(size + 1) / 2);
 }
 
 inline __aicore__ void Duplicate(const AscendC::LocalTensor<uint8_t> &dst, uint8_t src, const uint32_t size,
