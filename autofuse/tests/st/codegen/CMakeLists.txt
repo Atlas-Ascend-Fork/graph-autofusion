@@ -30,6 +30,9 @@ add_executable(codegen_st
         # concat small-tail 可行性回退（IsSmallTailTmpBufSufficient / GenerateSmallTailFallback 路径）用例由 UT 维护，
         # ST 复用以满足 ST 增量覆盖率门禁。
         ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_concat_api_call.cpp
+        # 标量版接口不支持 dtype 时的标量展开分支（Duplicate + 张量版接口，含 CV UBFuse 按行调用）
+        # 用例由 UT 维护，ST 复用以满足 ST 增量覆盖率门禁。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_binary_scalar_dtype.cpp
 )
 target_compile_definitions(codegen_st PRIVATE
         CMAKE_BINARY_DIR="${CMAKE_BINARY_DIR}"
