@@ -18,14 +18,6 @@ using namespace mlir::ascendc;
 // N-dimensional vector reduce operations
 //===----------------------------------------------------------------------===//
 
-// Emits:
-//
-//   {
-//       uint32_t tmp_reduce_shape[] = {a, r};
-//       AscendC::ReduceSum<T, AscendC::Pattern::Reduce::AR, false>(
-//           dst, src, sharedTmpBuffer, tmp_reduce_shape, false);
-//   }
-//
 // The shape array has to be a real `uint32_t[]` lvalue because the API takes
 // `const uint32_t srcShape[]` (reduce.h:233) — same situation as Broadcast's two
 // shape arrays, and emitted the same way. `pattern` is a type, not a value:
