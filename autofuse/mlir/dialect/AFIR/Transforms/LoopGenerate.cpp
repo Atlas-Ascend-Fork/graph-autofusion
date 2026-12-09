@@ -302,8 +302,7 @@ class FunctionLoopGenerator {
   }
 
   static bool isReduceOp(Operation *op) {
-    return isa_and_nonnull<afir::MinOp, afir::MaxOp, afir::SumOp, afir::MeanOp, afir::ProdOp, afir::AnyOp, afir::AllOp>(
-        op);
+    return op && op->hasTrait<OpTrait::AFIRReduction>();
   }
 
   // A copy on the final reduce-to-store edge inherits the reduce schedule.
@@ -360,6 +359,7 @@ class FunctionLoopGenerator {
     }
   }
 
+  static constexpr size_t kUnaryInputCount = 1;
   static constexpr size_t kBinaryInputCount = 2;
   static constexpr int64_t kClonedAllocCount = 2;
   static constexpr unsigned kUbBufferIdSetInlineCapacity = 8;
@@ -368,9 +368,27 @@ class FunctionLoopGenerator {
   using UbBufferIdSet = llvm::SmallDenseSet<int64_t, kUbBufferIdSetInlineCapacity>;
   using PrivateTileOpSet = llvm::SmallDenseSet<Operation *, kPrivateTileSubgraphInlineCapacity>;
 
+  // 可随消费者在 tile 循环之间迁移的算子：沿 tile 轴逐 tile 一一映射，一轮算完，且是单
+  // destination、单结果的 destination-style 形态。第一条由 `AFIRTilewiseMap` 正向声明
+  // （理由与边界在 `AFIR.h` 的 trait 定义处），后两条问 `getOperandPartition`。
+  //
+  // 输入个数只决定走哪条放置路径——一元随消费者迁移、二元走 `placeStreamingBinary`——所以
+  // 两个判据共用这一个函数。搬运、广播、归约都不带那一位：搬运按显式下标映射重排、广播一个
+  // 输入 tile 喂多个输出 tile、归约跨轮累加。原先这里逐个点名算子，名单漏一行就静默放行。
+  static bool isStreamingTileOp(Operation *op, size_t inputCount) {
+    if (!op || !op->hasTrait<OpTrait::AFIRTilewiseMap>() || op->getNumResults() != 1) {
+      return false;
+    }
+    auto partition = afir::getOperandPartition(op);
+    return succeeded(partition) && partition->inputCount == inputCount && partition->destinationCount == 1;
+  }
+
   static bool isStreamingBinaryOp(Operation *op) {
-    return isa_and_nonnull<afir::AddOp, afir::SubOp, afir::MulOp, afir::DivOp, afir::TrueDivOp, afir::MinimumOp,
-                           afir::MaximumOp, afir::EqOp, afir::GeOp>(op);
+    return isStreamingTileOp(op, kBinaryInputCount);
+  }
+
+  static bool isUnaryStreamingTileOp(Operation *op) {
+    return isStreamingTileOp(op, kUnaryInputCount);
   }
 
   static void removeEmptyLoopNode(LoopTreeNode *node) {
@@ -385,21 +403,6 @@ class FunctionLoopGenerator {
     auto outer = llvm::find(axes, schedule.getLoopAxis());
     return !path.empty() && outer != axes.end() && std::next(outer) != axes.end() && *std::next(outer) == path.back() &&
            axes.take_front(std::distance(axes.begin(), std::next(outer))) == path.drop_back();
-  }
-
-  // 可随消费者在 tile 循环之间迁移的一元算子：沿 tile 轴逐元素映射，且一轮算完。
-  // 排除项按接口问，不按算子名单给——名单是黑名单，新增一个搬运算子不改这里会被静默放行：
-  // 带显式下标映射的搬运算子（load/store/nddma/transpose）由 AFIRDataMoveInterface 认，
-  // 输入与结果形状不一致的广播由 AFIRBroadcastInterface 认。归约要跨轮累加，必须按 op
-  // 身份排除——`afir.reduction_domain` 是可选属性，缺了它的归约同样不能迁移。二元算子
-  // 另有专门的放置路径。tmp 缓冲不影响迁移：它随 op 一起走，与 destination 同理。
-  static bool isUnaryStreamingTileOp(Operation *op) {
-    if (!op || isa<afir::AFIRDataMoveInterface, afir::AFIRBroadcastInterface>(op) || isReduceOp(op) ||
-        isStreamingBinaryOp(op) || op->hasAttr(afir::kReductionDomainAttrName) || op->getNumResults() != 1) {
-      return false;
-    }
-    auto partition = afir::getOperandPartition(op);
-    return succeeded(partition) && partition->inputCount == 1 && partition->destinationCount == 1;
   }
 
   bool canStreamBinaryInput(Operation *producer, LoopTreeNode *producerScope, LoopTreeNode *current) {
@@ -620,17 +623,6 @@ class FunctionLoopGenerator {
     if (auto load = dyn_cast<afir::LoadOp>(node)) {
       return success(isReadOnlyKernelInput(load.getInput()));
     }
-    if (auto pow = dyn_cast<afir::PowOp>(node)) {
-      if (pow.getLhs() != pow.getRhs()) {
-        return failure();
-      }
-      Operation *input = pow.getLhs().getDefiningOp();
-      if (!input) {
-        return failure();
-      }
-      inputsOut.push_back(input);
-      return success();
-    }
     if (isUnaryStreamingTileOp(node)) {
       Operation *input = node->getOperand(0).getDefiningOp();
       if (!input) {
@@ -749,7 +741,7 @@ class FunctionLoopGenerator {
     auto first = llvm::find_if(current->items, [&](const auto &item) { return item.operation == chain->front(); });
     if (first == current->items.end() ||
         !llvm::all_of(llvm::make_range(first, std::prev(current->items.end())), [](const LoopTreeItem &item) {
-          return isa_and_nonnull<afir::LoadOp, afir::PowOp>(item.operation) || isUnaryStreamingTileOp(item.operation) ||
+          return isa_and_nonnull<afir::LoadOp>(item.operation) || isUnaryStreamingTileOp(item.operation) ||
                  isStreamingBinaryOp(item.operation);
         })) {
       return failure();
@@ -1072,11 +1064,13 @@ class FunctionLoopGenerator {
   }
 
   // A shared conversion cannot be moved out of a loop that still uses it.
-  // Rebuild a private local view for the comparison in the later tile loop.
-  void rebuildSharedCastForComparison(Operation &consumer, LoopTreeNode *scope) {
+  // Rebuild a private local view for the consumer in the later tile loop.
+  //
+  // 消费者的判据是「流式二元算子」，不是点名 ge / eq：这里要的只是「两个输入里有一个是被
+  // 别人共享、搬不走的 cast」，与比较语义无关，下面也按 `kBinaryInputCount` 取操作数。
+  void rebuildSharedCastForStreamingBinary(Operation &consumer, LoopTreeNode *scope) {
     auto target = consumer.getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
-    if (!isa<afir::GeOp, afir::EqOp>(consumer) || !target ||
-        target.getExecCondition() != afir::ExecCondition::NoCache) {
+    if (!isStreamingBinaryOp(&consumer) || !target || target.getExecCondition() != afir::ExecCondition::NoCache) {
       return;
     }
     for (OpOperand &operand : consumer.getOpOperands().take_front(kBinaryInputCount)) {
@@ -1088,13 +1082,13 @@ class FunctionLoopGenerator {
           cast.getResult().hasOneUse() || !load.getResult().hasOneUse() || !isReadOnlyKernelInput(load.getInput())) {
         continue;
       }
-      if (canCloneComparisonTileSchedule(cast, load, target)) {
-        cloneComparisonTileInput(operand, load, cast, target, scope);
+      if (canCloneSharedCastTileSchedule(cast, load, target)) {
+        cloneSharedCastTileInput(operand, load, cast, target, scope);
       }
     }
   }
 
-  bool canCloneComparisonTileSchedule(afir::CastOp cast, afir::LoadOp load, afir::ScheduleAttr target) {
+  bool canCloneSharedCastTileSchedule(afir::CastOp cast, afir::LoadOp load, afir::ScheduleAttr target) {
     auto schedule = cast->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
     return schedule && schedule.getAxis() == target.getAxis() && schedule.getLoopAxis() == target.getLoopAxis() &&
            schedule.getExecCondition() != afir::ExecCondition::NoCache &&
@@ -1173,7 +1167,7 @@ class FunctionLoopGenerator {
     scheduledOperations.insert(copy);
   }
 
-  void cloneComparisonTileInput(OpOperand &operand, afir::LoadOp load, afir::CastOp cast, afir::ScheduleAttr schedule,
+  void cloneSharedCastTileInput(OpOperand &operand, afir::LoadOp load, afir::CastOp cast, afir::ScheduleAttr schedule,
                                 LoopTreeNode *scope) {
     auto loadAlloc = getPrivateQueueAlloc(load.getDestination());
     auto castAlloc = getPrivateQueueAlloc(cast.getDestination());
@@ -1189,10 +1183,12 @@ class FunctionLoopGenerator {
     operand.set(mapping.lookup(cast.getResult()));
   }
 
-  void placeCastInputChains(Operation &consumer, LoopTreeNode *scope) {
+  // 原先这里只认 `afir.cast` 打头的链。链本身的合法性全由 `collectPrivateTileChain` 校验，
+  // 入口算子凭什么只能是 cast 没有判据，所以改为同一条迁移规则。
+  void placeTileInputChains(Operation &consumer, LoopTreeNode *scope) {
     for (Value value : consumer.getOperands()) {
       Operation *producer = value.getDefiningOp();
-      if (!producer || (!isa<afir::CastOp>(producer) && !isStreamingBinaryOp(producer))) {
+      if (!producer || (!isUnaryStreamingTileOp(producer) && !isStreamingBinaryOp(producer))) {
         continue;
       }
       auto *previous = operationPlacement.lookup(producer);
@@ -1283,8 +1279,8 @@ class FunctionLoopGenerator {
         loopTreeAxisIds.insert((*operationLoopPath)[index]);
       }
       placeInvariantInputLoads(operation, loopNodeStack.back());
-      placeCastInputChains(operation, loopNodeStack.back());
-      rebuildSharedCastForComparison(operation, loopNodeStack.back());
+      placeTileInputChains(operation, loopNodeStack.back());
+      rebuildSharedCastForStreamingBinary(operation, loopNodeStack.back());
       loopNodeStack.back()->items.emplace_back(&operation);
       operationPlacement[&operation] = loopNodeStack.back();
       scheduledOperations.insert(&operation);

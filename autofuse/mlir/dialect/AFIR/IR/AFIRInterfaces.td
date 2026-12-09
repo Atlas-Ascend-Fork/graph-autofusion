@@ -76,4 +76,8 @@ def AFIR_TransferIn : NativeOpTrait<"AFIRTransferIn">;
 def AFIR_TransferOut : NativeOpTrait<"AFIRTransferOut">;
 def AFIR_RejectUnknownAttributes : NativeOpTrait<"AFIRRejectUnknownAttributes">;
 
+// 放置与归约的两位语义标记，理由与边界写在 `AFIR.h` 的 trait 定义处。
+def AFIR_TilewiseMap : NativeOpTrait<"AFIRTilewiseMap">;
+def AFIR_Reduction : NativeOpTrait<"AFIRReduction">;
+
 #endif // AFIR_INTERFACES

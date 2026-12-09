@@ -83,7 +83,7 @@ LogicalResult collectCacheSourceAxes(Operation *op, llvm::SetVector<int64_t> &ax
     }
     return success();
   }
-  if (op->hasAttr(kReductionDomainAttrName) || isa<MaxOp, MinOp, SumOp, MeanOp, ProdOp, AnyOp, AllOp>(op)) {
+  if (op->hasAttr(kReductionDomainAttrName) || op->hasTrait<mlir::OpTrait::AFIRReduction>()) {
     // A reduction accumulator is not a pure function of the current input tile.
     return failure();
   }
@@ -117,8 +117,7 @@ struct AFIRCacheDependencyPass : public PassWrapper<AFIRCacheDependencyPass, Ope
     for (func::FuncOp func : getOperation().getOps<func::FuncOp>()) {
       bool hasReduce = false;
       func.walk([&](Operation *op) {
-        hasReduce |=
-            op->hasAttr(kReductionDomainAttrName) || isa<MaxOp, MinOp, SumOp, MeanOp, ProdOp, AnyOp, AllOp>(op);
+        hasReduce |= op->hasAttr(kReductionDomainAttrName) || op->hasTrait<mlir::OpTrait::AFIRReduction>();
       });
       if (!hasReduce) {
         continue;

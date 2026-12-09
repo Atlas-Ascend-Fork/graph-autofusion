@@ -516,9 +516,7 @@ mlir::LogicalResult verifyAttributeContainer(mlir::Operation *op, mlir::NamedAtt
                              << ": scratch_scope requires one result and an axis ID >= -1";
     }
   }
-  if (name == mlir::afir::kReduceScratchRolesAttr &&
-      !mlir::isa<mlir::afir::SumOp, mlir::afir::MaxOp, mlir::afir::MinOp, mlir::afir::MeanOp, mlir::afir::ProdOp,
-                 mlir::afir::AnyOp, mlir::afir::AllOp>(op)) {
+  if (name == mlir::afir::kReduceScratchRolesAttr && !op->hasTrait<mlir::OpTrait::AFIRReduction>()) {
     return op->emitError() << mlir::afir::kInvalidDescriptorDiagnostic
                            << ": afir.scratch_roles is only valid on reduce operations";
   }

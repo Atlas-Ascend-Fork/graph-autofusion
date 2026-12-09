@@ -72,6 +72,27 @@ inline constexpr llvm::StringLiteral kDataRaceDiagnostic = "DataRace";
 namespace mlir {
 namespace OpTrait {
 
+// 沿 tile 轴逐 tile 一一映射：输出的第 k 个 tile 只由各输入的第 k 个 tile 决定，一轮算完，
+// 不跨轮累加、不读相邻 tile。放置判据要的就是这一位——带它的算子可以随消费者在 tile 循环
+// 之间迁移，不带的不行。
+//
+// 这是**正向声明**，不是排除名单：新增算子不声明就拿不到迁移，只少一次优化；而排除名单漏
+// 一行会把不满足条件的算子静默放进去，后果是放置错误。两个方向的代价差一个量级。
+//
+// 它不叫 Elementwise：`afir.pad` / `afir.remove_pad` 改的是片内行距（`Ops/Layout.td` 明说
+// 不是逐元素计算）、`afir.ub2ub` 是整块拷贝、`afir.vector_func` 是按 lane 算一张子图。四个
+// 都不是逐元素，但都按 tile 一一映射，都该带这一位。反过来，广播与归约逐元素地看也说得通，
+// 但前者一个输入 tile 喂多个输出 tile、后者跨轮累加，都不带。
+template <typename ConcreteType>
+class AFIRTilewiseMap : public TraitBase<ConcreteType, AFIRTilewiseMap> {};
+
+// 归约身份。取代原先散在四处的七个算子名单（`LoopGenerate.cpp`、`ExecConditionPass.cpp`
+// 两处、`AFIRDialect.cpp` 的 scratch_roles 校验）。`afir.reduction_domain` 是可选属性，
+// 不能当作判据；而 `AFIR_ReduceOp` 那个 ODS 基类恰好是七个归约的唯一出处，标记挂在基类上，
+// 新增归约自动带上。
+template <typename ConcreteType>
+class AFIRReduction : public TraitBase<ConcreteType, AFIRReduction> {};
+
 template <typename ConcreteType>
 class AFIRTransferIn : public TraitBase<ConcreteType, AFIRTransferIn> {};
 
