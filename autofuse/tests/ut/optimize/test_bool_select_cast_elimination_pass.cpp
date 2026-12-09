@@ -60,6 +60,19 @@ bool HasNode(AscGraph &graph, const std::string &node_name) {
   return AscGraphUtils::GetComputeGraph(graph)->FindNode(node_name) != nullptr;
 }
 
+bool HasDataProducer(AscGraph &graph, const std::string &node_name, size_t input_index = 0) {
+  auto node = AscGraphUtils::GetComputeGraph(graph)->FindNode(node_name);
+  if (node == nullptr) {
+    return false;
+  }
+  auto asc_node = std::dynamic_pointer_cast<AscNode>(node);
+  if (asc_node == nullptr || input_index >= asc_node->inputs().size()) {
+    return false;
+  }
+  auto in_anchor = asc_node->GetInDataAnchor(static_cast<int32_t>(input_index));
+  return in_anchor != nullptr && in_anchor->GetPeerOutAnchor() != nullptr;
+}
+
 // 复刻前端 bool->数值 lowering 物化链(以 tc_af_inductor_any_0019 真实融合图为蓝本):
 // data(bool) -> load -> select(brc(1.0), brc(0.0), load) -> cast(u8) -> any -> store -> output
 AscGraph BuildBoolSelectCastAnyGraph(const std::string &true_value = "1.0", DataType cond_dtype = DT_BOOL) {
@@ -176,6 +189,41 @@ AscGraph BuildBoolSelectCastAnyChainedBrcGraph() {
       .Op<Any>("any", {"cast"})
       .Store("store", "any")
       .Output("output", "store", 0)
+      .Build();
+}
+
+// 两个 Select 共享同一条常量广播链，复刻 tc_af_inductor_combo_0022 的失败形态：
+// 消除第一个 Select/Cast 时不得删除仍有其它 Select 消费的共享广播及其上游。
+AscGraph BuildBoolSelectCastSharedBroadcastGraph(const std::string &second_false_value = "0.0") {
+  const std::string second_false = second_false_value == "0.0" ? "zero_leaf" : "two_leaf";
+  return AscGraphBuilder("bool_select_cast_shared_broadcast_test")
+      .Loops({Sym(12), Sym(1024), Sym(1024)})
+      .Data("x", 0, DT_BOOL)
+      .Data("x1", 1, DT_BOOL)
+      .Load("load", "x")
+      .Load("load1", "x1")
+      .Scalar("one", "1", DT_INT64)
+      .Scalar("zero", "0", DT_INT64)
+      .Scalar("two", second_false_value, DT_INT64)
+      .BroadcastFromScalar("one_base", "one")
+      .BroadcastFromScalar("zero_base", "zero")
+      .BroadcastFromScalar("two_base", "two")
+      .BroadcastFromScalar("one_mid", "one_base")
+      .BroadcastFromScalar("zero_mid", "zero_base")
+      .BroadcastFromScalar("two_mid", "two_base")
+      .BroadcastFromScalar("one_leaf", "one_mid")
+      .BroadcastFromScalar("zero_leaf", "zero_mid")
+      .BroadcastFromScalar("two_leaf", "two_mid")
+      .Select("select", "load", "one_leaf", "zero_leaf")
+      .Cast("cast", "select", DT_UINT8)
+      .Op<Any>("any", {"cast"})
+      .Store("store", "any")
+      .Output("output", "store", 0)
+      .Select("select1", "load1", "one_leaf", second_false)
+      .Cast("cast1", "select1", DT_UINT8)
+      .Op<Any>("any1", {"cast1"})
+      .Store("store1", "any1")
+      .Output("output1", "store1", 1)
       .Build();
 }
 }  // namespace
@@ -401,5 +449,73 @@ TEST_F(TestBoolSelectCastEliminationPass, BoolSelectCastEliminationPass_ShouldKe
   EXPECT_EQ(GetInputNodeName(graph, "any", 0), "cast");
   EXPECT_TRUE(HasNode(graph, "select"));
   EXPECT_TRUE(HasNode(graph, "cast"));
+}
+
+/**
+ * @tc.name: BoolSelectCastEliminationPass_ShouldEliminateTwoSelectsSharingBroadcastChain
+ * @tc.number: BoolSelectCastEliminationPass_Test_011
+ * @tc.desc: Two Select/Cast chains share the same constant broadcast chains; both are eliminable and no
+ *           Broadcast node may be left without an input.
+ */
+TEST_F(TestBoolSelectCastEliminationPass,
+       BoolSelectCastEliminationPass_ShouldEliminateTwoSelectsSharingBroadcastChain) {
+  auto graph = BuildBoolSelectCastSharedBroadcastGraph();
+
+  optimize::BoolSelectCastEliminationPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  EXPECT_EQ(GetInputNodeName(graph, "any", 0), "load");
+  EXPECT_EQ(GetInputDtype(graph, "any", 0), DT_BOOL);
+  EXPECT_EQ(GetInputNodeName(graph, "any1", 0), "load1");
+  EXPECT_EQ(GetInputDtype(graph, "any1", 0), DT_BOOL);
+  EXPECT_FALSE(HasNode(graph, "select"));
+  EXPECT_FALSE(HasNode(graph, "cast"));
+  EXPECT_FALSE(HasNode(graph, "select1"));
+  EXPECT_FALSE(HasNode(graph, "cast1"));
+  EXPECT_FALSE(HasNode(graph, "one_leaf"));
+  EXPECT_FALSE(HasNode(graph, "zero_leaf"));
+  EXPECT_FALSE(HasNode(graph, "one_mid"));
+  EXPECT_FALSE(HasNode(graph, "zero_mid"));
+}
+
+/**
+ * @tc.name: BoolSelectCastEliminationPass_ShouldKeepFullSharedBroadcastChainForOtherSelect
+ * @tc.number: BoolSelectCastEliminationPass_Test_012
+ * @tc.desc: The second Select is not eliminable (false branch is 2); eliminating the first Select/Cast must
+ *           keep the entire shared broadcast chain connected instead of stranding its leaf broadcasts.
+ */
+TEST_F(TestBoolSelectCastEliminationPass,
+       BoolSelectCastEliminationPass_ShouldKeepFullSharedBroadcastChainForOtherSelect) {
+  auto graph = BuildBoolSelectCastSharedBroadcastGraph("2.0");
+
+  optimize::BoolSelectCastEliminationPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  EXPECT_EQ(GetInputNodeName(graph, "any", 0), "load");
+  EXPECT_EQ(GetInputDtype(graph, "any", 0), DT_BOOL);
+  EXPECT_EQ(GetInputNodeName(graph, "any1", 0), "cast1");
+  EXPECT_TRUE(HasNode(graph, "select1"));
+  EXPECT_TRUE(HasNode(graph, "cast1"));
+
+  // one 链被两个 Select 共享，必须整链保留；zero 链仅服务被消除的 Select，可整链删除；
+  // two 链仅服务第二个 Select，不受影响。
+  EXPECT_TRUE(HasNode(graph, "one_leaf"));
+  EXPECT_TRUE(HasNode(graph, "one_mid"));
+  EXPECT_TRUE(HasNode(graph, "one_base"));
+  EXPECT_FALSE(HasNode(graph, "zero_leaf"));
+  EXPECT_FALSE(HasNode(graph, "zero_mid"));
+  EXPECT_FALSE(HasNode(graph, "zero_base"));
+  EXPECT_TRUE(HasNode(graph, "two_leaf"));
+  EXPECT_TRUE(HasNode(graph, "two_mid"));
+  EXPECT_TRUE(HasNode(graph, "two_base"));
+
+  EXPECT_TRUE(HasDataProducer(graph, "one_leaf"));
+  EXPECT_TRUE(HasDataProducer(graph, "two_leaf"));
+  EXPECT_EQ(GetInputNodeName(graph, "one_leaf", 0), "one_mid");
+  EXPECT_EQ(GetInputNodeName(graph, "two_leaf", 0), "two_mid");
+  EXPECT_EQ(GetInputNodeName(graph, "one_mid", 0), "one_base");
+  EXPECT_EQ(GetInputNodeName(graph, "two_mid", 0), "two_base");
+  EXPECT_EQ(GetInputNodeName(graph, "select1", 1), "one_leaf");
+  EXPECT_EQ(GetInputNodeName(graph, "select1", 2), "two_leaf");
 }
 }  // namespace af

@@ -176,13 +176,15 @@ std::vector<af::AscNodePtr> GetNodesToRemove(const BoolSelectCastPattern &patter
   std::vector<af::AscNodePtr> nodes_to_remove = {pattern.select_node, pattern.cast_node};
   const std::vector<ConstScalarSource> branch_sources = {pattern.true_source, pattern.false_source};
   for (const auto &source : branch_sources) {
+    // broadcast_nodes 按 Select 到 Scalar 的顺序排列。只有仍被本 Select 独占消费的节点才能
+    // 删除；一旦遇到其它消费者，该节点及其全部上游都必须保留，否则留下的共享节点会失去输入。
     for (const auto &broadcast_node : source.broadcast_nodes) {
-      if (broadcast_node->GetOutDataNodesSize() == 1UL) {
-        nodes_to_remove.push_back(broadcast_node);
-      } else {
-        GELOGD("BoolSelectCastElimination: Broadcast[%s] has %zu consumers, keep it.", broadcast_node->GetNamePtr(),
-               broadcast_node->GetOutDataNodesSize());
+      if (broadcast_node->GetOutDataNodesSize() != 1UL) {
+        GELOGD("BoolSelectCastElimination: Broadcast[%s] has %zu consumers, keep it and its producers.",
+               broadcast_node->GetNamePtr(), broadcast_node->GetOutDataNodesSize());
+        break;
       }
+      nodes_to_remove.push_back(broadcast_node);
     }
   }
   return nodes_to_remove;
