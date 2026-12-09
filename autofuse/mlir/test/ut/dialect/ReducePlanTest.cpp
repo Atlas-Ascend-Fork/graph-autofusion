@@ -793,6 +793,43 @@ TEST_F(ReducePlanTest, MeanDomainAcceptsASymbolicOriginalSize) {
   EXPECT_EQ(domain->sizes.front().getValue().getValue(), "R_org_size");
 }
 
+// Legacy includes a zero-stride input dimension when its repeat is not 1.
+// This affects the Mean denominator only, not physical accumulation axes.
+TEST_F(ReducePlanTest, MeanDomainIncludesRepeatedZeroStrideAxes) {
+  auto module = Parse(kS0Body, R"mlir(#afir.asc_graph<tiling_key = 0,axes = [
+      <id = 1, name = "z1", axis_type = Original, size = <"R_org_size">, align = <"-1">>,
+      <id = 4, name = "z1T", axis_type = TileOuter, size = <"4">, align = <"1">, from = [1]>,
+      <id = 5, name = "z1t", axis_type = TileInner, size = <"8">, align = <"1">, from = [1]>],
+      type = Compute, size_var = [<"unused">]>)mlir");
+  ASSERT_TRUE(module);
+  Operation *op = Subject(*module, "afir.sum");
+  auto input = cast<TensorDescAttr>(op->getAttrOfType<ArrayAttr>(kOperandDescsAttrName)[0]);
+  auto zero = ExprAttr::get(&context, StringAttr::get(&context, "0"));
+  auto one = ExprAttr::get(&context, StringAttr::get(&context, "1"));
+  SmallVector<ExprAttr> strides(input.getStrides().begin(), input.getStrides().end());
+  strides[3] = zero;
+  strides[4] = zero;
+  SmallVector<ExprAttr> repeats(input.getAxis().size(), one);
+  for (llvm::StringRef repeat : {"8", "tile_r", "1"}) {
+    SCOPED_TRACE(repeat.str());
+    repeats[4] = ExprAttr::get(&context, StringAttr::get(&context, repeat));
+    auto desc = TensorDescAttr::get(&context, input.getAxis(), repeats, strides, input.getVectorizedAxis(),
+                                    input.getVectorizedStrides(), input.getRole());
+    op->setAttr(kOperandDescsAttrName, ArrayAttr::get(&context, {desc}));
+    auto domain = analyzeLogicalReductionDomain(op);
+    if (repeat == "1") {
+      EXPECT_TRUE(failed(domain));
+    } else {
+      ASSERT_TRUE(succeeded(domain));
+      ASSERT_EQ(domain->originalAxes.size(), 1U);
+      EXPECT_EQ(domain->originalAxes.front(), 1);
+      EXPECT_EQ(domain->sizes.front().getValue().getValue(), "R_org_size");
+    }
+    // Do not turn a broadcast-only physical input into an accumulator.
+    EXPECT_TRUE(failed(analyzeReduceAccumulation(op)));
+  }
+}
+
 // 来源丢失：`z1t` 既不是 Original、`from` 又为空。必须失败，不能退回它自己的尺寸——
 // 退回去就是拿一轮的元素数当总数。
 TEST_F(ReducePlanTest, MeanDomainRejectsLostProvenance) {
@@ -1033,17 +1070,9 @@ TEST_F(ReducePlanTest, ReductionDomainIsProvenThroughAnElementwiseProducer) {
   EXPECT_TRUE(mean->hasAttr(kReductionDomainAttrName));
 }
 
-// 跨阶段：partial 不经 SSA、经一块 GM workspace 传给下一个 func，两端之间只有 buffer id
-// 这一个共同身份。写那块 workspace 的算子在另一个 func 里，所以这件事只有在 module 这一层
-// 才看得见。
-//
-// 与上一条对照着看：同样是「上游有一次归约」，在同一个 func 内放行，跨 workspace 则拒。
-// 差别不在算子类别，在于跨过去之后轴图是分期改写新合成的，`from` 链不再指回前端图。
-//
-// 跨阶段这一侧的判据是保守的：写进 workspace 的只要经过归约就拒，不区分「算完的结果」
-// 与「等待合并的 partial」。要分开这两者，判据得来自分期改写自己的语义身份，不能由这里从算子
-// 类别反猜；目前唯一的分期形态是 RCore，其第二阶段是 `Sum`，所以这一档不丢现有能力。
-TEST_F(ReducePlanTest, ReductionDomainIsNotProvenAcrossAWorkspaceHoldingAPartial) {
+// Workspace producers do not determine the denominator: use the current
+// Mean descriptor and original axes, just as legacy does.
+TEST_F(ReducePlanTest, ReductionDomainUsesOwnAxesAcrossAWorkspaceHoldingAReduction) {
   std::string producer = UpstreamReduce("%partial", kFiveDimReduced) +
                          R"mlir(
     %ws = memref.alloc() {afir.buffer_desc = #gm9} : memref<2x2x2x4x8xf32>
@@ -1077,11 +1106,14 @@ module {
   annotateReductionDomains(*module);
   Operation *mean = Subject(*module, "afir.mean");
   ASSERT_TRUE(mean);
-  EXPECT_FALSE(mean->hasAttr(kReductionDomainAttrName));
+  std::string reason;
+  auto domain = getProvenReductionDomain(mean, &reason);
+  ASSERT_TRUE(succeeded(domain)) << reason;
+  ASSERT_EQ(domain->sizes.size(), 1U);
+  EXPECT_EQ(domain->sizes.front().getValue().getValue(), "32");
 }
 
-// 同一个形状的对照：workspace 里装的是 elementwise 的结果而不是 partial。判据是「写它的
-// 是什么」，不是「它在不在 GM」——否则合法的 `Mean(workspace tensor)` 会被误拒。
+// Elementwise workspace inputs use the same axis-based denominator.
 TEST_F(ReducePlanTest, ReductionDomainIsProvenAcrossAWorkspaceHoldingANonPartial) {
   std::string producer = R"mlir(
     %in = memref.alloc() {afir.buffer_desc = #ub0} : memref<2x2x2x4x8xf32>
@@ -1134,8 +1166,7 @@ TEST_F(ReducePlanTest, AnnotatingTwiceIsIdempotent) {
   EXPECT_EQ(first, mean->getAttr(kReductionDomainAttrName));
 }
 
-// 读侧：属性缺席即未证明。不得退回 `analyzeLogicalReductionDomain`——那条路在跨阶段图上
-// 给的正是错分母。
+// The lowering boundary still requires the captured denominator attribute.
 TEST_F(ReducePlanTest, ProvenDomainRejectsAMeanWithoutTheAttribute) {
   std::string body = R"mlir(
     %in = memref.alloc() {afir.buffer_desc = #ub0} : memref<2x2x2x4x8xf32>

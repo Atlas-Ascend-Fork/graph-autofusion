@@ -126,3 +126,17 @@ add_mlir_e2e_cpu_case(load_mean_partition_workspace_rcore
 foreach(target MlirE2eCpu_load_mean_partition_workspace_rcore_generator MlirE2eCpu_load_mean_partition_workspace_rcore)
     target_compile_definitions(${target} PRIVATE AF_REDUCE_PARTITION=1)
 endforeach()
+
+# MF3147: execute a split Mean, not just its generated IR. Both registrations
+# require multiple RCore partials; the second also has a non-aligned R tail.
+foreach(reduced_length 131072 131073)
+    set(case_name load_mean_store_rcore_8x${reduced_length})
+    add_mlir_e2e_cpu_case(${case_name}
+        ENVIRONMENT "AUTOFUSE_DFX_FLAGS=--force_schedule_result=1"
+        OUTPUT_SHAPE "[8, 1]" INPUT_SHAPES "[8, ${reduced_length}]"
+        GENERATOR_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/Case.cpp
+        TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/KernelTest.cpp)
+    foreach(target MlirE2eCpu_${case_name}_generator MlirE2eCpu_${case_name})
+        target_compile_definitions(${target} PRIVATE AF_MEAN_RCORE_TEST=1)
+    endforeach()
+endforeach()

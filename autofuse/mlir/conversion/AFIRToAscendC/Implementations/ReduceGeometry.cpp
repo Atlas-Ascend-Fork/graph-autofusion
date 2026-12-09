@@ -72,11 +72,12 @@ LogicalResult failLayout(std::string *diagnostic, llvm::StringRef reason) {
 
 // 证明物理布局连续：外侧 stride = 内侧 stride × 内侧标称长度，最内长度须对齐。
 // 跳过可证为 1 的轴，但保留物理最内轴用于检查行内连续性。
-LogicalResult proveReduceDestinationLayout(MLIRContext *context, afir::TensorDescAttr destination,
+LogicalResult proveReduceDestinationLayout(MLIRContext *context, afir::TensorDescAttr input,
+                                           afir::TensorDescAttr destination,
                                            const llvm::DenseMap<int64_t, afir::AxisAttr> &axesById,
                                            const afir::ReducePlan &plan, std::string *diagnostic) {
-  // The API writes compact results. Prove the whole kept-axis stride chain,
-  // not unit stride on every axis (e.g. [4, 1] is a valid compact A group).
+  // AR writes one compact result per row. RA preserves the input column
+  // positions, including padding between the kept axes.
   for (int64_t axisId : plan.last.axes) {
     if (!isLiteralExpr(vectorizedStrideOf(destination, axisId), "0")) {
       return failLayout(diagnostic, "destination vectorized stride on a reduced axis is not provably 0");
@@ -88,9 +89,15 @@ LogicalResult proveReduceDestinationLayout(MLIRContext *context, afir::TensorDes
     if (isLiteralExpr(extent, "1")) {
       continue;
     }
+    if (plan.pattern == afir::ReducePattern::RA) {
+      expected = vectorizedStrideOf(input, axisId);
+    }
     auto stride = vectorizedStrideOf(destination, axisId);
     if (afir::proveEqual(stride, expected) != afir::detail::TruthValue::True) {
-      return failLayout(diagnostic, "destination kept axes are not provably compact");
+      return failLayout(diagnostic, "destination kept-axis strides do not match the reduce API result layout");
+    }
+    if (plan.pattern == afir::ReducePattern::RA) {
+      continue;
     }
     auto product = afir::MultiplyExpressions(expected.getValue().getValue().str(), extent.getValue().getValue().str());
     if (!product) {
@@ -137,7 +144,7 @@ FailureOr<SmallVector<int64_t>> effectivePhysicalAxes(const llvm::DenseMap<int64
 }
 
 // 输入侧证明：最内轴 stride == 1，且相邻轴逐对满足 stride(外) == stride(内) × extent(内)。
-// RA 只跑这一段：它的 destination 是跨步写出的，不要求紧凑（见 checkReduceLayout）。
+// RA 的 destination 允许跨步写出，另行校验它与输入列布局一致。
 LogicalResult proveReduceInputLayout(MLIRContext *context, afir::TensorDescAttr input,
                                      const llvm::DenseMap<int64_t, afir::AxisAttr> &axesById,
                                      const afir::ReducePlan &plan, int64_t alignNum, std::string *diagnostic) {
@@ -188,7 +195,7 @@ LogicalResult proveReduceLayout(MLIRContext *context, afir::TensorDescAttr input
   if (failed(proveReduceInputLayout(context, input, axesById, plan, alignNum, diagnostic))) {
     return failure();
   }
-  return proveReduceDestinationLayout(context, destination, axesById, plan, diagnostic);
+  return proveReduceDestinationLayout(context, input, destination, axesById, plan, diagnostic);
 }
 
 // Flattened rows must form a prefix of the nominal rows. The innermost R
@@ -278,11 +285,7 @@ LogicalResult checkReduceLayout(Operation *op, const afir::ReducePlan &plan, int
       return failure();
     }
   }
-  // RA 的 destination 按源的内维布局跨步写出（有效槽位为 a_outer × align(A_inner) + a_inner，
-  // 见 load_sum_store_ra_agap_* 数值回归），因此只有 AR 需要证明目标侧紧凑。
-  if (!isAR) {
-    return proveReduceInputLayout(op->getContext(), input, axesById, plan, alignNum, diagnostic);
-  }
+  // AR requires compact results; RA must preserve the input column strides, including padding.
   return proveReduceLayout(op->getContext(), input, destination, axesById, plan, alignNum, diagnostic);
 }
 
