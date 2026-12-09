@@ -183,7 +183,7 @@ graphStatus Model::SaveToFile(const std::string &file_name, const bool force_sep
     if (fd < 0) {
       const std::string reason = GetStrError();
       REPORT_INNER_ERR_MSG("E19999", "open file:%s failed, reason:%s", &real_path[0], reason.c_str());
-      GELOGE(GRAPH_FAILED, "[Open][File] %s failed, error:%s ", &real_path[0], reason.c_str());
+      GELOGE(GRAPH_FAILED, "[Open][File] %s failed, error:%s", &real_path[0], reason.c_str());
       return GRAPH_FAILED;
     }
     const bool result = ge_proto.SerializeToFileDescriptor(fd);

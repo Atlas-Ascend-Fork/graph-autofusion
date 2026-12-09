@@ -485,7 +485,7 @@ void SkEventRecorder::CopyOutputToProfPath(SkEventDeviceCtx *ctx) {
 
 void *SkEventRecorder::DumpThreadFunc(void *arg) {
   SkEventRecorder *recorder = static_cast<SkEventRecorder *>(arg);
-  SK_LOGI("[sk time profiling] New global dump thread setdevice: %d\n", recorder->dumpDeviceId);
+  SK_LOGI("[sk time profiling] New global dump thread set device: %d\n", recorder->dumpDeviceId);
   aclError result = aclrtSetDevice(recorder->dumpDeviceId);
   {
     std::lock_guard<std::mutex> lock(recorder->mutex);

@@ -1284,7 +1284,7 @@ bool SuperKernelKernelNode::Update(const UpdateContext &ctx) {
         }
         break;
       default:
-        SK_LOGI("custom param type : %u not in check list, which will direct update, %s", ctx.customParams->type,
+        SK_LOGI("custom param type: %u not in check list, which will direct update, %s", ctx.customParams->type,
                 Format().c_str());
         break;
     }
@@ -1445,7 +1445,7 @@ bool SuperKernelMemoryNode::Update(const UpdateContext &ctx) {
         }
         break;
       default:
-        SK_LOGI("custom param type : %u not in check list, which will direct update, %s", ctx.customParams->type,
+        SK_LOGI("custom param type: %u not in check list, which will direct update, %s", ctx.customParams->type,
                 Format().c_str());
         break;
     }

@@ -91,7 +91,7 @@ bool InputIsLongLifeTimeNode(const FastNode *node, const ExecuteGraph *execute_g
     } else {
       match = true;
     }
-    GELOGD("Node:%s peer:%s type :%s", node->GetName().c_str(), peer_node->GetName().c_str(),
+    GELOGD("Node:%s peer:%s type: %s", node->GetName().c_str(), peer_node->GetName().c_str(),
            peer_node->GetType().c_str());
   }
 

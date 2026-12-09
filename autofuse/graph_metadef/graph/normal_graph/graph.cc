@@ -201,7 +201,7 @@ class GraphImpl {
     compute_graph_->SetOutputSize(static_cast<uint32_t>(outputs.size()));
     GE_ASSERT_SUCCESS(compute_graph_->SetGraphOutNodesInfo(output_nodes));
     GELOGI("********************SetOutputs Success***********************");
-    GE_IF_BOOL_EXEC(!output_name_.empty(), GELOGI(" NetOutputs: (%s)", output_name_.c_str()));
+    GE_IF_BOOL_EXEC(!output_name_.empty(), GELOGI("NetOutputs: (%s)", output_name_.c_str()));
 
     return GRAPH_SUCCESS;
   }

@@ -38,7 +38,7 @@ af::Status BufOccupyExpr::GetCoTensorSizeExpr(const std::vector<std::vector<Tens
       if (IsValid(align) && !(align == 1)) {
         tensor_size_expr = af::sym::Mul(af::sym::Ceiling(af::sym::Div(tensor_size_expr, align)), align);
       }
-      GELOGD("Get tensor [%s] size : [%s]", tensor->name.c_str(), tensor_size_expr.Str().get());
+      GELOGD("Get tensor [%s] size: [%s]", tensor->name.c_str(), tensor_size_expr.Str().get());
       GE_ASSERT_TRUE(IsValid(tensor_size_expr), "Tensor [%s] has no expr.", tensor->name.c_str());
       if (IsValid(total_size)) {
         total_size = af::sym::Add(total_size, tensor_size_expr);
@@ -76,7 +76,7 @@ af::Status BufOccupyExpr::GetOccupInContainer(ContainerPtr &container, Expr &occ
       tensor_size_expr =
           af::sym::Mul(af::sym::Ceiling(af::sym::Div(tensor_size_expr, container->align)), container->align);
     }
-    GELOGD("Get tensor [%s] size : [%s]", tensor->name.c_str(), tensor_size_expr.Str().get());
+    GELOGD("Get tensor [%s] size: [%s]", tensor->name.c_str(), tensor_size_expr.Str().get());
     GE_ASSERT_TRUE(IsValid(tensor_size_expr), "Tensor [%s] has no expr.", tensor->name.c_str());
     if (IsValid(occup_per_tensor)) {
       occup_per_tensor = af::sym::Max(occup_per_tensor, tensor_size_expr);
@@ -100,7 +100,7 @@ af::Status BufOccupyExpr::GetOccupInContainer(ContainerPtr &container, Expr &occ
   if (IsValid(buffer_num_expr)) {
     occup_total = af::sym::Mul(occup_per_tensor, buffer_num_expr);
   }
-  GELOGD("[DFX]Get container [%s] occupy : occup_per_tensor[%s], occup_total[%s]", container->name.c_str(),
+  GELOGD("[DFX]Get container [%s] occupy: occup_per_tensor[%s], occup_total[%s]", container->name.c_str(),
          occup_per_tensor.Str().get(), occup_total.Str().get());
   return af::SUCCESS;
 }
@@ -115,7 +115,7 @@ af::Status BufOccupyExpr::GetBufferOccupInContainer(std::unordered_map<HardwareD
     container_exprs[container->name] = container_occup_expr;
     for (const auto &scope : container->buf_location) {
       SummaryBufferOccup(buffer_occup, scope, occup_total);
-      GELOGD("Get scope [%d] name: [%s] occupy : [%s]", static_cast<int32_t>(scope), container->name.c_str(),
+      GELOGD("Get scope [%d] name: [%s] occupy: [%s]", static_cast<int32_t>(scope), container->name.c_str(),
              buffer_occup[scope].Str().get());
     }
   }
@@ -143,7 +143,7 @@ af::Status BufOccupyExpr::GetTotalGlobalOccup(Expr &global_occup_expr) {
   for (auto &container : tuning_space_->global_containers) {
     GE_ASSERT_SUCCESS(GetOccupInContainer(container, occup_per_tensor, container_occup_expr),
                       "Get container occupy failed.");
-    GELOGD("Get container [%s] occupy : [%s]", container->name.c_str(), container_occup_expr.Str().get());
+    GELOGD("Get container [%s] occupy: [%s]", container->name.c_str(), container_occup_expr.Str().get());
     if (IsValid(global_occup_expr)) {
       global_occup_expr = af::sym::Add(global_occup_expr, container_occup_expr);
     } else {

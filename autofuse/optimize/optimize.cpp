@@ -642,7 +642,6 @@ std::string RegisterScoreFuncInScheduleGroup(const autoschedule::AutoScheduleOut
   }
 
   schedule_group.graph_name_to_score_funcs[graph_name] = score_func;
-  GELOGD("The score func of template [%s] is [%s].", graph_name.c_str(), score_func.c_str());
   return graph_name;
 }
 
@@ -843,7 +842,7 @@ Status RemoveDanglingNodes(af::AscGraph &graph) {
     GE_ASSERT_NOTNULL(node);
     if (node->GetType() == "Unsupported") {
       const auto *error_msg = af::AttrUtils::GetStr(node->GetOpDescBarePtr(), "error_msg");
-      GELOGE(af::FAILED, "Graph [%s] contains UnSupported node [%s]: %s", graph.GetName().c_str(), node->GetNamePtr(),
+      GELOGE(af::FAILED, "Graph [%s] contains Unsupported node [%s]: %s", graph.GetName().c_str(), node->GetNamePtr(),
              error_msg != nullptr ? error_msg->c_str() : "unknown reason");
       return af::FAILED;
     }
@@ -1188,13 +1187,13 @@ Status Optimizer::GetNonContinuousAxisPairBySpecialRule(ascir::ImplGraph &impl_g
 static bool IsDegeneratedAllReduce(af::AscNode &node) {
   std::vector<ascir::AxisId> axes;
   if (ScheduleUtils::GetLoopAxis(node, axes) != af::SUCCESS) {
-    GELOGE(af::FAILED, "Get loop axis failed, node:[%s].", node.GetNamePtr());
+    GELOGW("Get loop axis failed, node:[%s].", node.GetNamePtr());
     return false;
   }
   std::vector<ascir::SizeExpr> src_strides;
   std::vector<ascir::SizeExpr> dst_strides = node.outputs[0].attr.strides;
   if (ScheduleUtils::GetReduceInputStrides(node, src_strides) != af::SUCCESS) {
-    GELOGE(af::FAILED, "Get reduce input strides failed, node:[%s].", node.GetNamePtr());
+    GELOGW("Get reduce input strides failed, node:[%s].", node.GetNamePtr());
     return false;
   }
   GE_ASSERT_TRUE((src_strides.size() == dst_strides.size()),

@@ -332,7 +332,7 @@ bool NeedUBMCTradeoff(TensorPtr tensor) {
   }
   auto &repeats = tensor->repeat;
   auto &strides = tensor->gm_stride;
-  GELOGD("tensor [%s] : repeats[%s], strides[%s]", tensor->name.c_str(), tensor->GetRepeat().c_str(),
+  GELOGD("tensor [%s]: repeats[%s], strides[%s]", tensor->name.c_str(), tensor->GetRepeat().c_str(),
          tensor->GetStride().c_str());
   if (repeats.size() <= 1) {
     return false;

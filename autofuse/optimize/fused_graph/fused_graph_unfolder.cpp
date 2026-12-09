@@ -427,8 +427,7 @@ Status FusedGraphUnfolder::RemoveRedundantLoads(const af::ComputeGraphPtr &graph
     auto store_node = output_node->GetInDataNodes().at(0);
     GE_ASSERT_NOTNULL(store_node);
     if (!af::ops::IsOps<af::ascir_op::Store>(store_node)) {
-      GELOGW("The input of Output node[%s] is %s, not Store node, ", output_node->GetNamePtr(),
-             store_node->GetNamePtr());
+      GELOGW("The input of Output node[%s] is %s, not Store node", output_node->GetNamePtr(), store_node->GetNamePtr());
       continue;
     }
     GE_ASSERT_TRUE(store_node->GetInDataNodesSize() == 1UL);  // Store node has only one input.

@@ -196,7 +196,7 @@ std::string GenInputParamsPrint(const ArgsManager &args_manager, const std::stri
       .append(std::to_string(args_manager.GetTilingCaseId()))
       .append(" of ")
       .append(group_prefix)
-      .append(". ")
+      .append(".")
       .append(set_code)
       .append("\"")
       .append(param)

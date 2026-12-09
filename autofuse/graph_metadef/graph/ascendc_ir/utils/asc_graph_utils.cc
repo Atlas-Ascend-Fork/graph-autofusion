@@ -84,7 +84,7 @@ graphStatus AddOpOutputs(const ascendc_ir::proto::IrDef &ir_attr, const std::str
              op_name.c_str(), outputs_nums[ir_id]);
     } else {
       op_builder.AddOutput(outputs_names[ir_id]);
-      GELOGD("Add input[%s] of node[%s] success.", outputs_names[ir_id].c_str(), op_name.c_str());
+      GELOGD("Add output[%s] of node[%s] success.", outputs_names[ir_id].c_str(), op_name.c_str());
     }
   }
   return GRAPH_SUCCESS;

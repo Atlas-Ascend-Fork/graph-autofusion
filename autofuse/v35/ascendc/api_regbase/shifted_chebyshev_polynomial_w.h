@@ -43,7 +43,7 @@ template <typename T, int64_t N>
 __aicore__ inline void ShiftedChebyshevPolynomialWExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                                          const LocalTensor<uint8_t> &sharedTmpBuffer,
                                                          const uint32_t calCount) {
-  static_assert(SupportType<T, float>(), "Current data type is  not supported on current device!");
+  static_assert(SupportType<T, float>(), "Current data type is not supported on current device!");
 
   if constexpr (N < 0) {
     Duplicate(dst, (T)0.0, calCount);

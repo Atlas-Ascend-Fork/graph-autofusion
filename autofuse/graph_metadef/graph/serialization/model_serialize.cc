@@ -916,7 +916,7 @@ GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY bool ModelSerializeImp::Serialize
     const AnyValue attr_value = attr.second;
     const auto value_serializer = AttrSerializerRegistry::GetInstance().GetSerializer(attr_value.GetValueTypeId());
     if (value_serializer == nullptr) {
-      GELOGE(GRAPH_FAILED, "Get serialized failed,name:[%s] value type:%u.", attr.first.c_str(),
+      GELOGE(GRAPH_FAILED, "Get serialized failed, name:[%s] value type:%u.", attr.first.c_str(),
              attr_value.GetValueType());
       return false;
     }

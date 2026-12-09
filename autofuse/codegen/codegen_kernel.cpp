@@ -3268,7 +3268,7 @@ Status Kernel::AppendOutputGlobalTensorInit(std::stringstream &ss) const {
 }
 
 Status Kernel::GenL2CacheHintCode(std::stringstream &ss) const {
-  GE_CHK_BOOL_RET_SPECIAL_STATUS(gm_tensor_sizes_ == nullptr, af::SUCCESS, "no need to  gen code for L2 cache hint");
+  GE_CHK_BOOL_RET_SPECIAL_STATUS(gm_tensor_sizes_ == nullptr, af::SUCCESS, "no need to gen code for L2 cache hint");
   ss << "const int64_t kL2CacheSize = " << l2_size_ << ";" << std::endl;
   if (l2_hint_always_enabled_) {
     ss << "constexpr bool enable_l2_cache_hint = true;" << std::endl;
