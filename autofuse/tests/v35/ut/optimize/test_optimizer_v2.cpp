@@ -48,6 +48,7 @@
 #include "base/arch_param.h"
 #include "graph_pass/pow_equiv_substitution_pass.h"
 #include "optimize/graph_pass/softmax_pattern_fusion_pass.h"
+#include "optimize/graph_pass/scalar_broadcast_optimization.h"
 #include "template/nddma_template.h"
 #include "common/autofuse_backend_spec_api.h"
 #define protected public
@@ -8052,5 +8053,106 @@ TEST_F(TestOptimizerV2, TransposeBrcDrop_DropTemplateWhenRepeatsShorterThanAxis)
   bool is_need_drop = false;
   EXPECT_EQ(NddmaTemplate::IsNeedDropTransposeBrcFuse(graph, is_need_drop), af::SUCCESS);
   EXPECT_TRUE(is_need_drop);
+}
+
+// 给 op 的输出设置完整的 schedule/tensor attr（repeats 非全 1，表示张量视图）
+template <typename Op>
+void SetFullTensorAttrs(Op &op, const std::vector<af::AxisId> &axes, const std::vector<af::Expression> &repeats,
+                        const std::vector<af::Expression> &strides, af::ComputeType compute_type, ge::DataType dtype) {
+  op.attr.sched.axis = axes;
+  op.attr.sched.loop_axis = axes.front();
+  op.attr.api.compute_type = compute_type;
+  op.attr.api.type = af::ApiType::kAPITypeCompute;
+  op.y.dtype = dtype;
+  *op.y.axis = axes;
+  *op.y.repeats = repeats;
+  *op.y.strides = strides;
+  *op.y.vectorized_axis = axes;
+  *op.y.vectorized_strides = strides;
+}
+
+// 断言：RandInt low 直连专属克隆标量（快路径）、广播留给 Mul；high（单输出）折叠成原标量
+void ExpectRandIntLowHighScalar(af::AscGraph &graph) {
+  const auto rand_node = graph.FindNode("rand");
+  const auto mul_node = graph.FindNode("mul");
+  ASSERT_NE(rand_node, nullptr);
+  ASSERT_NE(mul_node, nullptr);
+  auto peer_owner_name = [](const af::AscNodePtr &node, int idx) -> std::string {
+    const auto in_anchor = node->GetInDataAnchor(idx);
+    if (in_anchor == nullptr || in_anchor->GetPeerOutAnchor() == nullptr) {
+      return "";
+    }
+    return std::string(in_anchor->GetPeerOutAnchor()->GetOwnerNode()->GetNamePtr());
+  };
+  // low 与 Mul 共享广播：RandInt 改读专属克隆标量（走快路径），广播留给 Mul
+  EXPECT_EQ(peer_owner_name(rand_node, 2), "low_s_for_brc_low");
+  // high 只被 RandInt 使用（单输出），整体折叠成原标量
+  EXPECT_EQ(peer_owner_name(rand_node, 3), "high_s");
+  EXPECT_NE(graph.FindNode("brc_low"), nullptr);
+  EXPECT_EQ(graph.FindNode("brc_high"), nullptr);
+  EXPECT_EQ(peer_owner_name(mul_node, 0), "brc_low");
+}
+
+// 回归：共享标量广播无法整体折叠时，RandInt 走专属克隆标量（快路径），不与被保留的广播共用同一个 Scalar。
+// low 广播同时喂 RandInt.x3 与 Mul（Mul 是 VF 且不在 Micro-Scalar 白名单，无法整体折叠）。
+TEST_F(TestOptimizerV2, ScalarBroadcastOptimization_RandIntLowHighStayScalarWithOtherConsumer) {
+  // 直接跑单 pass，需显式指定 v2 平台以解析 codegen impl
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("randint_scalar_low_high_with_other_consumer");
+  const auto s0 = graph.CreateSizeVar(16);
+  const auto s1 = graph.CreateSizeVar(32);
+  const auto z0 = graph.CreateAxis("z0", s0);
+  const auto z1 = graph.CreateAxis("z1", s1);
+  const std::vector<af::AxisId> axes{z0.id, z1.id};
+  const std::vector<af::Expression> rep{s0, s1};
+  const std::vector<af::Expression> str{s1, af::ops::One};
+
+  af::ascir_op::Scalar seed_s("seed_s", graph);
+  seed_s.ir_attr.SetValue("42");
+  seed_s.y.dtype = ge::DT_INT64;
+  af::ascir_op::Scalar low_s("low_s", graph);
+  low_s.ir_attr.SetValue("0");
+  low_s.y.dtype = ge::DT_INT64;
+  af::ascir_op::Scalar high_s("high_s", graph);
+  high_s.ir_attr.SetValue("24");
+  high_s.y.dtype = ge::DT_INT64;
+
+  af::ascir_op::Broadcast brc_low("brc_low");
+  brc_low.x = low_s.y;
+  SetFullTensorAttrs(brc_low, axes, rep, str, af::ComputeType::kComputeBroadcast, ge::DT_INT64);
+  af::ascir_op::Broadcast brc_high("brc_high");
+  brc_high.x = high_s.y;
+  SetFullTensorAttrs(brc_high, axes, rep, str, af::ComputeType::kComputeBroadcast, ge::DT_INT64);
+
+  af::ascir_op::Data counter_d("counter_d", graph);
+  counter_d.ir_attr.SetIndex(0);
+  counter_d.y.dtype = ge::DT_INT32;
+  af::ascir_op::Load counter_l("counter_l");
+  counter_l.x = counter_d.y;
+  SetFullTensorAttrs(counter_l, axes, rep, str, af::ComputeType::kComputeLoad, ge::DT_INT32);
+
+  af::ascir_op::Data other_d("other_d", graph);
+  other_d.ir_attr.SetIndex(1);
+  other_d.y.dtype = ge::DT_INT64;
+  af::ascir_op::Load other_l("other_l");
+  other_l.x = other_d.y;
+  SetFullTensorAttrs(other_l, axes, rep, str, af::ComputeType::kComputeLoad, ge::DT_INT64);
+
+  af::ascir_op::RandInt rand_op("rand");
+  rand_op.x1 = seed_s.y;
+  rand_op.x2 = counter_l.y;
+  rand_op.x3 = brc_low.y;
+  rand_op.x4 = brc_high.y;
+  SetFullTensorAttrs(rand_op, axes, rep, str, af::ComputeType::kComputeElewise, ge::DT_INT64);
+
+  // Mul 也消费 brc_low：作为"其它算子"，阻断整体折叠
+  af::ascir_op::Mul mul_op("mul");
+  mul_op.x1 = brc_low.y;
+  mul_op.x2 = other_l.y;
+  SetFullTensorAttrs(mul_op, axes, rep, str, af::ComputeType::kComputeElewise, ge::DT_INT64);
+
+  optimize::ScalarBroadcastOptimizationPass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  ExpectRandIntLowHighScalar(graph);
 }
 }  // namespace
