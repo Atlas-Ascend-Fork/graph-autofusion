@@ -139,23 +139,6 @@ TEST_F(TestRegbaseApiChebyshevPolynomialUUT, ChebyshevPolynomialU_TensorTensor_T
                                                  2 / sizeof(float));
 }
 
-TEST_F(TestRegbaseApiChebyshevPolynomialUUT, ChebyshevPolynomialU_FusedRound_Test) {
-  UnaryInputParam<float> u_param{};
-  u_param.size = 1;
-  u_param.x1 = static_cast<float *>(AscendC::GmAlloc(sizeof(float)));
-  u_param.y = static_cast<float *>(AscendC::GmAlloc(sizeof(float)));
-  u_param.x1[0] = 77.0F;
-
-  auto u_kernel = [&u_param] { InvokeTensorTensorKernel<float, 4>(u_param); };
-  AscendC::SetKernelMode(KernelMode::AIV_MODE);
-  ICPU_RUN_KF(u_kernel, 1);
-
-  EXPECT_EQ(u_param.y[0], 562377536.0F);
-
-  AscendC::GmFree(u_param.x1);
-  AscendC::GmFree(u_param.y);
-}
-
 TEST_F(TestRegbaseApiChebyshevPolynomialUUT, ChebyshevPolynomialU_TensorTensor_Test_N5) {
   ChebyshevPolynomialUTensorTensorTest<float, 5>(ONE_BLK_SIZE / sizeof(float));
   ChebyshevPolynomialUTensorTensorTest<float, 5>(ONE_REPEAT_BYTE_SIZE / sizeof(float));

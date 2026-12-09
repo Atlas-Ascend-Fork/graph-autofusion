@@ -31,7 +31,7 @@ __aicore__ inline void ChebyshevPolynomialUCal(__ubuf__ T *dst, __ubuf__ T *src,
 
     Reg::Duplicate(temp1Reg, (T)1.0, mask);
 
-    ChebyshevPolynomialCal<T, N, true>(dstReg, coefReg, temp1Reg, temp2Reg, mask);
+    ChebyshevPolynomialCal<T, N>(dstReg, coefReg, temp1Reg, temp2Reg, mask);
 
     Reg::StoreAlign(dst + i * vlSize, dstReg, mask);
   }

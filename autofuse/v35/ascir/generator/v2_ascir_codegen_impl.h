@@ -4859,16 +4859,14 @@ class ErfcAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::string GetApiCallName() const override {
     return "UnaryApiTmpCall";
   }
-  // [Erfc api_regbase] 向量路径调用仓内 api_regbase 实现（erfc.h 的 ErfcExtend，
-  // 经 erfc_reg_base.h 内联进生成 kernel），v35 各 SoC 统一；SIMT 标量路径仍按 SoC
-  // 分流：原版走 C++ 接口 AscendC::Simt::Erfc（注册于非 950 平台），950 由
-  // ErfcCFuncAscIrCodegenImplV2（erfcf）承载。
   [[nodiscard]] std::string GetApiName() const override {
-    return "ErfcExtend";
+    return "Erfc";
   }
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Erfc";
   }
+  // [erfcf 平台分流] 原版（C++ 接口）：注册于非 950 平台；950 由
+  // ErfcCFuncAscIrCodegenImplV2（erfcf）承载。
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
       const AscNode &node) override {
     std::map<ge::DataType, ge::DataType> dtype_conversion_map = {{DT_BF16, DT_FLOAT}};
@@ -4876,12 +4874,8 @@ class ErfcAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   }
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
-        "basic_api/reg_compute/kernel_reg_compute_intf.h",
         "adv_api/math/erfc.h",
     };
-  }
-  [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
-    return {"erfc_reg_base.h"};
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
     GE_ASSERT_TRUE(!IsNodeHasScalarInput(node), "Node %s[%s] does not support scalar input", node.GetTypePtr(),
