@@ -310,11 +310,13 @@ bool ScheduleUtils::IsLastAxisSliceLoad(const af::AscNodePtr &node) {
 }
 
 /**
- * 当前只支持对Elementwise、Broadcast、等效成Load的节点做不对齐，其中Data、Output节点没有VectorStride
+ * 支持对Elementwise、Broadcast、等效成Load、Reduce的节点做不对齐，其中Data、Output节点没有VectorStride。
+ * Reduce 节点本身不参与紧凑化，仅允许出现在图中，由 UnalignedTemplate 保证其不被 Store 连通域触及。
  */
 bool ScheduleUtils::NotNeedAlignVectorStride(const af::AscGraph &graph) {
   using func_type = std::function<bool(af::AscNodePtr)>;
-  static std::vector<func_type> support_list{IsElewise, IsBroadcast, IsLoad, IsStore, IsConcat};
+  // Reduce 允许出现在图中，是否可生成非对齐模板由 UnalignedTemplate 的 Store 连通域判定决定
+  static std::vector<func_type> support_list{IsElewise, IsBroadcast, IsLoad, IsStore, IsConcat, IsReduce};
   bool exist_concat_node = false;
   for (const auto &node : graph.GetAllNodes()) {
     if (IsIOBuffer(node)) {
