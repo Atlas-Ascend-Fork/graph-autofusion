@@ -168,6 +168,10 @@ def get_soc_type(args):
         "Ascend350_354f",
     ):
         return "dav-3510"
+    elif args.soc_version.startswith("Ascend960DT"):
+        return "dav-9201"
+    elif args.soc_version.startswith("Ascend960PR"):
+        return "dav-9202"
     else:
         raise ValueError(f"Unsupported soc_version: {args.soc_version}")
 
