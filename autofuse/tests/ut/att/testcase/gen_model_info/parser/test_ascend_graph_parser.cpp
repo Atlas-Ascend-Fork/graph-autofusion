@@ -13,7 +13,9 @@
 #include "gen_model_info.h"
 #include "test_fa_ascir_graph.h"
 #include "base/att_const_values.h"
+#include <algorithm>
 #include "common/platform_context.h"
+#include "indirect_load_utils.h"
 #include "soc_perf_test_config.h"
 #define private public
 #include "expr_gen/generate_tiling_expr.h"
@@ -297,6 +299,33 @@ TEST_F(TestAscendGraphParser, test_gather_graph_parse) {
     }
   }
   EXPECT_EQ(cache_count, 1);
+}
+
+// SIMT IndirectLoad 带 uses_direct_gm_pipeline 标记，但它的输出可以落在 UB（融合发射把各路取数写入
+// TBuf）：这类输出张量必须进入模型，否则只被它使用的容器没有尺寸，运行时 InitBuffer 得到 0 字节。
+TEST_F(TestAscendGraphParser, DirectGmPipelineNodeRegistersUbOutput) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph1("simt_indirect_load_ub_output");
+  ASSERT_EQ(af::ascir::cg::BuildGatherAscendGraphND(graph1), af::SUCCESS);
+  ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph1), af::SUCCESS);
+  const auto node = graph1.FindNode("load1");
+  ASSERT_NE(node, nullptr);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateRole(node, ascgen_utils::indirect_load::TemplateRole::kSimtOp),
+            af::SUCCESS);
+  ASSERT_TRUE(ascgen_utils::indirect_load::GetTemplateBehavior(node).uses_direct_gm_pipeline);
+  const int64_t que_id = node->outputs[0].attr.que.id;
+
+  att::TuningSpacePtr tuning_space = std::make_shared<att::TuningSpace>();
+  att::AscendGraphParser ascend_graph_parser(tuning_space);
+  EXPECT_EQ(ascend_graph_parser.GraphParser(graph1), af::SUCCESS);
+
+  const std::string tensor_name = std::string("load1") + "_output_0";
+  EXPECT_EQ(ascend_graph_parser.tensor_info_.count(tensor_name), 1);
+  ASSERT_EQ(ascend_graph_parser.queue_containers_.count(que_id), 1);
+  const auto &allocated_tensors = ascend_graph_parser.queue_containers_[que_id]->allocated_tensors;
+  EXPECT_EQ(std::count_if(allocated_tensors.begin(), allocated_tensors.end(),
+                          [&tensor_name](const att::TensorPtr &tensor) { return tensor->name == tensor_name; }),
+            1);
 }
 
 TEST_F(TestAscendGraphParser, test_reduce_graph_parse) {

@@ -334,7 +334,7 @@ void CollectProducerClosure(af::AscNode *node, std::set<const af::Node *> &colle
   }
 }
 
-// direct-GM 节点仅在作为 SIMT post-Reduce local target 时计入 UB（其余由 GM 直读）。
+// 节点是否为某个 IndirectLoad 的 SIMT post-Reduce 本地目标。
 bool IsSimtLocalTargetInGraph(const af::AscGraph &graph, const af::AscNodePtr &node) {
   for (const auto &candidate : graph.GetAllNodes()) {
     if (!af::ops::IsOps<af::ascir_op::IndirectLoad>(candidate)) {
@@ -346,6 +346,13 @@ bool IsSimtLocalTargetInGraph(const af::AscGraph &graph, const af::AscNodePtr &n
     }
   }
   return false;
+}
+
+// direct-GM 节点在 UB 中占位的两种情况：作为 SIMT post-Reduce 的本地目标；或自身发射 API 且输出分配在
+// UB（SIMT IndirectLoad 的融合发射把各路取数写入 UB 容器）。不发射 API 的边界节点输出由 GM 直读。
+bool DirectGmNodeStaysInUb(const af::AscGraph &graph, const af::AscNodePtr &node) {
+  const auto &behavior = ascgen_utils::indirect_load::GetTemplateBehavior(node);
+  return IsSimtLocalTargetInGraph(graph, node) || (!behavior.skips_api_emit && HasUbOutput(node));
 }
 
 // [列分块] 收集列分块 IL 的输入链节点（input 表/索引走 GM 直读，不驻留 UB）。仅当
@@ -387,6 +394,15 @@ void AddTensor(const af::AscGraph &graph, const af::AscTensorAttr &attr, std::ma
 
 }  // namespace
 
+bool HasUbOutput(const af::AscNodePtr &node) {
+  for (const auto &output : node->outputs()) {
+    if (IsUbAlloc(output->attr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 af::Status AscGraphUbExprBuilder::Build(const af::AscGraph &graph, UbExprContext &context,
                                         bool use_raw_tmp_size) const {
   context = UbExprContext{};
@@ -410,7 +426,7 @@ af::Status AscGraphUbExprBuilder::Build(const af::AscGraph &graph, UbExprContext
       continue;  // [列分块] IL 输入链走 GM 直读，不驻留 UB
     }
     if (ascgen_utils::indirect_load::GetTemplateBehavior(node).uses_direct_gm_pipeline &&
-        !IsSimtLocalTargetInGraph(graph, node)) {
+        !DirectGmNodeStaysInUb(graph, node)) {
       continue;
     }
     for (const auto &output : node->outputs()) {

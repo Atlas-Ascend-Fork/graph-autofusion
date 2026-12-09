@@ -8,10 +8,12 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <algorithm>
 #include <gtest/gtest.h>
 
 #include "ascir_ops.h"
 #include "common/ub_expr/asc_graph_ub_expr_builder.h"
+#include "indirect_load_utils.h"
 #include "common/ub_expr/ub_expr_utils.h"
 #include "graph/utils/graph_utils.h"
 #include "schedule_result.h"
@@ -46,6 +48,26 @@ void SetUbQueueOutputAttr(af::AscTensorAttr &attr, const UbQueueAttrConfig &conf
   attr.mem.position = config.position;
   attr.que.id = config.que_id;
   attr.que.buf_num = config.buf_num;
+}
+
+// 构造 IndirectLoad 节点：输入为 GM 上的 Data，输出分配在 UB 的 TBuf（buf_id）上。
+af::AscNodePtr BuildIndirectLoadNode(af::AscGraph &graph, const af::Axis &tile_axis, const int64_t buf_id) {
+  af::ascir_op::Data data_op("data", graph);
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  graph.AddNode(indirect_load);
+  indirect_load.x1 = data_op.y;
+  const auto node = graph.FindNode("indirect_load");
+  auto &output_attr = node->outputs[0].attr;
+  output_attr.dtype = ge::DT_FLOAT;
+  output_attr.repeats = {tile_axis.size};
+  output_attr.vectorized_axis = {tile_axis.id};
+  output_attr.vectorized_strides = {af::Symbol(1)};
+  output_attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  output_attr.mem.hardware = af::MemHardware::kMemHardwareUB;
+  output_attr.mem.position = af::Position::kPositionVecCalc;
+  output_attr.mem.reuse_id = 0;
+  output_attr.buf.id = buf_id;
+  return node;
 }
 
 af::Expression ReplaceContainers(const ascir::UbExprContext &context) {
@@ -370,4 +392,61 @@ TEST(AscGraphUbExprBuilderTest, BuildIncludesReservedUbForGather) {
   int64_t min_ub_usage = 0;
   EXPECT_TRUE(context.ub_expr.Simplify().GetConstValue(min_ub_usage)) << context.ub_expr.Str().get();
   EXPECT_EQ(min_ub_usage, 49152);
+}
+
+TEST(AscGraphUbExprBuilderTest, HasUbOutputChecksUbQueueAndBufferAllocation) {
+  af::AscGraph graph("has_ub_output");
+  auto &axis = graph.CreateAxis("s0", af::Symbol("s0"));
+  auto &tile_axis = graph.CreateAxis("t0", af::Axis::kAxisTypeTileInner, af::Symbol("t0"), {axis.id}, af::kIdNone);
+  const auto node = BuildIndirectLoadNode(graph, tile_axis, 0);
+  auto &output_attr = node->outputs[0].attr;
+
+  EXPECT_TRUE(ascir::HasUbOutput(node));
+
+  output_attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  output_attr.que.id = 0;
+  EXPECT_TRUE(ascir::HasUbOutput(node));
+
+  output_attr.mem.hardware = af::MemHardware::kMemHardwareGM;
+  EXPECT_FALSE(ascir::HasUbOutput(node));
+  output_attr.mem.hardware = af::MemHardware::kMemHardwareUB;
+  output_attr.mem.alloc_type = af::AllocType::kAllocTypeGlobal;
+  EXPECT_FALSE(ascir::HasUbOutput(node));
+}
+
+// SIMT IndirectLoad 带 uses_direct_gm_pipeline 标记，但它的输出可以落在 UB（融合发射把各路取数
+// 写入 TBuf），必须计入 UB 表达式，否则只被它使用的 TBuf 在 tiling 中没有尺寸。
+TEST(AscGraphUbExprBuilderTest, BuildCountsUbOutputOfSimtIndirectLoad) {
+  af::AscGraph graph("simt_indirect_load_ub_output");
+  auto &axis = graph.CreateAxis("s0", af::Symbol("s0"));
+  auto &tile_axis = graph.CreateAxis("t0", af::Axis::kAxisTypeTileInner, af::Symbol("t0"), {axis.id}, af::kIdNone);
+  const auto node = BuildIndirectLoadNode(graph, tile_axis, 0);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateRole(node, ascgen_utils::indirect_load::TemplateRole::kSimtOp),
+            af::SUCCESS);
+  ASSERT_TRUE(ascgen_utils::indirect_load::GetTemplateBehavior(node).uses_direct_gm_pipeline);
+
+  ascir::UbExprContext context;
+  EXPECT_EQ(ascir::AscGraphUbExprBuilder().Build(graph, context), af::SUCCESS);
+  const auto result = ascir::UbExprUtils::BuildUbExpr(context);
+
+  EXPECT_TRUE(result.has_ub_expr);
+  EXPECT_NE(result.origin_expr.find("b0_size"), std::string::npos) << result.origin_expr;
+}
+
+// 不发射 API 的 direct-GM 边界节点输出由 GM 直读，不计入 UB。
+TEST(AscGraphUbExprBuilderTest, BuildSkipsUbOutputOfDirectGmBoundaryNode) {
+  af::AscGraph graph("direct_gm_boundary_ub_output");
+  auto &axis = graph.CreateAxis("s0", af::Symbol("s0"));
+  auto &tile_axis = graph.CreateAxis("t0", af::Axis::kAxisTypeTileInner, af::Symbol("t0"), {axis.id}, af::kIdNone);
+  const auto node = BuildIndirectLoadNode(graph, tile_axis, 0);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateRole(
+                node, ascgen_utils::indirect_load::TemplateRole::kSimtDirectGmBoundary),
+            af::SUCCESS);
+  ASSERT_TRUE(ascgen_utils::indirect_load::GetTemplateBehavior(node).skips_api_emit);
+
+  ascir::UbExprContext context;
+  EXPECT_EQ(ascir::AscGraphUbExprBuilder().Build(graph, context), af::SUCCESS);
+  const auto result = ascir::UbExprUtils::BuildUbExpr(context);
+
+  EXPECT_EQ(result.origin_expr.find("b0_size"), std::string::npos) << result.origin_expr;
 }
