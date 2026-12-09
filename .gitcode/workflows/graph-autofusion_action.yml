@@ -619,6 +619,17 @@ stages:
               export pr_id=${{ env.MERGE_ID }}
               export WORKSPACE=${{ steps.process_checkout.outputs.path }}
               export NPU_ARCH=dav-3510
+              # 仅当 PR 改动了 super_kernel/ 下的文件时才执行 A5 冒烟(判定规则与 build.sh 的 super_kernel 模块一致);
+              # 变更文件清单缺失或为空时无法判断, 仍按原逻辑执行
+              filelist="${WORKSPACE}/pr_filelist.txt"
+              if [ ! -s "${filelist}" ]; then
+                echo "[PreSmoke] WARN: ${filelist} is missing or empty, run A5 smoke test anyway"
+              elif grep -q -E '(^|[[:space:]"])super_kernel/' "${filelist}"; then
+                echo "[PreSmoke] Changes under super_kernel/ found, run A5 smoke test"
+              else
+                echo "[PreSmoke] No changes under super_kernel/, skip A5 smoke test"
+                exit 0
+              fi
               # A5 冒烟镜像(pre_mindspore_A5_conda)缺少运行期所需 python 依赖, 参照 ge/metadef 冒烟先补齐;
               # 安装失败视为环境异常正常拦截(不加 || 兜底), 以重试降低瞬时故障误杀
               pip3 install --retries 3 --timeout 60 numpy decorator sympy scipy attrs psutil
@@ -631,8 +642,7 @@ stages:
               bucket: "ascend-ci"
               artifact-path: "${{ steps.process_checkout.outputs.path }}/slog*.tar.gz"
               object-prefix: ${{ env.obs_smoke_path }}/plog/A5/
-        # if: env.TARGET_BRANCH == 'master' || env.TARGET_BRANCH == 'develop'
-        if: ${{ false }}
+        if: env.TARGET_BRANCH == 'master' || env.TARGET_BRANCH == 'develop'
         runs-on: ['self-hosted','npu=1','smoke=501']
         container:
           image: swr.cn-north-4.myhuaweicloud.com/pre_smoke/${{ jobs.JOB_image.outputs.PreSmoke_A5 }}
