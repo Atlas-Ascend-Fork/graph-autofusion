@@ -1029,9 +1029,9 @@ class FunctionLoopGenerator {
            minimum.getLoopAxis() == axisId;
   }
 
-  bool isInvariantTileLoad(afir::LoadOp load, int64_t axisId) {
+  bool hasInvariantTileDestination(Operation *op, int64_t axisId) {
     auto axis = graphAxesById.lookup(axisId);
-    auto dest = load->getAttrOfType<ArrayAttr>(afir::kDestinationDescsAttrName);
+    auto dest = op->getAttrOfType<ArrayAttr>(afir::kDestinationDescsAttrName);
     return axis.getAxisType() == afir::AxisType::TileOuter && dest && dest.size() == 1 &&
            tileAxisStride(dest[0], axisId) == AxisStride::Invariant &&
            tileAxisStride(dest[0], axis.getSplitPairOtherId()) == AxisStride::Invariant;
@@ -1054,7 +1054,7 @@ class FunctionLoopGenerator {
       }
       auto sched = load->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
       if (!sched || !keepsLoadCacheCondition(sched, consumer) || !llvm::is_contained(sched.getAxis(), scope->axisId) ||
-          !isInvariantTileLoad(load, previous->axisId)) {
+          !hasInvariantTileDestination(load, previous->axisId)) {
         continue;
       }
       const bool needsUbCheck = moveToSibling || previous->items.back().operation != load;
@@ -1216,10 +1216,7 @@ class FunctionLoopGenerator {
         continue;
       }
       const bool invariant = previous->parent == scope && llvm::all_of(*chain, [&](Operation *node) {
-                               auto dest = node->getAttrOfType<ArrayAttr>(afir::kDestinationDescsAttrName);
-                               return dest && dest.size() == 1 &&
-                                      tileAxisStride(dest[0], previous->axisId) == AxisStride::Invariant &&
-                                      tileAxisStride(dest[0], axis.getSplitPairOtherId()) == AxisStride::Invariant;
+                               return hasInvariantTileDestination(node, previous->axisId);
                              });
       if ((!siblings && !invariant) || !llvm::is_contained(schedule.getAxis(), scope->axisId) ||
           (schedule.getExecCondition() != afir::ExecCondition::NoCache &&
