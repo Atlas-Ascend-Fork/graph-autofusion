@@ -33,6 +33,9 @@ add_executable(codegen_st
         # 标量版接口不支持 dtype 时的标量展开分支（Duplicate + 张量版接口，含 CV UBFuse 按行调用）
         # 用例由 UT 维护，ST 复用以满足 ST 增量覆盖率门禁。
         ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_binary_scalar_dtype.cpp
+        # 浅层 double-tile 场景 fused broadcast 声明用例由 UT 维护，ST 复用以覆盖
+        # codegen_kernel_loop.cpp GenerateEnCacheCondition 的浅层广播声明路径。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_shallow_double_tile.cpp
 )
 target_compile_definitions(codegen_st PRIVATE
         CMAKE_BINARY_DIR="${CMAKE_BINARY_DIR}"

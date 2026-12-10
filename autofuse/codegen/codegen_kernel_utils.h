@@ -56,4 +56,11 @@ Status AllocBufferOutput(const codegen::TPipe &tpipe, const codegen::ApiTensor &
                          std::stringstream &ss);
 Status AllocVecCalcOutput(const codegen::TPipe &tpipe, const codegen::ApiTensor &out, const codegen::Tensor &t,
                           std::stringstream &ss);
+
+// ===== 直接调用 fused/origin 广播缓存条件发射(原 codegen_kernel_loop.cpp GenerateEnCacheCondition 内联逻辑) =====
+// 与调用点非 double-tile 时的 guard 同源; 抽出后 GenerateEnCacheCondition 的超大函数/圈复杂度指标下降。
+void EmitDirectBroadcastEnCacheConditions(const codegen::Loop &loop, const codegen::Tiler &tiler,
+                                          const codegen::Axis &axis, const codegen::Axis &tile_out_axis,
+                                          const af::Expression &block_in_size, const af::Expression &block_in_extent,
+                                          std::stringstream &ss, codegen::Loop::CacheContext &cache_context);
 #endif

@@ -216,7 +216,8 @@ struct Loop {
   // 调用所在循环链）。
   Status GenerateHoistedPreambles(const TPipe &tpipe, std::vector<ascir::AxisId> &current_axis, ComputeStage stage,
                                   std::stringstream &ss) const;
-  void GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, const Axis &axis, std::stringstream &ss,
+  void GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, const Axis &axis,
+                                const std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
                                 CacheContext &cache_context) const;
   bool IsFindInUsedCalls(const ApiCall *call) const;
   std::string GetReduceType() const;
