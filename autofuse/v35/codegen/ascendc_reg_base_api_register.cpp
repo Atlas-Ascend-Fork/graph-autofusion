@@ -195,6 +195,9 @@ Register::Register() {
   const std::string kAscendcEluRegBaseStr = {
 #include "elu_reg_base.h"
   };
+  const std::string kAscendcErfcRegBaseStr = {
+#include "erfc_reg_base.h"
+  };
   const std::string kAscendcErfcxRegBaseStr = {
 #include "erfcx_reg_base.h"
   };
@@ -492,6 +495,7 @@ Register::Register() {
       {"atan2_reg_base.h", kAscendcAtan2RegBaseStr},
       {"copy_sign_reg_base.h", kAscendcCopySignRegBaseStr},
       {"elu_reg_base.h", kAscendcEluRegBaseStr},
+      {"erfc_reg_base.h", kAscendcErfcRegBaseStr},
       {"erfcx_reg_base.h", kAscendcErfcxRegBaseStr},
       {"expm1_reg_base.h", kAscendcExpm1RegBaseStr},
       {"fmod_reg_base.h", kAscendcFmodRegBaseStr},
