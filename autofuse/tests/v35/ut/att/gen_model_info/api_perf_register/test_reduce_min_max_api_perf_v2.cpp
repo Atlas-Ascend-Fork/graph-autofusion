@@ -1820,10 +1820,15 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ArgmaxValidAChargesLogicalRowsAndForcesGather
         for (const int64_t pitch : {4, 8, 16, 64, 128}) {
           for (const int64_t r : {7, 65, 129}) {
             const auto logical = ArgReduceTestCost(false, pitch, r, false, with_value, dtype, 0, accumulate, 1);
-            // Keep validA < physicalA in the reference too: compact int64 A=1
-            // now uses the double-register narrow path instead of padded row-gather.
-            const auto row = ArgReduceTestCost(false, 2, r, false, with_value, dtype, 0, accumulate, 1);
-            EXPECT_EQ(ResolvedPipeExpr(logical, PipeType::AIV_VEC), ResolvedPipeExpr(row, PipeType::AIV_VEC));
+            if (dtype == kInt64) {
+              // validA < physicalA must select the valid-A gather fallback, instead of the
+              // compact int64 narrow path selected when no physical padding is present.
+              const auto narrow = ArgReduceTestCost(false, 1, r, false, with_value, dtype, 0, accumulate);
+              EXPECT_NE(ResolvedPipeExpr(logical, PipeType::AIV_VEC), ResolvedPipeExpr(narrow, PipeType::AIV_VEC));
+            } else {
+              const auto row = ArgReduceTestCost(false, 1, r, false, with_value, dtype, 0, accumulate);
+              EXPECT_EQ(ResolvedPipeExpr(logical, PipeType::AIV_VEC), ResolvedPipeExpr(row, PipeType::AIV_VEC));
+            }
           }
         }
       }
