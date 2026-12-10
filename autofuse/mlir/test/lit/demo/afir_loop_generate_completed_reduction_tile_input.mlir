@@ -8,9 +8,9 @@
 
 // RUN: af-opt --afir-kernel-body-signature --afir-loop-generate %s | FileCheck %s
 // RUN: sed 's|// SIBLING-IR: ||' %s | af-opt --afir-kernel-body-signature --afir-loop-generate | FileCheck %s --check-prefix=SIBLING
-// RUN: sed 's|// BARRIER-IR: ||' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=INVALID
-// RUN: sed 's|// NESTED-IR: ||' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=INVALID
-// RUN: sed -e 's|// SIBLING-IR: ||' -e 's/afir.sub %4, %2/afir.sub %4, %outer/' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=INVALID
+// RUN: sed 's|// BARRIER-IR: ||' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=BARRIER --implicit-check-not=error:
+// RUN: sed 's|// NESTED-IR: ||' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=NESTED --implicit-check-not=error:
+// RUN: sed -e 's|// SIBLING-IR: ||' -e 's/afir.sub %4, %2/afir.sub %4, %outer/' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=OUTER --implicit-check-not=error:
 
 // A tile input may be recomputed after a completed reduction even when an
 // intervening store separates the reduce and the private input chain.
@@ -37,9 +37,12 @@
 // SIBLING-NEXT: %[[CAST:.*]] = afir.cast %[[LOAD]]
 // SIBLING-NEXT: %[[SUB:.*]] = afir.sub %[[CAST]], %[[MEAN]]
 // SIBLING-NEXT: afir.store %[[SUB]] outs(%arg2)
-// A barrier or nested loop blocks splitting the reduction loop. In the sibling
-// case an invariant outer operand alone cannot trigger reduction placement.
-// INVALID: error: InvalidSchedule: 'afir.cast' result escapes its schedule scope
+// An explicit barrier between the reduce and the private chain blocks the split.
+// BARRIER: error: InvalidSchedule: 'afir.cast' result escapes its schedule scope
+// A nested loop between the reduce and the private chain blocks the split.
+// NESTED: error: InvalidSchedule: 'afir.cast' result escapes its schedule scope
+// In the sibling case an invariant outer operand alone cannot trigger reduction placement.
+// OUTER: error: InvalidSchedule: 'afir.cast' result escapes its schedule scope
 
 #input_f16 = #afir.tensor_desc<role = <input>>
 #output_f32 = #afir.tensor_desc<role = <output>>
