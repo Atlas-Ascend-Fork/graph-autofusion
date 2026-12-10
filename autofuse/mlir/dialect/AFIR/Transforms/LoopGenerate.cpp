@@ -1029,9 +1029,9 @@ class FunctionLoopGenerator {
            minimum.getLoopAxis() == axisId;
   }
 
-  bool isInvariantTileLoad(afir::LoadOp load, int64_t axisId) {
+  bool hasInvariantTileDestination(Operation *op, int64_t axisId) {
     auto axis = graphAxesById.lookup(axisId);
-    auto dest = load->getAttrOfType<ArrayAttr>(afir::kDestinationDescsAttrName);
+    auto dest = op->getAttrOfType<ArrayAttr>(afir::kDestinationDescsAttrName);
     return axis.getAxisType() == afir::AxisType::TileOuter && dest && dest.size() == 1 &&
            tileAxisStride(dest[0], axisId) == AxisStride::Invariant &&
            tileAxisStride(dest[0], axis.getSplitPairOtherId()) == AxisStride::Invariant;
@@ -1054,7 +1054,7 @@ class FunctionLoopGenerator {
       }
       auto sched = load->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
       if (!sched || !keepsLoadCacheCondition(sched, consumer) || !llvm::is_contained(sched.getAxis(), scope->axisId) ||
-          !isInvariantTileLoad(load, previous->axisId)) {
+          !hasInvariantTileDestination(load, previous->axisId)) {
         continue;
       }
       const bool needsUbCheck = moveToSibling || previous->items.back().operation != load;
@@ -1196,8 +1196,14 @@ class FunctionLoopGenerator {
         continue;
       }
       auto *previous = operationPlacement.lookup(producer);
-      if (!previous || previous == scope || !previous->parent ||
-          graphAxesById.lookup(previous->axisId).getAxisType() != afir::AxisType::TileOuter) {
+      if (!previous || previous == scope || !previous->parent) {
+        continue;
+      }
+      // Sibling loops on the same merged axis traverse identical coordinates.
+      const bool siblings = isPrecedingSiblingLoop(previous, scope);
+      auto axis = graphAxesById.lookup(previous->axisId);
+      if (axis.getAxisType() != afir::AxisType::TileOuter &&
+          !(siblings && axis.getAxisType() == afir::AxisType::Merged)) {
         continue;
       }
       auto chain = collectPrivateTileChain(producer, &consumer, previous);
@@ -1209,13 +1215,8 @@ class FunctionLoopGenerator {
       if (!consumerSchedule || consumerSchedule.getAxis() != schedule.getAxis()) {
         continue;
       }
-      const bool siblings = previous->parent == scope->parent && previous->axisId == scope->axisId;
       const bool invariant = previous->parent == scope && llvm::all_of(*chain, [&](Operation *node) {
-                               auto dest = node->getAttrOfType<ArrayAttr>(afir::kDestinationDescsAttrName);
-                               auto axis = graphAxesById.lookup(previous->axisId);
-                               return dest && dest.size() == 1 &&
-                                      tileAxisStride(dest[0], previous->axisId) == AxisStride::Invariant &&
-                                      tileAxisStride(dest[0], axis.getSplitPairOtherId()) == AxisStride::Invariant;
+                               return hasInvariantTileDestination(node, previous->axisId);
                              });
       if ((!siblings && !invariant) || !llvm::is_contained(schedule.getAxis(), scope->axisId) ||
           (schedule.getExecCondition() != afir::ExecCondition::NoCache &&
