@@ -1522,7 +1522,8 @@ static std::string GenPGOSolverRunCode(const std::string &class_name, const char
       "      input.corenum_threshold = "
       "PgoConfig::Instance().pgo_corenum_threshold_list[PgoConfig::Instance().pgo_threshold_index];\n";
   codes += "      " + class_name + " solver(input);\n";
-  codes += "      if (!solver.Run(true, false, " + std::string(high_perf_val) + enable_equal_order_arg + ")) { \n";
+  codes +=
+      "      if (!solver.Run(true, false, " + std::string(high_perf_val) + enable_equal_order_arg + ", false)) {\n";
   codes += "        return false;\n";
   codes += "      }\n";
   codes += "    } else {\n";
@@ -1531,7 +1532,7 @@ static std::string GenPGOSolverRunCode(const std::string &class_name, const char
 
 std::string AxesReorderSolverGen::GenSolverRunInvoke(const std::string &class_name) {
   std::string codes;
-  const af::char_t *high_perf_val = (enable_high_perf_ && (!enable_group_parallel_)) ? "true" : "false";
+  const af::char_t *high_perf_val = (enable_high_perf_ && !enable_group_parallel_) ? "true" : "false";
   bool hit_pattern = NeedUBMultiCoreBalance();
   const auto enable_block_loop_trade_off_by_perf = IsEnableBlockLoopTradeOffByPerf();
   const bool model_tradeoff_enable = tiling_schedule_config_.trade_off_config.is_enable;
@@ -1539,8 +1540,14 @@ std::string AxesReorderSolverGen::GenSolverRunInvoke(const std::string &class_na
       ((enable_multicore_ub_tradeoff_ || model_tradeoff_enable) && hit_pattern) ? "true" : "false";
   std::string enable_equal_order_arg = enable_equal_order_ ? ", true" : ", false";
 
+  const char *core_search_arg = enable_core_search_ ? "" : ", false";
   if (enable_autofuse_pgo_) {
+    codes += "    const bool enable_formula_core_search = ";
+    codes += enable_core_search_
+                 ? "!runtime_enable_multicore_ub_tradeoff && !PgoConfig::Instance().need_change_solver_run;\n"
+                 : "false;\n";
     codes += GenPGOSolverRunCode(class_name, high_perf_val, enable_equal_order_arg);
+    core_search_arg = ", enable_formula_core_search";
   }
 
   std::string run_multicore_ub_tradeoff = enable_multicore_ub_tradeoff;
@@ -1550,7 +1557,7 @@ std::string AxesReorderSolverGen::GenSolverRunInvoke(const std::string &class_na
     run_block_loop_trade_off_by_perf = "runtime_enable_block_loop_trade_off_by_perf";
   }
   std::string run_args = run_multicore_ub_tradeoff + ", " + run_block_loop_trade_off_by_perf + ", " + high_perf_val +
-                         enable_equal_order_arg + (enable_core_search_ ? "" : ", false");
+                         enable_equal_order_arg + core_search_arg;
   codes += "    if (!solver.Run(" + run_args + ")) {\n";
   GELOGI(
       "[DFX] Gen solver func, high_perf_val: %s, hit_pattern: %d, high_perf_: %d, multicore_ub_tradeoff:%d, "
@@ -1774,8 +1781,14 @@ std::string AxesReorderSolverGen::GenSolverFuncImpl() {
   codes += "    " + class_name + " solver(input);\n";
   codes += GenSolverRunInvoke(class_name);
   codes += GenEmptyTensorCheckInSolver();
-  codes += GenSingleIterationProbe();
-  codes += GenPackedStoreProbes();
+  const auto tile_probes = GenSingleIterationProbe() + GenPackedStoreProbes();
+  if (enable_autofuse_pgo_ && !tile_probes.empty()) {
+    codes += "    if (enable_formula_core_search) {\n";
+    codes += tile_probes;
+    codes += "    }\n";
+  } else {
+    codes += tile_probes;
+  }
   codes += GenSetTiling();
   codes += "    return true;\n";
   codes += "  }\n";
