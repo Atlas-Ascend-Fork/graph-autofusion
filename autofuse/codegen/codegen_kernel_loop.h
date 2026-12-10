@@ -147,6 +147,11 @@ class ApiCall {
   bool enable_cache{false};
   bool is_input_tbuf_contiguous = false;
   bool skip_api_emit{false};
+  // [SIMT 融合组·早位成员自身位置声明] 位置在 primary 之前的成员，其输出声明须在成员自己的
+  // 循环体位置发射（拓扑序上早于其消费者），而非在 primary 发射点补发（晚于中间消费者，
+  // use-before-declaration）。GenerateCallBody 在成员位置 AllocOutputs 后置位，primary 发射点
+  // 的 AllocSimtFusedMember 据此跳过，防 redefinition。
+  bool simt_outputs_declared_at_member{false};
   std::vector<ascir_param::ReduceCacheCondition> enable_cache_with_condition;
   // 用于标记Call节点执行状态
   // broadcast cache场景：在Call节点外生成控制条件
@@ -209,6 +214,8 @@ struct Loop {
                                  std::stringstream &ss);
   Status AllocSimtFusedMember(ApiCall &member, const ApiCall &primary, bool emitted_before, const TPipe &tpipe,
                               std::stringstream &ss) const;
+  // 本循环体内 call 之后是否存在同组 SIMT fused primary（即 call 为早位成员）。
+  bool HasLaterSimtFusedPrimary(size_t body_index) const;
   Status GenerateCachedCall(ApiCall &call, const TPipe &tpipe, const TPipe &call_tpipe,
                             std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
                             CacheContext &cache_context) const;

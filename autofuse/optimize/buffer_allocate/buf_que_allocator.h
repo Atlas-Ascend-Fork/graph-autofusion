@@ -27,6 +27,8 @@ class BufQueAllocator {
   Status AllocBufQue(::ascir::FusedScheduledResult &fused_scheduled_result);
   Status PrepareImplGraphMemoryPlan(::ascir::FusedScheduledResult &fused_scheduled_result);
   Status CollectFusedIoNodes(::ascir::FusedScheduledResult &fused_scheduled_result);
+  // 按Load优先级重排节点序（非拓扑排序）。公开供UT验证融合组控制边能活过这一步。
+  static Status TopoSortByLoadPriority(af::AscGraph &graph);
   // seq-V1 融合发射的成员生命周期上下文（一趟遍历收集，详见 .cpp 注释）。
   struct SimtFusedMemberContext {
     bool has_member{false};
@@ -73,7 +75,6 @@ class BufQueAllocator {
   static Status ShortenVecinLifetime(af::AscGraph &graph, size_t max_que_num);
   static Status ShortenVecoutLifetime(af::AscGraph &graph, size_t max_que_num);
   static Status GetAndSetNodeTempBuffer(const af::AscNodePtr &node);
-  static Status TopoSortByLoadPriority(af::AscGraph &graph);
   static Status TopoSortByCubeLoadPriority(af::AscGraph &graph);
   static Status MarkUnreusableTensors(const af::AscGraph &graph);
 

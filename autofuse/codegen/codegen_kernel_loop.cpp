@@ -934,6 +934,51 @@ static ApiCall *FindLoopBodyCall(const Loop &loop, const std::string &name, size
   return nullptr;
 }
 
+// [SIMT 融合组·早位成员判定] call（bodys[body_index]）为 SIMT fused 组成员（代发标记）时，
+// 本循环体内其后是否存在同组 primary。命中即该成员为"早位成员"：其输出被二者之间的消费算子
+// 引用，而成员自身 Generate 只输出注释、skips_ub_lifecycle 又跳过通用 AllocOutputs，声明此前
+// 完全依赖 primary 发射点的补发（晚于消费者，use-before-declaration）。
+// 只扫本层 bodys，不向上/向下跨层。前提"全组同循环体"的依据：fused 调用用 primary 的
+// tile 变量写全组 UB 目标，成员若在不同循环体则目标作用域里没有该 tile 变量；且
+// NormalizeMemberAxes 经 TryApplyAxisReplace 把成员与 primary 的 sched.axis 一并归一到
+// 组共享轴（直测见 test_indirect_load_schedule_case_generator.cpp
+// NormalizeMemberAxesReplacesAliasAxis），SelectLoopAxis 对相同 sched.axis 给出相同
+// loop_axis。"成员在子 loop、primary 在外层"的布局不可达；FindLoopBodyCall 的递归下降
+// 是防御性的，与本判定口径一致。
+bool Loop::HasLaterSimtFusedPrimary(size_t body_index) const {
+  if (body_index >= bodys.size() || bodys[body_index].type != LoopType::CALL || bodys[body_index].call == nullptr) {
+    return false;
+  }
+  const auto &call = *bodys[body_index].call;
+  const auto node = std::dynamic_pointer_cast<af::AscNode>(call.node);
+  if (node == nullptr || !af::ops::IsOps<af::ascir_op::IndirectLoad>(node) ||
+      !ascgen_utils::indirect_load::IsSimtFusedMemberEmitted(node)) {
+    return false;
+  }
+  for (size_t index = body_index + 1UL; index < bodys.size(); ++index) {
+    const auto &body = bodys[index];
+    if (body.type != LoopType::CALL || body.call == nullptr || body.call->skip_api_emit) {
+      continue;
+    }
+    const auto pnode = std::dynamic_pointer_cast<af::AscNode>(body.call->node);
+    if (pnode == nullptr || !af::ops::IsOps<af::ascir_op::IndirectLoad>(pnode) ||
+        !ascgen_utils::indirect_load::IsSimtFusedPrimary(pnode)) {
+      continue;
+    }
+    // 仅 L3 UB 归并：L2 寄存器归并的成员 value 不落 UB，其消费者也不独立发射（链折叠进
+    // evaluator），不需要早位声明；PrepareSimtFusedOutputs 在 L2 也直接早退。与控制边、
+    // load-priority 跳过两处同口径，把本 PR 的影响面收窄到 L3。
+    if (ascgen_utils::indirect_load::GetSimtFusedMergeInfo(pnode).register_merge) {
+      continue;
+    }
+    const auto member_names = ascgen_utils::indirect_load::GetSimtFusedMemberNames(pnode);
+    if (std::find(member_names.begin(), member_names.end(), call.node_name) != member_names.end()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Status Loop::AllocSimtFusedMember(ApiCall &member, const ApiCall &primary, bool emitted_before, const TPipe &tpipe,
                                   std::stringstream &ss) const {
   if (IsFindInUsedCalls(&member)) {
@@ -942,6 +987,12 @@ Status Loop::AllocSimtFusedMember(ApiCall &member, const ApiCall &primary, bool 
     return af::SUCCESS;
   }
   if (emitted_before) {
+    if (member.simt_outputs_declared_at_member) {
+      // 成员已在其自身循环体位置声明（早于中间消费者），此处不再补发，防 redefinition
+      GELOGI("SIMT fused group: member[%s] outputs already declared at its own position before primary[%s].",
+             member.node_name.c_str(), primary.node_name.c_str());
+      return af::SUCCESS;
+    }
     GELOGW(
         "SIMT fused group: member[%s] is emitted before primary[%s] (unexpected topological order); its "
         "execution is suppressed by the fused primary, only a duplicate declaration is at risk.",
@@ -1083,6 +1134,16 @@ Status Loop::GenerateCallBody(const TPipe &tpipe, const TPipe *mm_queue_pipe, si
   }
   if (!IsFindInUsedCalls(&call) && !behavior.skips_ub_lifecycle) {
     GE_CHK_STATUS_RET(call.AllocOutputs(call_tpipe, ss), "Codegen alloc outputs failed");
+  }
+  // [SIMT 融合组·早位成员自身位置声明] 位置在 primary 之前的成员：成员自身 Generate 只输出注释、
+  // skips_ub_lifecycle 跳过上方通用 AllocOutputs，其输出（含 *_actual_size）此前只在 primary 发射点
+  // 补发，晚于二者之间的消费算子。此处（成员拓扑序位置，早于一切消费者）先行声明，fused 调用仍
+  // 在 primary 位置发射不变；primary 发射点的 AllocSimtFusedMember 据标志跳过，防 redefinition。
+  if (!IsFindInUsedCalls(&call) && behavior.skips_ub_lifecycle && HasLaterSimtFusedPrimary(body_index)) {
+    GE_CHK_STATUS_RET(call.AllocOutputs(call_tpipe, ss), "Codegen alloc SIMT fused earlier member[%s] outputs failed.",
+                      call.node_name.c_str());
+    call.simt_outputs_declared_at_member = true;
+    GELOGI("SIMT fused group: earlier member[%s] outputs declared at its own position.", call.node_name.c_str());
   }
   GE_CHK_STATUS_RET(PrepareSimtFusedOutputs(tpipe, mm_queue_pipe, body_index, ss), "Prepare SIMT fused outputs failed");
   GE_CHK_STATUS_RET(GenerateCachedCall(call, tpipe, call_tpipe, current_axis, ss, cache_context),

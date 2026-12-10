@@ -30,6 +30,11 @@ add_executable(optimize_st
         # SIMT 内联 Scalar 在 ParseGraph 常量收集处跳过（ShouldSkipTpipeTensorCollection 为真 → continue）
         # 的用例由 UT 维护，ST 复用以覆盖 codegen_kernel.cpp 收集循环的该分支，满足 ST 增量覆盖率门禁。
         ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_scalar_simt_constant.cpp
+        # SIMT 融合组成员先于 primary（早位成员声明 / primary-first 控制边 / L3 成员不参与
+        # load-priority 浮起）的用例由 UT 维护，ST 复用以覆盖 codegen_kernel_loop.cpp 的
+        # 早位分支、indirect_load_simt_emission.cpp 的控制边判定/加边/环防护、
+        # buf_que_allocator.cpp 的 L3 成员名收集，满足 ST 增量覆盖率门禁。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_indirect_load_api_call.cpp
 )
 
 if (ENABLE_ASAN)
@@ -57,6 +62,8 @@ set(ASCGEN_COMMON_LINK_OPTION
 target_include_directories(optimize_st PRIVATE
         ${CODE_ROOT_DIR}/../../..
         ${CODE_ROOT_DIR}/optimize
+        ${CODE_ROOT_DIR}/ascir
+        ${CODE_ROOT_DIR}/v35/ascir
         ${CODE_ROOT_DIR}/tests/framework/easy_asc_graph
         ${CODE_ROOT_DIR}/tests/depends/runtime/src
         ${ASCEND_INSTALL_PATH}/x86_64-linux/include/acl/error_codes
