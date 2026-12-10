@@ -28,7 +28,8 @@ af::Status InsertWorkspaceBoundary(af::AscGraph &graph, const af::AscNodePtr &sr
                                    const std::string &boundary_name, bool align_store, bool align_load);
 
 af::Status PartitionSkGraph(af::AscGraph &graph, const af::AscNodePtr &indirect_load, bool align_input_path,
-                            bool align_index_path, bool skip_input_boundaries = false);
+                            bool align_index_path, bool skip_input_boundaries = false,
+                            bool skip_value_boundary = false);
 
 af::Status BuildSkPartitionOrder(const ascir::ImplGraph &graph, const af::AscNodePtr &indirect_load,
                                  std::vector<af::AscNodePtr> &node_order);

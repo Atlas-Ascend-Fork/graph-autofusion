@@ -98,6 +98,8 @@ bool IsIndexScalarBroadcast(const af::AscNodePtr &indirect_load);
 size_t GetSkTemplateBoundary(const af::AscNodePtr &indirect_load, size_t axis_index);
 
 bool CanEmitSimtScalar(const af::AscNodePtr &node);
+// Single source of truth (shared by ValidateSimtTemplateRegion and the SK materialize redirect).
+bool IsSimtIndexNodeInlinable(const af::AscNodePtr &node);
 
 // [边界化判定] 求值器消费集中首个不可标量发射的节点（nullptr = 全部可发射）。
 af::AscNodePtr FindUnemittableSimtEvaluatorNode(const af::AscGraph &graph, const NodeSet &evaluator_nodes);

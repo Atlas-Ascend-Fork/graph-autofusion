@@ -265,6 +265,9 @@ bool IsValueDtypeSupportedByTemplate(const af::AscNodePtr &indirect_load, ascir:
 // suppress_sk_redirect 置位时跳过重定向走常规 SK 路径，供 Generate 在分段
 // 候选被校验拒绝后回退重试。返回 true 表示已重定向为 SIMT 模板（template_id
 // 由调用方更新）；dynamic_tail_fired 出参标记本次拒绝源是否为动态尾轴重定向。
+// [SK materialize] Non-Norm SK candidate whose index chain has a Broadcast multi-input dependency and
+// contains a node that cannot be inlined into SIMT scalar codegen (e.g. randint/IndexExpr): redirect to
+// SIMT and materialize only the index so the gather reads a Load instead of inlining the chain.
 bool TryRedirectSkCandidateToSimt(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                   ascir::TemplateId template_id, bool has_live_candidate, bool suppress_sk_redirect,
                                   bool &dynamic_tail_fired) {
@@ -288,15 +291,17 @@ bool TryRedirectSkCandidateToSimt(af::AscGraph &graph, const af::AscNodePtr &ind
   // 触发器不命中（rand_fuzz_0136 形态），此前无触发器可用而全候选被 UB 过滤。
   const bool plane_redirect = !suppress_sk_redirect && HasNonTailPostReduceAxis(indirect_load) &&
                               indirect_load_detail::IsSimtUbInfeasible(graph, indirect_load);
-  if (!(window_redirect || dynamic_tail_redirect || rbg_redirect || plane_redirect) ||
-      !IsNormRegionDag(indirect_load)) {
+  const bool materialize_redirect =
+      !suppress_sk_redirect && indirect_load_detail::IsSkMaterializeRedirectRequired(indirect_load);
+  if (!(window_redirect || dynamic_tail_redirect || rbg_redirect || plane_redirect || materialize_redirect) ||
+      (!IsNormRegionDag(indirect_load) && !materialize_redirect)) {
     return false;
   }
   // The UB fallback preference only applies to the legacy window/dynamic-tail triggers; the
   // R-before-gather-axis segmented form is a target candidate, not a fallback, and registers
   // unconditionally (it competes with the separately registered plain SK candidate).
-  if (!rbg_redirect && !indirect_load_detail::IsSimtUbInfeasible(graph, indirect_load) && has_live_candidate &&
-      !dynamic_tail_redirect) {
+  if (!rbg_redirect && !materialize_redirect && !indirect_load_detail::IsSimtUbInfeasible(graph, indirect_load) &&
+      has_live_candidate && !dynamic_tail_redirect) {
     return false;
   }
   GELOGI(
@@ -304,6 +309,13 @@ bool TryRedirectSkCandidateToSimt(af::AscGraph &graph, const af::AscNodePtr &ind
       "UB infeasible), node[%s].",
       indirect_load->GetNamePtr());
   dynamic_tail_fired = dynamic_tail_redirect;
+  if (materialize_redirect) {
+    GE_ASSERT_SUCCESS(indirect_load_detail::PartitionSkGraph(graph, indirect_load, false, false,
+                                                             /*skip_input_boundaries=*/false,
+                                                             /*skip_value_boundary=*/true));
+    GE_ASSERT_SUCCESS(ascir::SetSkSegmentedSimt(indirect_load, true));
+    return true;
+  }
   // 先 Norm 边界化再 output 边界：闭包按 IL 下游数据流计算，output 边界插入后
   // IL 直接消费者变为边界 store，Norm 链被隔断在闭包之外（生产 9.28 复验：
   // 边界 0 个、分区 0 子图、has_none_graph）。Norm 边界先行，IL 直连 Norm 链首，
