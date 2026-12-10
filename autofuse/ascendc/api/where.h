@@ -960,4 +960,79 @@ inline __aicore__ void Where(const AscendC::LocalTensor<T> &dst, const AscendC::
     }
   }
 }
+
+// ================================ 以下是以bit掩码为条件的Select实现 ================================
+// 与CompareScalarBitMask配套使用：条件掩码保持硬件Compare输出的bit形式，不再与字节掩码互相转换。
+// 布局约定同CompareScalarBitMask：掩码按bit连续排布，每个向量repeat占RptSize<T> / 8字节，调用边界的掩码地址32B对齐。
+// 连续场景：cal_cnt个元素连续处理，不足一个repeat的尾部按32B对齐，不会越过输出tensor所在UB分块的边界。
+template <typename T>
+inline __aicore__ void WhereBitMask(const AscendC::LocalTensor<T> &dst, const AscendC::LocalTensor<uint8_t> &bit_mask,
+                                    const AscendC::LocalTensor<T> &src0, const AscendC::LocalTensor<T> &src1,
+                                    const uint32_t cal_cnt) {
+  constexpr uint32_t ONE_RPT_SIZE = KernelUtils::RptSize<T>();
+  constexpr uint32_t MASK_BYTES_PER_RPT = ONE_RPT_SIZE / 8U;
+  const uint32_t full_rpt_num = cal_cnt / ONE_RPT_SIZE;
+  for (uint32_t done_rpt_num = 0U; done_rpt_num < full_rpt_num;) {
+    const uint32_t rpt = KernelUtils::Min(full_rpt_num - done_rpt_num,
+                                          KernelUtils::BitMaskMaxRepeatNum(static_cast<uint32_t>(MAX_REPEAT_TIME)));
+    AscendC::Select(dst[done_rpt_num * ONE_RPT_SIZE], bit_mask[done_rpt_num * MASK_BYTES_PER_RPT],
+                    src0[done_rpt_num * ONE_RPT_SIZE], src1[done_rpt_num * ONE_RPT_SIZE],
+                    SELMODE::VSEL_TENSOR_TENSOR_MODE, ONE_RPT_SIZE, rpt, {1, 1, 1, 8, 8, 8});
+    AscendC::PipeBarrier<PIPE_V>();
+    done_rpt_num += rpt;
+  }
+  const uint32_t tail_size = cal_cnt - full_rpt_num * ONE_RPT_SIZE;
+  if (tail_size > 0U) {
+    const uint32_t tail_mask =
+        KernelUtils::BlkNum<T>(tail_size + KernelUtils::BlkSize<T>() - 1U) * KernelUtils::BlkSize<T>();
+    AscendC::Select(dst[full_rpt_num * ONE_RPT_SIZE],
+                    bit_mask[KernelUtils::BitMaskAlignedSlot(full_rpt_num) * MASK_BYTES_PER_RPT],
+                    src0[full_rpt_num * ONE_RPT_SIZE], src1[full_rpt_num * ONE_RPT_SIZE],
+                    SELMODE::VSEL_TENSOR_TENSOR_MODE, tail_mask, 1U, {1, 1, 1, 8, 8, 8});
+    AscendC::PipeBarrier<PIPE_V>();
+  }
+}
+
+// 两根向量轴场景：first_axis为行数，last_axis为每行元素数，尾轴按一个向量repeat切分，行间步长均要求为32B的整数倍。
+// bit_mask布局与两根向量轴的CompareScalarBitMask一致：第chunk个分片第row行的掩码位于第(chunk * slot_num + row)
+// 个RptSize<T> / 8字节处，slot_num为first_axis向上对齐到4的倍数。
+template <typename T>
+inline __aicore__ void WhereBitMask(const AscendC::LocalTensor<T> &dst, const AscendC::LocalTensor<uint8_t> &bit_mask,
+                                    const AscendC::LocalTensor<T> &src0, const AscendC::LocalTensor<T> &src1,
+                                    const uint32_t first_axis, const uint32_t last_axis,
+                                    const uint32_t output_last_axis_stride, const uint32_t input0_last_axis_stride,
+                                    const uint32_t input1_last_axis_stride) {
+  constexpr uint32_t ONE_RPT_SIZE = KernelUtils::RptSize<T>();
+  constexpr uint32_t MASK_BYTES_PER_RPT = ONE_RPT_SIZE / 8U;
+  const uint32_t extent = last_axis / ONE_RPT_SIZE;
+  const uint32_t reminder = last_axis - extent * ONE_RPT_SIZE;
+  const uint32_t chunk_num = extent + (reminder > 0U ? 1U : 0U);
+  const uint32_t dst_rep_stride = output_last_axis_stride * sizeof(T) / ONE_BLK_SIZE;
+  const uint32_t src0_rep_stride = input0_last_axis_stride * sizeof(T) / ONE_BLK_SIZE;
+  const uint32_t src1_rep_stride = input1_last_axis_stride * sizeof(T) / ONE_BLK_SIZE;
+  if (dst_rep_stride > KernelUtils::kMaxRepStrideBlocks || src0_rep_stride > KernelUtils::kMaxRepStrideBlocks ||
+      src1_rep_stride > KernelUtils::kMaxRepStrideBlocks) {
+    KERNEL_LOG(KERNEL_ERROR, "WhereBitMask repeat stride exceeds %u blocks: dst %u, src0 %u, src1 %u.",
+               KernelUtils::kMaxRepStrideBlocks, dst_rep_stride, src0_rep_stride, src1_rep_stride);
+    ASSERT(false);
+    return;
+  }
+  const uint32_t chunk_slots = KernelUtils::BitMaskAlignedSlot(first_axis);
+  for (uint32_t done_rpt_num = 0U; done_rpt_num < first_axis;) {
+    const uint32_t rpt = KernelUtils::Min(first_axis - done_rpt_num,
+                                          KernelUtils::BitMaskMaxRepeatNum(static_cast<uint32_t>(MAX_REPEAT_TIME)));
+    for (uint32_t chunk = 0U; chunk < chunk_num; chunk++) {
+      const uint32_t mask = chunk < extent ? ONE_RPT_SIZE : reminder;
+      AscendC::Select(dst[done_rpt_num * output_last_axis_stride + chunk * ONE_RPT_SIZE],
+                      bit_mask[(chunk * chunk_slots + done_rpt_num) * MASK_BYTES_PER_RPT],
+                      src0[done_rpt_num * input0_last_axis_stride + chunk * ONE_RPT_SIZE],
+                      src1[done_rpt_num * input1_last_axis_stride + chunk * ONE_RPT_SIZE],
+                      SELMODE::VSEL_TENSOR_TENSOR_MODE, mask, rpt,
+                      {1, 1, 1, static_cast<uint8_t>(dst_rep_stride), static_cast<uint8_t>(src0_rep_stride),
+                       static_cast<uint8_t>(src1_rep_stride)});
+    }
+    AscendC::PipeBarrier<PIPE_V>();
+    done_rpt_num += rpt;
+  }
+}
 #endif  // __ASCENDC_API_WHERE_H__

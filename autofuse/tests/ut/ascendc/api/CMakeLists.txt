@@ -17,6 +17,7 @@ add_library(test_ascendc OBJECT
     ./test_logicalnot.cpp
     ./test_compare.cpp
     ./test_compare_v2.cpp
+    ./test_compare_select_bit_mask.cpp
     ./test_duplicate.cpp
     ./test_isnan.cpp
     ./test_isfinite.cpp

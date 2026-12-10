@@ -13,6 +13,8 @@
 #include "common/checker.h"
 #include "api_call/utils/api_call_factory.h"
 #include "api_call/utils/api_call_utils.h"
+#include "attr_utils.h"
+#include "optimize/graph_pass/compare_select_bit_mask_pass.h"
 
 namespace codegen {
 using namespace std;
@@ -26,6 +28,12 @@ static void CreateComputeNodeOuterForIfRequired(size_t outer_repeats_size, ApiLo
                               ss, 0);
   }
   return;
+}
+
+Status CompareApiCall::ParseAttr(const ascir::NodeView &node) {
+  GE_ASSERT_SUCCESS(ApiCall::ParseAttr(node));
+  (void)af::AttrUtils::GetBool(node->GetOpDesc(), optimize::kCompareOutBitMaskAttr, use_bit_mask_);
+  return af::SUCCESS;
 }
 
 Status CompareApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
@@ -76,6 +84,18 @@ Status CompareApiCall::GenerateX2ScalarCase(const TPipe &tpipe, const std::vecto
   std::vector<Tensor> ub_inputs;
   std::vector<Tensor> ub_outputs;
   ub_inputs.push_back(x1);
+  bool use_bit_mask = use_bit_mask_ && !IsCVFusionStage(this->api_call_context);
+  if (use_bit_mask) {
+    const BitMaskLayout layout = GetBitMaskLayoutForCompare(tpipe, this->node, x1, y);
+    if (layout == BitMaskLayout::kFlat) {
+      ss << "CompareScalarBitMask(" << y << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, y) << "], " << x1
+         << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, x1) << "], " << x2_scalar << ", "
+         << "CMPMODE::" << this->api_name_ << ", " << actual_size << ", " << tpipe.tmp_buf << "_" << std::to_string(id)
+         << ");" << std::endl;
+      return af::SUCCESS;
+    }
+    use_bit_mask = layout == BitMaskLayout::kTwoAxis;
+  }
   ub_outputs.push_back(y);
   VectorizedAxisLoopMergeStatus merge_info;
   ApiLoopParams param;
@@ -93,7 +113,7 @@ Status CompareApiCall::GenerateX2ScalarCase(const TPipe &tpipe, const std::vecto
        << ");" << std::endl;
   } else {
     GenerateX2ScalarCompareExtend(tpipe, current_axis, x1, y, scalar_local_blk_tensor_name_x2, dtype_name, actual_size,
-                                  param, id, ss);
+                                  x2_scalar, param, use_bit_mask, id, ss);
   }
 
   return af::SUCCESS;
@@ -102,8 +122,8 @@ Status CompareApiCall::GenerateX2ScalarCase(const TPipe &tpipe, const std::vecto
 void CompareApiCall::GenerateX2ScalarCompareExtend(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                                                    const Tensor &x1, const Tensor &y, const std::string &x2_name,
                                                    const std::string &dtype_name, const std::string &actual_size,
-                                                   const ApiLoopParams &param, int64_t id,
-                                                   std::stringstream &ss) const {
+                                                   const std::string &x2_scalar, const ApiLoopParams &param,
+                                                   const bool use_bit_mask, int64_t id, std::stringstream &ss) const {
   std::stringstream ss1;
   std::string input0_inner_offset = tpipe.tiler.TensorVectorizedOffset(current_axis, x1);
   std::string output_inner_offset = tpipe.tiler.TensorVectorizedOffset(current_axis, y);
@@ -130,11 +150,18 @@ void CompareApiCall::GenerateX2ScalarCompareExtend(const TPipe &tpipe, const std
                                                        : tpipe.tiler.ActualSize(param.cal_count);
   }
 
-  std::string dtype_size = "4";
-  ss1 << "CompareExtend<" << dtype_name << ", CMPMODE::" << this->api_name_ << ">(" << y << "[" << output_inner_offset
-      << "], " << x1 << "[" << input0_inner_offset << "], " << x2_name << "[0], " << repeat_times << ", " << cal_size
-      << ", " << input_last_dim_stride << ", " << output_last_dim_stride << ", " << tpipe.tmp_buf << "_"
-      << std::to_string(id) << ", ONE_BLK_SIZE);" << std::endl;
+  if (use_bit_mask) {
+    ss1 << "CompareScalarBitMask(" << y << "[" << output_inner_offset << "], " << x1 << "[" << input0_inner_offset
+        << "], " << x2_scalar << ", "
+        << "CMPMODE::" << this->api_name_ << ", " << repeat_times << ", " << cal_size << ", " << input_last_dim_stride
+        << ", " << tpipe.tmp_buf << "_" << std::to_string(id) << ");" << std::endl;
+  } else {
+    std::string dtype_size = "4";
+    ss1 << "CompareExtend<" << dtype_name << ", CMPMODE::" << this->api_name_ << ">(" << y << "[" << output_inner_offset
+        << "], " << x1 << "[" << input0_inner_offset << "], " << x2_name << "[0], " << repeat_times << ", " << cal_size
+        << ", " << input_last_dim_stride << ", " << output_last_dim_stride << ", " << tpipe.tmp_buf << "_"
+        << std::to_string(id) << ", ONE_BLK_SIZE);" << std::endl;
+  }
   CreateComputeNodeOuterForIfRequired(outer_repeats_size, param, ss1, ss);
 }
 
