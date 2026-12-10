@@ -398,7 +398,30 @@ TEST_F(StaticUbTemplateFilterTest, KeepsTemplateWhenExpressionCannotBeEvaluated)
   EXPECT_EQ(StaticUbTemplateFilter().Filter(fused_result), af::SUCCESS);
 
   ASSERT_EQ(fused_result.node_idx_to_scheduled_results.size(), 1U);
-  EXPECT_EQ(fused_result.node_idx_to_scheduled_results[0].size(), 1U);
+  ASSERT_EQ(fused_result.node_idx_to_scheduled_results[0].size(), 1U);
+}
+
+TEST_F(StaticUbTemplateFilterTest, KeepsTemplateWithoutErrorLogWhenReplacedMinimumIsUndefined) {
+  SetPlatformUb(32);
+  auto log_stub = std::make_shared<CaptureSlogStub>();
+  log_stub->SetLevelDebug();
+  ge::SlogStub::SetInstance(log_stub);
+  const af::Expression ks0 = af::Symbol("ks0");
+  const af::Expression repeats = af::sym::Floor(
+      af::sym::Div(af::sym::Floor(af::sym::Div(ks0, af::Symbol(2))), af::sym::Floor(af::sym::Div(ks0, af::Symbol(6)))));
+  af::AscGraph graph = MakeQueueGraph("undefined_min", ks0, ge::DT_UINT8, 1);
+  graph.FindNode("load")->outputs[0].attr.repeats = {repeats};
+  (void)graph.CreateSizeVar("ks0");
+  auto fused_result = MakeFusedResult({MakeScheduledResult(std::move(graph))});
+
+  EXPECT_EQ(StaticUbTemplateFilter().Filter(fused_result), af::SUCCESS);
+
+  ASSERT_EQ(fused_result.node_idx_to_scheduled_results.size(), 1U);
+  ASSERT_EQ(fused_result.node_idx_to_scheduled_results[0].size(), 1U);
+  EXPECT_NE(log_stub->GetLogs().find("keep template due to failed UB expr eval"), std::string::npos)
+      << log_stub->GetLogs();
+  EXPECT_NE(log_stub->GetLogs().find("min_expr=<undefined>"), std::string::npos) << log_stub->GetLogs();
+  EXPECT_EQ(log_stub->GetLogs().find("Unsupported type for expression"), std::string::npos) << log_stub->GetLogs();
 }
 
 }  // namespace
