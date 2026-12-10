@@ -1196,8 +1196,14 @@ class FunctionLoopGenerator {
         continue;
       }
       auto *previous = operationPlacement.lookup(producer);
-      if (!previous || previous == scope || !previous->parent ||
-          graphAxesById.lookup(previous->axisId).getAxisType() != afir::AxisType::TileOuter) {
+      if (!previous || previous == scope || !previous->parent) {
+        continue;
+      }
+      // Sibling loops on the same merged axis traverse identical coordinates.
+      const bool siblings = isPrecedingSiblingLoop(previous, scope);
+      auto axis = graphAxesById.lookup(previous->axisId);
+      if (axis.getAxisType() != afir::AxisType::TileOuter &&
+          !(siblings && axis.getAxisType() == afir::AxisType::Merged)) {
         continue;
       }
       auto chain = collectPrivateTileChain(producer, &consumer, previous);
@@ -1209,10 +1215,8 @@ class FunctionLoopGenerator {
       if (!consumerSchedule || consumerSchedule.getAxis() != schedule.getAxis()) {
         continue;
       }
-      const bool siblings = previous->parent == scope->parent && previous->axisId == scope->axisId;
       const bool invariant = previous->parent == scope && llvm::all_of(*chain, [&](Operation *node) {
                                auto dest = node->getAttrOfType<ArrayAttr>(afir::kDestinationDescsAttrName);
-                               auto axis = graphAxesById.lookup(previous->axisId);
                                return dest && dest.size() == 1 &&
                                       tileAxisStride(dest[0], previous->axisId) == AxisStride::Invariant &&
                                       tileAxisStride(dest[0], axis.getSplitPairOtherId()) == AxisStride::Invariant;
