@@ -302,7 +302,7 @@ class FunctionLoopGenerator {
   }
 
   static bool isReduceOp(Operation *op) {
-    return op && op->hasTrait<OpTrait::AFIRReduction>();
+    return afir::isReductionOp(op);
   }
 
   // A copy on the final reduce-to-store edge inherits the reduce schedule.
@@ -376,7 +376,7 @@ class FunctionLoopGenerator {
   // 两个判据共用这一个函数。搬运、广播、归约都不带那一位：搬运按显式下标映射重排、广播一个
   // 输入 tile 喂多个输出 tile、归约跨轮累加。原先这里逐个点名算子，名单漏一行就静默放行。
   static bool isStreamingTileOp(Operation *op, size_t inputCount) {
-    if (!op || !op->hasTrait<OpTrait::AFIRTilewiseMap>() || op->getNumResults() != 1) {
+    if (!afir::isTilewiseMapOp(op) || op->getNumResults() != 1) {
       return false;
     }
     auto partition = afir::getOperandPartition(op);

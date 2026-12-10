@@ -177,6 +177,18 @@ mlir::OperandRange mlir::afir::OperandPartition::destinations(mlir::Operation *o
   return op->getOperands().drop_front(inputCount).take_front(destinationCount);
 }
 
+bool mlir::afir::isConstantLikeOp(mlir::Operation *op) {
+  return op && op->hasTrait<mlir::OpTrait::ConstantLike>();
+}
+
+bool mlir::afir::isReductionOp(mlir::Operation *op) {
+  return op && op->hasTrait<mlir::OpTrait::AFIRReduction>();
+}
+
+bool mlir::afir::isTilewiseMapOp(mlir::Operation *op) {
+  return op && op->hasTrait<mlir::OpTrait::AFIRTilewiseMap>();
+}
+
 mlir::FailureOr<mlir::afir::OperandPartition> mlir::afir::getOperandPartition(mlir::Operation *op) {
   OperandPartition partition;
   if (auto destinationStyle = mlir::dyn_cast<AFIRDestinationStyleInterface>(op)) {

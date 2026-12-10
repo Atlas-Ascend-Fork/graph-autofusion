@@ -278,6 +278,23 @@ FailureOr<BufferDescAttr> requireBufferDescAttr(Value value, Operation *reporter
 // 无效，函数参数由 `func.setArgAttr` 直接写。
 void setBufferDescAttr(Operation *definingOp, BufferDescAttr descriptor);
 
+// 判断一个 op 是不是字面量。**必须由方言库回答，不要在库外直接问
+// `hasTrait<mlir::OpTrait::ConstantLike>()`**：上游 MLIR 的 trait 没有显式 TypeID，
+// 落在 `TypeIDResolver` 的隐式注册表上，而那张表随 `libMLIRSupport.a` 被静态链进
+// `libaihac_codegen.so` 和各个测试可执行文件，一个进程里有两份。op 的 TypeID 不受影响
+// （ODS 会生成显式 TypeID），trait 的受影响：`afir.scalar` 由 .so 侧注册，可执行文件
+// 侧问出来是在拿两张表里的地址相比，答案随堆分配顺序时真时假。
+//
+// 把问句放在注册 op 的同一个翻译单元里，两边就一定取同一张表。
+bool isConstantLikeOp(Operation *op);
+
+// 同一条理由（见上）适用于 AFIR 自己的两个语义标记：`isa<具体 op>` 比的是 ODS 生成的显式
+// TypeID，跨库可靠；trait 比的是隐式注册表里的地址，跨库不可靠。放置判据从按 op 名单改成
+// 按标记之后，必须经由这两个出口问，否则在同时链了 libaihac_codegen.so 与静态 MLIR 的
+// 测试可执行文件里（loop-generate 这条 pass 就在那里跑）会一律读成 false。
+bool isReductionOp(Operation *op);
+bool isTilewiseMapOp(Operation *op);
+
 // 函数里是否有任何值携带规划结果。迁移前这个判据是「有没有那 4 个数组属性」，
 // 现在是「有没有值在自己的定义点上挂 `afir.buffer_desc`」——参数、结果、函数体
 // 里的定义 Op 三处都算。
