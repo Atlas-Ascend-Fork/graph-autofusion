@@ -903,6 +903,36 @@ bool HasDenseCvBroadcastLayout(const af::AscNodePtr &node, const std::vector<af:
   return true;
 }
 
+// The CV NDDMA callback reconstructs a dense source address from matrix and batch coordinates.
+// Singleton M/N axes may broadcast; batch broadcasting and strided source views need Common.
+bool HasSupportedCvBroadcastNddmaLayout(const af::AscNodePtr &node, const std::vector<af::Expression> &shape,
+                                        const std::vector<af::AxisId> &batch_axes) {
+  if (node->inputs().size() != 1UL || node->outputs().size() != 1UL ||
+      !HasDenseCvBroadcastLayout(node, shape, batch_axes)) {
+    return false;
+  }
+  const auto &source = node->inputs[0].attr;
+  if (shape.size() < 2UL || source.repeats.size() != shape.size() || source.strides.size() != shape.size() ||
+      source.axis != node->outputs[0].attr.axis) {
+    return false;
+  }
+  const auto eq = [](const af::Expression &lhs, const af::Expression &rhs) {
+    return af::SymbolicUtils::StaticCheckEq(lhs, rhs) == af::TriBool::kTrue;
+  };
+  af::Expression stride = kSymbolOne;
+  for (size_t i = shape.size(); i > 0UL; --i) {
+    const size_t index = i - 1UL;
+    const bool singleton = eq(source.repeats[index], kSymbolOne);
+    if ((!eq(source.repeats[index], shape[index]) &&
+         (index < batch_axes.size() || !singleton || !eq(source.strides[index], kSymbolZero))) ||
+        (!singleton && !eq(source.strides[index], stride))) {
+      return false;
+    }
+    stride = stride * source.repeats[index];
+  }
+  return true;
+}
+
 bool IsSupportedOutputBroadcastGraph(const ascir::ImplGraph &graph) {
   std::vector<af::Expression> shape;
   std::vector<af::AxisId> batch_axes;
@@ -924,7 +954,8 @@ bool IsSupportedOutputBroadcastGraph(const ascir::ImplGraph &graph) {
         !ascir::GetCvBroadcastShape(*node).empty()) {
       continue;
     }
-    if (af::ops::IsOps<af::ascir_op::Load>(node) || af::ops::IsOps<af::ascir_op::Store>(node)) {
+    if (af::ops::IsOps<af::ascir_op::Load>(node) || af::ops::IsOps<af::ascir_op::Store>(node) ||
+        af::ops::IsOps<af::ascir_op::Nddma>(node)) {
       // The CV callback reconstructs GM addresses from tile coordinates.
       af::Expression offset = kSymbolZero;
       if (node->attr.ir_attr != nullptr) {
@@ -933,7 +964,10 @@ bool IsSupportedOutputBroadcastGraph(const ascir::ImplGraph &graph) {
       if (af::SymbolicUtils::StaticCheckEq(offset, kSymbolZero) != af::TriBool::kTrue) {
         return false;
       }
-      if (!HasDenseCvBroadcastLayout(node, shape, batch_axes)) {
+      const bool supported_layout = af::ops::IsOps<af::ascir_op::Nddma>(node)
+                                        ? HasSupportedCvBroadcastNddmaLayout(node, shape, batch_axes)
+                                        : HasDenseCvBroadcastLayout(node, shape, batch_axes);
+      if (!supported_layout) {
         return false;
       }
       continue;

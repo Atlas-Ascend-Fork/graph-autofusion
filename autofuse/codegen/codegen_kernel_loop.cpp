@@ -1673,7 +1673,11 @@ Status Loop::Generate(const Tiler &tiler, const TPipe &tpipe, std::string &resul
 Status Loop::ActualSizeDefine(const Tiler &tiler, const TPipe &tpipe, std::string dtype_name, std::string &result) {
   std::stringstream ss;
   (void)dtype_name;
-  if (this->axis_id == af::kIdNone) {
+  const bool cv_broadcast =
+      tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse && tpipe.cv_output_broadcast && !tpipe.is_conv2d;
+  // Broadcast preserves original axes outside the tile; visit the nested tile capacity as well.
+  if (this->axis_id == af::kIdNone ||
+      (cv_broadcast && tiler.GetAxis(this->axis_id).type == Axis::Type::kAxisTypeOriginal)) {
     for (const auto &body : this->bodys) {
       if (body.type == LoopType::LOOP) {
         GE_CHK_STATUS_RET(body.loop->ActualSizeDefine(tiler, tpipe, dtype_name, result), "Get axis id failed.");
@@ -1686,7 +1690,12 @@ Status Loop::ActualSizeDefine(const Tiler &tiler, const TPipe &tpipe, std::strin
     const auto &tile_inner = tiler.GetAxis(axis.split_pair_other_id);
     af::Expression actual_size = af::Symbol(tile_inner.actual_size.name.c_str());
     tpipe.tiler.actual_sizes.emplace_back(std::make_pair(tile_inner.size_expr, actual_size));
-    ss << tile_inner.actual_size.AsArg() << " = stage_size;" << std::endl;
+    ss << tile_inner.actual_size.AsArg() << " = stage_size";
+    if (cv_broadcast && tpipe.cv_m_broadcast) {
+      // The scheduled Vector span already includes M.
+      ss << " / KernelUtils::Max(int64_t{1}, cv_m_size)";
+    }
+    ss << ";" << std::endl;
   }
   result = ss.str();
   return af::SUCCESS;
@@ -1900,7 +1909,23 @@ Status ApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &c
                     "Codegen generate API call PreProcess failed");
   ss << pre_result;
   std::string local_result;
-  GE_CHK_STATUS_RET(Generate(tpipe, current_axis, input_tensors, output_tensors, local_result),
+  std::vector<ascir::AxisId> local_axis;
+  const auto *api_axis = &current_axis;
+  if (tpipe.cv_fusion_type == ascir::CubeTemplateType::kUBFuse && tpipe.cv_output_broadcast && !tpipe.is_conv2d &&
+      this->unit == af::ComputeUnit::kUnitVector) {
+    // The callback rebases local tensors; these enclosing loops have extent one.
+    // Keep semantic sizes intact for host model generation and keep GM addressing unchanged.
+    local_axis = current_axis;
+    local_axis.erase(std::remove_if(local_axis.begin(), local_axis.end(),
+                                    [&tpipe](ascir::AxisId id) {
+                                      const auto type = tpipe.tiler.GetAxis(id).type;
+                                      return type == Axis::Type::kAxisTypeOriginal ||
+                                             type == Axis::Type::kAxisTypeTileOuter;
+                                    }),
+                     local_axis.end());
+    api_axis = &local_axis;
+  }
+  GE_CHK_STATUS_RET(Generate(tpipe, *api_axis, input_tensors, output_tensors, local_result),
                     "Codegen generate API call failed, api_name: %s", api_name_.c_str());
   ss << local_result;
 
