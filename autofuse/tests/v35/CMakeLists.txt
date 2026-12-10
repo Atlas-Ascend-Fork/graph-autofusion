@@ -69,6 +69,8 @@ target_link_libraries(codegen_st PRIVATE
 
 target_sources(codegen_st PRIVATE
         ${CODE_ROOT_DIR}/tests/ut/codegen/test_nddma_broadcast_tail.cpp
+        # AR 循环轴归约回归用例由 UT 维护，ST 复用以纳入增量覆盖率统计。
+        ${CMAKE_CURRENT_SOURCE_DIR}/ut/codegen/reg_api_call/test_codegen_reduce_reg_api_call.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_broadcast_reg_api_call.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_nddma_broadcast_tail.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_indirect_load_simt.cpp
