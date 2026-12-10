@@ -51,3 +51,18 @@ Device collection and reproduction are described in the
 [DMA modeling collection project](../../../../../tools/modeling/v35/dma/README_en.md).
 
 The FP32 `AlignedDenseBulkPayload` branch retains LoadStoreFunc with independently fitted h=142.17870407217006, a=1.1266553015411542 and b=1126.6553015411544. It accepts exactly two dimensions after removing static unit axes: 512–2048 rows, aligned width 8–32 elements, zero GM/UB gaps, 16384–65536 bytes and 16–56 active cores. Hardware LoopMode, single-row, strided and other-dtype loads retain existing models. See the [independent calibration and validation report](results/dense-bulk-v1/report_en.md).
+
+## FP32 Compact LoopMode with sparse short rows
+
+A single hardware loop uses the descriptor `[loop_count, block_count, block_len]`. A short row with a large GM pitch still requires a separate GM data block. Estimating from useful bytes alone can underprice a copy that visits many of these rows. Charge at least one 32 B data block per row using the existing `LoadSmallBlk` throughput.
+
+```text
+floor = 160 + 32 × loop_count × block_count / (13.1355 + 6.4088 / block_dim)
+cycles = max(existing_load_cycles, floor)
+```
+
+The rule covers FP32 Compact copies with one active hardware loop, 16–128 loop iterations, 10–48 rows per iteration, 4–32 B row width, 128–512 B GM row pitch, a GM plane pitch of at least the row count times the GM row pitch (including the final full row pitch), packed rows in UB with 32 B plane alignment, and at least 32 active cores. The platform and tiling solver bound the available core count. Copies known to bypass L2, wide rows, ordinary DMA and two active hardware loops keep the existing estimate. When ATT prices a tail with different repeats from the full tile, it keeps the existing tail estimate. ATT reads the physical copy parameters from Codegen and estimates cycles per API invocation per core. The schedule accounts for the number of invocations. This lower bound needs no new fitted coefficients.
+
+The [training, holdout, reference and outside-domain descriptors](cases-fp32-compact-loop-floor.csv) use the N protocol with fresh addresses and the normal L2 hint. The synthetic tile grid tests the lower bound independently of the full fused graph. See the [collection and evaluation commands](../../../../../tools/modeling/v35/dma/README_en.md#fp32-compact-loopmode-with-sparse-short-rows).
+
+On 3510, device measurements cover 32, 48 and 64 active cores. All 12 descriptors passed correctness checks and paired with 624 profiling records. For the 10 in-domain descriptors, the lower bound was 37.6%–71.4% of the measured MTE2 slope. The reference point was 12,229 versus 18,517 cycles. The lower bound was 140.8% of the measured slope on the packed GM control, which is why the physical pitch guard is required.

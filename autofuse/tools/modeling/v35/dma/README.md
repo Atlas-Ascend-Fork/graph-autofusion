@@ -126,3 +126,16 @@ python3 "$tool/fit_direct_store.py" "$work/samples.json" "$work/refit.json" --pl
 ## 稠密窄行普通 Load 对照
 
 `LoadAlignedDenseBulkPayload` 对应 `LOAD_NORMAL`。复用 `loop` 程序，原始三 API 对照、补充训练和冻结后留出分别用归档的 `api-controls.csv`、`extra-train.csv`、`frozen-holdout.csv`；不要用二维描述符代替硬件 LoopMode 的三轴输入。`summarize_nddma.py --samples-per-k 16` 可校验混合 API 的 launch/profile 配对并计算 K=1/2/4/10 斜率；默认仍为原 NDDMA 短窗口的 10 个有效样本。完整命令和结果见[报告](../../../../att/modeling/v35/mte2/load/results/dense-bulk-v1/report.md)。
+
+## FP32 Compact LoopMode 稀疏短行
+
+使用 [模型说明](../../../../att/modeling/v35/mte2/load/design.md#fp32-compact-loopmode-稀疏短行)中的公式，对比采集输出 `summary.json` 中每例的 `cycles_per_api`。下界只检查定义域内样本，域外对照用于确认适用条件。以仓库根目录为当前目录，使用已构建的 `att_dma_load_nddma` 和可用的 3510 device 0。
+
+```bash
+dma=autofuse/tools/modeling/v35/dma
+cases=autofuse/att/modeling/v35/mte2/load/cases-fp32-compact-loop-floor.csv
+ATT_FIXED_POOL_GIB=12 ATT_HOST_THREADS=4 bash "$dma/collect.sh" nddma "$build" "$cases" N "$lock" "$run"
+python3 "$dma/summarize_nddma.py" "$cases" "$run" "$run/summary.json"
+```
+
+`build` 为采集器的构建目录，`lock` 为执行器使用的设备锁文件，`run` 为本次新建的结果目录。

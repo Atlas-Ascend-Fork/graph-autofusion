@@ -231,6 +231,79 @@ bool IsNormalHardwareLoopLoad(const NodeInfo &node) {
          !api->template_params.empty() && api->template_params.back() == "AscendC::PaddingMode::Normal";
 }
 
+// Short FP32 rows in separate GM data blocks, with packed UB planes.
+constexpr dma_calibration_v2::Range kLoadCompactLoopFloorOuter{16, 128};
+constexpr dma_calibration_v2::Range kLoadCompactLoopFloorRows{10, 48};
+constexpr dma_calibration_v2::Range kLoadCompactLoopFloorWidth{1, dma_calibration_v2::kAlignedRowElements};
+constexpr dma_calibration_v2::Range kLoadCompactLoopFloorPitch{32, 128};
+constexpr int64_t kLoadCompactLoopFloorMinCores = 32;
+
+const codegen::DmaSpecificParams *GetSingleCompactLoadLoop(const codegen::CodegenApiParamPtr &api) {
+  const auto *dma = api == nullptr ? nullptr : std::get_if<codegen::DmaSpecificParams>(&api->specific_params);
+  if (dma == nullptr || !dma->data_copy_params.valid || !dma->loop_mode_params.valid || api->template_params.empty() ||
+      api->template_params.back() != "AscendC::PaddingMode::Compact") {
+    return nullptr;
+  }
+  const auto &loop = dma->loop_mode_params;
+  if (loop.loop_sizes.size() != 2U || !SameDmaExpr(loop.loop_sizes.back().combined_expr, af::sym::kSymbolOne) ||
+      loop.loop_src_strides.size() != 2U || loop.loop_dst_strides.size() != 2U) {
+    return nullptr;
+  }
+  return dma;
+}
+
+// A strided short row still needs one GM data block. The payload-only
+// fallback can underprice this when one instruction traverses many such rows.
+af::Status SelectCompactLoopLoadFloor(const TensorShapeInfo &shape, const NodeInfo &node, PerfOutputInfo &perf) {
+  using namespace dma_calibration_v2;
+  // Codegen retains nominal copy geometry until it emits the actual tail sizes.
+  if (node.is_cv_ub_fusion || shape.data_type != "float32" || node.bypass_input_l2 == true ||
+      shape.repeats != shape.origin_repeats) {
+    return af::SUCCESS;
+  }
+  const auto api = codegen::CodegenApiParam::TryGetNodeApiParam(node.node_ptr);
+  const auto *dma = GetSingleCompactLoadLoop(api);
+  if (dma == nullptr) {
+    return af::SUCCESS;
+  }
+  const auto &copy = dma->data_copy_params;
+  const auto &loop = dma->loop_mode_params;
+  const auto &outer = loop.loop_sizes.front().combined_expr;
+  const auto &rows = copy.block_count.combined_expr;
+  const auto &width = copy.block_len.combined_expr;
+  const auto &inner_pitch = copy.src_stride.combined_expr + width;
+  const auto &outer_pitch = loop.loop_src_strides.front().combined_expr;
+  const auto &ub_pitch = loop.loop_dst_strides.front().combined_expr;
+  const auto &zero = af::sym::kSymbolZero;
+  const auto block_elements = CreateExpr(kAlignedRowElements);
+  const auto packed_pitch = block_elements * af::sym::Ceiling(af::sym::Div(rows * width, block_elements));
+  const auto block_dim = CreateExpr("block_dim");
+  const auto outside = [&](const Expr &value, const Range &range) {
+    return af::sym::Max(zero, af::sym::Max(CreateExpr(range.lower) - value, value - CreateExpr(range.upper)));
+  };
+  Expr violation = zero;
+  for (const auto &part : {outside(outer, kLoadCompactLoopFloorOuter), outside(rows, kLoadCompactLoopFloorRows),
+                           outside(width, kLoadCompactLoopFloorWidth), outside(inner_pitch, kLoadCompactLoopFloorPitch),
+                           af::sym::Max(zero, CreateExpr(kLoadCompactLoopFloorMinCores) - block_dim),
+                           af::sym::Max(zero, rows * inner_pitch - outer_pitch),
+                           af::sym::Abs(copy.dst_stride.combined_expr), af::sym::Abs(ub_pitch - packed_pitch)}) {
+    if (af::SymbolicUtils::StaticCheckGt(part, zero) == af::TriBool::kTrue) {
+      return af::SUCCESS;
+    }
+    violation = violation + part;
+  }
+  Expr floor;
+  GE_ASSERT_SUCCESS(GetPerf(
+      {kMoveGmToUb + "SmallBlk", shape.data_type, shape.data_type, {outer * rows, block_elements}, zero}, floor));
+  auto &mte2 = perf.pipe_res.at(PipeType::AIV_MTE2);
+  const auto result = CreateExpr("load_compact_loop_floor_node");
+  TernaryOp guard(CondType::K_EQ, violation, zero, af::sym::Max(mte2, floor), mte2);
+  guard.SetVariable(result);
+  perf.ternary_ops[result] = std::move(guard);
+  mte2 = result;
+  return af::SUCCESS;
+}
+
 af::Status SelectAlignedLoopLoad(const TensorShapeInfo &shape, const NodeInfo &node, PerfOutputInfo &perf,
                                  const LoopLoadCalibration &calibration) {
   if (node.is_cv_ub_fusion || shape.data_type != "float32" || shape.data_type_size != sizeof(float) ||
@@ -993,6 +1066,7 @@ af::Status LoadApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_sh
   GE_ASSERT_SUCCESS(SelectAlignedLoopLoad(output_shapes[0], node, perf_res, kWideLoopLoad));
   GE_ASSERT_SUCCESS(SelectAlignedLoopLoad(output_shapes[0], node, perf_res, kLongLoopLoad));
   GE_ASSERT_SUCCESS(SelectAlignedLoopLoad(output_shapes[0], node, perf_res, kSparseLoopLoad));
+  GE_ASSERT_SUCCESS(SelectCompactLoopLoadFloor(output_shapes[0], node, perf_res));
   return af::SUCCESS;
 }
 

@@ -115,3 +115,16 @@ output budget. Smaller descriptors can reduce this pool parameter.
 ## Dense narrow-row ordinary Load controls
 
 `LoadAlignedDenseBulkPayload` maps to `LOAD_NORMAL`. Reuse the `loop` binary with the archived `api-controls.csv`, `extra-train.csv`, and `frozen-holdout.csv`; hardware LoopMode retains its original three-axis descriptor. `summarize_nddma.py --samples-per-k 16` validates mixed-API launch/profile pairing and fits the K=1/2/4/10 slope. Its default remains 10 measured samples for the existing short NDDMA window. See the [report](../../../../att/modeling/v35/mte2/load/results/dense-bulk-v1/report_en.md).
+
+## FP32 Compact LoopMode with sparse short rows
+
+Compare the formula in the [model note](../../../../att/modeling/v35/mte2/load/design_en.md#fp32-compact-loopmode-with-sparse-short-rows) with `cycles_per_api` in the generated `summary.json`. Check the lower bound on in-domain samples and use the controls to check eligibility. Run from the repository root with a built `att_dma_load_nddma` and an available 3510 device 0.
+
+```bash
+dma=autofuse/tools/modeling/v35/dma
+cases=autofuse/att/modeling/v35/mte2/load/cases-fp32-compact-loop-floor.csv
+ATT_FIXED_POOL_GIB=12 ATT_HOST_THREADS=4 bash "$dma/collect.sh" nddma "$build" "$cases" N "$lock" "$run"
+python3 "$dma/summarize_nddma.py" "$cases" "$run" "$run/summary.json"
+```
+
+`build` is the collector build directory, `lock` is the device lock file used by the runner, and `run` is a new output directory.
