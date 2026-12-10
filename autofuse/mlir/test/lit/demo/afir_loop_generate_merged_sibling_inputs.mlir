@@ -11,9 +11,14 @@
 // CHECK: afir.mean
 // CHECK: afir.store
 // CHECK: scf.for
-// CHECK: %[[A:[^ ]+]] = afir.cast
-// CHECK: %[[B:[^ ]+]] = afir.cast
-// CHECK: afir.maximum %[[A]], %[[B]]
+// CHECK-NOT: scf.for
+// CHECK-NOT: } {afir.axis_binding
+// CHECK: %[[LHS:[^ ]+]] = afir.load
+// CHECK-NEXT: %[[A:[^ ]+]] = afir.cast %[[LHS]]
+// CHECK-NEXT: %[[RHS:[^ ]+]] = afir.load
+// CHECK-NEXT: %[[B:[^ ]+]] = afir.cast %[[RHS]]
+// CHECK-NEXT: afir.maximum %[[A]], %[[B]]
+// CHECK-NEXT: } {afir.axis_binding = #afir.axis_binding<axis = 7, role = loop>}
 
 #desc0 = #afir.tensor_desc<role = <input>>
 #desc1 = #afir.tensor_desc<role = <output>>
