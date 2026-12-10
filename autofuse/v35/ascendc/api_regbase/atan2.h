@@ -18,146 +18,222 @@ constexpr float ATAN2_HALF_PI = 1.57079632679489661923132169163975144;
 constexpr float ATAN2_NEG_HALF_PI = 0 - ATAN2_HALF_PI;
 constexpr float ATAN2_NEG_PI = 0 - ATAN2_PI;
 
-/* atan2(y, x) 的实现：
+namespace Atan2FloatImpl {
 
-1. 如果 x > 0：
-   atan2(y, x) = atan(y/x)
+constexpr float PI_BY_8 = 0.392699081698724155f;
+constexpr float TAN_PI_BY_8 = 0.4142135623730950f;
+constexpr float PI_BY_4 = 0.78539816339744831f;
+constexpr float PI_3_BY_4 = 2.3561944901923448f;
+constexpr Reg::CastTrait CAST_B16_TO_F32 = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN, Reg::MaskMergeMode::ZEROING,
+                                            RoundMode::UNKNOWN};
+constexpr Reg::CastTrait CAST_F32_TO_B16 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
+                                            RoundMode::CAST_RINT};
 
-2. 如果 x < 0：
-   atan2(y, x) = atan(y/x) + π  (如果 y ≥ 0)
-   atan2(y, x) = atan(y/x) - π  (如果 y < 0)
+__simd_callee__ inline void TaylorSeries(Reg::RegTensor<float> &result, Reg::RegTensor<float> &input,
+                                         Reg::RegTensor<float> &add1, Reg::RegTensor<float> &add3,
+                                         Reg::RegTensor<float> &add5, Reg::RegTensor<float> &add7,
+                                         Reg::RegTensor<float> &add9, Reg::MaskReg &mask) {
+  Reg::RegTensor<float> square;
+  Reg::Mul(square, input, input, mask);
+  Reg::Duplicate(result, -1.0f / 11.0f, mask);
+  Reg::Axpy(result, square, 1.0f / 13.0f, mask);
+  Reg::MulDstAdd(result, square, add9, mask);
+  Reg::MulDstAdd(result, square, add7, mask);
+  Reg::MulDstAdd(result, square, add5, mask);
+  Reg::MulDstAdd(result, square, add3, mask);
+  Reg::MulDstAdd(result, square, add1, mask);
+  Reg::Mul(result, result, input, mask);
+}
 
-3. 如果 x == 0：
-   atan2(y, x) = π/2   (如果 y > 0)
-   atan2(y, x) = -π/2  (如果 y < 0)
-   atan2(+0, +0) = +0, atan2(-0, +0) = +π
-   atan2(+0, -0) = -0, atan2(-0, -0) = -π
-*/
+__simd_callee__ inline void AtanLT1(Reg::RegTensor<float> &result, Reg::RegTensor<float> &input,
+                                    Reg::RegTensor<float> &add1, Reg::RegTensor<float> &add3,
+                                    Reg::RegTensor<float> &add5, Reg::RegTensor<float> &add7,
+                                    Reg::RegTensor<float> &add9, Reg::MaskReg &mask) {
+  Reg::RegTensor<float> tmp0, tmp1;
+  Reg::Muls(tmp0, input, TAN_PI_BY_8, mask);
+  Reg::Adds(tmp0, tmp0, 1.0f, mask);
+  Reg::Adds(tmp1, input, -TAN_PI_BY_8, mask);
+  Reg::Div(tmp0, tmp1, tmp0, mask);
+  Reg::Abs(tmp1, tmp0, mask);
+  TaylorSeries(tmp0, tmp1, add1, add3, add5, add7, add9, mask);
+  Reg::Adds(tmp0, tmp0, PI_BY_8, mask);
+  TaylorSeries(tmp1, input, add1, add3, add5, add7, add9, mask);
+  Reg::Min(result, tmp0, tmp1, mask);
+}
 
-template <typename T>
-__aicore__ inline void Atan2PrepareRatio(__ubuf__ T *dst, __ubuf__ T *src0, __ubuf__ T *src1, uint32_t calc_cnt) {
-  constexpr uint32_t vl_size = static_cast<uint32_t>(GetVecLen() / sizeof(T));
-  uint16_t repeat_time = static_cast<uint16_t>(AscendC::CeilDivision(calc_cnt, vl_size));
-  using BitT = std::conditional_t<sizeof(T) == sizeof(uint16_t), uint16_t, uint32_t>;
-  constexpr BitT kSignClearMask =
-      sizeof(T) == sizeof(uint16_t) ? static_cast<BitT>(0x7fffU) : static_cast<BitT>(0x7fffffffU);
-  constexpr BitT kMinNormalBits =
-      sizeof(T) == sizeof(uint16_t) ? static_cast<BitT>(0x0400U) : static_cast<BitT>(0x00800000U);
-  constexpr T kSubnormalScale = sizeof(T) == sizeof(uint16_t) ? static_cast<T>(1024.0f) : static_cast<T>(16777216.0f);
+__simd_callee__ inline void Atan(Reg::RegTensor<float> &result, Reg::RegTensor<float> &input,
+                                 Reg::RegTensor<uint32_t> &signMask, Reg::RegTensor<uint32_t> &oneMask,
+                                 Reg::RegTensor<float> &threshold, Reg::RegTensor<float> &add1,
+                                 Reg::RegTensor<float> &add3, Reg::RegTensor<float> &add5, Reg::RegTensor<float> &add7,
+                                 Reg::RegTensor<float> &add9, Reg::MaskReg &mask) {
+  Reg::RegTensor<float> absValue, tmp0, tmp1, sign;
+  Reg::And((Reg::RegTensor<uint32_t> &)sign, (Reg::RegTensor<uint32_t> &)input, signMask, mask);
+  Reg::Or((Reg::RegTensor<uint32_t> &)sign, (Reg::RegTensor<uint32_t> &)sign, oneMask, mask);
+  Reg::Abs(absValue, input, mask);
+  Reg::Min(absValue, absValue, threshold, mask);
+  Reg::Adds(tmp0, absValue, -1.0f, mask);
+  Reg::Adds(tmp1, absValue, 1.0f, mask);
+  Reg::Div(tmp0, tmp0, tmp1, mask);
+  Reg::Abs(tmp1, tmp0, mask);
+  AtanLT1(tmp0, tmp1, add1, add3, add5, add7, add9, mask);
+  Reg::Adds(tmp0, tmp0, PI_BY_4, mask);
+  AtanLT1(tmp1, absValue, add1, add3, add5, add7, add9, mask);
+  Reg::Min(result, tmp0, tmp1, mask);
+  Reg::Mul(result, result, sign, mask);
+}
 
-  MicroAPI::RegTensor<T> x_reg, y_reg, ratio_reg, scaled_x_reg, scaled_y_reg, scaled_ratio_reg;
-  MicroAPI::RegTensor<BitT> x_abs_bits, y_abs_bits, clear_sign_mask_reg, min_normal_bits_reg;
-  MicroAPI::MaskReg mask, x_subnormal_mask, y_subnormal_mask, x_nonzero_mask, y_nonzero_mask, subnormal_pair_mask;
-  MicroAPI::MaskReg full_mask = MicroAPI::CreateMask<uint8_t>();
-  MicroAPI::Duplicate(clear_sign_mask_reg, kSignClearMask, full_mask);
-  MicroAPI::Duplicate(min_normal_bits_reg, kMinNormalBits, full_mask);
+__simd_callee__ inline void PostProcessInf(Reg::RegTensor<float> &result, Reg::RegTensor<float> &y,
+                                           Reg::RegTensor<float> &x, Reg::RegTensor<uint32_t> &signMask,
+                                           Reg::RegTensor<float> &quarterPi, Reg::RegTensor<float> &negQuarterPi,
+                                           Reg::RegTensor<float> &threeQuarterPi,
+                                           Reg::RegTensor<float> &negThreeQuarterPi, Reg::MaskReg &yNegative,
+                                           Reg::MaskReg &mask) {
+  Reg::MaskReg yPositiveInf, yNegativeInf, xPositiveInf, xNegativeInf, selected;
+  Reg::CompareScalar<float, CMPMODE::EQ>(yPositiveInf, y, __builtin_inff(), mask);
+  Reg::CompareScalar<float, CMPMODE::EQ>(yNegativeInf, y, -__builtin_inff(), mask);
+  Reg::CompareScalar<float, CMPMODE::EQ>(xPositiveInf, x, __builtin_inff(), mask);
+  Reg::CompareScalar<float, CMPMODE::EQ>(xNegativeInf, x, -__builtin_inff(), mask);
+  Reg::MaskAnd(selected, yNegative, xPositiveInf, mask);
+  Reg::Select(result, (Reg::RegTensor<float> &)signMask, result, selected);
+  Reg::MaskAnd(selected, yPositiveInf, xPositiveInf, mask);
+  Reg::Select(result, quarterPi, result, selected);
+  Reg::MaskAnd(selected, yNegativeInf, xPositiveInf, mask);
+  Reg::Select(result, negQuarterPi, result, selected);
+  Reg::MaskAnd(selected, yPositiveInf, xNegativeInf, mask);
+  Reg::Select(result, threeQuarterPi, result, selected);
+  Reg::MaskAnd(selected, yNegativeInf, xNegativeInf, mask);
+  Reg::Select(result, negThreeQuarterPi, result, selected);
+}
 
-  for (uint16_t i = 0U; i < repeat_time; ++i) {
-    mask = MicroAPI::UpdateMask<T>(calc_cnt);
-    MicroAPI::LoadAlign(x_reg, src0 + i * vl_size);
-    MicroAPI::LoadAlign(y_reg, src1 + i * vl_size);
-    MicroAPI::Div(ratio_reg, y_reg, x_reg, mask);
+__simd_callee__ inline void PostProcess(Reg::RegTensor<float> &result, Reg::RegTensor<float> &y,
+                                        Reg::RegTensor<float> &x, Reg::RegTensor<uint32_t> &signMask,
+                                        Reg::RegTensor<uint32_t> &oneMask, Reg::RegTensor<float> &zero,
+                                        Reg::RegTensor<float> &pi, Reg::RegTensor<float> &negPi,
+                                        Reg::RegTensor<float> &halfPi, Reg::RegTensor<float> &negHalfPi,
+                                        Reg::RegTensor<float> &quarterPi, Reg::RegTensor<float> &negQuarterPi,
+                                        Reg::RegTensor<float> &threeQuarterPi, Reg::RegTensor<float> &negThreeQuarterPi,
+                                        Reg::MaskReg &mask) {
+  Reg::RegTensor<float> sign;
+  Reg::MaskReg yZero, yNegative, yPositiveZero, yNegativeZero;
+  Reg::MaskReg xZero, xNegative, xPositive, xNegativeZero, selected;
+  Reg::CompareScalar<float, CMPMODE::EQ>(yZero, y, 0.0f, mask);
+  Reg::And((Reg::RegTensor<uint32_t> &)sign, (Reg::RegTensor<uint32_t> &)y, signMask, mask);
+  Reg::Or((Reg::RegTensor<uint32_t> &)sign, (Reg::RegTensor<uint32_t> &)sign, oneMask, mask);
+  Reg::CompareScalar<float, CMPMODE::EQ>(yNegative, sign, -1.0f, mask);
+  Reg::MaskAnd(yNegativeZero, yZero, yNegative, mask);
+  Reg::MaskXor(yPositiveZero, yZero, yNegativeZero, mask);
+  Reg::CompareScalar<float, CMPMODE::EQ>(xZero, x, 0.0f, mask);
+  Reg::And((Reg::RegTensor<uint32_t> &)sign, (Reg::RegTensor<uint32_t> &)x, signMask, mask);
+  Reg::Or((Reg::RegTensor<uint32_t> &)sign, (Reg::RegTensor<uint32_t> &)sign, oneMask, mask);
+  Reg::CompareScalar<float, CMPMODE::EQ>(xNegative, sign, -1.0f, mask);
+  Reg::MaskNot(xPositive, xNegative, mask);
+  Reg::MaskAnd(xNegativeZero, xZero, xNegative, mask);
 
-    // Scale two nonzero subnormals together before division. Their ratio is
-    // invariant, while the scaled operands are normal IEEE-754 values.
-    MicroAPI::And(x_abs_bits, (MicroAPI::RegTensor<BitT> &)x_reg, clear_sign_mask_reg, mask);
-    MicroAPI::And(y_abs_bits, (MicroAPI::RegTensor<BitT> &)y_reg, clear_sign_mask_reg, mask);
-    MicroAPI::Compares<BitT, CMPMODE::LT>(x_subnormal_mask, x_abs_bits, kMinNormalBits, mask);
-    MicroAPI::Compares<BitT, CMPMODE::LT>(y_subnormal_mask, y_abs_bits, kMinNormalBits, mask);
-    MicroAPI::Compares<BitT, CMPMODE::NE>(x_nonzero_mask, x_abs_bits, static_cast<BitT>(0), mask);
-    MicroAPI::Compares<BitT, CMPMODE::NE>(y_nonzero_mask, y_abs_bits, static_cast<BitT>(0), mask);
-    MicroAPI::MaskAnd(x_subnormal_mask, x_subnormal_mask, x_nonzero_mask, mask);
-    MicroAPI::MaskAnd(y_subnormal_mask, y_subnormal_mask, y_nonzero_mask, mask);
-    MicroAPI::MaskAnd(subnormal_pair_mask, x_subnormal_mask, y_subnormal_mask, mask);
-    MicroAPI::Muls(scaled_x_reg, x_reg, kSubnormalScale, subnormal_pair_mask);
-    MicroAPI::Muls(scaled_y_reg, y_reg, kSubnormalScale, subnormal_pair_mask);
-    MicroAPI::Div(scaled_ratio_reg, scaled_y_reg, scaled_x_reg, subnormal_pair_mask);
-    MicroAPI::Select(ratio_reg, scaled_ratio_reg, ratio_reg, subnormal_pair_mask);
-    MicroAPI::StoreAlign(dst + i * vl_size, ratio_reg, mask);
-  }
+  Reg::MaskAnd(selected, yNegative, xNegativeZero, mask);
+  Reg::Select(result, negHalfPi, result, selected);
+  Reg::MaskNot(selected, yNegative, mask);
+  Reg::MaskAnd(selected, selected, xNegativeZero, mask);
+  Reg::Select(result, halfPi, result, selected);
+  Reg::MaskAnd(selected, yNegativeZero, xNegative, mask);
+  Reg::Select(result, negPi, result, selected);
+  Reg::MaskAnd(selected, yNegativeZero, xPositive, mask);
+  Reg::Select(result, (Reg::RegTensor<float> &)signMask, result, selected);
+  Reg::MaskAnd(selected, yPositiveZero, xNegative, mask);
+  Reg::Select(result, pi, result, selected);
+  Reg::MaskAnd(selected, yPositiveZero, xPositive, mask);
+  Reg::Select(result, zero, result, selected);
+
+  PostProcessInf(result, y, x, signMask, quarterPi, negQuarterPi, threeQuarterPi, negThreeQuarterPi, yNegative, mask);
+}
+
+__simd_callee__ inline void InitPostProcessConstants(Reg::RegTensor<float> &zero, Reg::RegTensor<float> &pi,
+                                                     Reg::RegTensor<float> &negPi, Reg::RegTensor<float> &halfPi,
+                                                     Reg::RegTensor<float> &negHalfPi, Reg::RegTensor<float> &quarterPi,
+                                                     Reg::RegTensor<float> &negQuarterPi,
+                                                     Reg::RegTensor<float> &threeQuarterPi,
+                                                     Reg::RegTensor<float> &negThreeQuarterPi) {
+  Reg::Duplicate(zero, 0.0f);
+  Reg::Duplicate(pi, ATAN2_PI);
+  Reg::Duplicate(negPi, ATAN2_NEG_PI);
+  Reg::Duplicate(halfPi, ATAN2_HALF_PI);
+  Reg::Duplicate(negHalfPi, ATAN2_NEG_HALF_PI);
+  Reg::Duplicate(quarterPi, PI_BY_4);
+  Reg::Duplicate(negQuarterPi, -PI_BY_4);
+  Reg::Duplicate(threeQuarterPi, PI_3_BY_4);
+  Reg::Duplicate(negThreeQuarterPi, -PI_3_BY_4);
+}
+
+__simd_callee__ inline void AdjustQuadrant(Reg::RegTensor<float> &result, Reg::RegTensor<float> &y,
+                                           Reg::RegTensor<float> &x, Reg::RegTensor<float> &pi,
+                                           Reg::RegTensor<float> &negPi, Reg::RegTensor<float> &zero,
+                                           Reg::MaskReg &mask) {
+  Reg::MaskReg xNegative, yNonNegative, selected;
+  Reg::RegTensor<float> adjust;
+  Reg::CompareScalar<float, CMPMODE::LT>(xNegative, x, 0.0f, mask);
+  Reg::CompareScalar<float, CMPMODE::GE>(yNonNegative, y, 0.0f, mask);
+  Reg::MaskAnd(selected, yNonNegative, xNegative, mask);
+  Reg::Select(adjust, pi, zero, selected);
+  Reg::MaskNot(yNonNegative, yNonNegative, mask);
+  Reg::MaskAnd(selected, yNonNegative, xNegative, mask);
+  Reg::Select(adjust, negPi, adjust, selected);
+  Reg::Add(result, result, adjust, mask);
 }
 
 template <typename T>
-__aicore__ inline void AtanPostProcess(__ubuf__ T *dst, __ubuf__ T *src0, __ubuf__ T *src1, __ubuf__ T *src_atan,
-                                       uint32_t calc_cnt) {
-  uint32_t vl_size = static_cast<uint32_t>(GetVecLen() / sizeof(T));
-  uint16_t repeat_time = static_cast<uint16_t>(AscendC::CeilDivision(calc_cnt, vl_size));
-
-  using BitT = std::conditional_t<sizeof(T) == sizeof(uint16_t), uint16_t, uint32_t>;
-  MicroAPI::RegTensor<T> src0_reg, src1_reg, atan_reg, half_PI_reg, neg_half_PI_reg, PI_reg, neg_PI_reg;
-  MicroAPI::RegTensor<T> dst_reg, pi_by_y_sign_reg, zero_case_reg;
-  MicroAPI::RegTensor<BitT> sign_mask_reg, x_sign_reg, y_sign_reg;
-  MicroAPI::MaskReg full_mask, dst_mask, x_zero_mask, y_zero_mask, x_negative_mask;
-  MicroAPI::MaskReg x_negative_sign_mask, y_negative_sign_mask, x_negative_y_zero_mask;
-  full_mask = MicroAPI::CreateMask<uint8_t>();
-  if constexpr (sizeof(T) == sizeof(uint16_t)) {
-    MicroAPI::Duplicate(sign_mask_reg, static_cast<BitT>(0x8000U), full_mask);
-  } else {
-    MicroAPI::Duplicate(sign_mask_reg, static_cast<BitT>(0x80000000U), full_mask);
-  }
-  MicroAPI::Duplicate(half_PI_reg, ATAN2_HALF_PI, full_mask);
-  MicroAPI::Duplicate(neg_half_PI_reg, ATAN2_NEG_HALF_PI, full_mask);
-  MicroAPI::Duplicate(PI_reg, ATAN2_PI, full_mask);
-  MicroAPI::Duplicate(neg_PI_reg, ATAN2_NEG_PI, full_mask);
-
-  MicroAPI::MaskReg mask;
-  // mainBlock
-  for (uint16_t i = 0U; i < repeat_time; ++i) {
-    mask = AscendC::MicroAPI::UpdateMask<T>(calc_cnt);
-    MicroAPI::LoadAlign(src0_reg, src0 + i * vl_size);
-    MicroAPI::LoadAlign(src1_reg, src1 + i * vl_size);
-    MicroAPI::LoadAlign(atan_reg, src_atan + i * vl_size);
-
-    // 按照 y >= 0 或 y < 0 填充 PI 寄存器。
-    MicroAPI::Compares<T, CMPMODE::GE>(dst_mask, src1_reg, (T)0.0, mask);
-    MicroAPI::Select(dst_reg, PI_reg, neg_PI_reg, dst_mask);
-    // atan结果与PI寄存器相加
-    MicroAPI::Add(dst_reg, dst_reg, atan_reg, mask);
-
-    // x > 0时，atan2(y, x) = atan(y/x)，否则与PI寄存器相加
-    MicroAPI::Compares<T, CMPMODE::GT>(dst_mask, src0_reg, (T)0.0, mask);
-    MicroAPI::Select(dst_reg, atan_reg, dst_reg, dst_mask);
-
-    // Preserve IEEE-754 signed-zero behavior. Numerical comparisons alone
-    // cannot distinguish +0 from -0, so inspect the sign bits explicitly.
-    MicroAPI::And(x_sign_reg, (MicroAPI::RegTensor<BitT> &)src0_reg, sign_mask_reg, mask);
-    MicroAPI::And(y_sign_reg, (MicroAPI::RegTensor<BitT> &)src1_reg, sign_mask_reg, mask);
-    MicroAPI::Compares<BitT, CMPMODE::NE>(x_negative_sign_mask, x_sign_reg, static_cast<BitT>(0), mask);
-    MicroAPI::Compares<BitT, CMPMODE::NE>(y_negative_sign_mask, y_sign_reg, static_cast<BitT>(0), mask);
-    MicroAPI::Compares<T, CMPMODE::EQ>(x_zero_mask, src0_reg, (T)0.0, mask);
-    MicroAPI::Compares<T, CMPMODE::EQ>(y_zero_mask, src1_reg, (T)0.0, mask);
-
-    // For x < 0 and y = +/-0, use y's sign to select +/-pi.
-    MicroAPI::Select(pi_by_y_sign_reg, neg_PI_reg, PI_reg, y_negative_sign_mask);
-    MicroAPI::Compares<T, CMPMODE::LT>(x_negative_mask, src0_reg, (T)0.0, mask);
-    MicroAPI::MaskAnd(x_negative_y_zero_mask, x_negative_mask, y_zero_mask, mask);
-    MicroAPI::Select(dst_reg, pi_by_y_sign_reg, dst_reg, x_negative_y_zero_mask);
-
-    // Handle x == 0. y > 0 maps to +pi/2 and y < 0 maps to -pi/2.
-    MicroAPI::Compares<T, CMPMODE::GT>(dst_mask, src1_reg, (T)0.0, mask);
-    MicroAPI::Select(atan_reg, half_PI_reg, atan_reg, dst_mask);
-
-    // y < 0 时，atan2(y, x) = -pi/2。
-    MicroAPI::Compares<T, CMPMODE::LT>(dst_mask, src1_reg, (T)0.0, mask);
-    MicroAPI::Select(atan_reg, neg_half_PI_reg, atan_reg, dst_mask);
-
-    // For x = +/-0 and y = +/-0, select signed y-zero when x is +0;
-    // select signed pi when x is -0.
-    MicroAPI::Select(zero_case_reg, pi_by_y_sign_reg, src1_reg, x_negative_sign_mask);
-    MicroAPI::Select(atan_reg, zero_case_reg, atan_reg, y_zero_mask);
-    MicroAPI::Select(dst_reg, atan_reg, dst_reg, x_zero_mask);
-
-    MicroAPI::StoreAlign(dst + i * vl_size, dst_reg, mask);
+__simd_vf__ inline void Compute(__ubuf__ T *dst, __ubuf__ T *src0, __ubuf__ T *src1, uint32_t count,
+                                uint16_t repeatTimes) {
+  constexpr uint32_t vlSize = static_cast<uint32_t>(GetVecLen() / sizeof(float));
+  Reg::RegTensor<uint32_t> signMask, oneMask;
+  Reg::RegTensor<float> threshold, add1, add3, add5, add7, add9;
+  Reg::RegTensor<float> zero, pi, negPi, halfPi, negHalfPi, quarterPi, negQuarterPi, threeQuarterPi, negThreeQuarterPi;
+  Reg::Duplicate(signMask, 0x80000000U);
+  Reg::Duplicate(oneMask, 0x3f800000U);
+  Reg::Duplicate(threshold, 10000000.0f);
+  Reg::Duplicate(add1, 1.0f);
+  Reg::Duplicate(add3, -1.0f / 3.0f);
+  Reg::Duplicate(add5, 1.0f / 5.0f);
+  Reg::Duplicate(add7, -1.0f / 7.0f);
+  Reg::Duplicate(add9, 1.0f / 9.0f);
+  InitPostProcessConstants(zero, pi, negPi, halfPi, negHalfPi, quarterPi, negQuarterPi, threeQuarterPi,
+                           negThreeQuarterPi);
+  for (uint16_t index = 0; index < repeatTimes; ++index) {
+    Reg::MaskReg mask = Reg::UpdateMask<float>(count);
+    Reg::RegTensor<float> x, y, ratio, result;
+    if constexpr (std::is_same_v<T, float>) {
+      Reg::LoadAlign(x, src0 + index * vlSize);
+      Reg::LoadAlign(y, src1 + index * vlSize);
+    } else {
+      Reg::RegTensor<T> xInput, yInput;
+      Reg::LoadAlign<T, Reg::LoadDist::DIST_UNPACK_B16>(xInput, src0 + index * vlSize);
+      Reg::LoadAlign<T, Reg::LoadDist::DIST_UNPACK_B16>(yInput, src1 + index * vlSize);
+      Reg::Cast<float, T, CAST_B16_TO_F32>(x, xInput, mask);
+      Reg::Cast<float, T, CAST_B16_TO_F32>(y, yInput, mask);
+    }
+    Reg::Div(ratio, y, x, mask);
+    Atan(result, ratio, signMask, oneMask, threshold, add1, add3, add5, add7, add9, mask);
+    AdjustQuadrant(result, y, x, pi, negPi, zero, mask);
+    PostProcess(result, y, x, signMask, oneMask, zero, pi, negPi, halfPi, negHalfPi, quarterPi, negQuarterPi,
+                threeQuarterPi, negThreeQuarterPi, mask);
+    if constexpr (std::is_same_v<T, float>) {
+      Reg::StoreAlign(dst + index * vlSize, result, mask);
+    } else {
+      Reg::RegTensor<T> output;
+      Reg::Cast<T, float, CAST_F32_TO_B16>(output, result, mask);
+      Reg::StoreAlign<T, Reg::StoreDist::DIST_PACK_B32>(dst + index * vlSize, output, mask);
+    }
   }
 }
+}  // namespace Atan2FloatImpl
 
 template <typename T>
 __aicore__ inline void Atan2Extend(const LocalTensor<T> &dst, const LocalTensor<T> &src0, const LocalTensor<T> &src1,
                                    AscendC::LocalTensor<uint8_t> &tmp_buf, const uint32_t calc_cnt) {
-  VF_CALL<Atan2PrepareRatio<T>>((__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src0.GetPhyAddr(),
-                                (__ubuf__ T *)src1.GetPhyAddr(), calc_cnt);
-  AscendC::Atan(dst, dst, tmp_buf, calc_cnt);
-  VF_CALL<AtanPostProcess<T>>((__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src0.GetPhyAddr(),
-                              (__ubuf__ T *)src1.GetPhyAddr(), (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
+  static_assert(AscendC::SupportType<T, half, float, bfloat16_t>(),
+                "Atan2Extend only supports half, float and bfloat16_t on current device!");
+  (void)tmp_buf;
+  constexpr uint32_t vl_size = static_cast<uint32_t>(GetVecLen() / sizeof(float));
+  uint16_t repeat_time = static_cast<uint16_t>(AscendC::CeilDivision(calc_cnt, vl_size));
+  VF_CALL<Atan2FloatImpl::Compute<T>>((__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src0.GetPhyAddr(),
+                                      (__ubuf__ T *)src1.GetPhyAddr(), calc_cnt, repeat_time);
 }
 #endif
