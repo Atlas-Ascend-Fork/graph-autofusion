@@ -249,7 +249,7 @@ graphStatus OperatorImpl::GetInputConstData(const uint32_t idx, ConstGeTensorPtr
   GE_CHECK_NOTNULL(in_data_anchor);
   const auto out_data_anchor = in_data_anchor->GetPeerOutAnchor();
   if (out_data_anchor == nullptr) {
-    GELOGW("[Check][op: %s][Param:out_data_anchor] is null, idx : %u.", GetName().c_str(), idx);
+    GELOGW("[Check][op: %s][Param:out_data_anchor] is null, idx: %u.", GetName().c_str(), idx);
     return ge::PARAM_INVALID;
   }
   auto peer_node = out_data_anchor->GetOwnerNode();

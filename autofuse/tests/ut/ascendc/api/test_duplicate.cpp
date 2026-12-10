@@ -89,6 +89,50 @@ class TestApiDuplicateUT : public testing::Test {
     AscendC::GmFree(param.y);
     AscendC::GmFree(param.src);
   }
+
+  // 目的地容量大于本次要填的元素数：只有 `[offset, offset + size)` 能变。
+  //
+  // 上面那些用例的缓冲区都按 `size` 分配，`dst.GetSize()` 与 `size` 恰好相等，
+  // 因此分辨不出「按 GetSize 填」和「按 size 填」。8 位重载曾经取的是 `dst.GetSize()`，
+  // 会把 `size` 之后（子视图下还包括偏移之前剩下的）元素一起抹成同一个值——AF 侧按行 /
+  // 按元素填一段时依赖的正是 count 语义，所以这里单独钉一条。
+  template <typename T>
+  static void DuplicateRangeTest(uint32_t capacity, uint32_t offset, uint32_t size) {
+    DuplicateInputParam<T> param{};
+    param.size = capacity;
+    param.y = (T *)AscendC::GmAlloc(sizeof(T) * capacity);
+    param.src = (T *)AscendC::GmAlloc(sizeof(T));
+    param.src[0] = (T)0xDE;
+
+    auto kernel = [&param, offset, size]() {
+      TPipe tpipe;
+      TBuf<TPosition::VECCALC> ybuf, tmp;
+      tpipe.InitBuffer(ybuf, sizeof(T) * param.size);
+      tpipe.InitBuffer(tmp, TMP_UB_SIZE);
+
+      LocalTensor<T> l_y = ybuf.Get<T>();
+      LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
+
+      // 整块先清零，再只填 [offset, offset + size)：区间内应为 src，区间外必须还是 0。
+      Duplicate(l_y, (T)0, param.size, l_tmp);
+      Duplicate(l_y[offset], param.src[0], size, l_tmp);
+      UbToGm(param.y, l_y, param.size);
+    };
+
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+
+    uint32_t diff_count = 0;
+    for (uint32_t i = 0; i < param.size; i++) {
+      const T expected = (i >= offset && i < offset + size) ? param.src[0] : (T)0;
+      if (!DefaultCompare(param.y[i], expected)) {
+        diff_count++;
+      }
+    }
+    EXPECT_EQ(diff_count, 0);
+    AscendC::GmFree(param.y);
+    AscendC::GmFree(param.src);
+  }
 };
 
 TEST_F(TestApiDuplicateUT, Duplicate_int64_1BLK) {
@@ -225,5 +269,24 @@ TEST_F(TestApiDuplicateUT, Duplicate_s8_LT_MAX) {
   DuplicateTest<int8_t>(((MAX_REPEAT_NUM - 1) * ONE_REPEAT_BYTE_SIZE + (ONE_REPEAT_BYTE_SIZE - ONE_BLK_SIZE) +
                          (ONE_BLK_SIZE - sizeof(int8_t))) /
                         sizeof(int8_t));
+}
+
+// 从偏移 0 起只填 capacity 的一部分：`size` 之后的元素不能被写。
+TEST_F(TestApiDuplicateUT, Duplicate_u8_SIZE_LT_CAPACITY) {
+  DuplicateRangeTest<uint8_t>(128, 0, 16);
+}
+
+// 从缓冲中间的偏移起只填一段（AF 逐行 / 逐元素填一段就是这个形态）。
+TEST_F(TestApiDuplicateUT, Duplicate_u8_SIZE_LT_CAPACITY_WITH_OFFSET) {
+  DuplicateRangeTest<uint8_t>(128, 32, 16);
+}
+
+// i8 重载一直是 count 语义，这两条钉住两侧对齐后行为不变。
+TEST_F(TestApiDuplicateUT, Duplicate_s8_SIZE_LT_CAPACITY) {
+  DuplicateRangeTest<int8_t>(128, 0, 16);
+}
+
+TEST_F(TestApiDuplicateUT, Duplicate_s8_SIZE_LT_CAPACITY_WITH_OFFSET) {
+  DuplicateRangeTest<int8_t>(128, 32, 16);
 }
 }  // namespace af

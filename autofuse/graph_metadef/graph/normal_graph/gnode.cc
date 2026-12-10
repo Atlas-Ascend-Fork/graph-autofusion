@@ -1027,8 +1027,8 @@ graphStatus GNode::GetALLSubgraphs(std::vector<GraphPtr> &graph_list) const {
 
   const auto root_graph = GraphUtils::FindRootGraph(node_ptr->GetOwnerComputeGraph());
   if (root_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E19999", "Failed to find root graph from node %s ", node_ptr->GetName().c_str());
-    GELOGE(GRAPH_FAILED, "[Get][RootGraph] Failed to find root graph from node %s ", node_ptr->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Failed to find root graph from node %s", node_ptr->GetName().c_str());
+    GELOGE(GRAPH_FAILED, "[Get][RootGraph] Failed to find root graph from node %s", node_ptr->GetName().c_str());
     return GRAPH_FAILED;
   }
   const std::vector<ComputeGraphPtr> sub_graphs = root_graph->GetAllSubgraphs();

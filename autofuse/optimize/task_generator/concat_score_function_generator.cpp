@@ -12,13 +12,15 @@
 
 #include "ascgraph_info_complete.h"
 #include "ascir_utils.h"
+#include "common_utils.h"
 
 namespace optimize {
 ConcatScoreFunctionGenerator::ConcatScoreFunctionGenerator(const ascir::HintGraph &graph, af::AscNodePtr concat_node,
                                                            uint32_t concat_dim)
     : graph_(&graph), concat_node_(std::move(concat_node)), concat_dim_(concat_dim) {}
 
-Status ConcatScoreFunctionGenerator::Generate(std::string &score_func) {
+Status ConcatScoreFunctionGenerator::Generate(std::string &score_func, int32_t unaligned_score) {
+  unaligned_score_ = unaligned_score;
   ss_ << "int32_t CalcScore(const AutofuseTilingData &tiling_data) {" << std::endl;
   if (::ascir::utils::UseSmallTailConcatApi(*concat_node_)) {
     GenerateReturnValue(1);
@@ -103,7 +105,7 @@ Status ConcatScoreFunctionGenerator::TryGetScoreByConstExpr(int32_t &score) {
   }
   // concat dim之后的dim全为const, 不满足对齐率则为不对齐
   if (stride_.IsConstExpr()) {
-    score = -1;
+    score = unaligned_score_;
     GELOGI("aligned = %u/%u, did not reach aligned threshold", num_aligned, concat_dim_size);
     return ASCCOMMON_SUC;
   }
@@ -143,7 +145,7 @@ Status ConcatScoreFunctionGenerator::GenerateForUnaligned() {
   ss_ << "    if (already_unaligned || (stride * concat_dims[i] % 32) != 0) {" << std::endl;
   ss_ << "      num_unaligned += concat_dims[i];" << std::endl;
   ss_ << "      already_unaligned = true;" << std::endl;
-  ss_ << "      if (num_unaligned >= max_unaligned) { return -1; }" << std::endl;
+  ss_ << "      if (num_unaligned >= max_unaligned) { return " << unaligned_score_ << "; }" << std::endl;
   ss_ << "    }" << std::endl;
   ss_ << "  }" << std::endl;
   ss_ << "  return 1;" << std::endl;
@@ -161,8 +163,8 @@ Status ConcatScoreFunctionGenerator::GenerateForCheckSmallTail(std::string &scor
     return ASCCOMMON_SUC;
   }
 
-  // 该模板必然为第2个result的第0个group
-  const auto &tiling_data = "tiling_data.graph0_result2_g0_tiling_data";
+  // 该模板为动态小尾轴模板，所在 result 的序号随拆分 Concat 模板是否存在而变化，
+  // tiling data 路径由 ATT 按占位符绑定到本 result 的 group
   std::vector<std::pair<af::Expression, af::Expression>> replacements;
   SizeVarSet original_var_set;
   AscGraphInfoComplete::AppendOriginalSizeVar(*graph_, original_var_set);
@@ -173,7 +175,7 @@ Status ConcatScoreFunctionGenerator::GenerateForCheckSmallTail(std::string &scor
   }
 
   auto dst_cols = concat_node_->outputs[0].attr.repeats[concat_dim_] * elt_num_after_concat_dim_;
-  ss_ << "  const auto &t = " << tiling_data << ";" << std::endl;
+  ss_ << "  const auto &t = tiling_data." << ascgen_utils::kGroupTilingDataPlaceholder << ";" << std::endl;
   ss_ << "  auto stride = static_cast<int64_t>(" << stride_.Replace(replacements).Str().get() << ");" << std::endl;
   ss_ << "  if (stride % 32 == 0) { return -1; }" << std::endl;
   ss_ << "  auto dst_cols = " << dst_cols.Replace(replacements).Str().get() << ";" << std::endl;

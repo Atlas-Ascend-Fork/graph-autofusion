@@ -205,7 +205,7 @@ bool LowerPayload(const SuperKernelBaseNode &node, const SuperKernelOptionsManag
       kernel.attributes, SkTaskAttributeId::KERNEL_EFFECTIVE_DEBUG_OPTIONS,
       BuildDebugOptions(options, kernelInfo, disableDcciList, dcciBeforeList, dcciAfterList, crossCoreSyncCheck));
   if (kernelInfo.resolvedNum != splitBinCount) {
-    SK_LOGW("mismatch num between sub sk registered and sk option, funcName: %s, registered: %u,option: %u",
+    SK_LOGW("mismatch num between sub sk registered and sk option, funcName: %s, registered: %u, option: %u",
             kernelInfo.funcName.c_str(), kernelInfo.resolvedNum, splitBinCount);
   }
   kernel.functions.reserve(splitBinCount);

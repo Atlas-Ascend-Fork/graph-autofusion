@@ -60,7 +60,7 @@ void TracingRecorder::Initialize() {
   attr.exitSave = true;  // 退出进程时落盘
   attr.msgSize = kMaxAtracingProfilingMsgSize;
   attr.msgNum = kMaxAtracingProfilingRecordNum;
-  GELOGD("Init trace recorder:exitSave[%d], msgSize[%d], msgNum[%d]", attr.exitSave, attr.msgSize, attr.msgNum);
+  GELOGD("Init trace recorder: exitSave[%d], msgSize[%d], msgNum[%d]", attr.exitSave, attr.msgSize, attr.msgNum);
   auto handle = AtraceCreateWithAttr(TracerType::TRACER_TYPE_SCHEDULE, handle_name.c_str(), &attr);
   std::string event_name =
       std::string(kGeFinalizeEventName)

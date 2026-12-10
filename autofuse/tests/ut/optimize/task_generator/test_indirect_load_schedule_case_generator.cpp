@@ -6729,6 +6729,67 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, DualGatherL2DegradesToL3AndResetsCha
       << "degraded store must not keep the L2-phase seeding (native-L3 equivalence).";
 }
 
+TEST(IndirectLoadScheduleCaseGeneratorTest, DualGatherUbMergeNoReduceUsesSolvableTile) {
+  // [L3 UB 归并无共享 Reduce·可求解 tile] 未设平台时 CanEmitSimtScalar 恒 false → l2_structural=false
+  // → 候选为原生 L3（boundary=rank-1：outer=行批、inner=尾轴）。codegen 对该形态逐 tile 调用
+  // （actual_size = k × R），固定单行 tile 会使每核按行循环——SIMT VF_CALL 与输出链的向量发射
+  // 逐行重复（baize rand_fuzz_0017：每核 1299 次 3 元素调用，ratio 0.2）。tile 行数须交调度期
+  // 按 UB 容量求解：TemplateAxes 不预建 tile 轴（与 AR post-Reduce / 边界化同款）
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  auto graphs = GenerateDualGatherCases();
+  const auto simt_iter = std::find_if(graphs.begin(), graphs.end(), [](const af::AscGraph &candidate) {
+    const auto il0 = candidate.FindNode("dual_indirect_load0");
+    return il0 != nullptr && ascir::GetTemplateIdOrDefault(*il0) == ascir::TemplateId::kIndirectLoadSimt;
+  });
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto il0 = simt_iter->FindNode("dual_indirect_load0");
+  ASSERT_NE(il0, nullptr);
+  EXPECT_TRUE(ascgen_utils::indirect_load::IsSimtFusedPrimary(il0));
+  EXPECT_FALSE(ascgen_utils::indirect_load::GetSimtFusedMergeInfo(il0).register_merge);
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(il0, axes), af::SUCCESS);
+  EXPECT_EQ(axes.tile_outer_axis, af::kIdNone);
+  EXPECT_EQ(axes.tile_inner_axis, af::kIdNone);
+  ExpectAxisNames(*simt_iter, {axes.outer_axis}, {"z2"});
+  ExpectAxisNames(*simt_iter, {axes.inner_axis}, {"z3"});
+  // 成员共享同一模板轴表（无预建 tile 轴）
+  const auto il1 = simt_iter->FindNode("dual_indirect_load1");
+  ASSERT_NE(il1, nullptr);
+  ascgen_utils::indirect_load::TemplateAxes axes1;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(il1, axes1), af::SUCCESS);
+  EXPECT_EQ(axes1.tile_outer_axis, af::kIdNone);
+  EXPECT_EQ(axes1.tile_inner_axis, af::kIdNone);
+  EXPECT_EQ(axes1.outer_axis, axes.outer_axis);
+  EXPECT_EQ(axes1.inner_axis, axes.inner_axis);
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, DualGatherRegisterMergeKeepsFixedTile) {
+  // [L2 寄存器归并] 整核一次调用、不依赖向量化视图：boundary=输出 rank 与固定 tile inner=1
+  // 保持原语义，不随 L3 可求解 tile 改动
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  auto graphs = GenerateDualGatherCases();
+  const auto simt_iter = std::find_if(graphs.begin(), graphs.end(), [](const af::AscGraph &candidate) {
+    const auto il0 = candidate.FindNode("dual_indirect_load0");
+    return il0 != nullptr && ascir::GetTemplateIdOrDefault(*il0) == ascir::TemplateId::kIndirectLoadSimt;
+  });
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto il0 = simt_iter->FindNode("dual_indirect_load0");
+  ASSERT_NE(il0, nullptr);
+  EXPECT_TRUE(ascgen_utils::indirect_load::GetSimtFusedMergeInfo(il0).register_merge);
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(il0, axes), af::SUCCESS);
+  EXPECT_NE(axes.tile_outer_axis, af::kIdNone);
+  EXPECT_NE(axes.tile_inner_axis, af::kIdNone);
+  ExpectFixedTileSplit(*simt_iter, axes.outer_axis);
+}
+
 TEST(IndirectLoadScheduleCaseGeneratorTest, SimtSeedingAfterPlanMatchesRoleFinalState) {
   // [播种后置·产物等价] CompletePreservedVectorizedViews 移到发射计划与降级复位之后
   // （FinalizeTemplate 仅写模板 id/dcache，不读写向量化视图——拆出环路不改变内容）：

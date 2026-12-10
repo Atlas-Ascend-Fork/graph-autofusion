@@ -705,10 +705,15 @@ af::Status NormalizeSimtAxesForGroupTemplate(af::AscGraph &graph, const std::vec
   // 无共享 Reduce 的组：结构判定已确定该组只能走 UB 归并时，调用方以 boundary_override
   // 指定 template boundary（rank-1：outer=行/批、inner=最内连续轴），使 gather 与输出链
   // 落在同一 tile 循环内；缺省 0 保持原语义（boundary=输出 rank）。
+  bool solve_tile_size = false;
   if (group_post_reduce == nullptr && boundary_override != 0UL && boundary_override < boundary) {
     boundary = boundary_override;
+    // [L3 UB 归并无共享 Reduce] codegen 对该形态恒按逐 tile 调用（成员 value 只驻留单 tile 的 UB
+    // 目标，actual_size = k × R），固定单行 tile 会使每核按行循环——SIMT VF_CALL 与输出链的
+    // 向量发射逐行重复。tile 行数交由调度期按 UB 容量求解（与边界化 / AR post-Reduce 同款），
+    // 一次调用覆盖 k 行；无归约窗口约束，k > 1 无正确性限制
+    solve_tile_size = true;
   }
-  bool solve_tile_size = false;
   if (group_post_reduce != nullptr) {
     // 形状保持的专用 Norm
     // 节点（Softmax）：归约发生在算子内部、BuildPostReduceLayout

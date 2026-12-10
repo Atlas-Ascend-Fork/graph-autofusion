@@ -556,7 +556,7 @@ Expr ArgsManager::GetUsedHardwareInfo(const HardwareDef scope) const {
   if (hardware_cons_.find(scope) != hardware_cons_.end()) {
     return hardware_cons_.at(scope);
   }
-  GELOGW("Scope : [%s] is not used.", BaseTypeUtils::DumpHardware(scope).c_str());
+  GELOGW("Scope: [%s] is not used.", BaseTypeUtils::DumpHardware(scope).c_str());
   Expr res;
   return res;
 }
@@ -573,7 +573,7 @@ std::vector<Expr> ArgsManager::GetAncestor(const Expr &var) const {
   if (vars_infos_.find(var) != vars_infos_.end()) {
     return vars_infos_.at(var).orig_axis_size;
   }
-  GELOGW("CreateExpr : [%s] has no ancestor", var.Str().get());
+  GELOGW("CreateExpr: [%s] has no ancestor", var.Str().get());
   std::vector<Expr> res;
   return res;
 }
@@ -582,7 +582,7 @@ std::vector<std::string> ArgsManager::GetAncestorNames(const Expr &var) const {
   if (vars_infos_.find(var) != vars_infos_.end()) {
     return vars_infos_.at(var).orig_axis_name;
   }
-  GELOGW("CreateExpr : [%s] has no ancestor", var.Str().get());
+  GELOGW("CreateExpr: [%s] has no ancestor", var.Str().get());
   std::vector<std::string> res;
   return res;
 }
@@ -591,7 +591,7 @@ Expr ArgsManager::GetMaxValue(const Expr &var) const {
   if (vars_infos_.find(var) != vars_infos_.end()) {
     return vars_infos_.at(var).max_value;
   }
-  GELOGW("CreateExpr : [%s] has no max value, set default value 1.", var.Str().get());
+  GELOGW("CreateExpr: [%s] has no max value, set default value 1.", var.Str().get());
   return af::sym::kSymbolOne;
 }
 
@@ -599,7 +599,7 @@ Expr ArgsManager::GetMinValue(const Expr &var) const {
   if (vars_infos_.find(var) != vars_infos_.end()) {
     return vars_infos_.at(var).min_value;
   }
-  GELOGW("CreateExpr : [%s] has no min value, set default value 1.", var.Str().get());
+  GELOGW("CreateExpr: [%s] has no min value, set default value 1.", var.Str().get());
   return af::sym::kSymbolOne;
 }
 
@@ -607,13 +607,13 @@ Expr ArgsManager::GetDefaultInitValue(const Expr &var) const {
   if (vars_infos_.find(var) != vars_infos_.end()) {
     return vars_infos_.at(var).init_value;
   }
-  GELOGW("CreateExpr : [%s] has no init value, set default value 1.", var.Str().get());
+  GELOGW("CreateExpr: [%s] has no init value, set default value 1.", var.Str().get());
   return af::sym::kSymbolOne;
 }
 
 Expr ArgsManager::GetVarAlignValue(const Expr &var) const {
   if (vars_infos_.find(var) == vars_infos_.end()) {
-    GELOGE(af::FAILED, "CreateExpr : [%s] is not defined", var.Str().get());
+    GELOGE(af::FAILED, "CreateExpr: [%s] is not defined", var.Str().get());
     return af::Symbol(0U);
   }
   return vars_infos_.at(var).align;
@@ -621,7 +621,7 @@ Expr ArgsManager::GetVarAlignValue(const Expr &var) const {
 
 uint32_t ArgsManager::GetVarPromptAlignValue(const Expr &var) const {
   if (vars_infos_.find(var) == vars_infos_.end()) {
-    GELOGE(af::FAILED, "CreateExpr : [%s] is not defined", var.Str().get());
+    GELOGE(af::FAILED, "CreateExpr: [%s] is not defined", var.Str().get());
     return 0u;
   }
   return vars_infos_.at(var).prompt_align;
@@ -629,13 +629,13 @@ uint32_t ArgsManager::GetVarPromptAlignValue(const Expr &var) const {
 
 uint32_t ArgsManager::GetDataTypeSizeVar(const Expr &var) const {
   const auto iter = vars_infos_.find(var);
-  GE_ASSERT_TRUE(iter != vars_infos_.end(), "CreateExpr : [%s] is not defined", var.Str().get());
+  GE_ASSERT_TRUE(iter != vars_infos_.end(), "CreateExpr: [%s] is not defined", var.Str().get());
   return iter->second.data_type_size;
 }
 
 bool ArgsManager::IsConcatOuterDim(const Expr &var) const {
   if (vars_infos_.find(var) == vars_infos_.end()) {
-    GELOGE(af::FAILED, "CreateExpr : [%s] is not defined", var.Str().get());
+    GELOGE(af::FAILED, "CreateExpr: [%s] is not defined", var.Str().get());
     return false;
   }
   return vars_infos_.at(var).is_concat_outer_dim;
@@ -643,7 +643,7 @@ bool ArgsManager::IsConcatOuterDim(const Expr &var) const {
 
 bool ArgsManager::IsConcatInnerDim(const Expr &var) const {
   if (vars_infos_.find(var) == vars_infos_.end()) {
-    GELOGE(af::FAILED, "CreateExpr : [%s] is not defined", var.Str().get());
+    GELOGE(af::FAILED, "CreateExpr: [%s] is not defined", var.Str().get());
     return false;
   }
   return vars_infos_.at(var).is_concat_inner_dim;

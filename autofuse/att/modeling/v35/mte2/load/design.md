@@ -55,3 +55,18 @@ UT 入口为 `UTestAscirPerfV2.TestSmallDmaCalibratedDomains`、`TestAlignedSing
 [32 B 用例](cases-compact-short-row.csv)和 [128 B 用例](cases-compact-packed-row.csv)，
 完成写回校验、采集和拟合。[端到端脚本](../../../../../tools/modeling/v35/dma/reproduce_transpose_copy.py)
 使用 `sas_22a74` 和 `sas_f83` 验证原模型、PGO 和新默认的选择、精度和 kernel 耗时。
+
+## FP32 Compact LoopMode 稀疏短行
+
+一层硬件 LoopMode 的描述符为 `[loop_count, block_count, block_len]`。当 GM 行间距远大于行宽时，每行仍占用独立的 GM 数据块。仅按每行有效字节数估价会低估大量短行的搬运成本。对这类描述符，按每行至少一个 32 B 数据块折算，并复用现有 `LoadSmallBlk` 吞吐。
+
+```text
+floor = 160 + 32 × loop_count × block_count / (13.1355 + 6.4088 / block_dim)
+cycles = max(existing_load_cycles, floor)
+```
+
+适用域为 FP32、Compact、一层有效硬件循环、16–128 次循环、每次 10–48 行、行宽 4–32 B、GM 行距 128–512 B、GM 平面间距至少为行数乘以 GM 行距（包括末行的完整行距）、UB 行紧密且平面按 32 B 对齐、至少 32 个活跃核。核数上限由平台和 tiling 求解决定。已知关闭 L2 时沿用既有估值。长行、普通 DMA 和双层硬件循环也沿用既有估值。ATT 单独估算尾块时，若实际 repeats 与完整块不同，沿用既有尾块估值。ATT 使用 Codegen 的物理搬运参数，估值仍是每核单次 API 的周期数，调度层再乘 API 调用次数。这个下界用于补足漏计的短行成本，无需新增拟合系数。
+
+[训练、留出、参考及域外对照描述符](cases-fp32-compact-loop-floor.csv)使用持续换址、普通 L2 策略的 N 协议。采集器使用合成 tile 网格，独立验证模型下界，不用于重建完整融合图的访存时序。[采集和复算命令](../../../../../tools/modeling/v35/dma/README.md#fp32-compact-loopmode-稀疏短行)。
+
+在 3510 上，设备采样覆盖 32、48 和 64 核。12 个描述符均通过精度校验，并与 624 条 profiling 记录配对。10 个域内描述符的下界为 MTE2 实测斜率的 37.6%–71.4%，参考点为 12,229 对 18,517 cycle。紧密 GM 对照的下界为实测的 140.8%，说明必须保留物理行距门禁。

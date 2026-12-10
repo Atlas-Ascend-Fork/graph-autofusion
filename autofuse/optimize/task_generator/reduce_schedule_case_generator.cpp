@@ -1473,6 +1473,61 @@ Status ReducePartitionCaseGenerator::AddNormLikeLoops(
   return ge::GRAPH_SUCCESS;
 }
 
+namespace {
+
+using NeighborGetter = af::Node::Vistor<af::NodePtr> (af::Node::*)() const;
+
+// 从 start 沿 get_neighbors 指定的方向遍历, reachable 收集能到达的全部节点(含 start 自身)。
+// 集合按节点去重, 不记录路径条数, 因此与路径数量无关; 去重同时保证有环时也能终止,
+// 且每个节点只展开一次。
+void CollectReachable(const af::AscNodePtr &start, const NeighborGetter get_neighbors,
+                      std::set<af::NodePtr> &reachable) {
+  reachable.insert(start);
+  std::vector<af::AscNodePtr> pending{start};
+  while (!pending.empty()) {
+    const auto cur_node = pending.back();
+    pending.pop_back();
+    for (const auto &next_node : (cur_node.get()->*get_neighbors)()) {
+      const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(next_node);
+      // insert 的 second 表示是否新插入(此前未访问), 仅新节点才继续展开
+      if ((asc_node != nullptr) && reachable.insert(next_node).second) {
+        pending.emplace_back(asc_node);
+      }
+    }
+  }
+}
+
+// 交集(即 start->end 路径上的节点)中的全部 reduce 节点
+std::vector<af::AscNodePtr> GetReduceNodesOnPath(const std::set<af::NodePtr> &reachable,
+                                                 const std::set<af::NodePtr> &can_reach_end) {
+  std::vector<af::AscNodePtr> reduce_nodes;
+  for (const auto &node : reachable) {
+    if (can_reach_end.count(node) == 0UL) {
+      continue;
+    }
+    const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
+    if ((asc_node != nullptr) && ScheduleUtils::IsReduce(asc_node)) {
+      reduce_nodes.emplace_back(asc_node);
+    }
+  }
+  return reduce_nodes;
+}
+
+// end 的直接前驱中能从 start 到达的节点。前驱 p 在 reachable 中且存在边 p->end, 则
+// start->...->p->end 必为一条路径, 即 p 是某条路径上 end 的直接前驱。
+std::set<af::AscNodePtr> GetEndInputNodes(const af::AscNodePtr &end, const std::set<af::NodePtr> &reachable) {
+  std::set<af::AscNodePtr> end_in_nodes;
+  for (const auto &in_node : end->GetInNodes()) {
+    const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(in_node);
+    if ((asc_node != nullptr) && (reachable.count(in_node) > 0UL)) {
+      end_in_nodes.insert(asc_node);
+    }
+  }
+  return end_in_nodes;
+}
+
+}  // namespace
+
 Status ReducePartitionCaseGenerator::FindNormLoop(const af::AscNodePtr &start, std::vector<af::AscNodePtr> &ends) {
   std::set<af::NodePtr> visited{start};
   std::list<af::NodePtr> next_nodes{start};
@@ -1497,75 +1552,34 @@ Status ReducePartitionCaseGenerator::FindNormLoop(const af::AscNodePtr &start, s
 
 bool ReducePartitionCaseGenerator::IsNorm(const af::AscNodePtr &start, const af::AscNodePtr &end) {
   // 功能: 判定 start/end 是否构成 norm 环路, 即同时满足
-  //   1. 存在一条 start->end 的路径, 其上包含 reduce 节点(is_norm);
-  //   2. end 在这些路径上的直接前驱个数大于 1(end_in_nodes.size() > 1)。
+  //   1. 存在一条 start->end 的路径, 其上包含 reduce 节点(reduce_nodes);
+  //   2. end 在这些路径上的直接前驱个数大于 1(end_in_nodes.size() > 1);
+  //   3. start 自身不是归约节点。start 是归约节点时, 从它出发能到达的节点都在归约之后,
+  //      汇合节点用不到归约前的数据, 归约完成后即可就地计算 end, 切分只会新增写出节点。
   // 原实现通过 FindAllPath 枚举 start->end 的全部路径再逐一检查, 在门控菱形等汇聚结构
-  // 串联的图上路径数呈指数增长, 导致 schedule 耗时爆炸。上述两个结论均可由前向/后向
+  // 串联的图上路径数呈指数增长, 导致 schedule 耗时爆炸。上述结论均可由前向/后向
   // 可达性分析在 O(V+E) 内得到, 无需枚举路径。
   //
-  // 前向遍历: reachable 收集从 start 沿出边能到达的全部节点(含 start 自身)。它是
-  // start->end 路径节点的超集——既包含到不了 end 的死胡同分支, 也包含 end 下游的节点;
-  // 集合按节点去重, 不记录路径条数, 因此与路径数量无关。visited 去重同时保证有环时
-  // 也能终止, 且每个节点只展开一次。
-  std::set<af::NodePtr> reachable{start};
-  std::vector<af::AscNodePtr> pending{start};
-  while (!pending.empty()) {
-    const auto cur_node = pending.back();
-    pending.pop_back();
-    for (const auto &out_node : cur_node->GetOutNodes()) {
-      const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(out_node);
-      // insert 的 second 表示是否新插入(此前未访问), 仅新节点才继续展开
-      if ((asc_node != nullptr) && reachable.insert(out_node).second) {
-        pending.emplace_back(asc_node);
-      }
-    }
+  // reachable 收集从 start 沿出边能到达的全部节点, 是 start->end 路径节点的超集——既包含
+  // 到不了 end 的死胡同分支, 也包含 end 下游的节点; can_reach_end 收集能沿入边到达 end 的
+  // 全部节点。两者的交集恰好是所有 start->end 路径上的节点: n 同时属于两个集合, 等价于
+  // 存在 start->...->n->...->end 的路径。
+  if (ScheduleUtils::IsReduce(start)) {
+    return false;
   }
+  std::set<af::NodePtr> reachable;
+  CollectReachable(start, &af::Node::GetOutNodes, reachable);
   // end 不可达时不存在 start->end 路径, 与原实现空 all_paths 的行为一致
-  if (reachable.find(end) == reachable.end()) {
+  if (reachable.count(end) == 0UL) {
     return false;
   }
 
-  // 后向遍历: can_reach_end 收集从 end 沿入边反向可达的全部节点(含 end 自身)。
-  // 与 reachable 求交后, 交集恰好是所有 start->end 路径上的节点:
-  //   n 既在 reachable 又在 can_reach_end 中, 等价于存在 start->...->n->...->end 的路径;
-  //  reachable 中的死胡同分支与 end 下游节点都会被该交集剔除。
-  std::set<af::NodePtr> can_reach_end{end};
-  pending = {end};
-  while (!pending.empty()) {
-    const auto cur_node = pending.back();
-    pending.pop_back();
-    for (const auto &in_node : cur_node->GetInNodes()) {
-      const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(in_node);
-      if ((asc_node != nullptr) && can_reach_end.insert(in_node).second) {
-        pending.emplace_back(asc_node);
-      }
-    }
-  }
+  std::set<af::NodePtr> can_reach_end;
+  CollectReachable(end, &af::Node::GetInNodes, can_reach_end);
 
-  // is_norm: 交集(即 start->end 路径上的节点)中是否存在 reduce 节点
-  bool is_norm = false;
-  for (const auto &node : reachable) {
-    if (can_reach_end.count(node) == 0) {
-      continue;
-    }
-    const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
-    if ((asc_node != nullptr) && ScheduleUtils::IsReduce(asc_node)) {
-      is_norm = true;
-      break;
-    }
-  }
-
-  // end_in_nodes: end 的入边前驱中能从 start 到达的节点集合。前驱 p 满足 p 在 reachable
-  // 中且存在边 p->end, 则 start->...->p->end 必为一条路径, 即 p 是某条路径上 end 的
-  // 直接前驱, 与原实现逐路径取 path[size-2] 的集合一致。
-  std::set<af::AscNodePtr> end_in_nodes;
-  for (const auto &in_node : end->GetInNodes()) {
-    const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(in_node);
-    if ((asc_node != nullptr) && (reachable.count(in_node) > 0UL)) {
-      end_in_nodes.insert(asc_node);
-    }
-  }
-  return is_norm && end_in_nodes.size() > 1;
+  const std::vector<af::AscNodePtr> reduce_nodes = GetReduceNodesOnPath(reachable, can_reach_end);
+  const std::set<af::AscNodePtr> end_in_nodes = GetEndInputNodes(end, reachable);
+  return !reduce_nodes.empty() && end_in_nodes.size() > 1UL;
 }
 
 Status ReducePartitionCaseGenerator::PartitionNorm(

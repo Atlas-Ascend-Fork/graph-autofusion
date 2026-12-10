@@ -29,7 +29,7 @@ Status SplitConcatOptimizationPass::RunPass(af::AscGraph &graph) {
     GELOGI("graph[%s] does not have split concat fusion", graph.GetName().c_str());
     return af::SUCCESS;
   }
-  GE_ASSERT_TRUE(concat_nodes.size() == kExpectedNodeNum, "expect just 1 Concat node, but got %zu ",
+  GE_ASSERT_TRUE(concat_nodes.size() == kExpectedNodeNum, "expect just 1 Concat node, but got %zu",
                  concat_nodes.size());
   const auto &split_node = split_nodes.front();
   size_t split_dim = 0UL;

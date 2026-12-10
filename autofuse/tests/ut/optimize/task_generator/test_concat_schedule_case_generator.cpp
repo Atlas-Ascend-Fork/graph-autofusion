@@ -1089,6 +1089,7 @@ TEST_F(ConcatScheduleCaseGeneratorTest, DynamicSmallTailScoreEntersUnderRecomput
     optimize::ConcatFusionCaseGenerator generator;
     generator.support_small_tail_ = true;
     generator.has_recompute_ = has_recompute;
+    generator.has_dyn_small_tail_ = true;
     std::vector<std::string> scores;
     ASSERT_EQ(generator.GenerateScoreFunctions(dyn_graphs, 1, scores), af::SUCCESS);
     ASSERT_EQ(scores.size(), dyn_graphs.size());
@@ -1096,6 +1097,7 @@ TEST_F(ConcatScheduleCaseGeneratorTest, DynamicSmallTailScoreEntersUnderRecomput
     EXPECT_FALSE(scores.back().empty());
     EXPECT_NE(scores.back().find("dst_cols > 96"), std::string::npos);
     EXPECT_NE(scores.back().find(" > 64) { return -1; }"), std::string::npos);
+    EXPECT_NE(scores.back().find("__AUTOFUSE_GROUP_TILING_DATA__"), std::string::npos);
   }
 
   // No dynamic small-tail template: recompute still skips score generation.
@@ -1110,6 +1112,34 @@ TEST_F(ConcatScheduleCaseGeneratorTest, DynamicSmallTailScoreEntersUnderRecomput
   std::vector<std::string> scores;
   ASSERT_EQ(generator.GenerateScoreFunctions(static_graphs, 1, scores), af::SUCCESS);
   EXPECT_TRUE(scores.empty());
+}
+
+TEST_F(ConcatScheduleCaseGeneratorTest, DynamicSmallTailScoreEntersWithoutSplitTemplate) {
+  af::AscGraph graph("dynamic_concat_score_without_split");
+  CreateConcatAscGraph(graph, "s5", {"s0", "s1", "s2", "s3", "s4"}, {"s6"});
+
+  // 拆分 Concat 模板被跳过时，只剩保留 Concat 模板和动态小尾轴模板
+  std::vector<ascir::ImplGraph> graphs;
+  for (uint32_t i = 0; i < 2; ++i) {
+    graphs.emplace_back(("concat_result" + std::to_string(i)).c_str());
+    ASSERT_TRUE(graphs.back().CopyFrom(graph));
+  }
+  for (const bool has_recompute : {false, true}) {
+    SCOPED_TRACE(has_recompute);
+    optimize::ConcatFusionCaseGenerator generator;
+    generator.support_small_tail_ = true;
+    generator.has_recompute_ = has_recompute;
+    generator.has_dyn_small_tail_ = true;
+    std::vector<std::string> scores;
+    ASSERT_EQ(generator.GenerateScoreFunctions(graphs, 1, scores), af::SUCCESS);
+    ASSERT_EQ(scores.size(), graphs.size());
+    EXPECT_FALSE(scores.back().empty());
+    EXPECT_NE(scores.back().find("dst_cols > 96"), std::string::npos);
+    EXPECT_NE(scores.back().find("__AUTOFUSE_GROUP_TILING_DATA__"), std::string::npos);
+    // 没有拆分 Concat 模板可让位时，保留 Concat 模板不再因输入不对齐得到 -1
+    EXPECT_EQ(scores.front().find("return -1;"), std::string::npos);
+    EXPECT_EQ(scores.front().empty(), has_recompute);
+  }
 }
 
 TEST_F(ConcatScheduleCaseGeneratorTest, AlignedEqualSlicesUseModeledScores) {
@@ -1190,6 +1220,32 @@ TEST_F(ConcatScheduleCaseGeneratorTest, ConcatScoreFunc_concat_dim_unaligned) {
   std::string score_func;
   EXPECT_EQ(generator.Generate(score_func), af::SUCCESS);
   EXPECT_TRUE(score_func.find("return -1;") != std::string::npos);
+}
+
+TEST_F(ConcatScheduleCaseGeneratorTest, ConcatScoreFunc_dyn_unaligned_without_split_template) {
+  af::AscGraph graph("concat_last_dim_graph");
+
+  CreateConcatAscGraph(graph, {"s0"}, {"s1", "s2", "s3", "s4", "s5"}, {"2", "1"});
+  auto concat_node = graph.FindNode("concat");
+  ASSERT_TRUE(concat_node != nullptr);
+  optimize::ConcatScoreFunctionGenerator generator(graph, concat_node, 1);
+  std::string score_func;
+  ASSERT_EQ(generator.Generate(score_func, 0), af::SUCCESS);
+  EXPECT_NE(score_func.find("max_unaligned) { return 0; }"), std::string::npos);
+  EXPECT_EQ(score_func.find("return -1;"), std::string::npos);
+}
+
+TEST_F(ConcatScheduleCaseGeneratorTest, ConcatScoreFunc_static_unaligned_without_split_template) {
+  af::AscGraph graph("concat_last_dim_graph");
+
+  CreateConcatAscGraph(graph, {"s0"}, {"3", "8", "12", "16", "20"}, {"2", "2"});
+  auto concat_node = graph.FindNode("concat");
+  ASSERT_TRUE(concat_node != nullptr);
+  optimize::ConcatScoreFunctionGenerator generator(graph, concat_node, 1);
+  std::string score_func;
+  ASSERT_EQ(generator.Generate(score_func, 0), af::SUCCESS);
+  EXPECT_NE(score_func.find("return 0;"), std::string::npos);
+  EXPECT_EQ(score_func.find("return -1;"), std::string::npos);
 }
 
 TEST_F(ConcatScheduleCaseGeneratorTest, UseSmallTailConcatApi_TailDim_NotAligned) {

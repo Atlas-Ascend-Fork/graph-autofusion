@@ -814,7 +814,7 @@ Status PluginManager::LoadSoWithFlags(const std::string &path, const int32_t fla
       if (mmDlclose(handle) != 0) {
         const char_t *error = mmDlerror();
         GE_IF_BOOL_EXEC(error == nullptr, error = "");
-        GELOGE(FAILED, "[DLClose][Handle]Failed. errmsg:%s", error);
+        GELOGW("[DLClose][Handle]Failed. errmsg:%s", error);
       }
       continue;
     }
@@ -972,7 +972,7 @@ Status PluginManager::LoadWithFlags(const std::string &path, const int32_t flags
       if (mmDlclose(handle) != 0) {
         const char_t *error = mmDlerror();
         GE_IF_BOOL_EXEC(error == nullptr, error = "");
-        GELOGE(FAILED, "[DLClose][Handle]Failed. errmsg:%s", error);
+        GELOGW("[DLClose][Handle]Failed. errmsg:%s", error);
       }
       continue;
     }

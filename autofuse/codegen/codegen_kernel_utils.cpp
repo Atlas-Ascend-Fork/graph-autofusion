@@ -13,9 +13,15 @@
 #include <utility>
 #include "common/checker.h"
 #include "common/ub_expr/asc_graph_ub_expr_builder.h"
+#include "ascir_ops_utils.h"
 
 using namespace std;
 using namespace codegen;
+
+namespace {
+const std::string kEnCacheOriginBroadcastAxis = "enable_cache_origin_brc_axis";
+const std::string kEnCacheFusedBroadcastAxis = "enable_cache_fused_brc_axis";
+}  // namespace
 
 // ===== CommonQueueSplit 候选规划 =====
 
@@ -293,4 +299,37 @@ Status AllocVecCalcOutput(const TPipe &tpipe, const ApiTensor &out, const Tensor
     ss << "AscendC::PipeBarrier<PIPE_V>();" << std::endl;
   }
   return af::SUCCESS;
+}
+
+// ===== 直接调用 fused/origin 广播缓存条件发射(原 GenerateEnCacheCondition 内联逻辑) =====
+// need_create_* 防止同一循环内重复声明; 逐 body 仅对首个匹配的调用发射一次。
+void EmitDirectBroadcastEnCacheConditions(const Loop &loop, const Tiler &tiler, const Axis &axis,
+                                          const Axis &tile_out_axis, const af::Expression &block_in_size,
+                                          const af::Expression &block_in_extent, std::stringstream &ss,
+                                          Loop::CacheContext &cache_context) {
+  using af::ops::Zero;
+  bool need_create_fused_cond = true;
+  bool need_create_origin_cond = true;
+  for (auto body : loop.bodys) {
+    if (body.type != LoopType::CALL || body.call->unit == af::ComputeUnit::kUnitNone || !body.call->enable_cache) {
+      continue;
+    }
+    if (body.call->exec_condition == af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis &&
+        need_create_fused_cond) {
+      ascir_param::BindCacheCondition(cache_context, ascir_param::CacheExecutionMode::kFusedBroadcast, axis,
+                                      tile_out_axis, block_in_size == Zero ? Zero : block_in_extent);
+      ss << "bool " << kEnCacheFusedBroadcastAxis << " = (" << axis << " < 1) || ((" << tiler.block_dim << " * "
+         << block_in_size.Str().get() << " + " << axis << ") % " << tile_out_axis.loop_size << " < 1);" << std::endl;
+      need_create_fused_cond = false;
+      continue;
+    }
+    if (body.call->exec_condition == af::ExecuteCondition::kCacheBlockSplitOriginBroadcastAxis &&
+        need_create_origin_cond) {
+      ascir_param::BindCacheCondition(cache_context, ascir_param::CacheExecutionMode::kOriginBroadcast, axis,
+                                      tile_out_axis, block_in_extent);
+      ss << "bool " << kEnCacheOriginBroadcastAxis << " = (" << axis << " < 1);" << std::endl;
+      need_create_origin_cond = false;
+      continue;
+    }
+  }
 }

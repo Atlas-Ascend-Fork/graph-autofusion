@@ -1380,7 +1380,7 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
       ss << tiler.CalcFromAxis(axis.id);
     }
     if (this->compute_stage == ComputeStage::kDefault) {
-      GenerateEnCacheCondition(tiler, tpipe, axis, ss, cache_context);
+      GenerateEnCacheCondition(tiler, tpipe, axis, current_axis, ss, cache_context);
     }
     if (tpipe.cv_fusion_type != ascir::CubeTemplateType::kUBFuse) {
       std::set<ascir::AxisId> vectorized_axis;
@@ -1491,7 +1491,8 @@ static const Axis &GetTileOutAxis(const Tiler &tiler, const Axis &axis) {
   return axis;
 }
 
-void Loop::GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, const Axis &axis, std::stringstream &ss,
+void Loop::GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, const Axis &axis,
+                                    const std::vector<ascir::AxisId> &current_axis, std::stringstream &ss,
                                     CacheContext &cache_context) const {
   (void)tpipe;
   if (!axis.is_split_b) {
@@ -1508,53 +1509,41 @@ void Loop::GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, cons
     }
   }
   Axis tile_out_axis = GetTileOutAxis(tiler, axis);
-  bool is_double_tile = IsReduceDoubleTile(tiler, tpipe, this->is_graph_has_reduce_node);
+  // is_reduce_double_tile 用于 A/R 声明，必须与循环嵌套深度无关：外层循环需要为更深层的
+  // double-tile 调用预先声明 dis_enable_cache_a/r。is_deep_double_tile 用于判定「本层直接
+  // 调用」是否走 A/R，与调用点 GetLoopCacheGuard 的 current_axis.size() 判定保持一致。
+  const bool is_reduce_double_tile = IsReduceDoubleTile(tiler, tpipe, this->is_graph_has_reduce_node);
+  const bool is_deep_double_tile = current_axis.size() > kDoubleTileAxisSize;
   bool is_cache_valid = this->IsBodyContainLoop() || axis.type == ascir::Axis::Type::kAxisTypeTileOuter ||
                         axis.type == ascir::Axis::Type::kAxisTypeMerged;
-  if (is_double_tile && is_cache_valid) {
+  const bool use_reduce_cache = is_reduce_double_tile && is_cache_valid;
+  if (use_reduce_cache) {
     Axis thile_out_axis_another = GetTileOutAxisAnother(tiler, axis);
     for (auto body : this->bodys) {
       if (body.type == LoopType::LOOP) {
+        // 内层循环中的调用更深，仍按 double-tile 使用 A 声明，声明与嵌套深度无关。
         ascir_param::BindCacheCondition(cache_context, ReduceCondition::kA, axis, tile_out_axis, block_in_extent);
         ss << "bool " << kEnCacheA << " = (" << axis << " < 1) || ((" << tiler.block_dim << " * "
            << block_in_size.Str().get() << " + " << axis << ") % " << tile_out_axis.loop_size << " < 1);" << std::endl;
         break;
       }
-
       if (body.call->unit == af::ComputeUnit::kUnitNone || !body.call->enable_cache) {
         continue;
       }
-
-      ascir_param::BindCacheCondition(cache_context, ReduceCondition::kR, axis, thile_out_axis_another, One);
-      ss << "bool " << kEnCacheR << " = (" << axis << " < 1) || ((" << axis << ") % "
-         << thile_out_axis_another.loop_size << " < 1);" << std::endl;
+      // 本层直接调用只有在深层 double-tile 时才使用 R；浅层由下方 fused/origin 声明覆盖。
+      if (is_deep_double_tile) {
+        ascir_param::BindCacheCondition(cache_context, ReduceCondition::kR, axis, thile_out_axis_another, One);
+        ss << "bool " << kEnCacheR << " = (" << axis << " < 1) || ((" << axis << ") % "
+           << thile_out_axis_another.loop_size << " < 1);" << std::endl;
+      }
       break;
     }
-  } else {
-    bool need_create_fused_cond = true;
-    bool need_create_origin_cond = true;
-    for (auto body : this->bodys) {
-      if (body.type != LoopType::CALL || body.call->unit == af::ComputeUnit::kUnitNone || !body.call->enable_cache) {
-        continue;
-      }
-      if (body.call->exec_condition == af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis &&
-          need_create_fused_cond) {
-        ascir_param::BindCacheCondition(cache_context, ascir_param::CacheExecutionMode::kFusedBroadcast, axis,
-                                        tile_out_axis, block_in_size == Zero ? Zero : block_in_extent);
-        ss << "bool " << kEnCacheFusedBroadcastAxis << " = (" << axis << " < 1) || ((" << tiler.block_dim << " * "
-           << block_in_size.Str().get() << " + " << axis << ") % " << tile_out_axis.loop_size << " < 1);" << std::endl;
-        need_create_fused_cond = false;
-        continue;
-      }
-      if (body.call->exec_condition == af::ExecuteCondition::kCacheBlockSplitOriginBroadcastAxis &&
-          need_create_origin_cond) {
-        ascir_param::BindCacheCondition(cache_context, ascir_param::CacheExecutionMode::kOriginBroadcast, axis,
-                                        tile_out_axis, block_in_extent);
-        ss << "bool " << kEnCacheOriginBroadcastAxis << " = (" << axis << " < 1);" << std::endl;
-        need_create_origin_cond = false;
-        continue;
-      }
-    }
+  }
+  // 非 A/R 路（原 else），或浅层 double-tile 的本层直接调用：发射 fused/origin 广播缓存条件，
+  // 与调用点非 double-tile 时的 guard 同源，避免漏发 enable_cache_fused_brc_axis 导致编译失败。
+  if (!use_reduce_cache || !is_deep_double_tile) {
+    EmitDirectBroadcastEnCacheConditions(*this, tiler, axis, tile_out_axis, block_in_size, block_in_extent, ss,
+                                         cache_context);
   }
 }
 

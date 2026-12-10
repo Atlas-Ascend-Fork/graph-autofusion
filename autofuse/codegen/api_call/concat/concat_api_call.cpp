@@ -228,7 +228,7 @@ Status ConcatApiCall::ParseConcatDim(const Tensor &x0, const Tensor &y, size_t &
     if (af::SymbolicUtils::StaticCheckEq(x0.axis_size[pos], y.axis_size[pos]) != af::TriBool::kTrue) {
       concat_dim = i;
       find_concat_dim = true;
-      GELOGI("find concat_dim:%zu, ", concat_dim);
+      GELOGI("find concat_dim:%zu", concat_dim);
       break;
     }
   }

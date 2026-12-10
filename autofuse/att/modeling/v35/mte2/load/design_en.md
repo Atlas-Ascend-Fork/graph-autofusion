@@ -41,3 +41,18 @@ The estimates cover a single Codegen Compact Load, no extra hardware or software
 Using repeated calls to the same address, the slope of median MTE2 cycles for `K=1,2,4,10` gives per-call cost: `18.261 + 2.33367*r` cycles for 32-byte rows and `61.3204 + 2.56841*r` for 128-byte rows. Holdout errors are about 0.8% and 0.7%. Rotating GM addresses measured about 1452 and 3480 cycles for the target descriptors, showing the dependence on locality.
 
 The [Load batch runner](../../../../../tools/modeling/v35/load/README_en.md) maps `compact_short_row` and `compact_packed_row` to the [32 B](cases-compact-short-row.csv) and [128 B](cases-compact-packed-row.csv) cases for writeback checks, collection and fitting. [Reproduction](../../../../../tools/modeling/v35/dma/reproduce_transpose_copy.py) uses `sas_22a74` and `sas_f83` to compare selection, accuracy and kernel times.
+
+## FP32 Compact LoopMode with sparse short rows
+
+A single hardware loop uses the descriptor `[loop_count, block_count, block_len]`. A short row with a large GM pitch still requires a separate GM data block. Estimating from useful bytes alone can underprice a copy that visits many of these rows. Charge at least one 32 B data block per row using the existing `LoadSmallBlk` throughput.
+
+```text
+floor = 160 + 32 × loop_count × block_count / (13.1355 + 6.4088 / block_dim)
+cycles = max(existing_load_cycles, floor)
+```
+
+The rule covers FP32 Compact copies with one active hardware loop, 16–128 loop iterations, 10–48 rows per iteration, 4–32 B row width, 128–512 B GM row pitch, a GM plane pitch of at least the row count times the GM row pitch (including the final full row pitch), packed rows in UB with 32 B plane alignment, and at least 32 active cores. The platform and tiling solver bound the available core count. Copies known to bypass L2, wide rows, ordinary DMA and two active hardware loops keep the existing estimate. When ATT prices a tail with different repeats from the full tile, it keeps the existing tail estimate. ATT reads the physical copy parameters from Codegen and estimates cycles per API invocation per core. The schedule accounts for the number of invocations. This lower bound needs no new fitted coefficients.
+
+The [training, holdout, reference and outside-domain descriptors](cases-fp32-compact-loop-floor.csv) use the N protocol with fresh addresses and the normal L2 hint. The synthetic tile grid tests the lower bound independently of the full fused graph. See the [collection and evaluation commands](../../../../../tools/modeling/v35/dma/README_en.md#fp32-compact-loopmode-with-sparse-short-rows).
+
+On 3510, device measurements cover 32, 48 and 64 active cores. All 12 descriptors passed correctness checks and paired with 624 profiling records. For the 10 in-domain descriptors, the lower bound was 37.6%–71.4% of the measured MTE2 slope. The reference point was 12,229 versus 18,517 cycles. The lower bound was 140.8% of the measured slope on the packed GM control, which is why the physical pitch guard is required.

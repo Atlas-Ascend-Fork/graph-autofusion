@@ -18,7 +18,9 @@ namespace optimize {
 class ConcatScoreFunctionGenerator {
  public:
   ConcatScoreFunctionGenerator(const ascir::HintGraph &graph, af::AscNodePtr concat_node, uint32_t concat_dim);
-  Status Generate(std::string &score_func);
+  // unaligned_score: 保留 Concat 模板在输入不对齐时的得分。存在拆分 Concat 模板时传 -1 让位，
+  // 不存在时传 0，避免该模板与运行期不可用的模板一同落入最后一级兜底
+  Status Generate(std::string &score_func, int32_t unaligned_score = -1);
   Status GenerateForCheckSmallTail(std::string &score_func);
   static void GenerateScoreOne(std::string &score_func);
 
@@ -38,6 +40,7 @@ class ConcatScoreFunctionGenerator {
   af::Expression elt_num_after_concat_dim_;
   size_t const_part_stride_ = 0U;
   uint32_t num_inputs_ = 0U;
+  int32_t unaligned_score_ = -1;
   std::stringstream ss_;
 };
 }  // namespace optimize

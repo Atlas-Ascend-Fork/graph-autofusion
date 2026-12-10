@@ -251,24 +251,38 @@ class TensorCVKernel {
     for (int64_t blockIdx = coreIdx; blockIdx < scheduler.GetBlockNums(); blockIdx += AscendC::GetBlockNum()) {
       auto shape = scheduler.template GetBlockShape<BlockMmad::TRANS_B, BType>(blockIdx);
       auto coord = scheduler.GetBlockCoord(blockIdx);
-      const int64_t coordM = asc::te::get<Blaze::Gemm::MNK_M>(coord);
-      const int64_t coordN = asc::te::get<Blaze::Gemm::MNK_N>(coord);
-      const int64_t coordB = asc::te::get<Blaze::Gemm::MNK_B>(coord);
-      const int64_t shapeM = asc::te::get<Blaze::Gemm::MNK_M>(shape);
-      const int64_t shapeN = Blaze::Gemm::Min(asc::te::get<Blaze::Gemm::MNK_N>(shape), n - coordN);
-      auto subA = gmA.slice(AscendC::MakeCoord(coordB, AscendC::MakeCoord(coordM, 0L)),
-                            AscendC::MakeShape(1L, AscendC::MakeShape(shapeM, k)));
+      ProcessTile(params, blockMmad, epilogue, gmA, gmB, gmBias, shape, coord, splitNmColumns);
+    }
+  }
+
+  template <typename TensorA, typename TensorB, typename TensorBias, typename BlockCoord>
+  __aicore__ inline void ProcessTile(Params const &params, BlockMmad &blockMmad, BlockEpilogue &epilogue, TensorA &gmA,
+                                     TensorB &gmB, TensorBias &gmBias, const ProblemShape &shape,
+                                     const BlockCoord &coord, bool splitNmColumns) {
+    const int64_t m = asc::te::get<Blaze::Gemm::MNK_M>(params.problemShape);
+    const int64_t n = asc::te::get<Blaze::Gemm::MNK_N>(params.problemShape);
+    const int64_t k = asc::te::get<Blaze::Gemm::MNK_K>(params.problemShape);
+    const int64_t coordM = asc::te::get<Blaze::Gemm::MNK_M>(coord);
+    const int64_t coordN = asc::te::get<Blaze::Gemm::MNK_N>(coord);
+    const int64_t coordB = asc::te::get<Blaze::Gemm::MNK_B>(coord);
+    const int64_t shapeM = asc::te::get<Blaze::Gemm::MNK_M>(shape);
+    const int64_t shapeN = Blaze::Gemm::Min(asc::te::get<Blaze::Gemm::MNK_N>(shape), n - coordN);
+    // The scheduler returns an L1 tile, but each UB handoff and epilogue consumes one L0 M tile.
+    for (int64_t mOffset = 0; mOffset < shapeM; mOffset += params.schParams.baseM) {
+      const int64_t curM = Blaze::Gemm::Min(shapeM - mOffset, static_cast<int64_t>(params.schParams.baseM));
+      auto subA = gmA.slice(AscendC::MakeCoord(coordB, AscendC::MakeCoord(coordM + mOffset, 0L)),
+                            AscendC::MakeShape(1L, AscendC::MakeShape(curM, k)));
       auto subB = gmB.slice(AscendC::MakeCoord(coordB, AscendC::MakeCoord(0L, coordN)),
                             AscendC::MakeShape(1L, AscendC::MakeShape(k, shapeN)));
       auto tileA = asc::te::squeeze<0>(subA);
       auto tileB = asc::te::squeeze<0>(subB);
       auto tileBias = gmBias.slice(AscendC::MakeCoord(0L, coordN), AscendC::MakeShape(1L, shapeN));
-      ProblemShape validShape{shapeM, shapeN, k, asc::te::get<Blaze::Gemm::MNK_B>(shape)};
+      ProblemShape validShape{curM, shapeN, k, asc::te::get<Blaze::Gemm::MNK_B>(shape)};
       // Each scalar batch tile is replicated only within its owning Cube/AIV pair.
       const bool replicateScalar =
           splitNmColumns && params.mmadParams.splitM && m == 1 && n == 1 && shapeM == 1 && shapeN == 1;
       auto ub =
-          asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, CType>(0), MakeLayoutC{}(shapeM, shapeN));
+          asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, CType>(0), MakeLayoutC{}(curM, shapeN));
       if ASCEND_IS_AIC {
         if constexpr (BlockMmad::DispatchPolicy::FULL_LOAD_MODE == Blaze::Gemm::B_FULL_LOAD_MODE) {
           auto fullB = gmB.slice(AscendC::MakeCoord(coordB, AscendC::MakeCoord(0L, 0L)),
@@ -282,7 +296,7 @@ class TensorCVKernel {
         }
       }
       if ASCEND_IS_AIV {
-        const int64_t offset = (coordB * m + coordM) * n + coordN;
+        const int64_t offset = (coordB * m + coordM + mOffset) * n + coordN;
         epilogue(validShape, offset, params.mmadParams.splitM, params.schParams.baseM, params.schParams.baseN,
                  params.mmadParams.ubDB, replicateScalar);
       }

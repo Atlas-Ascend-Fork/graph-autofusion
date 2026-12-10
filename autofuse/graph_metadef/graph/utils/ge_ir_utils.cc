@@ -731,8 +731,8 @@ bool OnnxUtils::EncodeNodeLink(const NodePtr &node, onnx::NodeProto *const node_
       }
     }
   } else {
-    REPORT_INNER_ERR_MSG("E19999", "In control anchor of node(%s) is nullptr", node->GetName().c_str());
-    GELOGE(FAILED, "[Check][Param] In control anchor of node(%s) is nullptr", node->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E19999", "Input control anchor of node(%s) is nullptr", node->GetName().c_str());
+    GELOGE(FAILED, "[Check][Param] Input control anchor of node(%s) is nullptr", node->GetName().c_str());
     return false;
   }
 
@@ -885,9 +885,9 @@ bool OnnxUtils::DecodeNodeLinkImp(const NodeLinkInfo &item, const NodePtr &node_
     const auto src_anchor = node_ptr->GetOutDataAnchor(item.GetSrcOutIndex());
     const auto dst_anchor = item.GetDstNode()->GetInDataAnchor(item.GetDstInIndex());
     if ((src_anchor == nullptr) || (dst_anchor == nullptr)) {
-      REPORT_INNER_ERR_MSG("E19999", "Get DataAnchor failed, %s:%d, %s:%d ", item.GetSrcNodeName().c_str(),
+      REPORT_INNER_ERR_MSG("E19999", "Get DataAnchor failed, %s:%d, %s:%d", item.GetSrcNodeName().c_str(),
                            item.GetSrcOutIndex(), item.GetDstNodeName().c_str(), item.GetDstInIndex());
-      GELOGE(GRAPH_FAILED, "[Get][DataAnchor] failed, %s:%d, %s:%d ", item.GetSrcNodeName().c_str(),
+      GELOGE(GRAPH_FAILED, "[Get][DataAnchor] failed, %s:%d, %s:%d", item.GetSrcNodeName().c_str(),
              item.GetSrcOutIndex(), item.GetDstNodeName().c_str(), item.GetDstInIndex());
       return false;
     }
@@ -902,9 +902,9 @@ bool OnnxUtils::DecodeNodeLinkImp(const NodeLinkInfo &item, const NodePtr &node_
     const auto src_anchor = node_ptr->GetOutControlAnchor();
     const auto dst_anchor = item.GetDstNode()->GetInControlAnchor();
     if ((src_anchor == nullptr) || (dst_anchor == nullptr)) {
-      REPORT_INNER_ERR_MSG("E19999", "Get ControlAnchor failed, %s:%d, %s:%d ", item.GetSrcNodeName().c_str(),
+      REPORT_INNER_ERR_MSG("E19999", "Get ControlAnchor failed, %s:%d, %s:%d", item.GetSrcNodeName().c_str(),
                            item.GetSrcOutIndex(), item.GetDstNodeName().c_str(), item.GetDstInIndex());
-      GELOGE(GRAPH_FAILED, "[Get][ControlAnchor] failed, %s:%d, %s:%d ", item.GetSrcNodeName().c_str(),
+      GELOGE(GRAPH_FAILED, "[Get][ControlAnchor] failed, %s:%d, %s:%d", item.GetSrcNodeName().c_str(),
              item.GetSrcOutIndex(), item.GetDstNodeName().c_str(), item.GetDstInIndex());
       return false;
     }
@@ -1276,7 +1276,7 @@ bool OnnxUtils::DecodeGraph(const int32_t recursion_depth, const onnx::GraphProt
       OpDescPtr op_desc = ComGraphMakeShared<OpDesc>();
       // b.1 For node desc
       if (!DecodeNodeDesc(&node_proto, op_desc)) {
-        GELOGE(GRAPH_FAILED, "[Decode][NodeDesc] %s failed ", node_proto.name().c_str());
+        GELOGE(GRAPH_FAILED, "[Decode][NodeDesc] %s failed", node_proto.name().c_str());
         return false;
       }
       auto node = graph->AddNode(op_desc);

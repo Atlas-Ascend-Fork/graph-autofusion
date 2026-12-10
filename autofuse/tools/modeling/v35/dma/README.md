@@ -207,3 +207,16 @@ python "$tool/run_model.py" lanes --cases "$work/lanes-new.csv" --degrees 0 1 2 
 `report.json` 输出可复制的公式、逐点结果、留出集平均绝对百分比误差和最大误差，并带上代码、文档、脚本、输入、样本及采集二进制的指纹。设备采集先校验写回精度，公式只使用训练点，复算会校验样本身份与 CSV 是否一致。实验产物保存在本地输出目录。验证生产默认时，继续使用上面的端到端入口比较固定 PGO 解。新增设备 API、访问协议或多变量模型时，需要为对应物理路径补采集与建模入口。
 
 `--check` 检查代码符号、文档路径、用例字段及数据角色的对应关系。模型的适用域、系数和性能需要通过实际采样、留出误差及生产选解验证。
+
+## FP32 Compact LoopMode 稀疏短行
+
+使用 [模型说明](../../../../att/modeling/v35/mte2/load/design.md#fp32-compact-loopmode-稀疏短行)中的公式，对比采集输出 `summary.json` 中每例的 `cycles_per_api`。下界只检查定义域内样本，域外对照用于确认适用条件。以仓库根目录为当前目录，使用已构建的 `att_dma_load_nddma` 和可用的 3510 device 0。
+
+```bash
+dma=autofuse/tools/modeling/v35/dma
+cases=autofuse/att/modeling/v35/mte2/load/cases-fp32-compact-loop-floor.csv
+ATT_FIXED_POOL_GIB=12 ATT_HOST_THREADS=4 bash "$dma/collect.sh" nddma "$build" "$cases" N "$lock" "$run"
+python3 "$dma/summarize_nddma.py" "$cases" "$run" "$run/summary.json"
+```
+
+`build` 为采集器的构建目录，`lock` 为执行器使用的设备锁文件，`run` 为本次新建的结果目录。

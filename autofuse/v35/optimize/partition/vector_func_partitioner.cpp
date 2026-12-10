@@ -1153,7 +1153,7 @@ bool VectorFuncPartitioner::CanMergeClusters(const Cluster &from, const Cluster 
   auto merged_in = Cluster::CalculateMergedInNodes(from, to, connected_nodes);
   auto merged_out = Cluster::CalculateMergedOutNodes(from, to);
   if (merged_in.size() + merged_out.size() > kMaxIONum) {
-    GELOGD("the total io num  after fusion exceeds the threshold, skip to fuse [%s] to [%s].",
+    GELOGD("the total io num after fusion exceeds the threshold, skip to fuse [%s] to [%s].",
            from.DebugString().c_str(), to.DebugString().c_str());
     return false;
   }

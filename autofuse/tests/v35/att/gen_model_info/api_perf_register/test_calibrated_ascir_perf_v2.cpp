@@ -1236,6 +1236,99 @@ codegen::CodegenApiParamPtr MakeCompactLoadApi(int32_t rows, int32_t width, int3
   return api;
 }
 
+void CheckCompactLoopLoadTailAndDescriptorGuards(const TensorShapeInfo &shape, const NodeInfo &node, ApiPerf &load,
+                                                 codegen::DmaSpecificParams &dma, const Expr &loop_count,
+                                                 const Expr &inner_tile) {
+  const auto branch = CreateExpr("load_compact_loop_floor_node");
+  auto &loop = dma.loop_mode_params;
+  auto tail_shape = shape;
+  tail_shape.repeats[0] = tail_shape.dims[0] = CreateExpr(1);
+  PerfOutputInfo tail;
+  ASSERT_EQ(load.GetPerfFunc()({tail_shape}, {tail_shape}, node, tail), af::SUCCESS);
+  EXPECT_EQ(tail.ternary_ops.count(branch), 0U);
+  loop.valid = false;
+  PerfOutputInfo tail_legacy;
+  ASSERT_EQ(load.GetPerfFunc()({tail_shape}, {tail_shape}, node, tail_legacy), af::SUCCESS);
+  const std::vector<std::pair<Expr, Expr>> tail_bindings{
+      {CreateExpr("block_dim"), CreateExpr(64)}, {loop_count, CreateExpr(128)}, {inner_tile, CreateExpr(1)}};
+  EXPECT_DOUBLE_EQ(EvaluatePipeCycles(tail, PipeType::AIV_MTE2, tail_bindings),
+                   EvaluatePipeCycles(tail_legacy, PipeType::AIV_MTE2, tail_bindings));
+  loop.valid = true;
+
+  loop.loop_src_strides[0] = ConstantDmaExpr(39 * 64);
+  PerfOutputInfo at_plane_boundary;
+  ASSERT_EQ(load.GetPerfFunc()({shape}, {shape}, node, at_plane_boundary), af::SUCCESS);
+  EXPECT_EQ(at_plane_boundary.ternary_ops.count(branch), 1U);
+  // A nonoverlapping plane without the last full row pitch is outside the calibrated domain.
+  loop.loop_src_strides[0] = ConstantDmaExpr(39 * 64 - 8);
+  PerfOutputInfo below_plane_boundary;
+  ASSERT_EQ(load.GetPerfFunc()({shape}, {shape}, node, below_plane_boundary), af::SUCCESS);
+  EXPECT_EQ(below_plane_boundary.ternary_ops.count(branch), 0U);
+  loop.loop_src_strides[0] = ConstantDmaExpr(640576);
+
+  loop.loop_sizes[1] = ConstantDmaExpr(2);
+  PerfOutputInfo two_loops;
+  ASSERT_EQ(load.GetPerfFunc()({shape}, {shape}, node, two_loops), af::SUCCESS);
+  EXPECT_EQ(two_loops.ternary_ops.count(branch), 0U);
+  loop.loop_sizes[1] = ConstantDmaExpr(1);
+
+  dma.data_copy_params.block_len = ConstantDmaExpr(16);
+  dma.data_copy_params.src_stride = ConstantDmaExpr(64 - 16);
+  loop.loop_dst_strides[0] = ConstantDmaExpr(39 * 16);
+  PerfOutputInfo wide_row;
+  ASSERT_EQ(load.GetPerfFunc()({shape}, {shape}, node, wide_row), af::SUCCESS);
+  EXPECT_EQ(wide_row.ternary_ops.count(branch), 0U);
+}
+
+TEST_F(CalibratedAscirPerfV2, CompactLoadLoopUsesGmDataBlockFloorForShortRows) {
+  TensorShapeInfo shape;
+  shape.data_type = "float32";
+  shape.data_type_size = sizeof(float);
+  const auto inner_tile = CreateExpr("inner_tile");
+  shape.dims = {CreateExpr(128), CreateExpr(39), inner_tile, CreateExpr(2)};
+  shape.repeats = shape.origin_repeats = shape.dims;
+  shape.gm_strides = {CreateExpr(640576), CreateExpr(64), CreateExpr(2), CreateExpr(1)};
+  shape.strides = {CreateExpr(80), CreateExpr(2) * inner_tile, CreateExpr(2), CreateExpr(1)};
+  NodeInfo node;
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp("Load", 1, 1);
+  ASSERT_NE(node.node_ptr, nullptr);
+  const auto load = ApiPerfFactory::Instance().Create("LoadV2");
+  ASSERT_NE(load, nullptr);
+  const auto api = MakeCompactLoadApi(39, 2, 62);
+  ASSERT_EQ(codegen::CodegenApiParam::Register(node.node_ptr, api), af::SUCCESS);
+  auto &dma = std::get<codegen::DmaSpecificParams>(api->specific_params);
+  const auto block_dim = CreateExpr("block_dim");
+  const auto loop_count = CreateExpr("loop_count");
+  const auto at = [&](const PerfOutputInfo &perf, int cores, int loops) {
+    return EvaluatePipeCycles(
+        perf, PipeType::AIV_MTE2,
+        {{block_dim, CreateExpr(cores)}, {loop_count, CreateExpr(loops)}, {inner_tile, CreateExpr(1)}});
+  };
+
+  PerfOutputInfo legacy;
+  ASSERT_EQ(load->GetPerfFunc()({shape}, {shape}, node, legacy), af::SUCCESS);
+  auto &loop = dma.loop_mode_params;
+  loop.valid = true;
+  loop.loop_sizes = {
+      codegen::CombinedExpression(codegen::ExpressionItem(loop_count, codegen::ExpressionConvertMethod::kActualSize)),
+      ConstantDmaExpr(1)};
+  loop.loop_src_strides = {ConstantDmaExpr(640576), ConstantDmaExpr(0)};
+  loop.loop_dst_strides = {ConstantDmaExpr(80), ConstantDmaExpr(0)};
+  PerfOutputInfo calibrated;
+  ASSERT_EQ(load->GetPerfFunc()({shape}, {shape}, node, calibrated), af::SUCCESS);
+  EXPECT_NEAR(at(calibrated, 64, 128), 12229.23, 0.1);
+  EXPECT_NEAR(at(calibrated, 65, 128), 12230.64, 0.1);
+  EXPECT_NEAR(at(calibrated, 72, 128), 12239.39, 0.1);
+  EXPECT_GT(at(calibrated, 80, 128), at(legacy, 80, 128));
+  EXPECT_DOUBLE_EQ(at(calibrated, 64, 1), at(legacy, 64, 1));
+  EXPECT_GT(at(calibrated, 32, 128), at(legacy, 32, 128));
+  EXPECT_DOUBLE_EQ(at(calibrated, 31, 128), at(legacy, 31, 128));
+
+  const auto branch = CreateExpr("load_compact_loop_floor_node");
+  EXPECT_EQ(calibrated.ternary_ops.count(branch), 1U);
+  CheckCompactLoopLoadTailAndDescriptorGuards(shape, node, *load, dma, loop_count, inner_tile);
+}
+
 void CheckCompactScalarLoad(TensorShapeInfo shape, const NodeInfo &node, codegen::DmaSpecificParams &dma,
                             const ApiPerf &load) {
   shape.repeats = {CreateExpr(64)};

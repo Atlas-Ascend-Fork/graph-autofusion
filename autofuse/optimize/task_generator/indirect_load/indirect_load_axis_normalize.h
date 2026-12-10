@@ -108,8 +108,10 @@ bool CollectSimtGroupIndexRegion(const af::AscGraph &graph, const af::AscNodePtr
 // TemplateAxes——输出轴空间与 boundary 全组相同，轴结构一致；SIMT 归一不触碰区域节点轴，
 // 拷贝语义等价，且避免 BuildAxisViewByBoundary/CreateFixedTileSplit 按成员重复建轴。
 // boundary 语义（与单 gather 同构，按归约形态分档）：
-// - 无共享 Reduce 的组（L2 寄存器归并 / 非归约触发的 L3）：boundary=输出 rank——整空间合并
-//   轴，固定 tile inner=1 + codegen 整核调用形态；
+// - L2 寄存器归并的组：boundary=输出 rank——整空间合并轴，固定 tile inner=1 + codegen
+//   整核调用形态；
+// - L3 UB 归并且无共享 Reduce 的组（boundary_override=rank-1）：outer=批、inner=最内连续
+//   轴，tile 行数交调度期按 UB 容量求解（k 行 tile，一次逐 tile 调用覆盖 k 行）；
 // - 有共享 Reduce 的组（归约触发的 L3）：boundary=first_reduce——outer=行/批（G）、
 //   inner=归约段（R），行不被 BlockSplit 劈开。solve_tile 与单 gather 同款判定：AR 形态
 //   （归约段后无 Retained 轴，含尾轴整体归约的 Sum）与形状保持 Norm 开多行求解（k 行

@@ -25,6 +25,7 @@ class UnalignedTemplate : public BaseTemplate {
   static af::Status ReverseDfsUnAlignNode(af::AscGraph &impl_graph, const af::NodePtr &ge_node,
                                           std::set<af::NodePtr> &visited_nodes);
   static bool HasSharedUnalignConflict(const af::AscGraph &graph);
+  static bool HasBadNodeInStoreDomain(const af::AscGraph &graph);
   af::Status Generate(const af::AscGraph &origin_graph, const af::AscGraph &based_case,
                       af::AscGraph &new_case) override;
   bool NeedDropBasedCase(const af::AscGraph &origin_graph, const af::AscGraph &based_case,

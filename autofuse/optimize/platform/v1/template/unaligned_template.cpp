@@ -10,6 +10,7 @@
 
 #include "unaligned_template.h"
 #include "graph_utils.h"
+#include <queue>
 namespace {
 constexpr uint32_t kAlignWidth = 32U;
 
@@ -47,6 +48,79 @@ bool UnalignedTemplate::NeedRemovePad(const af::AscNodePtr &node) {
     const auto &strides = node->outputs[0].attr.strides;
     return !ScheduleUtils::IsContinuesStrides(repeats, strides);
   }
+  return false;
+}
+
+namespace {
+// workspace 节点：Workspace 算子，或带数据消费者的 Output（图内中间缓冲，并非图输出）。
+// workspace 两侧的布局由跨子图的写入方决定，本子图内无法保证一致，Store 连通域触及即视为坏点。
+bool IsWorkspaceBuffer(const af::AscNodePtr &node) {
+  return af::ops::IsOps<af::ascir_op::Workspace>(node) ||
+         (af::ops::IsOps<af::ascir_op::Output>(node) && node->GetOutDataNodesSize() != 0UL);
+}
+
+// 从 Store 出发沿输入边与输出边双向 BFS，返回域内首次触及的坏点（Reduce 或 workspace），未触及时返回 nullptr。
+// 撞墙点（NeedRemovePad 为真的非 scalar Broadcast / 非连续 Load）不沿输入边向上游扩展，上游保持对齐；
+// 其输出边的全部消费者仍属于同一域：RemovePad 插入后所有消费者读的是同一紧凑张量，必须同域共命运。
+// Reduce 的对齐要求会经 BackPropagate 横向传染到兄弟输入，拓扑上无法区分安全的多跳形态，
+// 因此域内任一节点触及 Reduce 即视为整域被污染。
+af::AscNodePtr FindBadNodeInStoreDomain(const af::AscNodePtr &store, std::set<af::NodePtr> &visited) {
+  std::queue<af::NodePtr> pending;
+  pending.push(store);
+  visited.insert(store);
+  while (!pending.empty()) {
+    const auto node = pending.front();
+    pending.pop();
+    const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
+    if (asc_node == nullptr) {
+      continue;
+    }
+    if (IsWorkspaceBuffer(asc_node) || ScheduleUtils::IsReduce(asc_node)) {
+      return asc_node;
+    }
+    if (ScheduleUtils::IsIOBuffer(node)) {
+      continue;
+    }
+    if (!UnalignedTemplate::NeedRemovePad(asc_node)) {
+      for (const auto &in_node : asc_node->GetInDataNodes()) {
+        if (in_node != nullptr && visited.insert(in_node).second) {
+          pending.push(in_node);
+        }
+      }
+    }
+    for (const auto &out_node : asc_node->GetOutDataNodes()) {
+      if (out_node != nullptr && visited.insert(out_node).second) {
+        pending.push(out_node);
+      }
+    }
+  }
+  return nullptr;
+}
+}  // namespace
+
+bool UnalignedTemplate::HasBadNodeInStoreDomain(const af::AscGraph &graph) {
+  std::set<af::NodePtr> visited;
+  std::string store_names;
+  for (const auto &node : graph.GetAllNodes()) {
+    const auto asc_node = std::dynamic_pointer_cast<af::AscNode>(node);
+    if (asc_node == nullptr || !ScheduleUtils::IsStore(asc_node)) {
+      continue;
+    }
+    if (visited.count(node) == 0UL) {
+      const auto bad_node = FindBadNodeInStoreDomain(asc_node, visited);
+      if (bad_node != nullptr) {
+        GELOGI("Graph[%s], Store[%s] domain reaches %s[%s], skip unaligned template.", graph.GetName().c_str(),
+               asc_node->GetNamePtr(), bad_node->GetTypePtr(), bad_node->GetNamePtr());
+        return true;
+      }
+    }
+    if (!store_names.empty()) {
+      store_names += ", ";
+    }
+    store_names += asc_node->GetNamePtr();
+  }
+  GELOGD("Graph[%s], all stores [%s] are free of Reduce and workspace, allow unaligned template.",
+         graph.GetName().c_str(), store_names.c_str());
   return false;
 }
 
@@ -142,7 +216,8 @@ bool UnalignedTemplate::HasSharedUnalignConflict(const af::AscGraph &graph) {
  */
 af::Status UnalignedTemplate::Generate(const af::AscGraph &origin_graph,
                                        [[maybe_unused]] const af::AscGraph &based_case, af::AscGraph &new_case) {
-  if (!ScheduleUtils::NotNeedAlignVectorStride(origin_graph) || HasSharedUnalignConflict(origin_graph)) {
+  if (!ScheduleUtils::NotNeedAlignVectorStride(origin_graph) || HasSharedUnalignConflict(origin_graph) ||
+      HasBadNodeInStoreDomain(origin_graph)) {
     GELOGD("No need to generate unaligned template for TilingCase: %s", origin_graph.GetName().c_str());
     return af::FAILED;
   }

@@ -177,3 +177,16 @@ python "$tool/run_model.py" lanes --cases "$work/lanes-new.csv" --degrees 0 1 2 
 `padded` (`afe9`) defaults to a quadratic fit of MTE2 cycles per call against payload KiB per core; `lanes` (`af67`) defaults to a linear fit. To cover new shapes on the same physical path, copy the CSV and add shape, GM/UB strides and core count, assigning independent `train` and `holdout` roles. The same physical descriptor cannot be in both. `--feature` selects payload, rows or cores; `--degrees` selects polynomial terms.
 
 `report.json` contains the formula, per-point results, holdout mean and maximum absolute percentage errors, and fingerprints of code, design, script, input, samples and collector binary. Collection validates writeback, fitting uses only training points, and recomputation checks sample identity. Outputs remain in the run directory. Compare fixed PGO candidates through the end-to-end entry when validating production defaults. New device APIs, access protocols or multivariate models need matching collection/modeling support. `--check` validates symbol, documentation, case fields and roles; actual sampling, holdout error and production selection validate applicability and performance.
+
+## FP32 Compact LoopMode with sparse short rows
+
+Compare the formula in the [model note](../../../../att/modeling/v35/mte2/load/design_en.md#fp32-compact-loopmode-with-sparse-short-rows) with `cycles_per_api` in the generated `summary.json`. Check the lower bound on in-domain samples and use the controls to check eligibility. Run from the repository root with a built `att_dma_load_nddma` and an available 3510 device 0.
+
+```bash
+dma=autofuse/tools/modeling/v35/dma
+cases=autofuse/att/modeling/v35/mte2/load/cases-fp32-compact-loop-floor.csv
+ATT_FIXED_POOL_GIB=12 ATT_HOST_THREADS=4 bash "$dma/collect.sh" nddma "$build" "$cases" N "$lock" "$run"
+python3 "$dma/summarize_nddma.py" "$cases" "$run" "$run/summary.json"
+```
+
+`build` is the collector build directory, `lock` is the device lock file used by the runner, and `run` is a new output directory.

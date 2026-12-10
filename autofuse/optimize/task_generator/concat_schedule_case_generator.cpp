@@ -165,6 +165,7 @@ Status ConcatFusionCaseGenerator::Generate(ascir::HintGraph &graph, std::vector<
   // 如果是动态shape, 添加small tail模板，运行时通过score func选择
   if (NeedDynSmallTailTemplate(concat_node)) {
     GE_ASSERT_SUCCESS(AddTemplateForSmallTail(graph, graphs));
+    has_dyn_small_tail_ = true;
   }
 
   GE_ASSERT_SUCCESS(RunCastOptimizationPass(graphs));
@@ -261,19 +262,25 @@ Status ConcatFusionCaseGenerator::GenerateScoreFunctions(const std::vector<ascir
                                                          std::vector<std::string> &score_functions) const {
   GE_CHK_BOOL_RET_STATUS_NOLOG((graphs.size() > 1U), af::SUCCESS);
   if (support_small_tail_) {
+    const auto concat_node = FindConcatNodes(graphs.front()).front();
+    // 动态小尾轴模板的运行期容量检查与是否重计算、模板个数无关：拆分 Concat 模板因输入过小被跳过时
+    // 该模板同样存在，缺少检查会在输出宽度超过临时缓冲容量时被选中
+    if (has_dyn_small_tail_) {
+      score_functions.resize(graphs.size());
+      GE_CHK_STATUS_RET(ConcatScoreFunctionGenerator(graphs.back(), concat_node, concat_dim)
+                            .GenerateForCheckSmallTail(score_functions.back()),
+                        "Failed to generate score func for small_tail_concat");
+    }
     // Recompute may disable the ordinary template's preference score, but dynamic
     // small-tail templates still need scoring for runtime capacity checks.
     if (!has_recompute_ || graphs.size() == kTemplateSizeAll) {
       score_functions.resize(graphs.size());
-      const auto concat_node = FindConcatNodes(graphs.front()).front();
-      GE_CHK_STATUS_RET(
-          ConcatScoreFunctionGenerator(graphs.front(), concat_node, concat_dim).Generate(score_functions.front()),
-          "Failed to generate score func for ub_concat");
-      if (graphs.size() == kTemplateSizeAll) {
-        GE_CHK_STATUS_RET(ConcatScoreFunctionGenerator(graphs.back(), concat_node, concat_dim)
-                              .GenerateForCheckSmallTail(score_functions.back()),
-                          "Failed to generate score func for small_tail_concat");
-      }
+      // 不存在拆分 Concat 模板时，不对齐的输入不再压低保留 Concat 模板的优先级，
+      // 否则它与运行期不可用的小尾轴模板得分相同，仍会在兜底时参与选择
+      const bool has_split_template = graphs.size() > (has_dyn_small_tail_ ? 2UL : 1UL);
+      GE_CHK_STATUS_RET(ConcatScoreFunctionGenerator(graphs.front(), concat_node, concat_dim)
+                            .Generate(score_functions.front(), has_split_template ? -1 : 0),
+                        "Failed to generate score func for ub_concat");
     }
   } else {
     // 没有分组时, 优先UB全载的模板
