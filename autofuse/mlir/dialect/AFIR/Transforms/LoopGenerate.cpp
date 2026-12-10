@@ -1073,7 +1073,17 @@ class FunctionLoopGenerator {
     if (!isStreamingBinaryOp(&consumer) || !target || target.getExecCondition() != afir::ExecCondition::NoCache) {
       return;
     }
+    // 两个操作数可能指向同一份共享 cast（`mul %c, %c` 这类求平方的形态）。逐个操作数各克隆
+    // 一次会建出两份读同一块只读 tile 的副本；更糟的是当这份 cast 只被这两个操作数使用时，
+    // 第一次改写之后它就只剩一个使用者，下面那条 `hasOneUse()` 会把第二个操作数整个跳过，
+    // 留下一个指向兄弟循环的跨作用域引用。所以按 cast 结果记下已经建好的副本，同一份只克隆
+    // 一次、两处操作数一起改写。
+    llvm::SmallDenseMap<Value, Value, kBinaryInputCount> rebuilt;
     for (OpOperand &operand : consumer.getOpOperands().take_front(kBinaryInputCount)) {
+      if (Value replacement = rebuilt.lookup(operand.get())) {
+        operand.set(replacement);
+        continue;
+      }
       auto cast = operand.get().getDefiningOp<afir::CastOp>();
       auto load = cast ? cast.getInput().getDefiningOp<afir::LoadOp>() : afir::LoadOp{};
       auto *previous = cast ? operationPlacement.lookup(cast) : nullptr;
@@ -1083,7 +1093,11 @@ class FunctionLoopGenerator {
         continue;
       }
       if (canCloneSharedCastTileSchedule(cast, load, target)) {
+        const Value shared = cast.getResult();
         cloneSharedCastTileInput(operand, load, cast, target, scope);
+        if (operand.get() != shared) {
+          rebuilt.try_emplace(shared, operand.get());
+        }
       }
     }
   }
