@@ -396,7 +396,7 @@ TEST_F(ArangeApiCallTest, KernelGenerateOrdinaryFallbackWithLoopAndStore) {
     EXPECT_EQ(result.find("Reg::Arange"), std::string::npos);
     const auto loop_pos = result.find("for (int outer_axis = 0;");
     const auto alloc_pos = result.find("LocalTensor<int32_t> local_0 = b1.Get<int32_t>();");
-    const auto actual_size_pos = result.find("const uint32_t local_0_actual_size =");
+    const auto actual_size_pos = result.find("local_0_actual_size =");
     const auto write_pos = result.find("local_0.SetValue(");
     const auto store_pos = result.find("DataCopy");
     ASSERT_NE(loop_pos, std::string::npos) << result;

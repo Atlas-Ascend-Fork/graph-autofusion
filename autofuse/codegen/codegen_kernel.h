@@ -419,6 +419,7 @@ class TPipe : public Variable {
   Status LocalTQueAlloc(std::string &result) const;
   void PrepareCommonQueueSplitPlan(const Loop &loop, const af::AscGraph &graph);
   Status LocalTensorQueBufAlloc(std::string &result) const;
+  Status SiteAllocTensorDefine(std::string &result) const;
   std::string SyncMte3ToMte2(const Tensor in_tensor) const;
   std::string SyncMte2ToMte3(const Tensor in_tensor) const;
   std::string SyncMte2ToVec(const Tensor in_tensor) const;
