@@ -1821,7 +1821,7 @@ TEST(ScheduleToAfirTest, PreservesUnsignedScalarConstants) {
       EXPECT_EQ(constant.getResult().getType(), value.getType());
       EXPECT_TRUE(value.getType().isUnsignedInteger(width));
       EXPECT_EQ(value.getValue().getZExtValue(), expected);
-      EXPECT_TRUE(constant->hasTrait<mlir::OpTrait::ConstantLike>());
+      EXPECT_TRUE(mlir::afir::isConstantLikeOp(constant));
     });
     EXPECT_EQ(constants, 1U);
     ExpectKernelBodyExpressibleInAfir(*module);

@@ -24,7 +24,7 @@ include "mlir/IR/CommonTypeConstraints.td"
 // Buffer 形态读写 destination/scratch，不能声明 Pure；类型与形状由 verifier 校验。
 // 算子在 compute pipe 上执行。
 class AFIR_ReduceOp<string mnemonic, list<Type> types> : AFIR_BaseOp<mnemonic,
-    [AttrSizedOperandSegments, AFIRRoleInterface, AFIRDestinationStyleInterface,
+    [AttrSizedOperandSegments, AFIR_Reduction, AFIRRoleInterface, AFIRDestinationStyleInterface,
      DeclareOpInterfaceMethods<AFIRRoleInterface>,
      DeclareOpInterfaceMethods<AFIRDestinationStyleInterface>,
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,

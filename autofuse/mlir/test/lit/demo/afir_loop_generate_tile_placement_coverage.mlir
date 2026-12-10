@@ -85,6 +85,24 @@
 // CHECK: afir.store %[[MIN_AB]]
 // CHECK-NOT: scf.for
 
+// 8. Invariant private load->exp chain hoists to parent loop; the chain head is not afir.cast.
+// CHECK-LABEL: func.func private @invariant_unary_chain_hoisted_to_parent
+// CHECK: scf.for
+// CHECK: %[[LOAD_UN:.*]] = afir.load %arg0
+// CHECK: %[[EXP_UN:.*]] = afir.exp %[[LOAD_UN]]
+// CHECK: afir.ln %[[EXP_UN]]
+// CHECK-NOT: scf.for
+
+// 9. afir.ge consuming a streaming tile load and an invariant load is placed in the tile loop.
+// CHECK-LABEL: func.func private @streaming_ge_consumes_tile_load
+// CHECK: scf.for
+// CHECK: scf.for
+// CHECK: %[[GE_L0:.*]] = afir.load %arg0
+// CHECK: %[[GE_L1:.*]] = afir.load %arg1
+// CHECK: %[[GE:.*]] = afir.ge %[[GE_L0]], %[[GE_L1]]
+// CHECK: afir.store %[[GE]]
+// CHECK-NOT: scf.for
+
 #desc0 = #afir.tensor_desc<role = <input>>
 #desc1 = #afir.tensor_desc<role = <output>>
 #desc2 = #afir.tensor_desc<axis = [6, 7, 3, 4, 5], repeats = [<"1">, <"1">, <"1">, <"(24634 / (a0t_size))">, <"a0t_size">], strides = [<"0">, <"0">, <"24634">, <"a0t_size">, <"1">], vectorized_axis = [3, 5], vectorized_strides = [<"0">, <"1">], role = <compute>>
@@ -566,6 +584,99 @@ module @tile_placement_coverage attributes {
       afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">],
       indexing_maps = [#map1, #map]
     } : memref<1x1x1x1x1xf32, #afir.space<ub>>, memref<f32, #afir.space<gm>>
+    return
+  }
+
+  func.func private @invariant_unary_chain_hoisted_to_parent(
+      %arg0: memref<f32, #afir.space<gm>> {afir.buffer_desc = #afir.buffer_desc<space = <gm>, size_bytes_expr = <"4">, life_time_axis_id = -1>,
+          afir.kernel_arg = #afir.kernel_arg<role = input, index = 0>},
+      %arg1: memref<f32, #afir.space<gm>> {afir.buffer_desc = #afir.buffer_desc<space = <gm>, size_bytes_expr = <"4">, life_time_axis_id = -1>,
+          afir.kernel_arg = #afir.kernel_arg<role = output, index = 0>})
+      attributes {
+        afir.arg_descs = [#desc0, #desc1],
+        afir.asc_graph = #afir.asc_graph<tiling_key = 0, axes = [<id = 0, name = "axis_1d", axis_type = Original, size = <"1">, align = <"-1">>, <id = 1, name = "a0", axis_type = Original, size = <"24634">, align = <"-1">>, <id = 2, name = "axis_1dT", axis_type = TileOuter, size = <"1">, align = <"1">, from = [0], split_pair_other_id = 3>, <id = 3, name = "axis_1dt", axis_type = TileInner, size = <"1">, align = <"1">, from = [0], split_pair_other_id = 2>, <id = 4, name = "a0T", axis_type = TileOuter, size = <"Ceiling((24634 / (a0t_size)))">, align = <"1">, from = [1], split_pair_other_id = 5>, <id = 5, name = "a0t", axis_type = TileInner, size = <"a0t_size">, align = <"1">, from = [1], split_pair_other_id = 4>, <id = 6, name = "axis_1dTB", axis_type = BlockOuter, size = <"1">, align = <"1">, from = [2], split_pair_other_id = 7>, <id = 7, name = "axis_1dTb", axis_type = BlockInner, size = <"1">, align = <"1">, from = [2], split_pair_other_id = 6>], type = Compute, size_var = [<"a0t_size">]>,
+        afir.buffer_ids = array<i64: 0, 1, 2>,
+        afir.double_buffer = false,
+        afir.function_role = #afir.function_role<kernel_body>,
+        afir.queue_ids = array<i64: 0>,
+        afir.workspace_size = #afir.expr<"0">,
+        afplan.variant = #afplan.variant<stage = 0, template = 0>
+      } {
+    %a0 = memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 0, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %l0 = afir.load %arg0 outs(%a0) {
+      afir.destination_descs = [#desc3], afir.operand_descs = [#desc0], afir.result_descs = [#desc3],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">],
+      indexing_maps = [#map, #map1]
+    } : memref<f32, #afir.space<gm>>, memref<1x1x1x1x1xf32, #afir.space<ub>> -> memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %a1 = memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 1, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %exp0 = afir.exp %l0 outs(%a1) {
+      afir.destination_descs = [#desc3], afir.operand_descs = [#desc3], afir.result_descs = [#desc3],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">]
+    } : memref<1x1x1x1x1xf32, #afir.space<ub>>, memref<1x1x1x1x1xf32, #afir.space<ub>> -> memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %a2 = memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 2, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %ln = afir.ln %exp0 outs(%a2) {
+      afir.destination_descs = [#desc3], afir.operand_descs = [#desc3], afir.result_descs = [#desc3],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 7>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">]
+    } : memref<1x1x1x1x1xf32, #afir.space<ub>>, memref<1x1x1x1x1xf32, #afir.space<ub>> -> memref<1x1x1x1x1xf32, #afir.space<ub>>
+    afir.store %ln outs(%arg1) {
+      afir.destination_descs = [#desc3], afir.operand_descs = [#desc3],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 7>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">],
+      indexing_maps = [#map1, #map]
+    } : memref<1x1x1x1x1xf32, #afir.space<ub>>, memref<f32, #afir.space<gm>>
+    return
+  }
+
+  func.func private @streaming_ge_consumes_tile_load(
+      %arg0: memref<f32, #afir.space<gm>> {afir.buffer_desc = #afir.buffer_desc<space = <gm>, size_bytes_expr = <"4">, life_time_axis_id = -1>,
+          afir.kernel_arg = #afir.kernel_arg<role = input, index = 0>},
+      %arg1: memref<f32, #afir.space<gm>> {afir.buffer_desc = #afir.buffer_desc<space = <gm>, size_bytes_expr = <"4">, life_time_axis_id = -1>,
+          afir.kernel_arg = #afir.kernel_arg<role = input, index = 1>},
+      %arg2: memref<ui8, #afir.space<gm>> {afir.buffer_desc = #afir.buffer_desc<space = <gm>, size_bytes_expr = <"1">, life_time_axis_id = -1>,
+          afir.kernel_arg = #afir.kernel_arg<role = output, index = 0>})
+      attributes {
+        afir.arg_descs = [#desc0, #desc0, #desc1],
+        afir.asc_graph = #afir.asc_graph<tiling_key = 0, axes = [<id = 0, name = "axis_1d", axis_type = Original, size = <"1">, align = <"-1">>, <id = 1, name = "a0", axis_type = Original, size = <"24634">, align = <"-1">>, <id = 2, name = "axis_1dT", axis_type = TileOuter, size = <"1">, align = <"1">, from = [0], split_pair_other_id = 3>, <id = 3, name = "axis_1dt", axis_type = TileInner, size = <"1">, align = <"1">, from = [0], split_pair_other_id = 2>, <id = 4, name = "a0T", axis_type = TileOuter, size = <"Ceiling((24634 / (a0t_size)))">, align = <"1">, from = [1], split_pair_other_id = 5>, <id = 5, name = "a0t", axis_type = TileInner, size = <"a0t_size">, align = <"1">, from = [1], split_pair_other_id = 4>, <id = 6, name = "axis_1dTB", axis_type = BlockOuter, size = <"1">, align = <"1">, from = [2], split_pair_other_id = 7>, <id = 7, name = "axis_1dTb", axis_type = BlockInner, size = <"1">, align = <"1">, from = [2], split_pair_other_id = 6>], type = Compute, size_var = [<"a0t_size">]>,
+        afir.buffer_ids = array<i64: 0, 1, 2, 3>,
+        afir.double_buffer = false,
+        afir.function_role = #afir.function_role<kernel_body>,
+        afir.queue_ids = array<i64: 0, 1>,
+        afir.workspace_size = #afir.expr<"0">,
+        afplan.variant = #afplan.variant<stage = 0, template = 0>
+      } {
+    %c1 = afir.tiling_param "b3_size" : index
+    %c2 = afir.tiling_param "a0t_size" : index
+    %s0 = afir.symbolic_eval %c2 {expr = #afir.expr<"(24634 / (__arg0))">} : (index) -> index
+    %a0 = memref.alloc(%s0, %c2) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 0, reuse_id = 0, slot_count = 2, queue_depth = 2, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf32, #afir.space<ub>>
+    %l0 = afir.load %arg0 outs(%a0) {
+      afir.destination_descs = [#desc2], afir.operand_descs = [#desc0], afir.result_descs = [#desc2],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"(24634 / (a0t_size))">, #afir.expr<"a0t_size">],
+      indexing_maps = [#map, #map1]
+    } : memref<f32, #afir.space<gm>>, memref<1x1x1x?x?xf32, #afir.space<ub>> -> memref<1x1x1x?x?xf32, #afir.space<ub>>
+    %a1 = memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 1, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %l1 = afir.load %arg1 outs(%a1) {
+      afir.destination_descs = [#desc3], afir.operand_descs = [#desc0], afir.result_descs = [#desc3],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">],
+      indexing_maps = [#map, #map1]
+    } : memref<f32, #afir.space<gm>>, memref<1x1x1x1x1xf32, #afir.space<ub>> -> memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %a2 = memref.alloc(%s0, %c2) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 2, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xui8, #afir.space<ub>>
+    %tmp = memref.alloc(%c1) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 3, size_from_resource = true, alignment_bytes = 32, life_time_axis_id = -1>} : memref<?xui8, #afir.space<ub>>
+    %mask = afir.ge %l0, %l1 outs(%a2) tmp(%tmp) {
+      afir.destination_descs = [#desc2], afir.operand_descs = [#desc2, #desc3], afir.result_descs = [#desc2],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 7>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"(24634 / (a0t_size))">, #afir.expr<"a0t_size">]
+    } : (memref<1x1x1x?x?xf32, #afir.space<ub>>, memref<1x1x1x1x1xf32, #afir.space<ub>>), memref<1x1x1x?x?xui8, #afir.space<ub>>, memref<?xui8, #afir.space<ub>> -> memref<1x1x1x?x?xui8, #afir.space<ub>>
+    afir.store %mask outs(%arg2) {
+      afir.destination_descs = [#desc4], afir.operand_descs = [#desc2],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"(24634 / (a0t_size))">, #afir.expr<"a0t_size">],
+      indexing_maps = [#map1, #map]
+    } : memref<1x1x1x?x?xui8, #afir.space<ub>>, memref<ui8, #afir.space<gm>>
     return
   }
 }

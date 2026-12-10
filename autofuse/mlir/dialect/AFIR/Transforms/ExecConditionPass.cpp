@@ -83,7 +83,7 @@ LogicalResult collectCacheSourceAxes(Operation *op, llvm::SetVector<int64_t> &ax
     }
     return success();
   }
-  if (op->hasAttr(kReductionDomainAttrName) || isa<MaxOp, MinOp, SumOp, MeanOp, ProdOp, AnyOp, AllOp>(op)) {
+  if (op->hasAttr(kReductionDomainAttrName) || isReductionOp(op)) {
     // A reduction accumulator is not a pure function of the current input tile.
     return failure();
   }
@@ -95,7 +95,7 @@ LogicalResult collectCacheSourceAxes(Operation *op, llvm::SetVector<int64_t> &ax
     // Literals carry no source axes. ConstantLike covers both arith.constant and
     // the afir.scalar literals that the bridge creates for ui16/ui32.
     Operation *producer = input.getDefiningOp();
-    if (producer && producer->hasTrait<mlir::OpTrait::ConstantLike>()) {
+    if (isConstantLikeOp(producer)) {
       continue;
     }
     if (!producer || failed(collectCacheSourceAxes(producer, axes, visited))) {
@@ -116,10 +116,7 @@ struct AFIRCacheDependencyPass : public PassWrapper<AFIRCacheDependencyPass, Ope
   void runOnOperation() override {
     for (func::FuncOp func : getOperation().getOps<func::FuncOp>()) {
       bool hasReduce = false;
-      func.walk([&](Operation *op) {
-        hasReduce |=
-            op->hasAttr(kReductionDomainAttrName) || isa<MaxOp, MinOp, SumOp, MeanOp, ProdOp, AnyOp, AllOp>(op);
-      });
+      func.walk([&](Operation *op) { hasReduce |= op->hasAttr(kReductionDomainAttrName) || isReductionOp(op); });
       if (!hasReduce) {
         continue;
       }
