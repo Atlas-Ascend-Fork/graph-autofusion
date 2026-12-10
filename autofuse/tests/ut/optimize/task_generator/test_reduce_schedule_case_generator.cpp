@@ -20,6 +20,7 @@
 #include "task_generator/reduce_schedule_case_generator.h"
 #include "asc_graph_builder.h"
 #include "common/platform_context.h"
+#include <algorithm>
 
 namespace schedule {
 using namespace optimize;
@@ -676,6 +677,75 @@ TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_Four_Elewise_Store) {
   ASSERT_EQ(tasks[0].grouped_graphs.size(), 2UL);
   ASSERT_EQ(tasks[1].grouped_graphs.size(), 3UL);
   ASSERT_EQ(tasks[2].grouped_graphs.size(), 1UL);
+}
+
+std::vector<std::string> GetSortedInputNodeNames(const af::AscNodePtr &node) {
+  std::vector<std::string> input_names;
+  for (const auto &in_node : node->GetInDataNodes()) {
+    input_names.emplace_back(in_node->GetName());
+  }
+  std::sort(input_names.begin(), input_names.end());
+  return input_names;
+}
+
+af::AscNodePtr FindCommonTaskNode(const std::vector<ScheduleTask> &tasks, const char *node_name) {
+  for (const auto &task : tasks) {
+    if (task.reduce_type != ReduceTemplateType::kCommon) {
+      continue;
+    }
+    for (const auto &grouped_graph : task.grouped_graphs) {
+      const auto node = grouped_graph.FindNode(node_name);
+      if (node != nullptr) {
+        return node;
+      }
+    }
+  }
+  return nullptr;
+}
+
+void ExpectNodeInputs(const std::vector<ScheduleTask> &tasks, const char *node_name,
+                      const std::vector<std::string> &expected_inputs) {
+  const auto node = FindCommonTaskNode(tasks, node_name);
+  ASSERT_NE(node, nullptr);
+  EXPECT_EQ(GetSortedInputNodeNames(node), expected_inputs);
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormLoop_AllInputsAfterReduceSkipsPartition) {
+  auto graph = AscGraphBuilder("reduce_norm_loop_all_inputs_after_reduce")
+                   .Loops({Sym(128), Sym(64)})
+                   .Data("data0", 0)
+                   .Load("load0", "data0")
+                   .Max("max0", "load0", {1})
+                   .Abs("abs0", "max0")
+                   .Lt("lt0", "abs0", "abs0")
+                   .Where("where0", "lt0", "abs0", "max0")
+                   .Store("store0", "where0")
+                   .Output("output0", "store0", 0)
+                   .Build();
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kRCore));
+  ExpectNodeInputs(tasks, "where0", {"abs0", "lt0", "max0"});
+}
+
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormLoop_InputBeforeReduceKeepsPartition) {
+  auto graph = AscGraphBuilder("reduce_norm_loop_input_before_reduce")
+                   .Loops({Sym(128), Sym(64)})
+                   .Data("data0", 0)
+                   .Load("load0", "data0")
+                   .Load("load1", "data0")
+                   .Sum("sum0", "load0", {1})
+                   .Add("add0", "load1", "sum0")
+                   .Store("store0", "add0")
+                   .Output("output0", "store0", 0)
+                   .Build();
+  std::vector<ScheduleTask> tasks;
+  optimize::ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+  EXPECT_EQ(CountCommonTaskNodesByName(tasks, "copy_from_load1"), 1UL);
 }
 
 TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_AllLoadTailReduceFourAxis) {
