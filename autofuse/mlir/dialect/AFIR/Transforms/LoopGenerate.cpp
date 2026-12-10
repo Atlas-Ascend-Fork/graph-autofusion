@@ -665,8 +665,8 @@ class FunctionLoopGenerator {
 
   // Collect a closed private tile subgraph (including multi-input and repeated-operand
   // streaming binary ops) that can read the same GM tile(s) again after a reduction.
-  FailureOr<SmallVector<Operation *>> collectPrivateTileChain(
-      Operation *producer, LoopTreeNode *scope, llvm::function_ref<bool(Operation *)> isTargetUser) {
+  FailureOr<SmallVector<Operation *>> collectPrivateTileChain(Operation *producer, LoopTreeNode *scope,
+                                                              llvm::function_ref<bool(Operation *)> isTargetUser) {
     auto schedule = producer->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
     if (!schedule) {
       return failure();
@@ -708,16 +708,23 @@ class FunctionLoopGenerator {
     if (current->items.size() <= chain.size()) {
       return false;
     }
-    const size_t reduceIndex = current->items.size() - chain.size() - 1;
-    if (current->items[reduceIndex].operation != reduce) {
+    auto suffix = ArrayRef<LoopTreeItem>(current->items).take_back(chain.size());
+    if (!std::equal(suffix.begin(), suffix.end(), chain.begin(),
+                    [](const LoopTreeItem &item, Operation *op) { return item.operation == op; })) {
       return false;
     }
-    for (size_t i = 0; i < chain.size(); ++i) {
-      if (current->items[reduceIndex + 1 + i].operation != chain[i]) {
+    // Intervening payload (e.g. a store) can remain in the reduction loop. Do not split a
+    // private chain from synchronization between it and the reduction.
+    auto prefix = ArrayRef<LoopTreeItem>(current->items).drop_back(chain.size());
+    for (const LoopTreeItem &item : llvm::reverse(prefix)) {
+      if (!item.operation || isSynchronizationOperation(*item.operation)) {
         return false;
       }
+      if (item.operation == reduce) {
+        return true;
+      }
     }
-    return true;
+    return false;
   }
 
   FailureOr<SmallVector<Operation *>> getStreamingTileOperations(Operation *producer, Operation *reduce,
@@ -1255,8 +1262,8 @@ class FunctionLoopGenerator {
 
   // At the insertion point, prefix buffers can still be live, and the shared
   // result must survive the writes between its first and last users.
-  static bool preservesSharedTileLifetime(ArrayRef<Operation *> chain, const LoopTreeNode &target,
-                                          size_t firstUse, size_t lastUse, Value result) {
+  static bool preservesSharedTileLifetime(ArrayRef<Operation *> chain, const LoopTreeNode &target, size_t firstUse,
+                                          size_t lastUse, Value result) {
     UbBufferIdSet externalReadIds;
     UbBufferIdSet tileWrittenIds;
     collectTileNonQueueUbIds(chain, externalReadIds, tileWrittenIds);
@@ -1308,15 +1315,14 @@ class FunctionLoopGenerator {
         return item.operation && llvm::is_contained(item.operation->getOperands(), result);
       };
       const size_t firstUse = std::distance(target->items.begin(), llvm::find_if(target->items, usesResult));
-      const size_t lastUse = target->items.size() - 1 -
-                             std::distance(target->items.rbegin(), llvm::find_if(llvm::reverse(target->items), usesResult));
+      auto lastUseIt = llvm::find_if(llvm::reverse(target->items), usesResult);
+      const size_t lastUse = target->items.size() - 1 - std::distance(target->items.rbegin(), lastUseIt);
       if (!preservesSharedTileLifetime(*chain, *target, firstUse, lastUse, result) ||
           hasConflictingNonQueueUbReuse(*chain, *target->items[firstUse].operation, nullptr, source, target)) {
         continue;
       }
-      llvm::erase_if(source->items, [&](const LoopTreeItem &item) {
-        return llvm::is_contained(*chain, item.operation);
-      });
+      llvm::erase_if(source->items,
+                     [&](const LoopTreeItem &item) { return llvm::is_contained(*chain, item.operation); });
       removeEmptyLoopNode(source);
       SmallVector<LoopTreeItem> moved;
       for (Operation *node : *chain) {
