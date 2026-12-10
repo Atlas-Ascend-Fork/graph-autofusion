@@ -39,6 +39,15 @@
 // BLOCK-ROWS: scf.for
 // BLOCK-ROWS: ascendc.duplicate_l2
 
+// 8 位同一条形状：一个 block（32 字节）一个元素，块内只写前两个字节。
+// 8 位重载与 i8 一样按 `size` 取长度（`duplicate.h`），所以判据与 f32 那份逐条相同。
+// RUN: sed -e 's|%%scalar = arith.constant 2\.000000e+00 : f32|%%scalar = afir.scalar {value = 2 : ui8} : ui8|' \
+// RUN:     -e 's/f32/ui8/g' -e 's/<"8">\]/<"32">]/' %t.block_rows.mlir > %t.ui8_block_rows.mlir
+// RUN: af-opt --afir-plan-candidate-lowering-pipeline --target=Ascend910B1 %t.ui8_block_rows.mlir \
+// RUN:   | FileCheck %s --check-prefix=UI8-ROWS
+// UI8-ROWS: scf.for
+// UI8-ROWS: ascendc.duplicate_u8
+
 #gm_out = #afir.tensor_desc<axis = [0], repeats = [#afir.expr<"128">], strides = [#afir.expr<"1">], role = <output>>
 // 标量源在描述子列表里占一格，但不描述任何事实——它没有轴、没有缓冲、没有地址空间
 // （`verifyDescriptorList` 的 `allowsScalars` 一支）。占位是必须的，否则描述子下标就与
