@@ -10,10 +10,12 @@
 // RUN: sed 's/buffer_id = 5, size_from_resource = true/buffer_id = 1, size_from_resource = true/' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=CONFLICT
 
 // Pull the shared producer into its users' tile loop after the outer load.
-// The non-queue cast destination must also remain live across the first user.
+// A preceding cast can reuse its temporary buffer, while the non-queue
+// destination must remain live across the first user.
 // CHECK-LABEL: func.func private @shared_tile_input
 // CHECK: afir.load %arg1
 // CHECK: scf.for
+// CHECK: afir.cast
 // CHECK: %[[LOAD:.*]] = afir.load %arg0
 // CHECK-NEXT: %[[CAST:.*]] = afir.cast %[[LOAD]]
 // CHECK-NEXT: %[[ABS:.*]] = afir.abs %[[CAST]]
@@ -49,7 +51,7 @@ module @shared_tile_input attributes {
       attributes {
         afir.arg_descs = [#desc0, #desc0, #desc1],
         afir.asc_graph = #afir.asc_graph<tiling_key = 0, axes = [<id = 0, name = "axis_1d", axis_type = Original, size = <"1">, align = <"-1">>, <id = 1, name = "a0", axis_type = Original, size = <"24634">, align = <"-1">>, <id = 2, name = "axis_1dT", axis_type = TileOuter, size = <"1">, align = <"1">, from = [0], split_pair_other_id = 3>, <id = 3, name = "axis_1dt", axis_type = TileInner, size = <"1">, align = <"1">, from = [0], split_pair_other_id = 2>, <id = 4, name = "a0T", axis_type = TileOuter, size = <"Ceiling((24634 / (a0t_size)))">, align = <"1">, from = [1], split_pair_other_id = 5>, <id = 5, name = "a0t", axis_type = TileInner, size = <"a0t_size">, align = <"1">, from = [1], split_pair_other_id = 4>, <id = 6, name = "axis_1dTB", axis_type = BlockOuter, size = <"1">, align = <"1">, from = [2], split_pair_other_id = 7>, <id = 7, name = "axis_1dTb", axis_type = BlockInner, size = <"1">, align = <"1">, from = [2], split_pair_other_id = 6>], type = Compute, size_var = [<"a0t_size">]>,
-        afir.buffer_ids = array<i64: 0, 1, 2, 3, 4, 5>,
+        afir.buffer_ids = array<i64: 0, 1, 2, 3, 4, 5, 6>,
         afir.double_buffer = false,
         afir.function_role = #afir.function_role<kernel_body>,
         afir.queue_ids = array<i64: 0, 1, 2>,
@@ -80,6 +82,13 @@ module @shared_tile_input attributes {
       afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">],
       indexing_maps = [#map, #map1]
     } : memref<f32, #afir.space<gm>>, memref<1x1x1x1x1xf32, #afir.space<ub>> -> memref<1x1x1x1x1xf32, #afir.space<ub>>
+    %prefix_dest = memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 6, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x1x1xf16, #afir.space<ub>>
+    %prefix_tmp = memref.alloc(%c1) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 3, size_from_resource = true, alignment_bytes = 32, life_time_axis_id = -1>} : memref<?xui8, #afir.space<ub>>
+    %prefix = afir.cast %2 outs(%prefix_dest) tmp(%prefix_tmp) {
+      afir.destination_descs = [#desc3], afir.operand_descs = [#desc3], afir.result_descs = [#desc3],
+      afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
+      afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">]
+    } : memref<1x1x1x1x1xf32, #afir.space<ub>>, memref<1x1x1x1x1xf16, #afir.space<ub>>, memref<?xui8, #afir.space<ub>> -> memref<1x1x1x1x1xf16, #afir.space<ub>>
     %abs_dest = memref.alloc(%s0, %c2) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 5, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf32, #afir.space<ub>>
     %abs = afir.abs %1 outs(%abs_dest) {
       afir.destination_descs = [#desc2], afir.operand_descs = [#desc2], afir.result_descs = [#desc2],

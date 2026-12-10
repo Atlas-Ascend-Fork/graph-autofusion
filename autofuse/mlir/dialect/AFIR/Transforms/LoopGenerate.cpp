@@ -559,7 +559,13 @@ class FunctionLoopGenerator {
       if (requiresCompletedReduction && !needsCompletedReduction) {
         continue;
       }
-      if (otherStride == AxisStride::Unknown || (producerScope != current && !needsCompletedReduction) ||
+      // A completed sibling reduction lets the existing tile-input placement
+      // move the streaming input chain into the current loop.
+      const bool hasCompletedReduction =
+          producerScope != current && otherStride == AxisStride::Invariant &&
+          isCompletedSiblingReduction(otherProducer, operationPlacement.lookup(otherProducer), current);
+      if (otherStride == AxisStride::Unknown ||
+          (producerScope != current && !needsCompletedReduction && !hasCompletedReduction) ||
           (needsCompletedReduction && !separateCompletedReduction(op, producer, otherProducer, current))) {
         return;
       }
@@ -590,6 +596,10 @@ class FunctionLoopGenerator {
     if (producerScope != scope && isAncestor(producerScope, scope)) {
       return true;
     }
+    return isCompletedSiblingReduction(producer, producerScope, scope);
+  }
+
+  static bool isCompletedSiblingReduction(Operation *producer, LoopTreeNode *producerScope, LoopTreeNode *scope) {
     if (!isPrecedingSiblingLoop(producerScope, scope)) {
       return false;
     }
@@ -777,7 +787,7 @@ class FunctionLoopGenerator {
     return buffer.getBufferId();
   }
 
-  static void collectWrittenNonQueueUbBufferIds(Operation *op, UbBufferIdSet &ids) {
+  static void collectWrittenNonQueueUbBufferIds(Operation *op, UbBufferIdSet &ids, bool includeTemporary = true) {
     auto partition = afir::getOperandPartition(op);
     if (failed(partition)) {
       return;
@@ -786,6 +796,9 @@ class FunctionLoopGenerator {
       if (auto id = getNonQueueUbBufferId(dest)) {
         ids.insert(*id);
       }
+    }
+    if (!includeTemporary) {
+      return;
     }
     const unsigned tmpBegin = partition->inputCount + partition->destinationCount;
     for (Value tmp : op->getOperands().slice(tmpBegin, partition->tmpBufferCount)) {
@@ -1273,7 +1286,9 @@ class FunctionLoopGenerator {
         return false;
       }
       UbBufferIdSet writes;
-      collectWrittenNonQueueUbBufferIds(item.operation, writes);
+      // Temporaries used before insertion are released by the time the chain runs.
+      // After insertion a temporary write can overwrite the still-live shared result.
+      collectWrittenNonQueueUbBufferIds(item.operation, writes, /*includeTemporary=*/index >= firstUse);
       if (index < firstUse && llvm::any_of(writes, [&](int64_t id) { return tileWrittenIds.contains(id); })) {
         return false;
       }

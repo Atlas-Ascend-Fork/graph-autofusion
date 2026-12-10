@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 
 // RUN: af-opt --afir-kernel-body-signature --afir-loop-generate %s | FileCheck %s
+// RUN: sed 's|// SIBLING-IR: ||' %s | af-opt --afir-kernel-body-signature --afir-loop-generate | FileCheck %s --check-prefix=SIBLING
 
 // A tile input may be recomputed after a completed reduction even when an
 // intervening store separates the reduce and the private input chain.
@@ -22,6 +23,17 @@
 // CHECK-NEXT: afir.store %[[SUB]] outs(%arg2)
 // CHECK-NEXT: } {{.*}}axis = 4, role = loop
 // CHECK-NOT: scf.for
+// SIBLING-LABEL: func.func private @completed_reduction_tile_input
+// SIBLING: scf.for
+// SIBLING: afir.mean {{%[^ ]+}} outs(%[[MEAN:[^ )]+]])
+// SIBLING: } {{.*}}axis = 4, role = loop
+// SIBLING-NEXT: afir.abs %[[MEAN]]
+// SIBLING-NEXT: scf.for
+// SIBLING: afir.load %arg0
+// SIBLING: %[[LOAD:.*]] = afir.load %arg0
+// SIBLING-NEXT: %[[CAST:.*]] = afir.cast %[[LOAD]]
+// SIBLING-NEXT: %[[SUB:.*]] = afir.sub %[[CAST]], %[[MEAN]]
+// SIBLING-NEXT: afir.store %[[SUB]] outs(%arg2)
 
 #input_f16 = #afir.tensor_desc<role = <input>>
 #output_f32 = #afir.tensor_desc<role = <output>>
@@ -49,7 +61,7 @@ module @completed_reduction_tile_input attributes {
         afir.buffer_ids = array<i64: 0, 1, 2, 3, 4, 5, 6>,
         afir.double_buffer = false,
         afir.function_role = #afir.function_role<kernel_body>,
-        afir.queue_ids = array<i64: 0, 1, 2, 3>,
+        afir.queue_ids = array<i64: 0, 1, 2, 3, 4>,
         afir.workspace_size = #afir.expr<"0">,
         afplan.variant = #afplan.variant<stage = 0, template = 0>
       } {
@@ -99,6 +111,15 @@ module @completed_reduction_tile_input attributes {
     } : memref<1x1x1x?x?xf16, #afir.space<ub>>, memref<1x1x1x?x?xf32, #afir.space<ub>>, memref<?xui8, #afir.space<ub>> -> memref<1x1x1x?x?xf32, #afir.space<ub>>
     %alloc4 = memref.alloc(%tiles, %a0t) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 5, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf32, #afir.space<ub>>
     %tmp2 = memref.alloc(%c0) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 2, size_from_resource = true, alignment_bytes = 32, life_time_axis_id = -1>} : memref<?xui8, #afir.space<ub>>
+    // An outer op finishes the mean loop before a separate tile loop opens.
+    // SIBLING-IR: %outer_alloc = memref.alloc() {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 6, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x1x1xf32, #afir.space<ub>>
+    // SIBLING-IR: %outer = afir.abs %2 outs(%outer_alloc) {afir.destination_descs = [#scalar_f32], afir.operand_descs = [#scalar_f32], afir.result_descs = [#scalar_f32],
+    // SIBLING-IR:   afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 7>, afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">]}
+    // SIBLING-IR:   : memref<1x1x1x1x1xf32, #afir.space<ub>>, memref<1x1x1x1x1xf32, #afir.space<ub>> -> memref<1x1x1x1x1xf32, #afir.space<ub>>
+    // SIBLING-IR: %extra_queue = memref.alloc(%tiles, %a0t) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 0, reuse_id = 4, slot_count = 2, queue_depth = 2, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf16, #afir.space<ub>>
+    // SIBLING-IR: %extra_tile = afir.load %arg0 outs(%extra_queue) {afir.destination_descs = [#tile_f16], afir.operand_descs = [#input_f16], afir.result_descs = [#tile_f16],
+    // SIBLING-IR:   afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>, afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"(8 / (a0t_size))">, #afir.expr<"a0t_size">], indexing_maps = [#map, #map1]}
+    // SIBLING-IR:   : memref<f16, #afir.space<gm>>, memref<1x1x1x?x?xf16, #afir.space<ub>> -> memref<1x1x1x?x?xf16, #afir.space<ub>>
     %5 = afir.sub %4, %2 outs(%alloc4) tmp(%tmp2) {
       afir.destination_descs = [#tile_f32], afir.operand_descs = [#tile_f32, #scalar_f32], afir.result_descs = [#tile_f32],
       afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 7>,
