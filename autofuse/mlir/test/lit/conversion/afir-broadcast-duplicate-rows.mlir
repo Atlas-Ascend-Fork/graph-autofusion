@@ -8,10 +8,15 @@
 
 // RUN: af-opt --afir-plan-candidate-lowering-pipeline --target=Ascend910B1 %s | FileCheck %s
 
-// The ui8 wrapper fills GetSize(), not the requested count; never use it for an individual row.
-// RUN: sed 's/f32/ui8/g' %s > %t.ui8.mlir
-// RUN: not af-opt --afir-plan-candidate-lowering-pipeline --target=Ascend910B1 %t.ui8.mlir 2>&1 | FileCheck %s --check-prefix=UI8
-// UI8: 'afir.broadcast' op has no supported Ascend implementation
+// 8 位：行距按一个 block（32 字节 = 32 个 ui8）对齐时逐行填；行距不是 block 的整数倍
+// （下面 `<"16">` 那一档）仍然接不了——逐行填的起点必须落在 block 上。
+// RUN: sed -e 's/f32/ui8/g' -e 's/<"16">/<"32">/' %s > %t.ui8.mlir
+// RUN: af-opt --afir-plan-candidate-lowering-pipeline --target=Ascend910B1 %t.ui8.mlir | FileCheck %s --check-prefix=UI8
+// UI8: scf.for
+// UI8: ascendc.duplicate_u8
+// RUN: sed 's/f32/ui8/g' %s > %t.ui8pitch.mlir
+// RUN: not af-opt --afir-plan-candidate-lowering-pipeline --target=Ascend910B1 %t.ui8pitch.mlir 2>&1 | FileCheck %s --check-prefix=UI8-PITCH
+// UI8-PITCH: 'afir.broadcast' op has no supported Ascend implementation
 
 #gm_in = #afir.tensor_desc<axis = [0], repeats = [#afir.expr<"1">], strides = [#afir.expr<"1">], role = <input>>
 #gm_out = #afir.tensor_desc<axis = [0], repeats = [#afir.expr<"1024">], strides = [#afir.expr<"1">], role = <output>>
