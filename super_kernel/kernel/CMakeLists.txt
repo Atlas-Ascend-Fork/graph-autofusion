@@ -16,8 +16,9 @@ foreach(SK_KERNEL_ARCH IN LISTS SK_KERNEL_ARCHS)
    string(REPLACE "-" "_" SK_KERNEL_ARCH_SUFFIX ${SK_KERNEL_ARCH})
    set(SK_ENTRY_TARGET sk_entry_${SK_KERNEL_ARCH_SUFFIX})
 
-   ascendc_fatbin_library(${SK_ENTRY_TARGET} sk_entry.asc)
+   add_library(${SK_ENTRY_TARGET} MODULE sk_entry.asc)
    target_compile_options(${SK_ENTRY_TARGET} PRIVATE
+      $<$<COMPILE_LANGUAGE:ASC>:--aicore-only>
       $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${SK_KERNEL_ARCH}>
       $<$<COMPILE_LANGUAGE:ASC>:-D__ASCENDC_SUPERKERNEL_EARLY_START_V2>
    )
