@@ -1258,6 +1258,78 @@ const Tensor *Loop::GetReduceInputTensor(const TPipe &tpipe, const std::string &
   return nullptr;
 }
 
+/* 获取指定类型reduce api对应的call */
+static const ApiCall *GetReduceApiCall(const Loop &loop, const std::string &reduce_type) {
+  for (auto it = loop.bodys.rbegin(); it != loop.bodys.rend(); ++it) {
+    if (it->type == LoopType::CALL && it->call != nullptr && it->call->type == reduce_type) {
+      return it->call;
+    }
+  }
+  return nullptr;
+}
+
+/* 判断调用是否被登记到某个祖先循环的 used_calls 中（即跨循环提升）。
+ * 与 Loop::IsFindInUsedCalls 等价，但后者是 Loop 私有方法；这里用公开的 parent/used_calls 实现，
+ * 供自由函数复用。 */
+static bool IsInAncestorUsedCalls(const Loop &loop, const ApiCall *call) {
+  for (const Loop *ancestor = loop.parent; ancestor != nullptr; ancestor = ancestor->parent) {
+    if (ancestor->used_calls.count(call) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* 解析double-tile Mean收尾归一化应作用的tensor：必须是循环结束后仍存活、且最终被Store读取的
+ * 跨循环张量。
+ * - reduce调用本身跨循环（已登记到祖先used_calls）时，其输出在循环外可见，直接缩放它；
+ * - 否则reduce输出只在本循环内被消费，顺着它的读边找把结果搬到循环外的透明拷贝
+ *   （ShortenVecoutLifetime插入的Ub2ub），缩放该拷贝的输出张量。
+ * 用Ub2ub类型+单输出+跨循环判定，避免把Cast/Broadcast等计算类消费者误当载体，也避免多输出
+ * 时误用outputs[0]。
+ * 返回为空表示无法确定归一化对象，由调用方拒绝发射，避免引用循环内局部变量或缩放错对象。
+ * copied_out 标记是否走“循环内拷贝带出”路径：此时最后一次拷贝与循环后Muls之间需要barrier。 */
+static std::vector<const Tensor *> ResolveMeanScaleTensors(const TPipe &tpipe, const Loop &loop,
+                                                           const ApiCall &reduce_call, bool &copied_out) {
+  copied_out = false;
+  std::vector<const Tensor *> targets;
+  if (reduce_call.outputs.empty()) {
+    return targets;
+  }
+  const ApiTensor &reduce_out = reduce_call.outputs[0];
+  if (IsInAncestorUsedCalls(loop, &reduce_call)) {
+    const Tensor *reduce_tensor = tpipe.GetTensor(reduce_out.id);
+    if (reduce_tensor != nullptr) {
+      targets.emplace_back(reduce_tensor);
+    }
+    return targets;
+  }
+  std::set<ascir::TensorId> seen;
+  for (const ApiCall *reader : reduce_out.reads) {
+    // 只认本循环内、把 reduce 结果原样转存出循环的 Ub2ub（单入单出）。
+    if (reader == nullptr || reader->node == nullptr || reader->owner_loop != &loop ||
+        !af::ops::IsOps<af::ascir_op::Ub2ub>(reader->node)) {
+      continue;
+    }
+    if (reader->outputs.size() != 1UL || reader->outputs[0].id == reduce_out.id) {
+      continue;
+    }
+    ascir::AxisId reader_axis = af::kIdNone;
+    if (!reader->IsReadOutersideWrite(reader_axis)) {
+      continue;
+    }
+    if (!seen.insert(reader->outputs[0].id).second) {
+      continue;
+    }
+    const Tensor *carried = tpipe.GetTensor(reader->outputs[0].id);
+    if (carried != nullptr) {
+      targets.emplace_back(carried);
+    }
+  }
+  copied_out = !targets.empty();
+  return targets;
+}
+
 static void CreateInnerLoopSizeAndActualSize(const TPipe &tpipe, const Tiler &tiler, const Axis &axis,
                                              std::stringstream &ss) {
   if (axis.from.size() == 1) {
@@ -1485,8 +1557,19 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
     if (IsReduceDoubleTile(tiler, tpipe, this->is_graph_has_reduce_node) && reduce_type == "Mean") {
       auto reduce_src_tensor = GetReduceInputTensor(tpipe, reduce_type);
       auto reduce_dst_tensor = GetReduceOutputTensor(tpipe, reduce_type);
+      GE_CHK_BOOL_RET_STATUS(reduce_src_tensor != nullptr && reduce_dst_tensor != nullptr, af::FAILED,
+                             "Mean reduce input/output tensor not found.");
+      const ApiCall *reduce_call = GetReduceApiCall(*this, reduce_type);
+      GE_CHK_BOOL_RET_STATUS(reduce_call != nullptr, af::FAILED, "Mean reduce call not found.");
+      // 收尾Muls必须作用于循环结束后仍存活、且最终被Store读取的张量：reduce输出可能因插入
+      // Ub2ub等缩短生命周期的拷贝而只在本循环内被消费，此时应缩放拷贝带出的跨循环张量。
+      bool copied_out = false;
+      const std::vector<const Tensor *> scale_tensors = ResolveMeanScaleTensors(tpipe, *this, *reduce_call, copied_out);
+      GE_CHK_BOOL_RET_STATUS(!scale_tensors.empty(), af::FAILED,
+                             "double-tile Mean scale target is not live after the reduce loop.");
       std::string dtype_name;
-      Tensor::DtypeName(reduce_dst_tensor->dtype, dtype_name);
+      // 缩放对象是 scale_tensor，dtype 需与真正被 Muls 写入的张量一致。
+      Tensor::DtypeName(scale_tensors.front()->dtype, dtype_name);
       std::set<ascir::AxisId> r_from_axis;
       for (size_t i = 0; i < reduce_dst_tensor->axis_strides.size(); i++) {
         if ((reduce_src_tensor->axis_strides[i] != 0 || reduce_src_tensor->axis_size[i] != 1) &&
@@ -1519,8 +1602,14 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
         }
       }
       ss << ");" << std::endl;
-      ss << "Muls(" << reduce_dst_tensor->Str() << ", " << reduce_dst_tensor->Str() << ", " << "dimr_recip, "
-         << KernelUtils::SizeAlign() << "(" << reduce_dim_a << ", 32 / sizeof(" << dtype_name << ")));" << std::endl;
+      // 拷贝带出路径：循环内最后一次拷贝与循环后Muls之间存在读依赖，补向量屏障。
+      if (copied_out) {
+        ss << "AscendC::PipeBarrier<PIPE_V>();" << std::endl;
+      }
+      for (const Tensor *scale_tensor : scale_tensors) {
+        ss << "Muls(" << scale_tensor->Str() << ", " << scale_tensor->Str() << ", " << "dimr_recip, "
+           << KernelUtils::SizeAlign() << "(" << reduce_dim_a << ", 32 / sizeof(" << dtype_name << ")));" << std::endl;
+      }
     }
   }
   current_axis.pop_back();
