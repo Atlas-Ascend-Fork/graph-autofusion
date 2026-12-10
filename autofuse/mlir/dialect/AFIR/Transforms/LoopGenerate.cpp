@@ -723,8 +723,11 @@ class FunctionLoopGenerator {
                     [](const LoopTreeItem &item, Operation *op) { return item.operation == op; })) {
       return false;
     }
-    // Intervening payload (e.g. a store) can remain in the reduction loop. Do not split a
-    // private chain from synchronization between it and the reduction.
+    // The closed suffix has no users in the retained loop. Its external reads
+    // are invariant, and every retained op already precedes the suffix in the
+    // last iteration. Splitting preserves that order and relies on the planned
+    // UB lifetimes for values that outlive the loop. Do not split across explicit
+    // synchronization or nested loops.
     auto prefix = ArrayRef<LoopTreeItem>(current->items).drop_back(chain.size());
     for (const LoopTreeItem &item : llvm::reverse(prefix)) {
       if (!item.operation || isSynchronizationOperation(*item.operation)) {
@@ -1273,13 +1276,15 @@ class FunctionLoopGenerator {
     }
   }
 
-  // At the insertion point, prefix buffers can still be live, and the shared
-  // result must survive the writes between its first and last users.
+  // The cross-loop reuse check protects external inputs and live-out values.
+  // Within the target loop, protect prefix destinations at insertion and keep
+  // the shared result live through its last user.
   static bool preservesSharedTileLifetime(ArrayRef<Operation *> chain, const LoopTreeNode &target, size_t firstUse,
                                           size_t lastUse, Value result) {
-    UbBufferIdSet externalReadIds;
     UbBufferIdSet tileWrittenIds;
-    collectTileNonQueueUbIds(chain, externalReadIds, tileWrittenIds);
+    for (Operation *op : chain) {
+      collectWrittenNonQueueUbBufferIds(op, tileWrittenIds);
+    }
     auto resultId = getNonQueueUbBufferId(result);
     for (auto [index, item] : llvm::enumerate(ArrayRef<LoopTreeItem>(target.items).take_front(lastUse))) {
       if (!item.operation) {
@@ -1316,7 +1321,7 @@ class FunctionLoopGenerator {
         continue;
       }
       auto axis = graphAxesById.lookup(source->axisId);
-      if (axis.getAxisType() != afir::AxisType::TileOuter && axis.getAxisType() != afir::AxisType::Merged) {
+      if (!axis || (axis.getAxisType() != afir::AxisType::TileOuter && axis.getAxisType() != afir::AxisType::Merged)) {
         continue;
       }
       auto schedule = op.getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
@@ -1329,11 +1334,15 @@ class FunctionLoopGenerator {
       auto usesResult = [&](const LoopTreeItem &item) {
         return item.operation && llvm::is_contained(item.operation->getOperands(), result);
       };
-      const size_t firstUse = std::distance(target->items.begin(), llvm::find_if(target->items, usesResult));
+      auto firstUseIt = llvm::find_if(target->items, usesResult);
+      if (firstUseIt == target->items.end()) {
+        continue;
+      }
       auto lastUseIt = llvm::find_if(llvm::reverse(target->items), usesResult);
-      const size_t lastUse = target->items.size() - 1 - std::distance(target->items.rbegin(), lastUseIt);
+      const size_t firstUse = std::distance(target->items.begin(), firstUseIt);
+      const size_t lastUse = std::distance(target->items.begin(), std::prev(lastUseIt.base()));
       if (!preservesSharedTileLifetime(*chain, *target, firstUse, lastUse, result) ||
-          hasConflictingNonQueueUbReuse(*chain, *target->items[firstUse].operation, nullptr, source, target)) {
+          hasConflictingNonQueueUbReuse(*chain, *firstUseIt->operation, nullptr, source, target)) {
         continue;
       }
       llvm::erase_if(source->items,

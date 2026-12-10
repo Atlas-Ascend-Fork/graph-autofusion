@@ -8,6 +8,9 @@
 
 // RUN: af-opt --afir-kernel-body-signature --afir-loop-generate %s | FileCheck %s
 // RUN: sed 's|// SIBLING-IR: ||' %s | af-opt --afir-kernel-body-signature --afir-loop-generate | FileCheck %s --check-prefix=SIBLING
+// RUN: sed 's|// BARRIER-IR: ||' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=INVALID
+// RUN: sed 's|// NESTED-IR: ||' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=INVALID
+// RUN: sed -e 's|// SIBLING-IR: ||' -e 's/afir.sub %4, %2/afir.sub %4, %outer/' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=INVALID
 
 // A tile input may be recomputed after a completed reduction even when an
 // intervening store separates the reduce and the private input chain.
@@ -34,6 +37,9 @@
 // SIBLING-NEXT: %[[CAST:.*]] = afir.cast %[[LOAD]]
 // SIBLING-NEXT: %[[SUB:.*]] = afir.sub %[[CAST]], %[[MEAN]]
 // SIBLING-NEXT: afir.store %[[SUB]] outs(%arg2)
+// A barrier or nested loop blocks splitting the reduction loop. In the sibling
+// case an invariant outer operand alone cannot trigger reduction placement.
+// INVALID: error: InvalidSchedule: 'afir.cast' result escapes its schedule scope
 
 #input_f16 = #afir.tensor_desc<role = <input>>
 #output_f32 = #afir.tensor_desc<role = <output>>
@@ -96,6 +102,11 @@ module @completed_reduction_tile_input attributes {
       afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 4>,
       afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"(8 / (a0t_size))">, #afir.expr<"a0t_size">], indexing_maps = [#map1, #map]
     } : memref<1x1x1x?x?xf32, #afir.space<ub>>, memref<f32, #afir.space<gm>>
+    // BARRIER-IR: afir.pipe_barrier vector
+    // NESTED-IR: %nested_queue = memref.alloc(%tiles, %a0t) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 0, reuse_id = 4, slot_count = 2, queue_depth = 2, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf16, #afir.space<ub>>
+    // NESTED-IR: %nested_tile = afir.load %arg0 outs(%nested_queue) {afir.destination_descs = [#tile_f16], afir.operand_descs = [#input_f16], afir.result_descs = [#tile_f16],
+    // NESTED-IR:   afir.sched = #afir.sched<axis = [6, 7, 4, 3, 5], loop_axis = 3>, afir.symbolic_shape = [#afir.expr<"1">, #afir.expr<"1">, #afir.expr<"1">, #afir.expr<"(8 / (a0t_size))">, #afir.expr<"a0t_size">], indexing_maps = [#map, #map1]}
+    // NESTED-IR:   : memref<f16, #afir.space<gm>>, memref<1x1x1x?x?xf16, #afir.space<ub>> -> memref<1x1x1x?x?xf16, #afir.space<ub>>
     %alloc2 = memref.alloc(%tiles, %a0t) {afir.buffer_desc = #afir.buffer_desc<space = <ub>, buffer_id = 0, reuse_id = 2, slot_count = 2, queue_depth = 2, size_from_resource = true, life_time_axis_id = -1>} : memref<1x1x1x?x?xf16, #afir.space<ub>>
     %3 = afir.load %arg0 outs(%alloc2) {
       afir.destination_descs = [#tile_f16], afir.operand_descs = [#input_f16], afir.result_descs = [#tile_f16],

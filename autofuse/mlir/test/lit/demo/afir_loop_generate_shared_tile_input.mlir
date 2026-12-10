@@ -8,10 +8,12 @@
 
 // RUN: af-opt --afir-kernel-body-signature --afir-loop-generate %s | FileCheck %s
 // RUN: sed 's/buffer_id = 5, size_from_resource = true/buffer_id = 1, size_from_resource = true/' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=CONFLICT
+// RUN: sed 's/buffer_id = 6, size_from_resource = true/buffer_id = 1, size_from_resource = true/' %s | not af-opt --afir-kernel-body-signature --afir-loop-generate 2>&1 | FileCheck %s --check-prefix=CONFLICT
 
 // Pull the shared producer into its users' tile loop after the outer load.
 // A preceding cast can reuse its temporary buffer, while the non-queue
-// destination must remain live across the first user.
+// destination must remain live across the first user. Sharing the buffer with
+// a preceding cast destination also blocks migration.
 // CHECK-LABEL: func.func private @shared_tile_input
 // CHECK: afir.load %arg1
 // CHECK: scf.for
