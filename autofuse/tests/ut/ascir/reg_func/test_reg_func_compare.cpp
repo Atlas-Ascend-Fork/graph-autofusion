@@ -232,10 +232,10 @@ TEST_F(CalcCompareTmpSizeTest, CalcGeTmpSize_ShouldReturnCorrectSize_WhenNodelsV
   std::shared_ptr<af::AscNode> node = graph.FindNode("compare");
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcGeTmpSize(*node);
-  af::Expression compareNormalTmpSize =
-      sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * ((s0 * af::Symbol(2) + af::Symbol(3)) / af::Symbol(4));
+  af::Expression tmpByRows = sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(288) * s1, compareNormalTmpSize), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
@@ -300,10 +300,85 @@ TEST_F(CalcCompareTmpSizeTest, CalcEqTmpSize_ShouldReturnCorrectSize_WhenNodelsV
   std::shared_ptr<af::AscNode> node = graph.FindNode("compare");
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcEqTmpSize(*node);
-  af::Expression compareNormalTmpSize =
-      sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * ((s0 * af::Symbol(2) + af::Symbol(3)) / af::Symbol(4));
+  af::Expression tmpByRows = sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(288) * s1, compareNormalTmpSize), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->life_time_axis_id, -1);
+}
+
+static std::shared_ptr<af::AscNode> CreateInt32EqTestNode(af::AscGraph &graph, af::Expression s0, af::Expression s1) {
+  auto s2 = graph.CreateSizeVar("s2");
+
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto zo = graph.CreateAxis("zo", s1 + s2);
+  auto zo_s_0 = graph.CreateAxis("zo_s_0", Axis::Type::kAxisTypeOriginal, s1, {zo.id}, af::kIdNone);
+  auto zo_s_1 = graph.CreateAxis("zo_s_1", Axis::Type::kAxisTypeOriginal, s2, {zo.id}, af::kIdNone);
+
+  af::ascir_op::Data x1("x1", graph);
+  af::ascir_op::Load load1("load1");
+  af::ascir_op::Eq eq("compare");
+  af::ascir_op::Store store("store");
+  af::ascir_op::Output y("y");
+
+  x1.attr.sched.axis = {z0.id, zo_s_0.id};
+  x1.y.dtype = af::DT_INT32;
+  *x1.y.axis = {z0.id, zo_s_0.id};
+  *x1.y.repeats = {s0, s1};
+  *x1.y.strides = {s1, Symbol(1)};
+
+  load1.x = x1.y;
+  load1.attr.sched.axis = {z0.id, zo_s_0.id};
+  load1.y.dtype = af::DT_INT32;
+  *load1.y.axis = {z0.id, zo_s_0.id};
+  *load1.y.repeats = {s0, s1};
+  *load1.y.strides = {s1, Symbol(1)};
+  *load1.y.vectorized_axis = {z0.id, zo_s_0.id};
+
+  eq.x1 = load1.y;
+  eq.x2 = load1.y;
+  eq.attr.sched.axis = {z0.id, zo_s_0.id};
+  eq.y.dtype = af::DT_INT32;
+  *eq.y.axis = {z0.id, zo_s_0.id};
+  *eq.y.repeats = {s0, s1};
+  *eq.y.strides = {s1, Symbol(1)};
+
+  store.x = eq.y;
+  store.attr.sched.axis = {z0.id, zo_s_0.id};
+  store.y.dtype = af::DT_INT32;
+  *store.y.axis = {z0.id, zo_s_0.id};
+  *store.y.repeats = {s0, s1};
+  *store.y.strides = {s1, Symbol(1)};
+
+  y.x = store.y;
+  y.attr.sched.axis = {z0.id, zo_s_0.id};
+  y.y.dtype = af::DT_INT32;
+  *y.y.axis = {z0.id, zo_s_0.id};
+  *y.y.repeats = {s0, s1};
+  *y.y.strides = {s1, Symbol(1)};
+
+  auto node = graph.FindNode("compare");
+  node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
+  return node;
+}
+
+/**
+ * @tc.name:CalcEqTmpSizeInt32_ShouldReturnCorrectSize_WhenNodelsValid
+ * @tc.number: CalcEqTmpSizeInt32_Test_001
+ * @tc.desc: int32 EQ 按设备 CompareNormal 实际布局估算 tmp，last_axis 较大时约 2*last_axis
+ */
+TEST_F(CalcCompareTmpSizeTest, CalcEqTmpSizeInt32_ShouldReturnCorrectSize_WhenNodelsValid) {
+  af::AscGraph graph("test");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto s1 = graph.CreateSizeVar("s1");
+
+  auto node = CreateInt32EqTestNode(graph, s0, s1);
+
+  std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcEqTmpSize(*node);
+  af::Expression tmpByRows = sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
+  ASSERT_EQ(result.size(), 1);
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
@@ -368,10 +443,10 @@ TEST_F(CalcCompareTmpSizeTest, CalcNeTmpSize_ShouldReturnCorrectSize_WhenNodelsV
   std::shared_ptr<af::AscNode> node = graph.FindNode("compare");
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcNeTmpSize(*node);
-  af::Expression compareNormalTmpSize =
-      sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * ((s0 * af::Symbol(2) + af::Symbol(3)) / af::Symbol(4));
+  af::Expression tmpByRows = sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(288) * s1, compareNormalTmpSize), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
@@ -436,10 +511,10 @@ TEST_F(CalcCompareTmpSizeTest, CalcGtTmpSize_ShouldReturnCorrectSize_WhenNodelsV
   std::shared_ptr<af::AscNode> node = graph.FindNode("compare");
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcGtTmpSize(*node);
-  af::Expression compareNormalTmpSize =
-      sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * ((s0 * af::Symbol(2) + af::Symbol(3)) / af::Symbol(4));
+  af::Expression tmpByRows = sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(288) * s1, compareNormalTmpSize), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
@@ -504,10 +579,10 @@ TEST_F(CalcCompareTmpSizeTest, CalcLeTmpSize_ShouldReturnCorrectSize_WhenNodelsV
   std::shared_ptr<af::AscNode> node = graph.FindNode("compare");
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLeTmpSize(*node);
-  af::Expression compareNormalTmpSize =
-      sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * ((s0 * af::Symbol(2) + af::Symbol(3)) / af::Symbol(4));
+  af::Expression tmpByRows = sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(288) * s1, compareNormalTmpSize), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
@@ -572,10 +647,10 @@ TEST_F(CalcCompareTmpSizeTest, CalcLtTmpSize_ShouldReturnCorrectSize_WhenNodelsV
   std::shared_ptr<af::AscNode> node = graph.FindNode("compare");
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLtTmpSize(*node);
-  af::Expression compareNormalTmpSize =
-      sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * ((s0 * af::Symbol(2) + af::Symbol(3)) / af::Symbol(4));
+  af::Expression tmpByRows = sym::Align(af::Symbol(8) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(288) * s1, compareNormalTmpSize), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 
@@ -640,10 +715,10 @@ TEST_F(CalcCompareTmpSizeTest, CalcFloat16LtTmpSize_ShouldReturnCorrectSize_When
   std::shared_ptr<af::AscNode> node = graph.FindNode("compare");
   node->inputs[0].attr.vectorized_strides = {s1, Symbol(1)};
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLtTmpSize(*node);
-  af::Expression compareNormalTmpSize =
-      sym::Align(af::Symbol(16) * s0, 32) + af::Symbol(256) * ((s0 * af::Symbol(2) + af::Symbol(1)) / af::Symbol(2));
+  af::Expression tmpByRows = sym::Align(af::Symbol(16) * s0, 32) + af::Symbol(256) * s0;
+  af::Expression tmpByLastAxis = sym::Align(sym::Align(s1, 32) / af::Symbol(8), 32) + af::Symbol(2) * s1;
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(288) * s1, compareNormalTmpSize), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(tmpByRows, tmpByLastAxis), MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 

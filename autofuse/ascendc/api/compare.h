@@ -583,6 +583,11 @@ inline __aicore__ void CompareExtendInt32(const LocalTensor<OutT> &dst, const Lo
                                           const LocalTensor<int32_t> &src1, CMPMODE mode, const uint32_t cal_cnt,
                                           LocalTensor<uint8_t> &tmp_buf) {
   uint32_t buf_max_cnt = tmp_buf.GetSize() * sizeof(uint8_t) / sizeof(int32_t);
+  // 每块起点需 32B 对齐，否则 src0[offset](int32)/dst[offset](uint8) 会触发 VEC 的 UB 对齐错误。
+  constexpr uint32_t kCompareInt32BlkCnt = ONE_BLK_SIZE;
+  if (buf_max_cnt >= kCompareInt32BlkCnt) {
+    buf_max_cnt = buf_max_cnt / kCompareInt32BlkCnt * kCompareInt32BlkCnt;
+  }
   uint32_t loop_cnt = cal_cnt / buf_max_cnt;
   uint32_t max_rpt_cnts = buf_max_cnt * sizeof(int32_t) / ONE_REPEAT_BYTE_SIZE;
 
