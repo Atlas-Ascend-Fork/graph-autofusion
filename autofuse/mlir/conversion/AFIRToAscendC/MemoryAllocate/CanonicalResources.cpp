@@ -53,7 +53,7 @@ using namespace mlir::ascend::kernel;
 
 namespace mlir::ascend::kernel::detail {
 namespace {
-constexpr int kResourcePasses = 2;
+constexpr int kResourcePasses = 3;
 }
 
 LogicalResult CanonicalFunctionMemoryAllocator::validateResourceProperties(const CanonicalValueInfo &info, bool queue) {
@@ -446,6 +446,15 @@ LogicalResult CanonicalFunctionMemoryAllocator::createCanonicalResources() {
   if (resources.empty()) {
     return success();
   }
+  std::set<CanonicalResourceKey> scratchResources;
+  func.walk([&](afir::AFIRDestinationStyleInterface op) {
+    for (Value operand : op->getOperands().take_back(op.getNumTmpBuffers())) {
+      auto info = values.find(operand);
+      if (info != values.end()) {
+        scratchResources.insert(info->second.view.resource);
+      }
+    }
+  });
   Value pipe = resourceBuilder->create<ascendc::PipeOp>(func.getLoc());
   createdOps.push_back(pipe.getDefiningOp());
   // 队列先于 TBuf 发 `InitBuffer`：TPipe 按调用序线性分配 UB，这决定了缓冲在 UB 里的
@@ -454,11 +463,14 @@ LogicalResult CanonicalFunctionMemoryAllocator::createCanonicalResources() {
   // （`libcpudebug` 的 `scatter_vnchwconv_b32`）在 tmp 区域位于目标区域**之前**时会丢写
   // 尾块（输出尾行全 0，e2e `load_transpose_store_2x37x23` 实测）。队列在前、TBuf 在后
   // 让 tmp 恒在队列槽之上，与 legacy 的布局一致。只改发射顺序，不动 `resources` 的键序
-  // ——那张表还有别的消费方。
+  // ——那张表还有别的消费方。TBuf 内再按普通数据、API scratch 分配，沿用 legacy
+  // 的 scratch 尾置布局，避免当前 Pow fixup 的内部临时写入覆盖底数。
+  // 这只调整布局，不替代平台 UB 保留区的预算约束。
   for (auto pass = 0; pass < kResourcePasses; ++pass) {
     for (auto &entry : resources) {
       auto &resource = entry.second;
-      if ((pass == 0) != resource.key.queue) {
+      const int resourcePass = resource.key.queue ? 0 : (scratchResources.count(resource.key) ? 2 : 1);
+      if (pass != resourcePass) {
         continue;
       }
       LogicalResult created =
