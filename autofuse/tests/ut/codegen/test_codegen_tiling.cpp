@@ -6152,7 +6152,7 @@ TEST_F(TestCodegenTiling, TfPgoGeneratedSourceContractShouldRemainStable) {
   EXPECT_EQ(source.find("int PgoBeginCandidate(void *collector, AutofuseTilingData *tiling_data, "
                         "uint32_t workspace_size)"),
             std::string::npos);
-  EXPECT_NE(source.find("DLOGI(\"InitAclPgoEvents failed, status: %d\", status)"), std::string::npos);
+  EXPECT_NE(source.find("DLOGW(\"InitAclPgoEvents failed, status: %d\", status)"), std::string::npos);
   EXPECT_EQ(source.find("get_tiling_data_repr_fn(tiling_data)"), std::string::npos);
   EXPECT_EQ(source.find("kInductorPgoRunnerAbi"), std::string::npos);
   EXPECT_EQ(source.find("kPgoTopnMagic"), std::string::npos);
@@ -7968,8 +7968,8 @@ void AssertDlopenRunnerProfiling(const std::string &runner) {
   ASSERT_NE(unsupported_branch, std::string::npos);
   EXPECT_LT(unsupported_branch, unsupported_warning);
   EXPECT_NE(runner.find("result = kPgoProfileUnsupported;"), std::string::npos);
-  EXPECT_NE(runner.find("DLOGI(\"InitAclPgoEvents failed, status: %d\", status)"), std::string::npos);
-  EXPECT_NE(runner.find("DLOGI(\"PgoBeginCandidate failed, status: %d\", begin_status)"), std::string::npos);
+  EXPECT_NE(runner.find("DLOGW(\"InitAclPgoEvents failed, status: %d\", status)"), std::string::npos);
+  EXPECT_NE(runner.find("DLOGW(\"PgoBeginCandidate failed, status: %d\", begin_status)"), std::string::npos);
   EXPECT_NE(runner.find("DLOGE(\"AutofusePgoCollectorRecordLaunch failed, status: %d\", record_status)"),
             std::string::npos);
   EXPECT_NE(runner.find("DLOGE(\"WrapperOnlyLaunch failed, ERROR: %d\", launch_status)"), std::string::npos);

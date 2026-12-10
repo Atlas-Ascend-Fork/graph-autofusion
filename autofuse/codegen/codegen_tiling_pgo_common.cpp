@@ -719,7 +719,7 @@ void TilingLib::GenPgoAclProfilingInit(std::stringstream &ss, bool direct_link) 
   ss << R"(
 int InitAclPgoEvents() {
   const int status = AutofusePgoCollectorCreate(g_pgo_device_id, g_stream, &g_pgo_collector);
-  if (status != 0) { DLOGI("InitAclPgoEvents failed, status: %d", status); }
+  if (status != 0) { DLOGW("InitAclPgoEvents failed, status: %d", status); }
 )";
   if (!direct_link) {
     ss << "  if (status == kPgoProfileUnsupported || status == kPgoReporterBusy) { g_pgo_preflight_status = status; }"
@@ -790,7 +790,7 @@ void TilingLib::GenPgoAclProfilingBeginStatus(std::stringstream &ss, bool direct
   }
   ss << R"(
   if (begin_status != 0) {
-    DLOGI("PgoBeginCandidate failed, status: %d", begin_status);
+    DLOGW("PgoBeginCandidate failed, status: %d", begin_status);
     return begin_status;
   }
 )";

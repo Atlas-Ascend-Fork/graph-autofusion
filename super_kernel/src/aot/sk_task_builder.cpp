@@ -477,7 +477,7 @@ bool SkTaskBuilder::InitTaskSyncInfos(const std::vector<SkTaskDesc> &tasks, SkTa
       continue;
     }
     if (!UsesAic(task.queueType) && !UsesAiv(task.queueType)) {
-      SK_LOGE("unsupported kernel type : %s for inter-sync.", to_string(task.queueType));
+      SK_LOGE("unsupported kernel type: %s for inter-sync.", to_string(task.queueType));
       return false;
     }
     if (UsesAic(task.queueType)) {

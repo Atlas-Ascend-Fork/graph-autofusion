@@ -51,7 +51,7 @@ Status SplitRegApiCall::ParseSplitDim(const Tensor &x, const Tensor &y0, size_t 
     if (af::SymbolicUtils::StaticCheckEq(x.axis_size[pos], y0.axis_size[pos]) != af::TriBool::kTrue) {
       split_dim = i;
       find_split_dim = true;
-      GELOGI("find split_dim:%zu, ", split_dim);
+      GELOGI("find split_dim:%zu", split_dim);
       break;
     }
   }

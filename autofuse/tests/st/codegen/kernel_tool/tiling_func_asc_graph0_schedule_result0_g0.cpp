@@ -375,7 +375,7 @@ class TilingCase0Impl : public TilingCaseImpl {
   }
 
   bool DoTiling(AutofuseTilingData &tiling_data) {
-    OP_LOGI(OP_NAME, "Set input params for tiling case 0 of AscGraph0ScheduleResult0G0.  s2 = %lld. s3 = %lld.",
+    OP_LOGI(OP_NAME, "Set input params for tiling case 0 of AscGraph0ScheduleResult0G0. s2 = %lld. s3 = %lld.",
             static_cast<long long>(tiling_data.get_s2()), static_cast<long long>(tiling_data.get_s3()));
     OP_LOGI(OP_NAME,
             "Set ub_size for tiling case 0 of AscGraph0ScheduleResult0G0 to ((224 * Ceiling((Rational(1 , 8) * "
@@ -709,7 +709,7 @@ bool GetTilingKey(AutofuseTilingData &tiling_data, int32_t tilingCaseId = -1) {
     OP_LOGD(OP_NAME, "Finish calculating the tiling data for tilingCaseId %u.", tilingCaseId);
   }
   if (!ret) {
-    OP_LOGE(OP_NAME, "Set input params for tiling case 0 of AscGraph0ScheduleResult0G0.  s2 = %lld. s3 = %lld.",
+    OP_LOGE(OP_NAME, "Set input params for tiling case 0 of AscGraph0ScheduleResult0G0. s2 = %lld. s3 = %lld.",
             static_cast<long long>(tiling_data.get_s2()), static_cast<long long>(tiling_data.get_s3()));
     OP_LOGE(OP_NAME, "Failed to execute tiling func.");
   }

@@ -320,7 +320,7 @@ class AscOpOutput {
       return *this;
     }
     if (!used_out.HasBindToContainer()) {
-      GELOGE(PARAM_INVALID, " tensor to be used has not been bound to any que or buf.");
+      GELOGE(PARAM_INVALID, "tensor to be used has not been bound to any que or buf.");
       return *this;
     }
     if (used_out.que->id != kIdNone) {

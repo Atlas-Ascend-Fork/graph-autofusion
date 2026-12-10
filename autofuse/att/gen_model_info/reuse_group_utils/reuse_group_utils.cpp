@@ -212,7 +212,7 @@ af::Status ReuseGroupUtils::MergeAllReusableGroups(
       const auto &group2 = reuse_schedule_groups[j];
       if (!IsGroupEqualSize(group1->info, reuse_schedule_groups[j]->info)) {
         GELOGD(
-            "Cannot merge group: %s and %s as they have different reuse input axes size[%zu vs %zu]  or reuse search "
+            "Cannot merge group: %s and %s as they have different reuse input axes size[%zu vs %zu] or reuse search "
             "axes size[%zu vs %zu] or tiling keys size[%zu "
             "vs %zu]",
             group1->reuse_group_ident.GetGroupPrefix().c_str(), group2->reuse_group_ident.GetGroupPrefix().c_str(),

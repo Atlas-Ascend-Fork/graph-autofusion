@@ -598,11 +598,11 @@ graphStatus FftsGraphUtils::SplitFuncNode(const std::vector<NodePtr> exceed_sing
                       node->GetName().c_str());
     for (const auto &subgraph : subgraphs) {
       if (graph_value[subgraph] <= upper_limit) {
-        GE_CHK_STATUS_RET(BuildFftsPlusSubgraphWithAllNodes(subgraph), "[Build][FftsPlusSubgraph] failed, graph:%s ",
+        GE_CHK_STATUS_RET(BuildFftsPlusSubgraphWithAllNodes(subgraph), "[Build][FftsPlusSubgraph] failed, graph:%s",
                           subgraph->GetName().c_str());
       } else {
         GE_CHK_STATUS_RET(PartitionGraphWithLimit(subgraph, node_value, graph_value, upper_limit, recursive_depth + 1U),
-                          "[Partition][Subgraph] failed, graph:%s ", subgraph->GetName().c_str());
+                          "[Partition][Subgraph] failed, graph:%s", subgraph->GetName().c_str());
       }
     }
   }

@@ -75,13 +75,13 @@ static graphStatus BiasAddFormatFixProcess(const NodePtr &graph_node_ptr) {
       const auto fixed_format = (kTfFormatFix.count(key) == 0UL) ? org_format : kTfFormatFix.at(key);
       in_desc->SetOriginFormat(fixed_format);
       in_desc->SetFormat(fixed_format);
-      GELOGD("Fix the %zu'th input of node[%s]. Origin format is %s , after fixed it is %s", i,
+      GELOGD("Fix the %zu'th input of node[%s]. Origin format is %s, after fixed it is %s", i,
              graph_node_ptr->GetName().c_str(), TypeUtils::FormatToSerialString(org_format).c_str(),
              TypeUtils::FormatToSerialString(fixed_format).c_str());
     } else if (dim_num < 4UL) {
       in_desc->SetOriginFormat(FORMAT_ND);
       in_desc->SetFormat(FORMAT_ND);
-      GELOGD("Fix the %zu'th input of node[%s]. Origin format is %s , after fixed it is %s", i,
+      GELOGD("Fix the %zu'th input of node[%s]. Origin format is %s, after fixed it is %s", i,
              graph_node_ptr->GetName().c_str(), TypeUtils::FormatToSerialString(FORMAT_ND).c_str(),
              TypeUtils::FormatToSerialString(FORMAT_ND).c_str());
     } else {
@@ -99,7 +99,7 @@ static graphStatus BiasAddFormatFixProcess(const NodePtr &graph_node_ptr) {
     const auto fixed_format = (kTfFormatFix.count(key) == 0UL) ? org_format : kTfFormatFix.at(key);
     out_desc->SetOriginFormat(fixed_format);
     out_desc->SetFormat(fixed_format);
-    GELOGD("fix the %zu'th output of node[%s]. Origin format is %s , after fixed it is %s", i,
+    GELOGD("fix the %zu'th output of node[%s]. Origin format is %s, after fixed it is %s", i,
            graph_node_ptr->GetName().c_str(), TypeUtils::FormatToSerialString(org_format).c_str(),
            TypeUtils::FormatToSerialString(fixed_format).c_str());
   }
@@ -196,7 +196,7 @@ static graphStatus AnchorsInferProcess(std::deque<NodePtr> &nodes, const OutData
         GE_IF_BOOL_EXEC(peer_in_data_node_type == NETOUTPUT, continue);
 
         // Call operator infer format api (forward) to get out format
-        GELOGD("call infer format func[Back]!Node is [%s] ", (peer_in_data_node->GetName()).c_str());
+        GELOGD("call infer format func[Back]!Node is [%s]", (peer_in_data_node->GetName()).c_str());
         ret_status = NodeUtilsEx::InferOriginFormat(peer_in_data_node);
         GE_IF_BOOL_EXEC(ret_status != GRAPH_SUCCESS,
                         GELOGE(GRAPH_FAILED, "[Infer][Format] failed, node:%s", (peer_in_data_node->GetName()).c_str());
@@ -349,7 +349,7 @@ graphStatus FormatRefiner::BackInferProcess(std::deque<NodePtr> &nodes, const No
         ge_tensor_desc->SetFormat(to_be_set_format);
 
         // Call operator infer format api (forward) to get out format
-        GELOGD("call infer format func[Back]!Node is [%s] ", (peer_out_data_node->GetName()).c_str());
+        GELOGD("call infer format func[Back]!Node is [%s]", (peer_out_data_node->GetName()).c_str());
         status = NodeUtilsEx::InferOriginFormat(peer_out_data_node);
         GE_IF_BOOL_EXEC(status != GRAPH_SUCCESS, GELOGE(GRAPH_FAILED, "[Infer][Format] failed, Node:%s",
                                                         (peer_out_data_node->GetName()).c_str());

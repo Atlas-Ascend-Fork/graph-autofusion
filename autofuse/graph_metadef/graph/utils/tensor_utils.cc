@@ -356,7 +356,7 @@ TensorUtils::GetTensorSizeInBytes(const GeTensorDesc &desc_temp, int64_t &size_t
 GE_FUNC_DEV_VISIBILITY GE_FUNC_HOST_VISIBILITY graphStatus
 TensorUtils::CheckShapeByShapeRange(const GeShape &shape, const std::vector<std::pair<int64_t, int64_t>> &shape_range) {
   if ((shape.GetDimNum() == 0U) || shape_range.empty()) {
-    GELOGD(" Shape or shape range is empty, no need to check.");
+    GELOGD("Shape or shape range is empty, no need to check.");
     return GRAPH_SUCCESS;
   }
   if (shape.GetDimNum() != shape_range.size()) {

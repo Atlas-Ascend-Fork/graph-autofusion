@@ -116,14 +116,14 @@ graphStatus UpdateParentNodeForBranch(const ConstNodePtr &node,
       }
       const auto shape = tensor.MutableShape();
       if (shape.GetDims().size() != ref_out_tensor_shape.GetDims().size()) {
-        GELOGD("node is %s, i : %zu, shape size: %" PRId64 ", ref_out_tensor_shape size: %" PRId64,
+        GELOGD("node is %s, i: %zu, shape size: %" PRId64 ", ref_out_tensor_shape size: %" PRId64,
                node->GetName().c_str(), i, shape.GetShapeSize(), ref_out_tensor_shape.GetShapeSize());
         ref_out_tensor_shape = GeShape(UNKNOWN_RANK);
         break;
       }
       for (size_t j = 0UL; j < ref_out_tensor_shape.GetDims().size(); j++) {
         if (ref_out_tensor_shape.GetDim(j) != shape.GetDim(j)) {
-          GELOGD("node is %s, i : %zu, j: %zu ,shape size: %" PRId64 ", ref_out_tensor_shape size: %" PRId64,
+          GELOGD("node is %s, i: %zu, j: %zu, shape size: %" PRId64 ", ref_out_tensor_shape size: %" PRId64,
                  node->GetName().c_str(), i, j, shape.GetShapeSize(), ref_out_tensor_shape.GetShapeSize());
           (void)ref_out_tensor_shape.SetDim(j, UNKNOWN_DIM);
         }
@@ -272,7 +272,7 @@ graphStatus UpdateSubGraphDataNodes(const ConstNodePtr &node) {
                          "parent node %s are incompatible, outputs num %u.",
                          ref_i, node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str(),
                          node->GetAllOutDataAnchorsSize());
-        GELOGD("Update input desc of data %s on the sub graph %s of node %s,output idx: %d from [%s] to [%s]",
+        GELOGD("Update input desc of data %s on the sub graph %s of node %s, output idx: %d from [%s] to [%s]",
                node_sub->GetName().c_str(), name.c_str(), node->GetName().c_str(), ref_i,
                data_opdesc->GetInputDescPtr(0U)->GetShape().ToString().c_str(),
                input_desc->GetShape().ToString().c_str());
@@ -864,7 +864,7 @@ ShapeRefiner::InferShapeAndTypeForRunning(const NodePtr &node, Operator &op, con
     for (size_t i = 0UL; i < all_output_tensor.size(); ++i) {
       auto &output_tensor = all_output_tensor.at(i);
       if (output_tensor->GetDataType() != temp_dtype[i]) {
-        GELOGD("Op %s output %zu need reset dtype,original dtype is %s, new dtype is %s", node->GetName().c_str(), i,
+        GELOGD("Op %s output %zu need reset dtype, original dtype is %s, new dtype is %s", node->GetName().c_str(), i,
                TypeUtils::DataTypeToSerialString(output_tensor->GetDataType()).c_str(),
                TypeUtils::DataTypeToSerialString(temp_dtype[i]).c_str());
         output_tensor->SetDataType(temp_dtype[i]);

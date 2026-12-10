@@ -1253,7 +1253,7 @@ int64_t AscOpOutput::GenNextReuseId() {
 }
 
 bool AscOpOutput::UseTQue(const Position pos, const int64_t depth, const int64_t buf_num, const int64_t id) {
-  GE_ASSERT_TRUE(!HasBindToContainer(), " this tensor has been bound to a que, can not use any other que.");
+  GE_ASSERT_TRUE(!HasBindToContainer(), "this tensor has been bound to a queue, can not use any other queue.");
   GE_ASSERT_TRUE(buf_num > 0, "input buf_num should be greater than 0.");
   GE_ASSERT_TRUE(buf_num < static_cast<int64_t>(INT32_MAX), "input buf_num should be less than INT32_MAX.");
   GE_ASSERT_TRUE(depth > 0, "input depth should be greater than 0.");
@@ -1272,7 +1272,7 @@ bool AscOpOutput::UseTQue(const Position pos, const int64_t depth, const int64_t
 }
 
 bool AscOpOutput::UseTBuf(const Position pos, const int64_t id) {
-  GE_ASSERT_TRUE(!HasBindToContainer(), " this tensor has been bound to a buf, can not use any other buf.");
+  GE_ASSERT_TRUE(!HasBindToContainer(), "this tensor has been bound to a buf, can not use any other buf.");
   mem->position = pos;
   mem->alloc_type = AllocType::kAllocTypeBuffer;
   que->id = kIdNone;

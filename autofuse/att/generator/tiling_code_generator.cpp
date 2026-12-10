@@ -212,7 +212,7 @@ inline void SaveVarRelationsInfo(
                asc_graph_id, impl_graph_id, dst_schedule_group_id, src_schedule_group_id);
       }
       for (auto relation = relations.begin(); relation != relations.end(); ++relation) {
-        GELOGD("[VAR_RELATIONS]     dst_var_name is [%s], src_var_expression_string is [%s]", relation->first.c_str(),
+        GELOGD("[VAR_RELATIONS] dst_var_name is [%s], src_var_expression_string is [%s]", relation->first.c_str(),
                af::SymbolicUtils::ToString(relation->second).c_str());
       }
     }

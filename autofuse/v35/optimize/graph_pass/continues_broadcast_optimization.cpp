@@ -26,7 +26,7 @@ Status ContinuesBroadcastOptimizationPass::RunPass(af::AscGraph &graph) {
       continue;
     }
     GE_CHECK_NOTNULL(node);
-    GELOGD("Check node : %s %s, out size: %d, in size: %d", node->GetTypePtr(), node->GetNamePtr(),
+    GELOGD("Check node: %s %s, out size: %d, in size: %d", node->GetTypePtr(), node->GetNamePtr(),
            node->GetOutDataNodesSize(), node->GetInDataNodesSize());
     if (!IsOps<Broadcast>(node)) {
       continue;

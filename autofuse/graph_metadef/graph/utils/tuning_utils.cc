@@ -639,7 +639,7 @@ graphStatus TuningUtils::LinkEnd2NetOutput(NodePtr &end_node, NodePtr &out_node)
     // end node always has one input
     if (out_node_op_desc->AddInputDesc(end_op_desc->GetInputDesc(0U)) != GRAPH_SUCCESS) {
       REPORT_INNER_ERR_MSG("E18888", "node %s add input desc failed.", out_node_op_desc->GetName().c_str());
-      GELOGE(FAILED, "[Add][InputDesc] failed, node %s .", out_node_op_desc->GetName().c_str());
+      GELOGE(FAILED, "[Add][InputDesc] failed, node %s.", out_node_op_desc->GetName().c_str());
       return FAILED;
     }
     // add necessary info to out_node for recovery whole graph
@@ -1000,7 +1000,7 @@ graphStatus TuningUtils::RemoveDataNetoutputEdge(ComputeGraphPtr &graph) {
     const auto end_name = pair.second;
     int64_t index = 0;
     auto netoutput_node = FindNode(end_name, index);
-    GELOGD("start to find info[%s][%s][%" PRId64 "] ", data_node->GetName().c_str(), end_name.c_str(), index);
+    GELOGD("start to find info[%s][%s][%" PRId64 "]", data_node->GetName().c_str(), end_name.c_str(), index);
     GE_CHECK_NOTNULL(netoutput_node);
     (void)data_node_2_netoutput_node_.emplace(data_node, netoutput_node);
     // 2. get `data out anchor` and `net output in anchor` and `net output in node's out anchor`
@@ -1047,11 +1047,11 @@ graphStatus TuningUtils::RemoveDataNetoutputEdge(ComputeGraphPtr &graph) {
       if (GraphUtils::RemoveEdge(data_out_anchor, peer_in_anchor) != GRAPH_SUCCESS) {
         REPORT_INNER_ERR_MSG("E18888",
                              "[Remove][Edge] from %s(%d) to %s(%d) failed. "
-                             "node_name:(data:%s;netoutput:%s), graph_name:%s",
+                             "node_name:(data:%s; netoutput:%s), graph_name:%s",
                              GetNodeNameByAnchor(data_out_anchor.get()).c_str(), data_out_anchor->GetIdx(),
                              GetNodeNameByAnchor(peer_in_anchor.get()).c_str(), peer_in_anchor->GetIdx(),
                              data_node->GetName().c_str(), netoutput_node->GetName().c_str(), graph->GetName().c_str());
-        GELOGE(FAILED, "[Remove][Edge] from %s(%d) to %s(%d) failed. node_name:(data:%s;netoutput:%s), graph_name:%s",
+        GELOGE(FAILED, "[Remove][Edge] from %s(%d) to %s(%d) failed. node_name:(data:%s; netoutput:%s), graph_name:%s",
                GetNodeNameByAnchor(data_out_anchor.get()).c_str(), data_out_anchor->GetIdx(),
                GetNodeNameByAnchor(peer_in_anchor.get()).c_str(), peer_in_anchor->GetIdx(),
                data_node->GetName().c_str(), netoutput_node->GetName().c_str(), graph->GetName().c_str());
@@ -1060,11 +1060,11 @@ graphStatus TuningUtils::RemoveDataNetoutputEdge(ComputeGraphPtr &graph) {
       if (GraphUtils::AddEdge(src_out_anchor, peer_in_anchor) != GRAPH_SUCCESS) {
         REPORT_INNER_ERR_MSG("E18888",
                              "add edge from %s(%d) to %s(%d) failed. "
-                             "node_name:(data:%s;netoutput:%s), graph_name:%s",
+                             "node_name:(data:%s; netoutput:%s), graph_name:%s",
                              GetNodeNameByAnchor(src_out_anchor.get()).c_str(), src_out_anchor->GetIdx(),
                              GetNodeNameByAnchor(peer_in_anchor.get()).c_str(), peer_in_anchor->GetIdx(),
                              data_node->GetName().c_str(), netoutput_node->GetName().c_str(), graph->GetName().c_str());
-        GELOGE(FAILED, "[Add][Edge] from %s(%d) to %s(%d) failed. node_name:(data:%s;netoutput:%s), graph_name:%s",
+        GELOGE(FAILED, "[Add][Edge] from %s(%d) to %s(%d) failed. node_name:(data:%s; netoutput:%s), graph_name:%s",
                GetNodeNameByAnchor(src_out_anchor.get()).c_str(), src_out_anchor->GetIdx(),
                GetNodeNameByAnchor(peer_in_anchor.get()).c_str(), peer_in_anchor->GetIdx(),
                data_node->GetName().c_str(), netoutput_node->GetName().c_str(), graph->GetName().c_str());

@@ -558,7 +558,7 @@ af::Status AnalyzeInputPath(const af::AscNodePtr &indirect_load, size_t input_id
     }
   }
   if (plan.layout.kind == ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported) {
-    GELOGI("[IndirectLoad] Reject candidate[%d]: input path layout%s is unsupported.",
+    GELOGI("[IndirectLoad] Reject candidate[%d]: input path layout %s is unsupported.",
            static_cast<int32_t>(template_id), has_broadcast ? " with Broadcast source view" : "");
     is_path_supported = false;
   }

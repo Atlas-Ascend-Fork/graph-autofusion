@@ -653,12 +653,12 @@ graphStatus GetIrDescRange(const std::vector<IrIOSpec> &ir_specs, const std::map
                            std::map<size_t, std::pair<size_t, size_t>> &ir_2_range) {
   GELOGD("Start get desc range for %s", desc_env.DebugString().c_str());
   for (auto &ir_spec : ir_specs) {
-    GELOGD("  Spec %s", ir_spec.DebugString().c_str());
+    GELOGD("Spec %s", ir_spec.DebugString().c_str());
   }
 
   std::map<uint32_t, std::string> idx2name;
   for (auto &item : name2idx) {
-    GELOGD("  Desc name %s index %d", item.first.c_str(), item.second);
+    GELOGD("Desc name %s index %d", item.first.c_str(), item.second);
     idx2name.emplace(item.second, item.first);
   }
   GE_WARN_ASSERT(idx2name.size() == name2idx.size(), "Found %zu names, while %zu indexes", idx2name.size(),

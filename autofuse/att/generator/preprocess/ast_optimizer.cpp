@@ -222,7 +222,7 @@ ASTPtr Parser::Parse() {
   if (!enable_log_) {
     return ParseExpr();
   }
-  GELOGD("tokenize success, tokens are: ");
+  GELOGD("tokenize success, tokens are:");
   std::string buf;
   for (auto &t : tokens_) {
     if (constexpr int32_t kMaxLen = 800; buf.size() + t.size() > kMaxLen) {

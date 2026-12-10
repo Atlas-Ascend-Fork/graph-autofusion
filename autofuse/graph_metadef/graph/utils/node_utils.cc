@@ -511,8 +511,8 @@ graphStatus NodeUtils::GetDirectSubgraphs(const NodePtr &node, std::vector<Compu
 
   const auto &root_graph = GraphUtils::FindRootGraph(node->GetOwnerComputeGraph());
   if (root_graph == nullptr) {
-    REPORT_INNER_ERR_MSG("E18888", "Failed to find root graph from node %s ", node->GetName().c_str());
-    GELOGE(GRAPH_FAILED, "[Get][Graph] Failed to find root graph from node %s ", node->GetName().c_str());
+    REPORT_INNER_ERR_MSG("E18888", "Failed to find root graph from node %s", node->GetName().c_str());
+    GELOGE(GRAPH_FAILED, "[Get][Graph] Failed to find root graph from node %s", node->GetName().c_str());
     return GRAPH_FAILED;
   }
 

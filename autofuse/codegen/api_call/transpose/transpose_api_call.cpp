@@ -106,7 +106,7 @@ Status TransposeApiCall::CodeGenGetTransposeType(const Tensor &inputs, const Ten
       if (i != 0) oss << ", ";
       oss << output_vectorized_axis[i];
     }
-    GELOGE(af::FAILED, "Transpose convert permute to transposetype failed, sizes = %zu, permute = [%s]",
+    GELOGE(af::FAILED, "Transpose convert permute to transpose type failed, sizes = %zu, permute = [%s]",
            output_vectorized_axis.size(), oss.str().c_str());
     return af::FAILED;
   }

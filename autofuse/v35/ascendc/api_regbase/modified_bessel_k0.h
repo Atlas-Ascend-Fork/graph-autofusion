@@ -129,7 +129,7 @@ __simd_vf__ inline void ModifiedBesselK0ImplVF(__ubuf__ T *dst, __ubuf__ T *src,
 template <typename T>
 __aicore__ inline void ModifiedBesselK0Extend(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                               const LocalTensor<uint8_t> &sharedTmpBuffer, const uint32_t calCount) {
-  static_assert(SupportType<T, float>(), "Current data type is  not supported on current device!");
+  static_assert(SupportType<T, float>(), "Current data type is not supported on current device!");
   ModifiedBesselI0Extend<T>(dst, src, sharedTmpBuffer, calCount);
   auto tmpUB = sharedTmpBuffer.ReinterpretCast<T>();
   ModifiedBesselK0ImplVF<T>((__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src.GetPhyAddr(),

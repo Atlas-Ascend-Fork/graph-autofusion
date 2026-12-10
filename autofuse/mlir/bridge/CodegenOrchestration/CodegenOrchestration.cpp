@@ -407,7 +407,7 @@ MlirCodegenStatus RunMlirCodegen(const ascir::FusedScheduledResult &fused_schedu
       return MlirCodegenStatus::kNotSupported;
     }
     if (options.config == MlirCodegenConfig::kMlir) {
-      GELOGE(af::FAILED, "MLIR Codegen Result：kFailed (stage=%s)", reason.str().c_str());
+      GELOGE(af::FAILED, "MLIR Codegen Result: kFailed (stage=%s)", reason.str().c_str());
     }
     return MlirCodegenStatus::kFailed;
   };

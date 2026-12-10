@@ -4386,7 +4386,7 @@ void CompleteGraphBuilder::AddDataNodes(graphStatus &error_code, std::string &er
       }
     }
 
-    GELOGD("AddDataNodes : Add %u input succ.", input.first);
+    GELOGD("AddDataNodes: Add %u input succ.", input.first);
   }
 
   GELOGD("AddDataNodes succ.");

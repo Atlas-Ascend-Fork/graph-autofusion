@@ -462,7 +462,7 @@ void AscendGraphParser::ParseTensorOrigIdx(TensorPtr &tensor) const {
 }
 
 void AscendGraphParser::SetContinuesStrides(TensorPtr &tensor, af::AscTensorAttr &tensor_attr) const {
-  GELOGD("tensor [%s] repeat size : %zu", tensor->name.c_str(), tensor->repeat.size());
+  GELOGD("tensor [%s] repeat size: %zu", tensor->name.c_str(), tensor->repeat.size());
   if (!tensor_attr.vectorized_strides.empty()) {
     tensor->stride.clear();
     for (auto &stride : tensor_attr.vectorized_strides) {
