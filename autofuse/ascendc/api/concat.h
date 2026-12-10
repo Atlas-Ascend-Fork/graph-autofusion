@@ -1174,6 +1174,7 @@ inline __aicore__ void ConcatExtendV2Dyn(ConcatContextType &concat_context,
   constexpr uint32_t kEltNumPerBlock = kRowNumPerTrans * kRowEltNum;
   auto tmp_buf_size = (tmp_buf.GetSize() / (16 * 1024) * (16 * 1024));
   auto max_repeat_times = (tmp_buf_size >> 10U) / concat_shape.dst_cols;
+  ASSERT((max_repeat_times > 0U) && "ConcatExtendV2Dyn tmp buffer cannot hold one repeat.");
   auto max_element_num = max_repeat_times * concat_shape.dst_cols * kEltNumPerBlock;
   auto max_orig_row_num = max_element_num / concat_shape.dst_cols;
   ConcatTiling<ConcatContextType::kInputNum> concat_tiling{
