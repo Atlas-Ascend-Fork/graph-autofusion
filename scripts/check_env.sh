@@ -40,6 +40,7 @@ PASS_COUNT=0
 #   - Python3 >= 3.8.0
 #   - CMake >= 3.16.0 （建议使用3.20.0版本）
 #   - GCC >= 7.3.0
+#   - lcov（含 genhtml）(测试验证需要)
 #   - CANN Toolkit (必需)
 #   - CANN ops    (必需)
 #
@@ -565,6 +566,26 @@ fi
 CPU_CORES=$(nproc 2>/dev/null || echo "unknown")
 log_info "CPU 核心数: $CPU_CORES"
 
+# ==================== 10. lcov/genhtml ====================
+# build.md: lcov（含 genhtml），4.5 节的 UT 验证和覆盖率验证需要
+print_header "10. lcov/genhtml [build.md: 测试验证需要]"
+
+if check_command lcov; then
+    LCOV_RAW=$(lcov --version | head -n1)
+    log_info "lcov --version: $LCOV_RAW"
+    log_pass "lcov $(extract_version "$LCOV_RAW")"
+else
+    log_error "未安装 lcov (build.md: UT 验证和覆盖率验证需要)"
+    log_info "安装 (Ubuntu): sudo apt-get install lcov"
+fi
+
+if check_command genhtml; then
+    log_pass "genhtml $(extract_version "$(genhtml --version | head -n1)")"
+else
+    log_error "未安装 genhtml (build.md: UT 验证和覆盖率验证需要，随 lcov 包安装)"
+    log_info "安装 (Ubuntu): sudo apt-get install lcov"
+fi
+
 # ==============================================================================
 #                            汇总报告
 # ==============================================================================
@@ -585,7 +606,7 @@ if [ $ERROR_COUNT -gt 0 ]; then
     echo ""
     echo "  系统依赖 (Ubuntu):"
     echo "    sudo apt-get update && sudo apt-get install -y \\"
-    echo "      cmake git make python3 python3-dev python3-pip python3-venv"
+    echo "      cmake git make python3 python3-dev python3-pip python3-venv lcov"
     echo ""
     echo "  Python 依赖:"
     echo "    python3 -m venv venv && source venv/bin/activate"

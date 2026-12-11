@@ -64,11 +64,13 @@ target_link_libraries(test_ascir_ut
 
 add_executable(test_index_expr_arange_schema test_index_expr_arange_schema.cpp)
 target_link_libraries(test_index_expr_arange_schema PRIVATE
+    -Wl,--no-as-needed
     ascir
     ascir_builtin_ops
     ascir_ops_headers
     aihac_symbolizer_af
     metadef
+    aihac_ir_register
     GTest::gtest
     GTest::gtest_main)
 gtest_discover_tests(test_index_expr_arange_schema)
