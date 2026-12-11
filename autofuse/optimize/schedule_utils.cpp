@@ -1482,12 +1482,59 @@ bool ScheduleUtils::IsOutNodeWithMultiInputs(const af::AscNodePtr &node) {
   return false;
 }
 
+namespace {
+// 按“输出维 = 各输入该维之和”解析 concat 维；命中返回 true 并写入 diff_dim / is_first_dim。
+// 单独成函数以避免抬高 ResolveDiffDim 的嵌套深度（CodeCheck 超大深度函数门禁）。
+bool ResolveConcatDimByOutputSum(const af::AscNodePtr &node, size_t &diff_dim, bool &is_first_dim) {
+  if (node->inputs.Size() < 2U) {
+    return false;
+  }
+  const auto &out_repeats = node->outputs[0].attr.repeats;
+  for (size_t k = 1U; k < node->inputs.Size(); ++k) {
+    if (node->inputs[static_cast<uint32_t>(k)].attr.repeats.size() != out_repeats.size()) {
+      return false;
+    }
+  }
+  for (size_t i = 0U; i < out_repeats.size(); ++i) {
+    af::Expression sum = node->inputs[0].attr.repeats[i];
+    for (size_t k = 1U; k < node->inputs.Size(); ++k) {
+      sum = sum + node->inputs[static_cast<uint32_t>(k)].attr.repeats[i];
+    }
+    if (af::SymbolicUtils::StaticCheckEq(out_repeats[i], sum) != af::TriBool::kTrue) {
+      continue;
+    }
+    size_t non_one_before = 0U;
+    for (size_t j = 0U; j < i; ++j) {
+      if (af::SymbolicUtils::StaticCheckEq(out_repeats[j], af::ops::One) != af::TriBool::kTrue) {
+        ++non_one_before;
+      }
+    }
+    diff_dim = i;
+    is_first_dim = ((non_one_before == 0U) || (diff_dim == 0UL));
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
 Status ScheduleUtils::ResolveDiffDim(const af::AscNodePtr &node, size_t &diff_dim, bool &is_first_dim) {
   const auto &input_repeats = node->inputs[0].attr.repeats;
   const auto &output_repeats = node->outputs[0].attr.repeats;
   GE_ASSERT_TRUE(input_repeats.size() == output_repeats.size(),
                  "input_repeats.size() = %zu, mismatches output_repeats.size() = %zu", input_repeats.size(),
                  output_repeats.size());
+  // 优先按“输出维 = 各输入该维之和”解析真正的 concat 维。原实现把 input 与 output 的符号比较为 kUnknown
+  // 的维直接当作“不同”，在输入含广播/合并维（符号维 vs 常量）时会选错 concat 维，使 split store 偏移沿
+  // 错轴、运行期越界。此处用 sum 关系优先定位（抽成 helper 以控制函数嵌套深度），找不到再回退原有逻辑。
+  size_t sum_dim = 0U;
+  bool sum_is_first = false;
+  if (ResolveConcatDimByOutputSum(node, sum_dim, sum_is_first)) {
+    diff_dim = sum_dim;
+    is_first_dim = sum_is_first;
+    GELOGI("node:%s resolve concat dim by output-sum: diff_dim = %zu, is_first_dim = %d", node->GetName().c_str(),
+           diff_dim, static_cast<int32_t>(is_first_dim));
+    return af::SUCCESS;
+  }
   diff_dim = 0UL;
   size_t non_one_count = 0U;
   for (size_t i = 0U; i < input_repeats.size(); ++i) {
