@@ -856,23 +856,38 @@ SubAxis *FindAAxis(NodeInfo &node_info) {
 | 签名 | Rand 路径 | Randn 路径 |
 |------|-----------|------------|
 | 旧签名，0 输入 | 固定 key/counter 的 raw-word 或 uniform SIMT 路径 | 固定 key/counter 的 raw-word 或 normal SIMT 路径 |
-| 新签名，seed+offset | 逐元素 SIMT uniform 路径 | 逐元素 SIMT normal 路径 |
+| 新签名，seed+offset | 标量 seed 且稠密 offset 时走官方 Philox uniform 路径；其余场景统一走逐元素 SIMT uniform 路径，按 `offset[i]` 的绝对元素下标取随机字 | 标量 seed 且稠密 offset 时走官方 Philox normal 路径；其余场景统一走逐元素 SIMT normal 路径，按 `offset[i]` 的绝对元素下标取随机字 |
 
 输出 dtype 支持范围为 `uint32`、`int32`、`fp16`、`bf16`、`fp32`。新旧签名均不支持 `fp64`。
 
-### 2. 旧图兼容与 dtype 语义
+### 2. 稠密 offset 优化
+
+当 `Rand` 或正态随机算子满足以下条件时，codegen 会把 `offset` 传给对应 `RandSeedOffsetDense` / `RandnSeedOffsetDense`，设备端直接走官方 `PhiloxRandom` 或向量正态路径：
+
+- seed 是编译期标量或运行时标量；
+- offset producer 是 `base=0` 且 `step=1` 的 `Arange`，并满足向量物理 stride 为 1；
+- 输出 dtype 是 `fp32`、`uint32`、`int32`、`fp16` 或 `bf16`；
+- 输出张量非空，且平台 UB 容量可解析。dense 判据不再受 `uint16_t` 计数或 UB 容量折算上界约束：调度出的 tile 由 tiling 决定，静态 UB 模板过滤已负责丢弃放不进 UB 的 tiling case；设备端对超过单次 Philox 调用长度的 tile 分段调用。
+
+官方 `PhiloxRandom` 的 `count` 参数是 `uint16_t`，因此单次调用最多覆盖 65535 个元素。dense 路径以 `RAND_PHILOX_SEGMENT_SIZE`（65520，同时是 16 的倍数）为步长把 tile 拆成多段，每段用 `(base + seg) / 4`（正态为 `/2`）重新构造 counter，使分段与不分段的随机流完全一致。`Rand` 路径保持 `output[i] = uniform_word[counter((base + i) / 4), (base + i) % 4]` 的语义；正态路径保持 `output[i] = normal_word_pair[counter((base + i) / 2), (base + i) % 2]` 的语义，其中 `base` 是 offset 张量首元素，即当前 tile 的绝对元素下标。当 `base` 未按 4（`Rand`）或 2（正态）对齐时，整个 tile 直接走 SIMT 逐元素计算并返回，不进入 `PhiloxRandom` 或向量正态路径。`fp16`/`bf16` 的 dense 路径使用 float32 tmp buffer：`Rand` 先由 `PhiloxRandom` 生成 32 位随机字，再按 ops-math `U32Conversion` 的 16 位截断方式落盘；`Randn` 在 float32 中完成 Box-Muller 后按目标 dtype 舍入。非稠密 offset、张量 seed、规模非正，以及无法取得可用 UB 上界的场景使用 `RandSeedOffset` / `RandnSeedOffset`；这些回退路径把 `offset[i]` 解释为元素线性下标，并逐元素计算 counter/word。32 位回退路径保留 0 大小 tmp buffer 以维持既有 API 签名；16 位路径按 float32 申请 tmp buffer，但回退时的 SIMT 实现不使用该 buffer。
+
+> 随机流一致性：dense 路径与逐元素 SIMT 回退都按 `offset[i]` 推导同一个 counter/word，二者随机流一致；tile 大小、UB 上界或 offset producer 形态变化不会改变同一 `seed`/`offset` 的输出。dense 路径内部在 `base` 未按 4/2 对齐时会回退到逐元素计算，但随机流不变。
+
+offset 的物化与读取：作为 offset 的 `Arange` 由分区器保留在根图，不参与 `VectorFunc` 融合，因此 `ArangeApiCall` 以标量 `SetValue` 物化 offset，dense 设备实现再用 `offset.GetValue(0)` 读取 tile 起始下标；写入与读取同属标量（S）流水，不涉及向量（V）到标量的依赖，codegen 无需额外插入 `V_S` 同步。
+
+### 3. 旧图兼容与 dtype 语义
 
 - 未连接 `seed`/`offset` 的旧图保持旧签名，`inputs()` 仍为空，`StartNode` 语义不变；
 - 连接 `seed`/`offset` 后走新签名，`seed` 使用独立 `int64` sym，`offset` 使用独立 `int32` sym，不与输出 dtype sym 共用；
 - Python 前端的 `Rand`/`Randn` 增加 `seed=None, offset=None` 可选参数，未传参时不连接输入锚点，保持旧图兼容；
 - 新旧签名的 dtype 校验共用同一实现，避免 Rand 与 Randn 行为不一致。
 
-### 3. 测试与验证范围
+### 4. 测试与验证范围
 
 E2E 用例对 Rand 与 Randn 使用相同 dtype 变体集合，覆盖 `uint32`、`int32`、`fp16`、`bf16`、`fp32`，并验证：
 
 1. 未连接 `seed`/`offset` 时固定随机流结果不变；
-2. 连接 `seed`/`offset` 时逐元素随机流与 golden 结果一致；
+2. 连接 `seed`/`offset` 时所有 dtype 均走 dense 路径，逐元素随机流与 golden 结果一致，且 `fp16`/`bf16` 调用带 float32 tmp buffer；
 3. 只连接一个可选输入时图校验失败；
 4. 旧图与新图在 dtype 推导、序列化和 Python 前端路径上均保持兼容。
 

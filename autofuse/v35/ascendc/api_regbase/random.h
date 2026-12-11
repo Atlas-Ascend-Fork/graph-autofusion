@@ -10,113 +10,254 @@
 #ifndef __ASCENDC_API_REGBASE_RANDOM_H__
 #define __ASCENDC_API_REGBASE_RANDOM_H__
 
-constexpr uint32_t RAND_THREAD_NUM = 1024U;
-constexpr uint32_t RAND_PHILOX_MUL0 = 0xD2511F53U;
-constexpr uint32_t RAND_PHILOX_MUL1 = 0xCD9E8D57U;
-constexpr uint32_t RAND_PHILOX_KEY_ADD0 = 0x9E3779B9U;
-constexpr uint32_t RAND_PHILOX_KEY_ADD1 = 0xBB67AE85U;
-constexpr uint32_t RAND_PHILOX_ROUNDS = 10U;
-constexpr float RAND_NORMAL_MIN_UNIFORM = 1e-7F;
-constexpr float RAND_TWO_PI = 6.283185307179586F;
+#include <type_traits>
 
-template <typename T>
-__simt_callee__ __aicore__ inline T RandConvertFloat(const float value) {
-  return static_cast<T>(value);
-}
+#include <limits>
 
-template <>
-__simt_callee__ __aicore__ inline bfloat16_t RandConvertFloat<bfloat16_t>(const float value) {
-  union FloatBits {
-    uint32_t bits;
-    float value;
-  };
-  constexpr uint32_t kBfloat16RoundBias = 0x7FFFU;
-  FloatBits floatBits = {};
-  floatBits.value = value;
-  const uint32_t rounded = floatBits.bits + kBfloat16RoundBias + ((floatBits.bits >> 16U) & 1U);
-  union Bfloat16Bits {
-    uint16_t bits;
-    bfloat16_t value;
-  };
-  const Bfloat16Bits bfloat16_bits = {static_cast<uint16_t>(rounded >> 16U)};
-  return bfloat16_bits.value;
-}
+// api_regbase headers are embedded verbatim into generated kernels. Do not include
+// random_utils.h here; codegen emits its content before this header.
+using AscendC::Internal::RAND_CAST_F32_TO_B16;
+using AscendC::Internal::RAND_CAST_F32_TO_HALF;
+using AscendC::Internal::RAND_CAST_INT32_TO_INT16;
+using AscendC::Internal::RAND_NORMAL_MIN_UNIFORM;
+using AscendC::Internal::RAND_PHILOX_KEY_ADD0;
+using AscendC::Internal::RAND_PHILOX_KEY_ADD1;
+using AscendC::Internal::RAND_PHILOX_MUL0;
+using AscendC::Internal::RAND_PHILOX_MUL1;
+using AscendC::Internal::RAND_PHILOX_ROUNDS;
+using AscendC::Internal::RAND_PHILOX_SEGMENT_SIZE;
+using AscendC::Internal::RAND_THREAD_NUM;
+using AscendC::Internal::RAND_TWO_PI;
+using AscendC::Internal::RandConvertFloat;
+using AscendC::Internal::RandConvertUniform;
+using AscendC::Internal::RandConvertUniformWord;
+using AscendC::Internal::RandPhilox4x32;
+using AscendC::Internal::RandPhiloxRound;
+using AscendC::Internal::RandUniform;
 
-template <typename T>
-__simt_callee__ __aicore__ inline T RandConvertUniform(const float value) {
-  T result = RandConvertFloat<T>(value);
-  if constexpr (std::is_same_v<T, bfloat16_t>) {
-    if (static_cast<float>(result) >= 1.0F) {
-      result = static_cast<T>(0.99609375F);
-    }
-  } else if constexpr (std::is_same_v<T, half>) {
-    if (static_cast<float>(result) >= 1.0F) {
-      result = static_cast<T>(0.99951171875F);
-    }
-  }
-  return result;
-}
-
-__simt_callee__ __aicore__ inline float RandUniform(const uint32_t value) {
-  union FloatBits {
-    uint32_t bits;
-    float value;
-  };
-  constexpr uint32_t kMantissaMask = 0x7FFFFFU;
-  constexpr uint32_t kExponentMask = 127U << 23U;
-  const FloatBits float_bits = {(value & kMantissaMask) | kExponentMask};
-  return float_bits.value - 1.0F;
-}
-
-__simt_callee__ __aicore__ inline void RandPhiloxRound(uint32_t *counter, const uint32_t *key) {
-  const uint64_t res0 = static_cast<uint64_t>(RAND_PHILOX_MUL0) * static_cast<uint64_t>(counter[0]);
-  const uint64_t res1 = static_cast<uint64_t>(RAND_PHILOX_MUL1) * static_cast<uint64_t>(counter[2]);
-  const uint32_t res0Lo = static_cast<uint32_t>(res0 & 0xFFFFFFFFU);
-  const uint32_t res0Hi = static_cast<uint32_t>(res0 >> 32U);
-  const uint32_t res1Lo = static_cast<uint32_t>(res1 & 0xFFFFFFFFU);
-  const uint32_t res1Hi = static_cast<uint32_t>(res1 >> 32U);
-  counter[0] = res1Hi ^ counter[1] ^ key[0];
-  counter[1] = res1Lo;
-  counter[2] = res0Hi ^ counter[3] ^ key[1];
-  counter[3] = res0Lo;
-}
-
-__simt_callee__ __aicore__ inline void RandPhilox4x32(const uint32_t *key, const uint32_t *counter, uint32_t *results) {
-  uint32_t keyTmp[2] = {key[0], key[1]};
-  uint32_t counterTmp[4] = {counter[0], counter[1], counter[2], counter[3]};
-#pragma unroll
-  for (uint32_t i = 0; i < RAND_PHILOX_ROUNDS; i++) {
-    RandPhiloxRound(counterTmp, keyTmp);
-    keyTmp[0] += RAND_PHILOX_KEY_ADD0;
-    keyTmp[1] += RAND_PHILOX_KEY_ADD1;
-  }
-#pragma unroll
-  for (uint32_t i = 0; i < 4U; i++) {
-    results[i] = counterTmp[i];
-  }
-}
+template <typename T, bool kIsRandn>
+__simt_callee__ __aicore__ inline void RandSeedOffsetDenseScalarCompute(const int64_t seed, const uint32_t element,
+                                                                        __ubuf__ T *dst, const uint32_t index);
 
 template <typename T, bool kSeedIsScalar, bool kIsRandn>
 __simt_vf__ __aicore__ LAUNCH_BOUND(RAND_THREAD_NUM) inline void RandSeedOffsetSimtCompute(
     __ubuf__ T *dst, __ubuf__ int64_t *seed, __ubuf__ int32_t *offset, int64_t seedScalar, const int64_t total_num) {
   for (int64_t i = threadIdx.x; i < total_num; i += blockDim.x) {
     const int64_t seedVal = kSeedIsScalar ? seedScalar : seed[i];
-    const uint32_t key[2] = {static_cast<uint32_t>(static_cast<uint64_t>(seedVal) & 0xFFFFFFFFU),
-                             static_cast<uint32_t>(static_cast<uint64_t>(seedVal) >> 32U)};
-    const uint32_t counter[4] = {static_cast<uint32_t>(offset[i]), 0U, 0U, 0U};
-    uint32_t results[4] = {0U, 0U, 0U, 0U};
-    RandPhilox4x32(key, counter, results);
-    if constexpr (std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>) {
-      dst[i] = static_cast<T>(results[0]);
-    } else if constexpr (kIsRandn) {
-      const float uniform = RandUniform(results[0]);
-      const float clamped_uniform = uniform < RAND_NORMAL_MIN_UNIFORM ? RAND_NORMAL_MIN_UNIFORM : uniform;
-      const float uniform_x = AscendC::Simt::Sqrt(-2.0F * AscendC::Simt::Log(clamped_uniform));
-      const float uniform_y = AscendC::Simt::Cos(RAND_TWO_PI * RandUniform(results[1]));
-      dst[i] = RandConvertFloat<T>(uniform_x * uniform_y);
+    const uint32_t element = static_cast<uint32_t>(offset[i]);
+    RandSeedOffsetDenseScalarCompute<T, kIsRandn>(seedVal, element, dst, static_cast<uint32_t>(i));
+  }
+}
+
+template <uint32_t kRoundCount>
+__simd_callee__ inline void RandSeedOffsetPhiloxRound(
+    Reg::RegTensor<uint32_t> &counter0, Reg::RegTensor<uint32_t> &counter1, Reg::RegTensor<uint32_t> &counter2,
+    Reg::RegTensor<uint32_t> &counter3, Reg::RegTensor<uint32_t> &key0, Reg::RegTensor<uint32_t> &key1,
+    Reg::RegTensor<uint32_t> &mul0, Reg::RegTensor<uint32_t> &mul1, Reg::RegTensor<uint32_t> &low0,
+    Reg::RegTensor<uint32_t> &high0, Reg::RegTensor<uint32_t> &low1, Reg::RegTensor<uint32_t> &high1,
+    Reg::MaskReg &activeMask) {
+#pragma unroll
+  for (uint32_t round = 0; round < kRoundCount; ++round) {
+    Reg::Mull<uint32_t>(low0, high0, counter0, mul0, activeMask);
+    Reg::Mull<uint32_t>(low1, high1, counter2, mul1, activeMask);
+    Reg::Xor(high1, high1, counter1, activeMask);
+    Reg::Xor(counter0, high1, key0, activeMask);
+    Reg::Xor(high0, high0, counter3, activeMask);
+    Reg::Xor(counter2, high0, key1, activeMask);
+    counter1 = low1;
+    counter3 = low0;
+    Reg::Adds(key0, key0, RAND_PHILOX_KEY_ADD0, activeMask);
+    Reg::Adds(key1, key1, RAND_PHILOX_KEY_ADD1, activeMask);
+  }
+}
+
+template <typename T>
+__simd_vf__ inline void RandDenseNormalB16Cast(__ubuf__ T *dstUb, __ubuf__ float *srcUb, const uint32_t size) {
+  constexpr uint32_t kOneRepeatSize = static_cast<uint32_t>(GetVecLen() / sizeof(float));
+  const uint32_t repeatTimes = (size + kOneRepeatSize - 1U) / kOneRepeatSize;
+  Reg::RegTensor<float> value;
+  Reg::RegTensor<T> converted;
+  uint32_t activeCount = size;
+  for (uint16_t repeat = 0; repeat < static_cast<uint16_t>(repeatTimes); ++repeat) {
+    activeCount = size - repeat * kOneRepeatSize;
+    Reg::MaskReg activeMask = Reg::UpdateMask<float>(activeCount);
+    Reg::LoadAlign(value, srcUb + repeat * kOneRepeatSize);
+    if constexpr (std::is_same_v<T, half>) {
+      Reg::Cast<T, float, RAND_CAST_F32_TO_HALF>(converted, value, activeMask);
     } else {
-      dst[i] = RandConvertUniform<T>(RandUniform(results[0]));
+      Reg::Cast<T, float, RAND_CAST_F32_TO_B16>(converted, value, activeMask);
     }
+    Reg::StoreAlign<T, Reg::StoreDist::DIST_PACK_B32>(dstUb + repeat * kOneRepeatSize, converted, activeMask);
+  }
+}
+
+template <typename T>
+__aicore__ inline void RandDenseUniformB16Cast(__ubuf__ T *dstUb, __ubuf__ uint32_t *wordUb, const uint32_t size) {
+  constexpr uint32_t kOneRepeatSize = static_cast<uint32_t>(GetVecLen() / sizeof(float));
+  const uint32_t repeatTimes = (size + kOneRepeatSize - 1U) / kOneRepeatSize;
+  constexpr int16_t kMantissaMask = std::is_same_v<T, half> ? static_cast<int16_t>(0x3FF) : static_cast<int16_t>(0x7F);
+  constexpr int16_t kExponentMask =
+      std::is_same_v<T, half> ? static_cast<int16_t>(15U << 10U) : static_cast<int16_t>(127U << 7U);
+  // U32Conversion truncates the low 16 bits; disable saturation for int32-to-int16 casts like ops-math.
+  AscendC::SetCtrlSpr<60, 60>(0);
+  __VEC_SCOPE__ {
+    Reg::RegTensor<int32_t> word;
+    Reg::RegTensor<int16_t> truncated, mantissa, bits, exponent;
+    Reg::RegTensor<T> converted;
+    Reg::MaskReg allMask = Reg::CreateMask<half, Reg::MaskPattern::ALL>();
+    Reg::Duplicate(mantissa, kMantissaMask, allMask);
+    Reg::Duplicate(exponent, kExponentMask, allMask);
+    uint32_t activeCount = size;
+    for (uint16_t repeat = 0; repeat < static_cast<uint16_t>(repeatTimes); ++repeat) {
+      activeCount = size - repeat * kOneRepeatSize;
+      Reg::MaskReg activeMask = Reg::UpdateMask<float>(activeCount);
+      Reg::LoadAlign(word, (__ubuf__ int32_t *)wordUb + repeat * kOneRepeatSize);
+      Reg::Cast<int16_t, int32_t, RAND_CAST_INT32_TO_INT16>(truncated, word, activeMask);
+      Reg::And<int16_t, Reg::MaskMergeMode::ZEROING>(bits, truncated, mantissa, activeMask);
+      Reg::Or<int16_t, Reg::MaskMergeMode::ZEROING>(bits, bits, exponent, activeMask);
+      converted = (Reg::RegTensor<T> &)bits;
+      if constexpr (std::is_same_v<T, half>) {
+        Reg::Adds<half, half, Reg::MaskMergeMode::ZEROING>(converted, converted, static_cast<half>(-1.0F), activeMask);
+      } else {
+        Reg::Adds<bfloat16_t, bfloat16_t, Reg::MaskMergeMode::ZEROING>(converted, converted,
+                                                                       static_cast<bfloat16_t>(-1.0F), activeMask);
+      }
+      Reg::StoreAlign<T, Reg::StoreDist::DIST_PACK_B32>(dstUb + repeat * kOneRepeatSize, converted, activeMask);
+    }
+  }
+  AscendC::SetCtrlSpr<60, 60>(1);
+}
+
+template <typename T>
+__simd_callee__ inline void RandSeedOffsetComputeRandnWordPair(Reg::RegTensor<uint32_t> &uniform,
+                                                               Reg::RegTensor<uint32_t> &angle,
+                                                               Reg::RegTensor<uint32_t> &mantissaMask,
+                                                               Reg::RegTensor<uint32_t> &exponentMask,
+                                                               Reg::MaskReg &activeMask, Reg::RegTensor<T> &result) {
+  Reg::RegTensor<float> uniformX, uniformY, normalRadius, normalAngle, normalResult;
+
+  Reg::And(uniform, uniform, mantissaMask, activeMask);
+  Reg::And(angle, angle, mantissaMask, activeMask);
+  Reg::Or(uniform, uniform, exponentMask, activeMask);
+  Reg::Or(angle, angle, exponentMask, activeMask);
+  uniformX = (Reg::RegTensor<float> &)uniform;
+  uniformY = (Reg::RegTensor<float> &)angle;
+  Reg::Adds(uniformX, uniformX, -1.0F, activeMask);
+  Reg::Adds(uniformY, uniformY, -1.0F, activeMask);
+  Reg::Maxs(uniformX, uniformX, RAND_NORMAL_MIN_UNIFORM, activeMask);
+  Reg::Log(uniformX, uniformX, activeMask);
+  Reg::Muls(normalRadius, uniformX, -2.0F, activeMask);
+  Reg::Sqrt(normalRadius, normalRadius, activeMask);
+  Reg::Muls(normalAngle, uniformY, RAND_TWO_PI, activeMask);
+  AutofuseCos<float>(normalResult, normalAngle, activeMask);
+  Reg::Mul(normalResult, normalRadius, normalResult, activeMask);
+  if constexpr (std::is_same_v<T, float>) {
+    result = normalResult;
+  } else if constexpr (std::is_same_v<T, half>) {
+    Reg::Cast<T, float, RAND_CAST_F32_TO_HALF>(result, normalResult, activeMask);
+  } else {
+    Reg::Cast<T, float, RAND_CAST_F32_TO_B16>(result, normalResult, activeMask);
+  }
+}
+
+// Dense streams derive the counter and word from the absolute element index instead of the per-element offset.
+template <typename T, bool kIsRandn>
+__simt_callee__ __aicore__ inline void RandSeedOffsetDenseScalarCompute(const int64_t seed, const uint32_t element,
+                                                                        __ubuf__ T *dst, const uint32_t index) {
+  constexpr uint32_t kElementsPerCounter = kIsRandn ? 2U : 4U;
+  const uint32_t key[2] = {static_cast<uint32_t>(static_cast<uint64_t>(seed) & 0xFFFFFFFFU),
+                           static_cast<uint32_t>(static_cast<uint64_t>(seed) >> 32U)};
+  const uint32_t counter[4] = {element / kElementsPerCounter, 0U, 0U, 0U};
+  uint32_t results[4] = {0U, 0U, 0U, 0U};
+  RandPhilox4x32(key, counter, results);
+  if constexpr (std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>) {
+    dst[index] = static_cast<T>(results[kIsRandn ? (element % 2U) * 2U : element % 4U]);
+  } else if constexpr (kIsRandn) {
+    const uint32_t uniformWord = (element % 2U) * 2U;
+    const float uniform = RandUniform(results[uniformWord]);
+    const float clamped_uniform = uniform < RAND_NORMAL_MIN_UNIFORM ? RAND_NORMAL_MIN_UNIFORM : uniform;
+    const float uniform_x = AscendC::Simt::Sqrt(-2.0F * AscendC::Simt::Log(clamped_uniform));
+    const float uniform_y = AscendC::Simt::Cos(RAND_TWO_PI * RandUniform(results[uniformWord + 1U]));
+    dst[index] = RandConvertFloat<T>(uniform_x * uniform_y);
+  } else {
+    dst[index] = RandConvertUniformWord<T>(results[element % 4U]);
+  }
+}
+
+template <typename T, bool kIsRandn>
+__simt_vf__ __aicore__ LAUNCH_BOUND(RAND_THREAD_NUM) inline void RandSeedOffsetDenseSimtCompute(
+    __ubuf__ T *dst, const int64_t seed, const uint32_t elementBase, const uint32_t size) {
+  for (uint32_t index = threadIdx.x; index < size; index += blockDim.x) {
+    RandSeedOffsetDenseScalarCompute<T, kIsRandn>(seed, elementBase + index, dst, index);
+  }
+}
+
+template <typename T, bool kIsInteger>
+__simd_callee__ inline void RandSeedOffsetStoreDenseNormalPair(
+    __ubuf__ T *dstUb, const uint32_t outputOffset, Reg::RegTensor<uint32_t> &uniform0,
+    Reg::RegTensor<uint32_t> &angle0, Reg::RegTensor<uint32_t> &uniform1, Reg::RegTensor<uint32_t> &angle1,
+    Reg::RegTensor<uint32_t> &mantissaMask, Reg::RegTensor<uint32_t> &exponentMask, Reg::MaskReg &computeMask,
+    Reg::MaskReg &oddMask) {
+  Reg::RegTensor<T> firstResult, secondResult;
+  if constexpr (kIsInteger) {
+    firstResult = (Reg::RegTensor<T> &)uniform0;
+    secondResult = (Reg::RegTensor<T> &)uniform1;
+  } else {
+    RandSeedOffsetComputeRandnWordPair<T>(uniform0, angle0, mantissaMask, exponentMask, computeMask, firstResult);
+    RandSeedOffsetComputeRandnWordPair<T>(uniform1, angle1, mantissaMask, exponentMask, computeMask, secondResult);
+  }
+  Reg::RegTensor<int32_t> evenIndexI, oddIndexI;
+  Reg::Arange(evenIndexI, 0);
+  Reg::Muls(evenIndexI, evenIndexI, 2, computeMask);
+  Reg::Adds(oddIndexI, evenIndexI, 1, computeMask);
+  Reg::Scatter<T>(dstUb + outputOffset, firstResult, (Reg::RegTensor<uint32_t> &)evenIndexI, computeMask);
+  Reg::Scatter<T>(dstUb + outputOffset, secondResult, (Reg::RegTensor<uint32_t> &)oddIndexI, oddMask);
+}
+
+template <typename T>
+__simd_vf__ inline void RandDenseNormalCompute(__ubuf__ T *dstUb, const uint32_t size, const uint32_t offsetBase,
+                                               const int64_t seed) {
+  constexpr uint32_t kOneRepeatSize = static_cast<uint32_t>(GetVecLen() / sizeof(float));
+  constexpr bool kIsInteger = std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>;
+  const uint32_t counterCount = (size + 1U) / 2U;
+  const uint32_t counterRepeats = (counterCount + kOneRepeatSize - 1U) / kOneRepeatSize;
+  const uint32_t seedLow = static_cast<uint32_t>(static_cast<uint64_t>(seed));
+  const uint32_t seedHigh = static_cast<uint32_t>(static_cast<uint64_t>(seed) >> 32U);
+  Reg::RegTensor<uint32_t> word0, word1, word2, word3;
+  Reg::RegTensor<uint32_t> key0, key1, mul0, mul1, low0, high0, low1, high1;
+  Reg::RegTensor<uint32_t> mantissaMask, exponentMask;
+  Reg::Duplicate(mul0, RAND_PHILOX_MUL0);
+  Reg::Duplicate(mul1, RAND_PHILOX_MUL1);
+  Reg::Duplicate(mantissaMask, 0x7FFFFFU);
+  Reg::Duplicate(exponentMask, 127U << 23U);
+  for (uint16_t repeat = 0; repeat < static_cast<uint16_t>(counterRepeats); ++repeat) {
+    const uint32_t counterBase = repeat * kOneRepeatSize;
+    uint32_t activeCount = counterCount - counterBase;
+    if (activeCount > kOneRepeatSize) {
+      activeCount = kOneRepeatSize;
+    }
+    Reg::MaskReg activeMask = Reg::UpdateMask<uint32_t>(activeCount);
+    uint32_t oddCount = size / 2U;
+    oddCount = oddCount > counterBase ? oddCount - counterBase : 0U;
+    if (oddCount > kOneRepeatSize) {
+      oddCount = kOneRepeatSize;
+    }
+    Reg::MaskReg oddMask = Reg::UpdateMask<uint32_t>(oddCount);
+    Reg::Arange((Reg::RegTensor<int32_t> &)word0, 0);
+    Reg::Adds(word0, word0, offsetBase + counterBase, activeMask);
+    Reg::Duplicate(word1, 0U);
+    Reg::Duplicate(word2, 0U);
+    Reg::Duplicate(word3, 0U);
+    Reg::Duplicate(key0, seedLow);
+    Reg::Duplicate(key1, seedHigh);
+    RandSeedOffsetPhiloxRound<4U>(word0, word1, word2, word3, key0, key1, mul0, mul1, low0, high0, low1, high1,
+                                  activeMask);
+    RandSeedOffsetPhiloxRound<4U>(word0, word1, word2, word3, key0, key1, mul0, mul1, low0, high0, low1, high1,
+                                  activeMask);
+    RandSeedOffsetPhiloxRound<2U>(word0, word1, word2, word3, key0, key1, mul0, mul1, low0, high0, low1, high1,
+                                  activeMask);
+    RandSeedOffsetStoreDenseNormalPair<T, kIsInteger>(dstUb, 2U * counterBase, word0, word1, word2, word3, mantissaMask,
+                                                      exponentMask, activeMask, oddMask);
   }
 }
 
@@ -206,6 +347,136 @@ __aicore__ inline void RandSeedOffset(const AscendC::LocalTensor<T> &dst, const 
                                       const AscendC::LocalTensor<uint8_t> &tmpBuf, const uint32_t size) {
   AscendC::LocalTensor<int64_t> emptySeed;
   RandSeedOffsetImpl<T, true, false>(dst, emptySeed, seed, offset, tmpBuf, size);
+}
+
+template <typename T, uint32_t kSegmentSize = RAND_PHILOX_SEGMENT_SIZE>
+__aicore__ inline void RandSeedOffsetDense(const AscendC::LocalTensor<T> &dst, const int64_t seed,
+                                           const AscendC::LocalTensor<int32_t> &offset, const uint32_t size) {
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>,
+                "RandSeedOffsetDense without tmp buffer only supports 32-bit output types");
+  // 16 elements are 64B (32-bit) or 32B (16-bit), so every segment starts on a 32-byte UB boundary
+  // required by Reg::StoreAlign; 4 also aligns the counter.
+  static_assert(kSegmentSize > 0U && kSegmentSize % 16U == 0U && kSegmentSize <= std::numeric_limits<uint16_t>::max(),
+                "RandSeedOffsetDense segment size must be a positive multiple of 16 within [1, 65535]");
+
+  const AscendC::PhiloxKey philoxKey = {
+      static_cast<uint32_t>(static_cast<uint64_t>(seed)),
+      static_cast<uint32_t>(static_cast<uint64_t>(seed) >> 32U),
+  };
+  ASCENDC_ASSERT((size > 0U), { KERNEL_LOG(KERNEL_ERROR, "RandSeedOffsetDense size must be positive, got %u", size); });
+  // offset holds the absolute element index of the tile start; one counter feeds four uniforms.
+  // codegen keeps the offset Arange in the root graph, so ArangeApiCall materializes it with scalar
+  // SetValue and this GetValue stays on the S pipe; no explicit V_S is required here.
+  const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
+  if (elementBase % 4U != 0U) {
+    // Misaligned starts cannot reuse the official counter-aligned path without breaking vector store alignment.
+    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, false>>(
+        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    return;
+  }
+  // PhiloxRandom caps count at uint16_t; split longer tiles into counter-aligned segments so the stream stays
+  // identical to a single call (each element still derives counter from its absolute index).
+  for (uint32_t seg = 0U; seg < size; seg += kSegmentSize) {
+    const uint32_t segSize = (size - seg) < kSegmentSize ? (size - seg) : kSegmentSize;
+    const AscendC::PhiloxCounter philoxCounter = {(elementBase + seg) / 4U, 0U, 0U, 0U};
+    AscendC::PhiloxRandom<10>(dst[seg], philoxKey, philoxCounter, static_cast<uint16_t>(segSize));
+  }
+}
+
+template <typename T, uint32_t kSegmentSize = RAND_PHILOX_SEGMENT_SIZE>
+__aicore__ inline void RandSeedOffsetDense(const AscendC::LocalTensor<T> &dst, const int64_t seed,
+                                           const AscendC::LocalTensor<int32_t> &offset,
+                                           const AscendC::LocalTensor<uint8_t> &tmpBuf, const uint32_t size) {
+  static_assert(std::is_same_v<T, half> || std::is_same_v<T, bfloat16_t>,
+                "RandSeedOffsetDense with tmp buffer only supports 16-bit output types");
+  // 16 elements are 64B (32-bit) or 32B (16-bit), so every segment starts on a 32-byte UB boundary
+  // required by Reg::StoreAlign; 4 also aligns the counter.
+  static_assert(kSegmentSize > 0U && kSegmentSize % 16U == 0U && kSegmentSize <= std::numeric_limits<uint16_t>::max(),
+                "RandSeedOffsetDense segment size must be a positive multiple of 16 within [1, 65535]");
+
+  const AscendC::PhiloxKey philoxKey = {
+      static_cast<uint32_t>(static_cast<uint64_t>(seed)),
+      static_cast<uint32_t>(static_cast<uint64_t>(seed) >> 32U),
+  };
+  ASCENDC_ASSERT((size > 0U), { KERNEL_LOG(KERNEL_ERROR, "RandSeedOffsetDense size must be positive, got %u", size); });
+  // offset holds the absolute element index of the tile start; one counter feeds four uniforms.
+  const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
+  if (elementBase % 4U != 0U) {
+    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, false>>(
+        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    return;
+  }
+  AscendC::LocalTensor<uint32_t> wordTensor = tmpBuf.template ReinterpretCast<uint32_t>();
+  for (uint32_t seg = 0U; seg < size; seg += kSegmentSize) {
+    const uint32_t segSize = (size - seg) < kSegmentSize ? (size - seg) : kSegmentSize;
+    const AscendC::PhiloxCounter philoxCounter = {(elementBase + seg) / 4U, 0U, 0U, 0U};
+    AscendC::PhiloxRandom<10>(wordTensor[seg], philoxKey, philoxCounter, static_cast<uint16_t>(segSize));
+    // The 16-bit cast loop uses a uint16_t induction variable, so keep it within one segment as well.
+    RandDenseUniformB16Cast<T>((__ubuf__ T *)dst[seg].GetPhyAddr(), (__ubuf__ uint32_t *)wordTensor[seg].GetPhyAddr(),
+                               segSize);
+  }
+}
+
+template <typename T, uint32_t kSegmentSize = RAND_PHILOX_SEGMENT_SIZE>
+__aicore__ inline void RandnSeedOffsetDense(const AscendC::LocalTensor<T> &dst, const int64_t seed,
+                                            const AscendC::LocalTensor<int32_t> &offset, const uint32_t size) {
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>,
+                "RandnSeedOffsetDense without tmp buffer only supports 32-bit output types");
+  // 16 elements are 64B (32-bit) or 32B (16-bit), so every segment starts on a 32-byte UB boundary
+  // required by Reg::StoreAlign; 2 also aligns the counter.
+  static_assert(kSegmentSize > 0U && kSegmentSize % 16U == 0U && kSegmentSize <= std::numeric_limits<uint16_t>::max(),
+                "RandnSeedOffsetDense segment size must be a positive multiple of 16 within [1, 65535]");
+
+  const AscendC::PhiloxKey philoxKey = {
+      static_cast<uint32_t>(static_cast<uint64_t>(seed)),
+      static_cast<uint32_t>(static_cast<uint64_t>(seed) >> 32U),
+  };
+  ASCENDC_ASSERT((size > 0U),
+                 { KERNEL_LOG(KERNEL_ERROR, "RandnSeedOffsetDense size must be positive, got %u", size); });
+  // offset holds the absolute element index of the tile start; one counter feeds two normals.
+  const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
+  if (elementBase % 2U != 0U) {
+    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, true>>(
+        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    return;
+  }
+  // One counter feeds two normals; segment on RAND_PHILOX_SEGMENT_SIZE (a multiple of 2) so each segment keeps
+  // the same counter derivation as the unsegmented call.
+  for (uint32_t seg = 0U; seg < size; seg += kSegmentSize) {
+    const uint32_t segSize = (size - seg) < kSegmentSize ? (size - seg) : kSegmentSize;
+    asc_vf_call<RandDenseNormalCompute<T>>((__ubuf__ T *)dst[seg].GetPhyAddr(), segSize, (elementBase + seg) / 2U,
+                                           seed);
+  }
+}
+
+template <typename T, uint32_t kSegmentSize = RAND_PHILOX_SEGMENT_SIZE>
+__aicore__ inline void RandnSeedOffsetDense(const AscendC::LocalTensor<T> &dst, const int64_t seed,
+                                            const AscendC::LocalTensor<int32_t> &offset,
+                                            const AscendC::LocalTensor<uint8_t> &tmpBuf, const uint32_t size) {
+  static_assert(std::is_same_v<T, half> || std::is_same_v<T, bfloat16_t>,
+                "RandnSeedOffsetDense with tmp buffer only supports 16-bit output types");
+  // 16 elements are 64B (32-bit) or 32B (16-bit), so every segment starts on a 32-byte UB boundary
+  // required by Reg::StoreAlign; 2 also aligns the counter.
+  static_assert(kSegmentSize > 0U && kSegmentSize % 16U == 0U && kSegmentSize <= std::numeric_limits<uint16_t>::max(),
+                "RandnSeedOffsetDense segment size must be a positive multiple of 16 within [1, 65535]");
+
+  ASCENDC_ASSERT((size > 0U),
+                 { KERNEL_LOG(KERNEL_ERROR, "RandnSeedOffsetDense size must be positive, got %u", size); });
+  // offset holds the absolute element index of the tile start; one counter feeds two normals.
+  const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
+  if (elementBase % 2U != 0U) {
+    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, true>>(
+        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    return;
+  }
+  auto floatTensor = tmpBuf.template ReinterpretCast<float>();
+  for (uint32_t seg = 0U; seg < size; seg += kSegmentSize) {
+    const uint32_t segSize = (size - seg) < kSegmentSize ? (size - seg) : kSegmentSize;
+    asc_vf_call<RandDenseNormalCompute<float>>((__ubuf__ float *)floatTensor[seg].GetPhyAddr(), segSize,
+                                               (elementBase + seg) / 2U, seed);
+    asc_vf_call<RandDenseNormalB16Cast<T>>((__ubuf__ T *)dst[seg].GetPhyAddr(),
+                                           (__ubuf__ float *)floatTensor[seg].GetPhyAddr(), segSize);
+  }
 }
 
 template <typename T>

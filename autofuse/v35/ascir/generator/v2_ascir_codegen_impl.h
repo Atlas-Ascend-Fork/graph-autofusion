@@ -6253,7 +6253,18 @@ class RandSeedOffsetAscIrCodegenImplV2 : public AscIrCodegenV2 {
     if (node.GetInDataNodes().empty()) {
       return {};
     }
-    return CalcVoidTmpSizeV2(node);
+    const auto output_dtype = const_cast<AscNode &>(node).outputs[0].attr.dtype;
+    if (output_dtype != DT_FLOAT16 && output_dtype != DT_BF16) {
+      return CalcVoidTmpSizeV2(node);
+    }
+    AscNodeOutputs node_outputs = node.outputs;
+    const auto &output = node_outputs[0].attr;
+    af::Expression elems = af::sym::kSymbolOne;
+    for (const auto &repeat : output.repeats) {
+      elems = elems * repeat;
+    }
+    return MakeTmpBufDescs(
+        TmpBufDesc{af::sym::Align(elems * af::Symbol(static_cast<int64_t>(sizeof(float))), 32U), -1L});
   }
 
   [[nodiscard]] std::string GetApiCallName() const override {
@@ -6264,12 +6275,23 @@ class RandSeedOffsetAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return "RandSeedOffset";
   }
 
+  [[nodiscard]] bool IsScalarInputSupported(const std::vector<bool> &is_scalar_list) const override {
+    GE_ASSERT_EQ(is_scalar_list.size(), 2UL);
+    return is_scalar_list[0] && !is_scalar_list[1];
+  }
+
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
-    return {"random_reg_base.h"};
+    return {"trigonometric_function_utils_reg_base.h", "random_utils_reg_base.h", "random_reg_base.h"};
   }
 
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
-    return {"simt_api/cpp/kernel_simt_intf.h", "adv_api/math/philox.h"};
+    return {
+        "basic_api/reg_compute/kernel_reg_compute_vec_binary_intf.h",
+        "basic_api/reg_compute/kernel_reg_compute_vec_data_reorder_intf.h",
+        "simt_api/cpp/kernel_simt_intf.h",
+        "utils/base/helpers.h",
+        "adv_api/math/philox.h",
+    };
   }
 
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {

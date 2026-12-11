@@ -25,6 +25,7 @@
 | [v35 Load](v35/load/README.md) | [`run_models.py`](v35/load/run_models.py) | 21 个实验，覆盖小块、低核单行、稠密、跨距、Compact、FP16 紧密二维与 LoopMode |
 | [v35 Store](v35/store/README.md) | [`run_models.py`](v35/store/run_models.py) | 4 个实验，覆盖小块连续、对齐中等负载、对齐高并发及短行 Compact LoopMode |
 | [v35 IsInf](v35/vector/isinf/README.md#batch-models) | [`run_models.py`](v35/vector/isinf/run_models.py) | FP16/FP32 对齐 repeat sweep |
+| [v35 `Rand`/`Randn`](v35/vector/rand/README.md) | [`run_models.py`](v35/vector/rand/run_models.py) | 公式校验（含 129 fp32 的 113/281 断言锚点）；无上板采集 |
 
 各入口支持 `--list`、按名称选跑和默认全跑。`--mode check` 核对归档输入，`--mode measure`
 上板采集再拟合，`--mode fit` 使用 `--samples-dir` 内已归档的测量数据。`--dry-run` 只打印计划。
@@ -56,6 +57,7 @@
 | v35 SIMT Gather | [Round4](../../att/modeling/v35/simt/gather/results/round4/report.md)有合成因子、历史预测和实测，可复算误差统计。[Vector Gather 工程](v35/vector/gather/README.md)可采集转置中的 bank/mask 组件。 | 缺 GatherSimt wrapper 和 real-entry 的采集工程，以及重建预测的拟合脚本和系数。组件周期与完整 SIMT Gather 路径的周期口径不同。 |
 | v35 Vector Transpose、TrueDiv/Rsqrt VF | [Transpose 的组件采集](v35/vector/gather/README.md)和 [VF 指令采集](v35/vector/vf/README.md)可复测局部成本。 | 完整模板的等价调用需要各自的 shape/stride 用例和采集入口。TrueDiv/Rsqrt 沿用已有指令参数，当前完整公式主要由定向 UT 核对。 |
 | v35 IsInf | [独立采集和拟合工程](v35/vector/isinf/README.md)已归档。 | 公共归档中的拟合报告依据占位样本，仍需目标设备采样与独立留出验证更新结论。 |
+| v35 `Rand`/`Randn` | [公式校验入口](v35/vector/rand/README.md)与 [模型设计](../../att/modeling/v35/vector/elewise/rand/design.md)，锚点为定向 UT/ST。 | 缺目标设备的采集工程、样本与独立留出；模型尚未按 dense/SIMD/SIMT/张量 seed 分支拆分。 |
 | v35 FP32 全载 Softmax | [模型说明](../../att/modeling/v35/vector/softmax/README.md)指向私仓的采集和评估工程，公开仓有定向 UT。 | 公开仓缺对应的独立采集入口和合成输入清单。 |
 
 补齐某一行时，先冻结产品分支和实际设备 API，建立对应的合成用例和采集命令。再用独立留出检验公式，并用固定快慢候选核对生产排序。逐点样本、拟合输出和原始 profiling 随运行留存于私仓。

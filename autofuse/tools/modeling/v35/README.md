@@ -13,6 +13,7 @@
 | [Gather](vector/gather/README.md) | bank 与 mask 组件上板采集 |
 | [VF 高精度采集](vector/vf/README.md) | 独立向量指令采集与拟合 |
 | [IsInf](vector/isinf/README.md) | 单 API 的上板采集与拟合 |
+| [`Rand`/`Randn`](vector/rand/README.md) | Philox 公式离线校验；无上板采集 |
 | [GetOpHeadCost](common/op_head_cost/README.md) | 核数相关公共开销的上板采集、证据核对与离线复算 |
 
 以上工具按需手动运行。模板、tiling 和日志定位工具仍在 [ATT Analyze](../../att_analyze/README.md)。
@@ -29,6 +30,7 @@
 | TrueDiv／Rsqrt VF | [VF 设计](../../../att/modeling/v35/vector/vf/design.md) | 复用已有指令参数，无新增实测系数，验证入口为设计页指定的 UT |
 | 公共核数开销 | [GetOpHeadCost](common/op_head_cost/README.md) | 两个采集程序与原始 profiling 转换、离线拟合 |
 | IsInf | [IsInf](vector/isinf/README.md) | 沿用既有独立工程 |
+| `Rand`/`Randn` | [`Rand`/`Randn`](vector/rand/README.md) | 仅有公式校验与 UT/ST 锚点，未归档采集器 |
 
 命令中的仓内路径均从仓库根执行，Python／CMake 的内部默认路径从脚本所在目录解析。
 CANN、设备架构、输入数据和实验输出通过参数或环境变量提供。

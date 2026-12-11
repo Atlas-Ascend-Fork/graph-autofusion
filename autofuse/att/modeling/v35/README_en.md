@@ -21,7 +21,8 @@ modeling/v35/
 │   ├── broadcast/
 │   ├── concat/
 │   ├── elewise/
-│   │   └── cast/
+│   │   ├── cast/
+│   │   └── rand/            # Rand / Randn Philox and Box-Muller
 │   ├── gather/
 │   ├── reduce/
 │   └── transpose/

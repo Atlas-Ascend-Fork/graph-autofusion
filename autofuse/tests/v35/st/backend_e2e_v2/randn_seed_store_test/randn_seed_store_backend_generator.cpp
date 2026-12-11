@@ -8,14 +8,12 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include <exception>
-#include <fstream>
 #include <gtest/gtest.h>
+
 #include <map>
 #include <string>
-#include <vector>
 
-#include "backend_common.h"
+#include "../backend_codegen_common.h"
 #include "codegen.h"
 #include "common/platform_context.h"
 #include "optimize.h"
@@ -33,70 +31,63 @@ class TestBackendRandnSeedStoreE2e : public testing::Test {
   }
 };
 
+namespace {
+af::DataType GetRandnDtype() {
+#if defined(RANDN_E2E_DTYPE_U32)
+  return af::DT_UINT32;
+#elif defined(RANDN_E2E_DTYPE_I32)
+  return af::DT_INT32;
+#elif defined(RANDN_E2E_DTYPE_FP16)
+  return af::DT_FLOAT16;
+#elif defined(RANDN_E2E_DTYPE_BF16)
+  return af::DT_BF16;
+#else
+  return af::DT_FLOAT;
+#endif
+}
+
+void CheckRandnSeedStoreKernel(const std::string &kernel, af::DataType dtype) {
+  const size_t dense_call_pos = kernel.find("RandnSeedOffsetDense(local_");
+  ASSERT_NE(dense_call_pos, std::string::npos);
+  const size_t dense_call_end = kernel.find(';', dense_call_pos);
+  ASSERT_NE(dense_call_end, std::string::npos);
+  const std::string dense_call = kernel.substr(dense_call_pos, dense_call_end - dense_call_pos + 1U);
+  const bool needs_tmp_buf = dtype == af::DT_FLOAT16 || dtype == af::DT_BF16;
+  if (needs_tmp_buf) {
+    EXPECT_NE(dense_call.find("tmp_buf_"), std::string::npos);
+  } else {
+    EXPECT_EQ(dense_call.find("tmp_buf_"), std::string::npos);
+  }
+  EXPECT_EQ(kernel.find("RandnSeedOffset(local_"), std::string::npos);
+}
+}  // namespace
+
 TEST_F(TestBackendRandnSeedStoreE2e, RandnSeedStoreE2eCodegen) {
-  bool gen_success = true;
-  std::string randn_tiling_stub = R"(
+  const std::string tiling_stub = R"(
 #define REGISTER_TILING_DEFAULT(tiling)
 #define GET_TILING_DATA(t, tiling)  AutofuseTilingData t = *(AutofuseTilingData*)tiling;
 )";
   std::map<std::string, std::string> shape_info({{"s0", "stub_s0"}});
-  const af::DataType dtype =
-#if defined(RANDN_E2E_DTYPE_U32)
-      af::DT_UINT32;
-#elif defined(RANDN_E2E_DTYPE_I32)
-      af::DT_INT32;
-#elif defined(RANDN_E2E_DTYPE_FP16)
-      af::DT_FLOAT16;
-#elif defined(RANDN_E2E_DTYPE_BF16)
-      af::DT_BF16;
-#else
-      af::DT_FLOAT;
-#endif
+  const af::DataType dtype = GetRandnDtype();
   auto graph = ascir::ShareGraph::RandnSeedStoreFusedGraph(1, dtype);
-  std::vector<std::string> source_parts = splitString(KERNEL_SRC_LIST, ':');
-  const std::string &kernel_file = source_parts[0];
-  const std::string &tiling_file = source_parts[1];
-  const std::string &tiling_data_file = source_parts[2];
-
-  try {
-    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
-    codegen::Codegen code_generator(codegen::CodegenOptions{});
-    std::fstream kernel_stream(kernel_file, std::ios::out);
-    std::fstream tiling_stream(tiling_file, std::ios::out);
-    std::fstream tiling_data_stream(tiling_data_file, std::ios::out);
-    std::vector<::ascir::ScheduledResult> schedules;
-    ascir::FusedScheduledResult fused_result;
-    fused_result.node_idx_to_scheduled_results.push_back(schedules);
-    EXPECT_EQ(optimizer.Optimize(graph, fused_result), 0);
-    codegen::CodegenResult result;
-    EXPECT_EQ(code_generator.Generate(shape_info, fused_result, result), 0);
-    EXPECT_NE(result.kernel.find("RandnSeedOffset("), std::string::npos);
-    EXPECT_NE(result.kernel.find("simt_api/cpp/kernel_simt_intf.h"), std::string::npos);
-    EXPECT_NE(result.kernel.find("tmp_buf_"), std::string::npos);
-    kernel_stream << randn_tiling_stub << RemoveSubDirInclude(result.kernel);
-    tiling_stream << result.tiling;
-    tiling_data_stream << result.tiling_data;
-  } catch (...) {
-    gen_success = false;
-  }
-  EXPECT_EQ(gen_success, true);
+  GenerateBackendKernelWithCheck(graph, shape_info, tiling_stub,
+                                 [dtype](const std::string &kernel) { CheckRandnSeedStoreKernel(kernel, dtype); });
 }
 
 TEST_F(TestBackendRandnSeedStoreE2e, RandnSeedStoreElementOffsetsCodegen) {
   std::map<std::string, std::string> shape_info({{"s0", "stub_s0"}, {"s1", "stub_s1"}});
   auto graph = ascir::ShareGraph::RandnSeedStoreFusedGraph(2, af::DT_FLOAT);
-  try {
-    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
-    codegen::Codegen code_generator(codegen::CodegenOptions{});
-    std::vector<::ascir::ScheduledResult> schedules;
-    ascir::FusedScheduledResult fused_result;
-    fused_result.node_idx_to_scheduled_results.push_back(schedules);
-    ASSERT_EQ(optimizer.Optimize(graph, fused_result), 0);
-    codegen::CodegenResult result;
-    ASSERT_EQ(code_generator.Generate(shape_info, fused_result, result), 0);
-    EXPECT_NE(result.kernel.find("AscendC::Reg::Arange"), std::string::npos);
-    EXPECT_NE(result.kernel.find("RandnSeedOffset("), std::string::npos);
-  } catch (...) {
-    FAIL() << "randn element offset codegen failed";
-  }
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  codegen::Codegen code_generator(codegen::CodegenOptions{});
+  ascir::FusedScheduledResult fused_result;
+  fused_result.node_idx_to_scheduled_results.emplace_back();
+  ASSERT_EQ(optimizer.Optimize(graph, fused_result), 0);
+  codegen::CodegenResult result;
+  ASSERT_EQ(code_generator.Generate(shape_info, fused_result, result), 0);
+  // dense 方案下 Arange 留在根图, 但只物化 offset 首元素 (设备端只读 GetValue(0)),
+  // 不再生成逐元素 SetValue 循环, 也不再生成寄存器 Arange 指令。
+  EXPECT_NE(result.kernel.find("RandnSeedOffsetDense(local_"), std::string::npos);
+  EXPECT_NE(result.kernel.find(".SetValue(static_cast<uint32_t>("), std::string::npos);
+  EXPECT_EQ(result.kernel.find("for (int64_t arange_i = 0;"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("AscendC::Reg::Arange"), std::string::npos);
 }

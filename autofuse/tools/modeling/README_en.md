@@ -23,6 +23,7 @@ Every new model must archive an executable adjustment script, and later changes 
 | [v35 Load](v35/load/README_en.md) | [run_models.py](v35/load/run_models.py) | 21: small payload, low-core single row, dense, strided, Compact, FP16 packed 2D and LoopMode |
 | [v35 Store](v35/store/README_en.md) | [run_models.py](v35/store/run_models.py) | 4: small contiguous, aligned medium, aligned concurrent and short-row Compact LoopMode |
 | [v35 IsInf](v35/vector/isinf/README_en.md#batch-models) | [run_models.py](v35/vector/isinf/run_models.py) | FP16/FP32 aligned repeat sweep |
+| [v35 `Rand`/`Randn`](v35/vector/rand/README_en.md) | [run_models.py](v35/vector/rand/run_models.py) | Formula check with the 113/281 anchor for 129 fp32 elements; no device collection |
 
 All support `--list`, selecting names or running all, `--mode check` for archived inputs, `--mode measure` for device collection and fitting, `--mode fit` for `--samples-dir` input, and `--dry-run` for plans. Measure and fit need a non-existing `--output`; each experiment writes `run.log` and results and the root contains `summary.json`. Failed dependencies are blocked while independent experiments continue; the runner returns nonzero. Device collection is serial and uses the shared `--device-lock`.
 
@@ -43,6 +44,7 @@ Add a module under the API's `experiments/`; its file stem is the name and modul
 | SIMT Gather | [Round4](../../att/modeling/v35/simt/gather/results/round4/report.md) supports error recomputation; [Gather tools](v35/vector/gather/README_en.md) collect bank/mask components. GatherSimt wrapper/real-entry collector and fit coefficients are missing; component cycles differ from full-path cycles. |
 | Vector Transpose and TrueDiv/Rsqrt VF | [Transpose components](v35/vector/gather/README_en.md) and [VF instructions](v35/vector/vf/README_en.md) can be recollected. Full templates need matching shape/stride cases and collectors; existing instruction parameters are checked mainly by targeted UT. |
 | IsInf | [Collector and fitter](v35/vector/isinf/README_en.md) exist; archived fitting uses placeholder samples and needs device sampling and independent holdout. |
+| `Rand`/`Randn` | [Formula checker](v35/vector/rand/README_en.md) and [model design](../../att/modeling/v35/vector/elewise/rand/design_en.md), anchored by targeted UT/ST. Missing target-device collector, samples and independent holdout; dense/SIMD/SIMT/tensor-seed branches are not separated yet. |
 | FP32 full-payload Softmax | [Model documentation](../../att/modeling/v35/vector/softmax/README_en.md) references private collection/evaluation; public repo has targeted UT but lacks the collector and synthetic inputs. |
 
 To close a gap, freeze the production branch and physical device API, create matching synthetic cases and collection commands, validate the formula with independent holdout, then compare fixed fast/slow candidates against production ordering. Keep point samples, fit outputs and raw profiling in the private archive.

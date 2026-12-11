@@ -57,11 +57,6 @@ struct FilterState {
   int64_t ub_size = 0;
 };
 
-struct UbLimitResult {
-  bool has_ub_limit = false;
-  int64_t ub_size = 0;
-};
-
 // 表达式是否为 nan 或复数无穷(如 0/0、1/0 代入后的结果)。这类值再调用 IsConstExpr / GetExprType /
 // Str 会按“不支持的类型”打印错误日志, 因此先用不触发类型判断的方式识别: 与同类常量直接比较。
 bool IsUndefinedConstExpr(const af::Expression &expr) {
@@ -361,6 +356,8 @@ af::Status FilterNodeScheduledResults(ascir::FusedScheduledResult &fused_schedul
   return af::SUCCESS;
 }
 
+}  // namespace
+
 UbLimitResult GetUbLimit() {
   UbLimitResult result;
   int64_t ub_size_override = 0;
@@ -397,8 +394,6 @@ UbLimitResult GetUbLimit() {
   }
   return result;
 }
-
-}  // namespace
 
 af::Status StaticUbTemplateFilter::Filter(ascir::FusedScheduledResult &fused_scheduled_result) const {
   const auto ub_limit = GetUbLimit();

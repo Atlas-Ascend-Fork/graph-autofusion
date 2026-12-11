@@ -153,6 +153,64 @@ bool ArangeHasBroadcastOuterAxis(const af::AscNodePtr &node) {
   return false;
 }
 
+bool IsDenseSupportedRandDtype(const ge::DataType dtype) {
+  return dtype == af::DT_FLOAT || dtype == af::DT_UINT32 || dtype == af::DT_INT32 || dtype == af::DT_FLOAT16 ||
+         dtype == af::DT_BF16;
+}
+
+bool IsArangeZeroBaseUnitStep(const af::AscNodePtr &node) {
+  af::Expression base;
+  af::Expression step;
+  if (node->attr.ir_attr == nullptr || node->attr.ir_attr->GetAttrValue("base", base) != af::GRAPH_SUCCESS ||
+      node->attr.ir_attr->GetAttrValue("step", step) != af::GRAPH_SUCCESS) {
+    return false;
+  }
+  return af::SymbolicUtils::StaticCheckEq(base, af::sym::kSymbolZero) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(step, af::sym::kSymbolOne) == af::TriBool::kTrue;
+}
+
+// Arange 作为 Rand/Randn 的 offset 输入(输入下标 1)时是否需要保留在根图:
+// dense 路径的连续性校验依赖 Arange 节点上的 base=0/step=1 属性, 融合进 VectorFunc 后
+// 属性不再可达, 只能整体回退逐元素 SIMT。仅当 dense 确实可能被选中时才保留 —— seed 为
+// 标量且输出 dtype 在 dense 支持范围内; 否则 Arange 照常参与 VF 融合, 避免为不可能命中的
+// dense 场景把整段 offset 退化成标量 SetValue 物化。
+bool IsRandOffsetProducer(const af::AscNodePtr &node) {
+  if (!IsArangeZeroBaseUnitStep(node)) {
+    return false;
+  }
+  for (const auto &out_anchor : node->GetAllOutDataAnchors()) {
+    if (out_anchor == nullptr) {
+      continue;
+    }
+    for (const auto &in_anchor : out_anchor->GetPeerInDataAnchors()) {
+      if (in_anchor == nullptr || in_anchor->GetIdx() != 1) {
+        continue;
+      }
+      const auto consumer = std::dynamic_pointer_cast<af::AscNode>(in_anchor->GetOwnerNode());
+      if (consumer == nullptr) {
+        continue;
+      }
+      const std::string consumer_type = consumer->GetType();
+      if (consumer_type != "Rand" && consumer_type != "Randn") {
+        continue;
+      }
+      if (consumer->GetInDataNodes().size() != 2UL || consumer->inputs().size() != 2UL || consumer->outputs().empty()) {
+        continue;
+      }
+      if (!IsDenseSupportedRandDtype(consumer->outputs()[0]->attr.dtype)) {
+        continue;
+      }
+      const auto &seed_attr = consumer->inputs()[0]->attr;
+      if (!optimize::ScheduleUtils::IsScalarLikeNode(consumer->GetInDataNodes().at(0)) &&
+          !ascgen_utils::IsScalarInput(seed_attr.repeats)) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 // 广播 Arange 保留在根图物化时, 输出按轴尺寸展开为连续物理布局;
 // 逻辑取值语义仍由 strides 决定, 由 ArangeApiCall 的逻辑偏移使用。
 bool MaterializeArangeViewContiguous(const af::AscNodePtr &node) {
@@ -846,6 +904,13 @@ bool VectorFuncPartitioner::ShouldDisableArangeVF(const af::AscNodePtr &node) co
   if (has_broadcast_outer_axis || disable_arange_vf_ || node->GetInControlNodesSize() != 0UL ||
       node->GetOutControlNodesSize() != 0UL) {
     GELOGD("Node [%s] is Arange with broadcast outer axis or control edge or in UBFuse context, disable VF support.",
+           node->GetNamePtr());
+    return true;
+  }
+  // Rand/Randn 的 dense 路径需要读取 Arange 的 base/step 属性才能判定连续性,
+  // 融合后属性不可达会导致整条 dense 路径退回逐元素 SIMT, 因此 offset 生产者留根图。
+  if (IsRandOffsetProducer(node)) {
+    GELOGD("Node [%s] is Arange consumed as Rand/Randn offset, keep it in root graph for dense path.",
            node->GetNamePtr());
     return true;
   }

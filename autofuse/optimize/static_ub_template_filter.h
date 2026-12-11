@@ -11,9 +11,20 @@
 #ifndef ASCGEN_DEV_BASE_OPTIMIZE_STATIC_UB_TEMPLATE_FILTER_H_
 #define ASCGEN_DEV_BASE_OPTIMIZE_STATIC_UB_TEMPLATE_FILTER_H_
 
+#include <cstdint>
+
 #include "schedule_result.h"
 
 namespace optimize {
+
+struct UbLimitResult {
+  bool has_ub_limit = false;
+  int64_t ub_size = 0;
+};
+
+// Resolves the platform UB size with the same precedence used by the static UB template filter:
+// explicit override, initialized platform info, then runtime SoC spec.
+UbLimitResult GetUbLimit();
 
 class StaticUbTemplateFilter {
  public:

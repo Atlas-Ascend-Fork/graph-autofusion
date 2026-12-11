@@ -15,7 +15,9 @@
 
 #include "gtest/gtest.h"
 #include "test_api_utils.h"
+#include "trigonometric_function_utils.h"
 #include "tikicpulib.h"
+#include "api_regbase/random_utils.h"
 #include "api_regbase/random.h"
 
 using namespace AscendC;
@@ -92,6 +94,40 @@ float GoldenRandn(int64_t seed, uint32_t offset) {
   return std::sqrt(-2.0F * std::log(uniformX)) * std::cos(kTwoPi * uniformY);
 }
 
+uint32_t GoldenRandWord(int64_t seed, uint32_t element) {
+  return GoldenPhiloxWord(seed, element / 4U, element % 4U);
+}
+
+template <typename T>
+float GoldenRandElement(int64_t seed, uint32_t element) {
+  const uint32_t word = GoldenRandWord(seed, element);
+  if constexpr (std::is_same_v<T, half>) {
+    union HalfBits {
+      uint16_t bits;
+      half value;
+    };
+    const HalfBits half_bits = {static_cast<uint16_t>((word & 0x3FFU) | (15U << 10U))};
+    return static_cast<float>(half_bits.value - static_cast<half>(1.0F));
+  } else if constexpr (std::is_same_v<T, bfloat16_t>) {
+    union Bfloat16Bits {
+      uint16_t bits;
+      bfloat16_t value;
+    };
+    const Bfloat16Bits bfloat16_bits = {static_cast<uint16_t>((word & 0x7FU) | (127U << 7U))};
+    return static_cast<float>(bfloat16_bits.value - static_cast<bfloat16_t>(1.0F));
+  } else {
+    return GoldenRandFromWord(word);
+  }
+}
+
+float GoldenRandnElement(int64_t seed, uint32_t element) {
+  const uint32_t counter = element / 2U;
+  const uint32_t uniformWord = (element % 2U) * 2U;
+  const float uniform = std::max(GoldenRandFromWord(GoldenPhiloxWord(seed, counter, uniformWord)), kMinUniform);
+  const float angle = GoldenRandFromWord(GoldenPhiloxWord(seed, counter, uniformWord + 1U));
+  return std::sqrt(-2.0F * std::log(uniform)) * std::cos(kTwoPi * angle);
+}
+
 float GoldenVectorRand(const uint32_t element_index) {
   const uint32_t block_index = element_index / 4U;
   const uint32_t word_index = element_index % 4U;
@@ -154,6 +190,45 @@ std::vector<T> RunRandSeedOffset(int64_t seed, const std::vector<int32_t> &offse
       offsetTensor.SetValue(i, offset[i]);
     }
     RandSeedOffset(dst, seed, offsetTensor, tmp, size);
+    UbToGm(resultPtr, dst, size);
+  };
+  SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1);
+  std::vector<T> result(resultPtr, resultPtr + size);
+  AscendC::GmFree(allocatedResult);
+  return result;
+}
+
+template <typename T, bool kIsRandn, uint32_t kSegmentSize = RAND_PHILOX_SEGMENT_SIZE>
+std::vector<T> RunRandSeedOffsetDense(const int64_t seed, const uint32_t offset_base, const uint32_t size) {
+  T *allocatedResult = static_cast<T *>(AscendC::GmAlloc(sizeof(T) * size + 32U));
+  const uintptr_t alignedAddress = (reinterpret_cast<uintptr_t>(allocatedResult) + 31U) & ~static_cast<uintptr_t>(31U);
+  T *resultPtr = reinterpret_cast<T *>(alignedAddress);
+  auto kernel = [seed, offset_base, size, resultPtr] {
+    TPipe tpipe;
+    TBuf<TPosition::VECCALC> dstBuf;
+    TBuf<TPosition::VECCALC> offsetBuf;
+    TBuf<TPosition::VECCALC> tmpBuf;
+    tpipe.InitBuffer(dstBuf, sizeof(T) * size);
+    tpipe.InitBuffer(offsetBuf, sizeof(int32_t));
+    tpipe.InitBuffer(tmpBuf, sizeof(float) * size);
+    LocalTensor<T> dst = dstBuf.Get<T>();
+    LocalTensor<int32_t> offsetTensor = offsetBuf.Get<int32_t>();
+    LocalTensor<uint8_t> tmp = tmpBuf.Get<uint8_t>();
+    offsetTensor.SetValue(0, static_cast<int32_t>(offset_base));
+    if constexpr (kIsRandn) {
+      if constexpr (std::is_same_v<T, half> || std::is_same_v<T, bfloat16_t>) {
+        RandnSeedOffsetDense<T, kSegmentSize>(dst, seed, offsetTensor, tmp, size);
+      } else {
+        RandnSeedOffsetDense<T, kSegmentSize>(dst, seed, offsetTensor, size);
+      }
+    } else {
+      if constexpr (std::is_same_v<T, half> || std::is_same_v<T, bfloat16_t>) {
+        RandSeedOffsetDense<T, kSegmentSize>(dst, seed, offsetTensor, tmp, size);
+      } else {
+        RandSeedOffsetDense<T, kSegmentSize>(dst, seed, offsetTensor, size);
+      }
+    }
     UbToGm(resultPtr, dst, size);
   };
   SetKernelMode(KernelMode::AIV_MODE);
@@ -298,7 +373,8 @@ TEST(TestApiRandSeedOffset, RandMatchesHostGolden) {
   std::vector<float> result(resultPtr, resultPtr + size);
   AscendC::GmFree(allocatedResult);
   for (uint32_t i = 0U; i < size; ++i) {
-    const float expect = GoldenRand(seed, static_cast<uint32_t>(offset[i]));
+    const uint32_t word = GoldenRandWord(seed, static_cast<uint32_t>(offset[i]));
+    const float expect = GoldenRandFromWord(word);
     EXPECT_FLOAT_EQ(result[i], expect);
   }
 }
@@ -308,7 +384,7 @@ TEST(TestApiRandSeedOffset, RandOutputsPhiloxWord) {
   const std::vector<int32_t> offset = {0, 1, 2, 3, 7, 33};
   const auto result = RunRandSeedOffset<uint32_t>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    EXPECT_EQ(result[i], GoldenPhiloxWord(seed, static_cast<uint32_t>(offset[i]), 0U));
+    EXPECT_EQ(result[i], GoldenRandWord(seed, static_cast<uint32_t>(offset[i])));
   }
 }
 
@@ -318,7 +394,7 @@ TEST(TestApiRandSeedOffset, RandExtremeSeedAndOffsetMatchHostGolden) {
   for (const int64_t seed : seeds) {
     const auto result = RunRandSeedOffset<float>(seed, offsets);
     for (size_t i = 0U; i < offsets.size(); ++i) {
-      EXPECT_FLOAT_EQ(result[i], GoldenRand(seed, static_cast<uint32_t>(offsets[i])));
+      EXPECT_FLOAT_EQ(result[i], GoldenRandElement<float>(seed, static_cast<uint32_t>(offsets[i])));
     }
   }
 }
@@ -328,7 +404,210 @@ TEST(TestApiRandSeedOffset, RandInt32MatchesHostGolden) {
   const std::vector<int32_t> offset = {0, 1, 2, 3, 7, 33};
   const auto result = RunRandSeedOffset<int32_t>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    EXPECT_EQ(result[i], static_cast<int32_t>(GoldenPhiloxWord(seed, static_cast<uint32_t>(offset[i]), 0U)));
+    EXPECT_EQ(result[i], static_cast<int32_t>(GoldenRandWord(seed, static_cast<uint32_t>(offset[i]))));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandAcrossVectorRepeatBoundariesMatchesHostGolden) {
+  const int64_t seed = -987654321987654321LL;
+  std::vector<int32_t> offset(129);
+  for (size_t i = 0U; i < offset.size(); ++i) {
+    offset[i] = static_cast<int32_t>(i);
+  }
+  const auto uint32Result = RunRandSeedOffset<uint32_t>(seed, offset);
+  const auto floatResult = RunRandSeedOffset<float>(seed, offset);
+  for (size_t i = 0U; i < offset.size(); ++i) {
+    const uint32_t word = GoldenRandWord(seed, static_cast<uint32_t>(offset[i]));
+    EXPECT_EQ(uint32Result[i], word);
+    EXPECT_FLOAT_EQ(floatResult[i], GoldenRandFromWord(word));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandAcrossFullVectorBlockMatchesHostGolden) {
+  const int64_t seed = -987654321987654321LL;
+  constexpr uint32_t kSize = 257U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+  const auto uint32Result = RunRandSeedOffset<uint32_t>(seed, offset);
+  const auto floatResult = RunRandSeedOffset<float>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t word = GoldenRandWord(seed, static_cast<uint32_t>(offset[index]));
+    EXPECT_EQ(uint32Result[index], word);
+    EXPECT_FLOAT_EQ(floatResult[index], GoldenRandFromWord(word));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandAcrossVectorGroupsMatchesHostGolden) {
+  const int64_t seed = -987654321987654321LL;
+  constexpr uint32_t kSize = 2048U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+  const auto result = RunRandSeedOffset<float>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t word = GoldenRandWord(seed, static_cast<uint32_t>(offset[index]));
+    EXPECT_FLOAT_EQ(result[index], GoldenRandFromWord(word));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandVectorTailMatchesHostGolden) {
+  constexpr int64_t kSeed = -123456789123456789LL;
+  constexpr uint32_t kSize = 1055U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(1000U + 7U * index);
+  }
+
+  const auto uint32Result = RunRandSeedOffset<uint32_t>(kSeed, offset);
+  const auto floatResult = RunRandSeedOffset<float>(kSeed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t word = GoldenRandWord(kSeed, static_cast<uint32_t>(offset[index]));
+    EXPECT_EQ(uint32Result[index], word);
+    EXPECT_FLOAT_EQ(floatResult[index], GoldenRandFromWord(word));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseOffsetMatchesHostGolden) {
+  constexpr int64_t kSeed = -987654321987654321LL;
+  constexpr uint32_t kOffsetBase = 128U;
+  for (const uint32_t size : {129U, 257U, 2048U}) {
+    const auto uint32Result = RunRandSeedOffsetDense<uint32_t, false>(kSeed, kOffsetBase, size);
+    const auto floatResult = RunRandSeedOffsetDense<float, false>(kSeed, kOffsetBase, size);
+    for (uint32_t index = 0U; index < size; ++index) {
+      const uint32_t element = kOffsetBase + index;
+      const uint32_t word = GoldenPhiloxWord(kSeed, element / 4U, element % 4U);
+      EXPECT_EQ(uint32Result[index], word);
+      EXPECT_FLOAT_EQ(floatResult[index], GoldenRandFromWord(word));
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseOffsetInt32MatchesHostGolden) {
+  constexpr int64_t kSeed = -123456789123456789LL;
+  constexpr uint32_t kOffsetBase = 4096U;
+  constexpr uint32_t kSize = 257U;
+  const auto result = RunRandSeedOffsetDense<int32_t, false>(kSeed, kOffsetBase, kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t element = kOffsetBase + index;
+    EXPECT_EQ(result[index], static_cast<int32_t>(GoldenPhiloxWord(kSeed, element / 4U, element % 4U)));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseOffsetHalfMatchesHostGolden) {
+  constexpr int64_t kSeed = -987654321987654321LL;
+  for (const uint32_t offsetBase : {128U, 129U}) {
+    constexpr uint32_t kSize = 257U;
+    const auto result = RunRandSeedOffsetDense<half, false>(kSeed, offsetBase, kSize);
+    for (uint32_t index = 0U; index < kSize; ++index) {
+      const uint32_t element = offsetBase + index;
+      EXPECT_FLOAT_EQ(static_cast<float>(result[index]), GoldenRandElement<half>(kSeed, element)) << "index=" << index;
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseOffsetBfloat16MatchesHostGolden) {
+  constexpr int64_t kSeed = -987654321987654321LL;
+  for (const uint32_t offsetBase : {128U, 129U}) {
+    constexpr uint32_t kSize = 257U;
+    const auto result = RunRandSeedOffsetDense<bfloat16_t, false>(kSeed, offsetBase, kSize);
+    for (uint32_t index = 0U; index < kSize; ++index) {
+      const uint32_t element = offsetBase + index;
+      EXPECT_FLOAT_EQ(static_cast<float>(result[index]), GoldenRandElement<bfloat16_t>(kSeed, element))
+          << "index=" << index;
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnDenseOffsetFloatMatchesHostGolden) {
+  constexpr int64_t kSeed = -987654321987654321LL;
+  constexpr uint32_t kOffsetBase = 128U;
+  for (const uint32_t size : {129U, 257U, 2048U}) {
+    const auto result = RunRandSeedOffsetDense<float, true>(kSeed, kOffsetBase, size);
+    for (uint32_t index = 0U; index < size; ++index) {
+      const uint32_t element = kOffsetBase + index;
+      const uint32_t counter = element / 2U;
+      const uint32_t uniformWord = (element % 2U) * 2U;
+      const float uniform = std::max(GoldenRandFromWord(GoldenPhiloxWord(kSeed, counter, uniformWord)), kMinUniform);
+      const float angle = GoldenRandFromWord(GoldenPhiloxWord(kSeed, counter, uniformWord + 1U));
+      const float expected = std::sqrt(-2.0F * std::log(uniform)) * std::cos(kTwoPi * angle);
+      EXPECT_FLOAT_EQ(result[index], expected);
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnDenseOffsetHalfMatchesHostGolden) {
+  constexpr int64_t kSeed = -987654321987654321LL;
+  for (const uint32_t offsetBase : {128U, 129U}) {
+    constexpr uint32_t kSize = 257U;
+    const auto result = RunRandSeedOffsetDense<half, true>(kSeed, offsetBase, kSize);
+    for (uint32_t index = 0U; index < kSize; ++index) {
+      const uint32_t element = offsetBase + index;
+      const float expect = static_cast<float>(static_cast<half>(GoldenRandnElement(kSeed, element)));
+      EXPECT_FLOAT_EQ(static_cast<float>(result[index]), expect) << "index=" << index;
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnDenseOffsetBfloat16MatchesHostGolden) {
+  constexpr int64_t kSeed = -987654321987654321LL;
+  for (const uint32_t offsetBase : {128U, 129U}) {
+    constexpr uint32_t kSize = 257U;
+    const auto result = RunRandSeedOffsetDense<bfloat16_t, true>(kSeed, offsetBase, kSize);
+    for (uint32_t index = 0U; index < kSize; ++index) {
+      const uint32_t element = offsetBase + index;
+      const float expect = GoldenBfloat16(GoldenRandnElement(kSeed, element));
+      EXPECT_FLOAT_EQ(static_cast<float>(result[index]), expect) << "index=" << index;
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseOffsetUnalignedStartMatchesHostGolden) {
+  constexpr int64_t kSeed = 20261209LL;
+  constexpr uint32_t kSize = 70U;
+  for (const uint32_t offsetBase : {1U, 2U, 3U, 5U, 130U}) {
+    const auto uint32Result = RunRandSeedOffsetDense<uint32_t, false>(kSeed, offsetBase, kSize);
+    const auto floatResult = RunRandSeedOffsetDense<float, false>(kSeed, offsetBase, kSize);
+    for (uint32_t index = 0U; index < kSize; ++index) {
+      const uint32_t element = offsetBase + index;
+      const uint32_t word = GoldenPhiloxWord(kSeed, element / 4U, element % 4U);
+      EXPECT_EQ(uint32Result[index], word);
+      EXPECT_FLOAT_EQ(floatResult[index], GoldenRandFromWord(word));
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnDenseOffsetUnalignedStartMatchesHostGolden) {
+  constexpr int64_t kSeed = 20261209LL;
+  constexpr uint32_t kSize = 70U;
+  for (const uint32_t offsetBase : {1U, 3U, 5U, 129U}) {
+    const auto result = RunRandSeedOffsetDense<float, true>(kSeed, offsetBase, kSize);
+    for (uint32_t index = 0U; index < kSize; ++index) {
+      const uint32_t element = offsetBase + index;
+      const uint32_t counter = element / 2U;
+      const uint32_t uniformWord = (element % 2U) * 2U;
+      const float uniform = std::max(GoldenRandFromWord(GoldenPhiloxWord(kSeed, counter, uniformWord)), kMinUniform);
+      const float angle = GoldenRandFromWord(GoldenPhiloxWord(kSeed, counter, uniformWord + 1U));
+      EXPECT_FLOAT_EQ(result[index], std::sqrt(-2.0F * std::log(uniform)) * std::cos(kTwoPi * angle));
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandNonContiguousOffsetMatchesHostGolden) {
+  const int64_t seed = 13579;
+  constexpr uint32_t kSize = 130U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(100U + 3U * index);
+  }
+  const auto uint32Result = RunRandSeedOffset<uint32_t>(seed, offset);
+  const auto floatResult = RunRandSeedOffset<float>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t word = GoldenRandWord(seed, static_cast<uint32_t>(offset[index]));
+    EXPECT_EQ(uint32Result[index], word);
+    EXPECT_FLOAT_EQ(floatResult[index], GoldenRandFromWord(word));
   }
 }
 
@@ -337,10 +616,7 @@ TEST(TestApiRandSeedOffset, RandHalfMatchesHostGolden) {
   const std::vector<int32_t> offset = {0, 1, 2, 3, 17, 128};
   const auto result = RunRandSeedOffset<half>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    float expect = static_cast<float>(static_cast<half>(GoldenRand(seed, static_cast<uint32_t>(offset[i]))));
-    if (expect >= 1.0F) {
-      expect = 0.99951171875F;
-    }
+    const float expect = GoldenRandElement<half>(seed, static_cast<uint32_t>(offset[i]));
     EXPECT_FLOAT_EQ(static_cast<float>(result[i]), expect);
   }
 }
@@ -350,11 +626,68 @@ TEST(TestApiRandSeedOffset, RandBfloat16MatchesHostGolden) {
   const std::vector<int32_t> offset = {0, 1, 2, 3, 17, 128};
   const auto result = RunRandSeedOffset<bfloat16_t>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    float expect = GoldenBfloat16(GoldenRand(seed, static_cast<uint32_t>(offset[i])));
-    if (expect >= 1.0F) {
-      expect = 0.99609375F;
-    }
+    const float expect = GoldenRandElement<bfloat16_t>(seed, static_cast<uint32_t>(offset[i]));
     EXPECT_FLOAT_EQ(static_cast<float>(result[i]), expect);
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandBfloat16VectorClampsValueThatRoundsToOne) {
+  const int64_t seed = 42;
+  constexpr uint32_t kSize = 540U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+
+  const auto result = RunRandSeedOffset<bfloat16_t>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const float expected = GoldenRandElement<bfloat16_t>(seed, static_cast<uint32_t>(offset[index]));
+    EXPECT_FLOAT_EQ(static_cast<float>(result[index]), expected);
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandConvertUniformClampsValuesThatRoundToOne) {
+  constexpr uint32_t kSize = 4U;
+  half *allocatedHalf = static_cast<half *>(AscendC::GmAlloc(sizeof(half) * kSize + 32U));
+  bfloat16_t *allocatedBfloat16 = static_cast<bfloat16_t *>(AscendC::GmAlloc(sizeof(bfloat16_t) * kSize + 32U));
+  const uintptr_t halfAddress = (reinterpret_cast<uintptr_t>(allocatedHalf) + 31U) & ~static_cast<uintptr_t>(31U);
+  const uintptr_t bfloat16Address =
+      (reinterpret_cast<uintptr_t>(allocatedBfloat16) + 31U) & ~static_cast<uintptr_t>(31U);
+  half *halfPtr = reinterpret_cast<half *>(halfAddress);
+  bfloat16_t *bfloat16Ptr = reinterpret_cast<bfloat16_t *>(bfloat16Address);
+  auto kernel = [halfPtr, bfloat16Ptr] {
+    const float inputs[kSize] = {0.5F, 0.999F, 1.0F, 1.5F};
+    for (uint32_t index = 0U; index < kSize; ++index) {
+      halfPtr[index] = AscendC::Internal::RandConvertUniform<half>(inputs[index]);
+      bfloat16Ptr[index] = AscendC::Internal::RandConvertUniform<bfloat16_t>(inputs[index]);
+    }
+  };
+  SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1);
+  EXPECT_FLOAT_EQ(static_cast<float>(halfPtr[0]), 0.5F);
+  EXPECT_LT(static_cast<float>(halfPtr[1]), 1.0F);
+  EXPECT_FLOAT_EQ(static_cast<float>(halfPtr[2]), 0.99951171875F);
+  EXPECT_FLOAT_EQ(static_cast<float>(halfPtr[3]), 0.99951171875F);
+  EXPECT_FLOAT_EQ(static_cast<float>(bfloat16Ptr[0]), 0.5F);
+  EXPECT_LT(static_cast<float>(bfloat16Ptr[1]), 1.0F);
+  EXPECT_FLOAT_EQ(static_cast<float>(bfloat16Ptr[2]), 0.99609375F);
+  EXPECT_FLOAT_EQ(static_cast<float>(bfloat16Ptr[3]), 0.99609375F);
+  AscendC::GmFree(allocatedHalf);
+  AscendC::GmFree(allocatedBfloat16);
+}
+
+TEST(TestApiRandSeedOffset, RandHalfVectorClampsValueThatRoundsToOne) {
+  const int64_t seed = 42;
+  constexpr uint32_t kSize = 2731U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+
+  const auto result = RunRandSeedOffset<half>(seed, offset);
+  const auto expect = [](const uint32_t index) { return GoldenRandElement<half>(42, index); };
+  for (const uint32_t index : {0U, 64U, 2712U, 2730U}) {
+    EXPECT_FLOAT_EQ(static_cast<float>(result[index]), expect(index)) << "index=" << index;
   }
 }
 
@@ -418,9 +751,10 @@ TEST(TestApiRandSeedOffset, LegacyFloatAndHalfKeepDistributionSemantics) {
 TEST(TestApiRandSeedOffset, RandnOutputsPhiloxWord) {
   const int64_t seed = -123456789123456789LL;
   const std::vector<int32_t> offset = {0, 1, 2, 3, 7, 33};
-  const auto result = RunRandnSeedOffset<uint32_t>(seed, offset);
+  const auto result = RunRandnScalarSeedOffset<uint32_t>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    EXPECT_EQ(result[i], GoldenPhiloxWord(seed, static_cast<uint32_t>(offset[i]), 0U));
+    const uint32_t element = static_cast<uint32_t>(offset[i]);
+    EXPECT_EQ(result[i], GoldenPhiloxWord(seed, element / 2U, (element % 2U) * 2U));
   }
 }
 
@@ -428,9 +762,9 @@ TEST(TestApiRandSeedOffset, RandnExtremeSeedAndOffsetMatchHostGolden) {
   const std::vector<int64_t> seeds = {0, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
   const std::vector<int32_t> offsets = {0, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()};
   for (const int64_t seed : seeds) {
-    const auto result = RunRandnSeedOffset<float>(seed, offsets);
+    const auto result = RunRandnScalarSeedOffset<float>(seed, offsets);
     for (size_t i = 0U; i < offsets.size(); ++i) {
-      EXPECT_FLOAT_EQ(result[i], GoldenRandn(seed, static_cast<uint32_t>(offsets[i])));
+      EXPECT_FLOAT_EQ(result[i], GoldenRandnElement(seed, static_cast<uint32_t>(offsets[i])));
     }
   }
 }
@@ -440,43 +774,92 @@ TEST(TestApiRandSeedOffset, RandBoundarySizesMatchHostGolden) {
   const std::vector<int32_t> offsets = {0, 1, 2, 3, 15, 17, 31, 33, 63, 65};
   const auto result = RunRandSeedOffset<float>(seed, offsets);
   for (size_t i = 0U; i < offsets.size(); ++i) {
-    EXPECT_FLOAT_EQ(result[i], GoldenRand(seed, static_cast<uint32_t>(offsets[i])));
+    EXPECT_FLOAT_EQ(result[i], GoldenRandElement<float>(seed, static_cast<uint32_t>(offsets[i])));
   }
 }
 
 TEST(TestApiRandSeedOffset, RandnBoundarySizesMatchHostGolden) {
   const int64_t seed = 987654321;
   const std::vector<int32_t> offsets = {0, 1, 2, 3, 15, 17, 31, 33, 63, 65};
-  const auto result = RunRandnSeedOffset<float>(seed, offsets);
+  const auto result = RunRandnScalarSeedOffset<float>(seed, offsets);
   for (size_t i = 0U; i < offsets.size(); ++i) {
-    EXPECT_FLOAT_EQ(result[i], GoldenRandn(seed, static_cast<uint32_t>(offsets[i])));
+    EXPECT_FLOAT_EQ(result[i], GoldenRandnElement(seed, static_cast<uint32_t>(offsets[i])));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnAcrossFullVectorBlockMatchesHostGolden) {
+  const int64_t seed = 987654321;
+  constexpr uint32_t kSize = 129U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+  const auto int32Result = RunRandnScalarSeedOffset<int32_t>(seed, offset);
+  const auto floatResult = RunRandnScalarSeedOffset<float>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t element = static_cast<uint32_t>(offset[index]);
+    const uint32_t word = GoldenPhiloxWord(seed, element / 2U, (element % 2U) * 2U);
+    EXPECT_EQ(int32Result[index], static_cast<int32_t>(word));
+    EXPECT_FLOAT_EQ(floatResult[index], GoldenRandnElement(seed, element));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnAcrossVectorGroupsMatchesHostGolden) {
+  const int64_t seed = 987654321;
+  constexpr uint32_t kSize = 1024U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+  const auto result = RunRandnScalarSeedOffset<float>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    EXPECT_FLOAT_EQ(result[index], GoldenRandnElement(seed, static_cast<uint32_t>(offset[index])));
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnNonContiguousOffsetMatchesHostGolden) {
+  const int64_t seed = 24680;
+  constexpr uint32_t kSize = 130U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(-1000U + 5U * index);
+  }
+  const auto int32Result = RunRandnScalarSeedOffset<int32_t>(seed, offset);
+  const auto floatResult = RunRandnScalarSeedOffset<float>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t element = static_cast<uint32_t>(offset[index]);
+    const uint32_t word = GoldenPhiloxWord(seed, element / 2U, (element % 2U) * 2U);
+    EXPECT_EQ(int32Result[index], static_cast<int32_t>(word));
+    EXPECT_NEAR(floatResult[index], GoldenRandnElement(seed, element), 1e-5F);
   }
 }
 
 TEST(TestApiRandSeedOffset, RandnInt32MatchesHostGolden) {
   const int64_t seed = -123456789123456789LL;
   const std::vector<int32_t> offset = {0, 1, 2, 3, 7, 33};
-  const auto result = RunRandnSeedOffset<int32_t>(seed, offset);
+  const auto result = RunRandnScalarSeedOffset<int32_t>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    EXPECT_EQ(result[i], static_cast<int32_t>(GoldenPhiloxWord(seed, static_cast<uint32_t>(offset[i]), 0U)));
+    const uint32_t element = static_cast<uint32_t>(offset[i]);
+    EXPECT_EQ(result[i], static_cast<int32_t>(GoldenPhiloxWord(seed, element / 2U, (element % 2U) * 2U)));
   }
 }
 
 TEST(TestApiRandSeedOffset, RandnFloatMatchesHostGolden) {
   const int64_t seed = -123456789123456789LL;
   const std::vector<int32_t> offset = {0, 1, 2, 3, 17, 128};
-  const auto result = RunRandnSeedOffset<float>(seed, offset);
+  const auto result = RunRandnScalarSeedOffset<float>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    EXPECT_FLOAT_EQ(result[i], GoldenRandn(seed, static_cast<uint32_t>(offset[i])));
+    EXPECT_FLOAT_EQ(result[i], GoldenRandnElement(seed, static_cast<uint32_t>(offset[i])));
   }
 }
 
 TEST(TestApiRandSeedOffset, RandnHalfMatchesHostGolden) {
   const int64_t seed = -123456789123456789LL;
   const std::vector<int32_t> offset = {0, 1, 2, 3, 17, 128};
-  const auto result = RunRandnSeedOffset<half>(seed, offset);
+  const auto result = RunRandnScalarSeedOffset<half>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    const float expect = static_cast<half>(GoldenRandn(seed, static_cast<uint32_t>(offset[i])));
+    const float value = GoldenRandnElement(seed, static_cast<uint32_t>(offset[i]));
+    const float expect = static_cast<half>(value);
     EXPECT_FLOAT_EQ(static_cast<float>(result[i]), expect);
   }
 }
@@ -484,10 +867,40 @@ TEST(TestApiRandSeedOffset, RandnHalfMatchesHostGolden) {
 TEST(TestApiRandSeedOffset, RandnBfloat16MatchesHostGolden) {
   const int64_t seed = -123456789123456789LL;
   const std::vector<int32_t> offset = {0, 1, 2, 3, 17, 128};
-  const auto result = RunRandnSeedOffset<bfloat16_t>(seed, offset);
+  const auto result = RunRandnScalarSeedOffset<bfloat16_t>(seed, offset);
   for (size_t i = 0U; i < offset.size(); ++i) {
-    const float expect = GoldenBfloat16(GoldenRandn(seed, static_cast<uint32_t>(offset[i])));
+    const float value = GoldenRandnElement(seed, static_cast<uint32_t>(offset[i]));
+    const float expect = GoldenBfloat16(value);
     EXPECT_FLOAT_EQ(static_cast<float>(result[i]), expect);
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnHalfVectorMatchesHostGolden) {
+  const int64_t seed = 987654321;
+  constexpr uint32_t kSize = 130U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+  const auto result = RunRandnScalarSeedOffset<half>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const float expect =
+        static_cast<float>(static_cast<half>(GoldenRandnElement(seed, static_cast<uint32_t>(offset[index]))));
+    EXPECT_FLOAT_EQ(static_cast<float>(result[index]), expect) << "index=" << index;
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnBfloat16VectorMatchesHostGolden) {
+  const int64_t seed = 987654321;
+  constexpr uint32_t kSize = 130U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(index);
+  }
+  const auto result = RunRandnScalarSeedOffset<bfloat16_t>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const float expect = GoldenBfloat16(GoldenRandnElement(seed, static_cast<uint32_t>(offset[index])));
+    EXPECT_FLOAT_EQ(static_cast<float>(result[index]), expect) << "index=" << index;
   }
 }
 
@@ -531,5 +944,62 @@ TEST(TestApiRandSeedOffset, DifferentOffsetsGenerateDifferentOutputs) {
   for (size_t i = 0U; i < offset.size(); ++i) {
     EXPECT_NE(first[i], second[i]);
     EXPECT_NE(first[i], otherOffsetResult[i]);
+  }
+}
+
+// Segments must start on the 32-byte UB boundary Reg::StoreAlign requires for both 32-bit (4B) and 16-bit (2B)
+// output, so the production segment size has to be a multiple of 16 elements.
+TEST(TestApiRandSeedOffset, DensePhiloxSegmentSizeKeepsStoreAligned) {
+  EXPECT_EQ(RAND_PHILOX_SEGMENT_SIZE % 16U, 0U);
+  EXPECT_LE(RAND_PHILOX_SEGMENT_SIZE, static_cast<uint32_t>(std::numeric_limits<uint16_t>::max()));
+  EXPECT_GE(RAND_PHILOX_SEGMENT_SIZE, 16U);
+}
+
+// The device dense path splits tiles longer than one Philox call (uint16_t count) into segments. A small
+// injected segment size keeps the UT inside the UB budget while still crossing several segment boundaries; the
+// stream must stay identical to the unsegmented per-element derivation.
+TEST(TestApiRandSeedOffset, RandDenseOffsetAcrossPhiloxSegmentMatchesHostGolden) {
+  constexpr int64_t kSeed = -246801357924680135LL;
+  constexpr uint32_t kOffsetBase = 64U;
+  constexpr uint32_t kSegment = 64U;
+  for (const uint32_t size : {kSegment - 4U, kSegment, kSegment + 1U, 3U * kSegment + 4U}) {
+    const auto uint32Result = RunRandSeedOffsetDense<uint32_t, false, kSegment>(kSeed, kOffsetBase, size);
+    const auto floatResult = RunRandSeedOffsetDense<float, false, kSegment>(kSeed, kOffsetBase, size);
+    for (uint32_t index = 0U; index < size; ++index) {
+      const uint32_t element = kOffsetBase + index;
+      const uint32_t word = GoldenPhiloxWord(kSeed, element / 4U, element % 4U);
+      ASSERT_EQ(uint32Result[index], word) << "size=" << size << " index=" << index;
+      ASSERT_FLOAT_EQ(floatResult[index], GoldenRandFromWord(word)) << "size=" << size << " index=" << index;
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseOffsetHalfAcrossPhiloxSegmentMatchesHostGolden) {
+  constexpr int64_t kSeed = 246801357924680135LL;
+  constexpr uint32_t kOffsetBase = 0U;
+  constexpr uint32_t kSegment = 64U;
+  constexpr uint32_t kSize = 3U * kSegment + 5U;
+  const auto result = RunRandSeedOffsetDense<half, false, kSegment>(kSeed, kOffsetBase, kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const float expect = GoldenRandElement<half>(kSeed, index);
+    ASSERT_FLOAT_EQ(static_cast<float>(result[index]), expect) << "index=" << index;
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandnDenseOffsetAcrossPhiloxSegmentMatchesHostGolden) {
+  constexpr int64_t kSeed = 112233445566LL;
+  constexpr uint32_t kOffsetBase = 32U;
+  constexpr uint32_t kSegment = 64U;
+  for (const uint32_t size : {kSegment - 2U, kSegment, kSegment + 1U, 3U * kSegment + 4U}) {
+    const auto result = RunRandSeedOffsetDense<float, true, kSegment>(kSeed, kOffsetBase, size);
+    for (uint32_t index = 0U; index < size; ++index) {
+      const uint32_t element = kOffsetBase + index;
+      const uint32_t counter = element / 2U;
+      const uint32_t uniformWord = (element % 2U) * 2U;
+      const float uniform = std::max(GoldenRandFromWord(GoldenPhiloxWord(kSeed, counter, uniformWord)), kMinUniform);
+      const float angle = GoldenRandFromWord(GoldenPhiloxWord(kSeed, counter, uniformWord + 1U));
+      ASSERT_FLOAT_EQ(result[index], std::sqrt(-2.0F * std::log(uniform)) * std::cos(kTwoPi * angle))
+          << "size=" << size << " index=" << index;
+    }
   }
 }

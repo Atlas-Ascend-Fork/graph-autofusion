@@ -14,6 +14,7 @@ Collection and fitting code is centralized here. Designs, cases, and concise mea
 | [Gather](vector/gather/README_en.md) | Device collection of bank and mask components |
 | [High-accuracy VF profiling](vector/vf/README_en.md) | Standalone vector instruction profiling and fitting |
 | [IsInf](vector/isinf/README_en.md) | Device collection and fitting for a single API |
+| [`Rand`/`Randn`](vector/rand/README_en.md) | Offline Philox formula check; no device collection |
 | [GetOpHeadCost](common/op_head_cost/README_en.md) | Device collection, evidence checking, and offline recomputation of the shared per-core cost |
 
 Run these tools manually as needed. Template, tiling, and log-location tools remain in
@@ -30,6 +31,7 @@ Run these tools manually as needed. Template, tiling, and log-location tools rem
 | TrueDiv/Rsqrt VF | [VF design](../../../att/modeling/v35/vector/vf/design_en.md) | Reuses existing instruction parameters; no new measured coefficient; validation entry is the UT listed in the design page |
 | Shared core-count cost | [GetOpHeadCost](common/op_head_cost/README_en.md) | Two collectors plus raw-profiling conversion and offline fitting |
 | IsInf | [IsInf](vector/isinf/README_en.md) | Reuses the existing independent project |
+| `Rand`/`Randn` | [`Rand`/`Randn`](vector/rand/README_en.md) | Formula check and UT/ST anchors only; no collector archived |
 
 In-repo paths in the commands are run from the repository root, and internal Python/CMake defaults are resolved from
 the script directory. CANN, device architecture, input data, and experiment output are provided by arguments or

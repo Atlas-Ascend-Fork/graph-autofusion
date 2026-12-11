@@ -14,6 +14,7 @@
 
 #include "api_call/utils/api_call_factory.h"
 #include "common/checker.h"
+#include "rand_seed_offset_api_call.h"
 
 namespace codegen {
 Status ArangeApiCall::ParseAttr(const ascir::NodeView &node) {
@@ -22,43 +23,18 @@ Status ArangeApiCall::ParseAttr(const ascir::NodeView &node) {
   return af::SUCCESS;
 }
 
-Status ArangeApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
-                               const std::vector<std::reference_wrapper<const Tensor>> &inputs,
-                               const std::vector<std::reference_wrapper<const Tensor>> &outputs,
-                               std::string &result) const {
-  GE_ASSERT_TRUE(inputs.empty(), "Arange ApiCall must have no inputs, but got %zu inputs", inputs.size());
-  GE_ASSERT_TRUE(outputs.size() == 1U, "Arange ApiCall must have exactly one output, but got %zu outputs",
-                 outputs.size());
-  const auto &output = outputs[0].get();
-  GE_ASSERT_TRUE(output.dtype == ge::DT_INT32 || output.dtype == ge::DT_INT64,
-                 "Arange supports only int32 and int64, dtype:%d", static_cast<int32_t>(output.dtype));
-
-  std::string dtype_name;
-  GE_CHK_STATUS_RET(Tensor::DtypeName(output.dtype, dtype_name), "Get Arange dtype failed, dtype:%d",
-                    static_cast<int32_t>(output.dtype));
-  const auto base = tpipe.tiler.ActualSize(base_);
-  const auto step = tpipe.tiler.ActualSize(step_);
-  GE_ASSERT_TRUE(!base.empty() && !step.empty(), "Failed to generate Arange base or step expression");
-  const auto logical_offset = tpipe.tiler.Offset(current_axis, output.axis, output.axis_strides);
-  const auto write_offset = tpipe.tiler.TensorVectorizedOffset(current_axis, output);
-  // A Loop fixes a prefix of the local view. TensorActualSize(output) still
-  // includes that prefix, so only the remaining contiguous suffix is written.
-  auto slice = output;
-  slice.vectorized_axis.clear();
-  slice.vectorized_axis_pos.clear();
-  slice.vectorized_strides.clear();
-  af::Expression stride = af::Symbol(1);
-  bool has_fixed_axis = false;
-  // 物化物理步长：连续布局（vectorized_strides==1）时为 1；对齐策略标记为
-  // kDiscontinuous 时尾轴 vectorized_strides 不为 1（如 int64 下 32B 对齐=4），
-  // 物化需按该步长跳格写入，与消费方（Store/DataCopy）的非连续布局保持一致。
-  af::Expression phys_stride = af::sym::kSymbolOne;
-  std::vector<std::pair<std::string, std::string>> broadcast_frames;
+Status ArangeApiCall::ParseVectorizedLayout(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                            const Tensor &output, Tensor &slice, af::Expression &stride,
+                                            bool &has_fixed_axis, af::Expression &phys_stride,
+                                            std::vector<std::pair<std::string, std::string>> &broadcast_frames) const {
   GE_ASSERT_TRUE(output.vectorized_axis.size() == output.vectorized_axis_pos.size() &&
                      output.vectorized_axis.size() == output.vectorized_strides.size(),
                  "Arange vectorized layout metadata size mismatch: axis=%zu, axis_pos=%zu, strides=%zu, "
                  "expect equal",
                  output.vectorized_axis.size(), output.vectorized_axis_pos.size(), output.vectorized_strides.size());
+  // 物化物理步长：连续布局（vectorized_strides==1）时为 1；对齐策略标记为
+  // kDiscontinuous 时尾轴 vectorized_strides 不为 1（如 int64 下 32B 对齐=4），
+  // 物化需按该步长跳格写入，与消费方（Store/DataCopy）的非连续布局保持一致。
   for (size_t i = output.vectorized_axis.size(); i > 0U; --i) {
     const auto index = i - 1U;
     const auto id = output.vectorized_axis[index];
@@ -141,6 +117,41 @@ Status ArangeApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
     }
     stride = af::sym::Mul(stride, output.axis_size[pos]);
   }
+  return af::SUCCESS;
+}
+
+Status ArangeApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                               const std::vector<std::reference_wrapper<const Tensor>> &inputs,
+                               const std::vector<std::reference_wrapper<const Tensor>> &outputs,
+                               std::string &result) const {
+  GE_ASSERT_TRUE(inputs.empty(), "Arange ApiCall must have no inputs, but got %zu inputs", inputs.size());
+  GE_ASSERT_TRUE(outputs.size() == 1U, "Arange ApiCall must have exactly one output, but got %zu outputs",
+                 outputs.size());
+  const auto &output = outputs[0].get();
+  GE_ASSERT_TRUE(output.dtype == ge::DT_INT32 || output.dtype == ge::DT_INT64,
+                 "Arange supports only int32 and int64, dtype:%d", static_cast<int32_t>(output.dtype));
+
+  std::string dtype_name;
+  GE_CHK_STATUS_RET(Tensor::DtypeName(output.dtype, dtype_name), "Get Arange dtype failed, dtype:%d",
+                    static_cast<int32_t>(output.dtype));
+  const auto base = tpipe.tiler.ActualSize(base_);
+  const auto step = tpipe.tiler.ActualSize(step_);
+  GE_ASSERT_TRUE(!base.empty() && !step.empty(), "Failed to generate Arange base or step expression");
+  const auto logical_offset = tpipe.tiler.Offset(current_axis, output.axis, output.axis_strides);
+  const auto write_offset = tpipe.tiler.TensorVectorizedOffset(current_axis, output);
+  // A Loop fixes a prefix of the local view. TensorActualSize(output) still
+  // includes that prefix, so only the remaining contiguous suffix is written.
+  auto slice = output;
+  slice.vectorized_axis.clear();
+  slice.vectorized_axis_pos.clear();
+  slice.vectorized_strides.clear();
+  af::Expression stride = af::Symbol(1);
+  bool has_fixed_axis = false;
+  af::Expression phys_stride = af::sym::kSymbolOne;
+  std::vector<std::pair<std::string, std::string>> broadcast_frames;
+  GE_CHK_STATUS_RET(
+      ParseVectorizedLayout(tpipe, current_axis, output, slice, stride, has_fixed_axis, phys_stride, broadcast_frames),
+      "Failed to parse Arange vectorized layout");
   // 物化上界：连续布局下物理跨度即有效元素数，保持原有取值（TensorActualSize /
   // actual_size）；kDiscontinuous 布局下物理跨度是有效元素数的数倍，必须用后缀
   // 有效元素数（各后缀轴 size 乘积）作为循环上界，否则按 phys_stride 跳格写入会越界。
@@ -156,6 +167,17 @@ Status ArangeApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
   } else {
     count = has_fixed_axis ? tpipe.tiler.TensorActualSize(slice) : output.actual_size.Str();
   }
+  // dense Rand/Randn 设备端只读取 offset 的 tile 起始元素 (GetValue(0)), 其余 offset[i]
+  // 由 base+i 推导。此时只物化首元素, 避免为整段 offset 生成 O(tile) 的标量 SetValue。
+  // 是否截断与 RandSeedOffsetApiCall 的 dense 选择严格同源: 任一下游会回退 SIMT 时
+  // IsDenseRandOffsetProducer 返回 false, 仍物化完整序列。
+  // 仅在没有广播帧需要展开、且物化布局连续时才可截断: 此时写的首个元素
+  // (write_offset + 0, 取值 base + logical_offset * step) 正是 dense 消费者
+  // (同循环体内的 Rand/Randn) 读取的 offset 切片首元素。
+  const bool dense_offset_only =
+      broadcast_frames.empty() &&
+      af::SymbolicUtils::StaticCheckEq(phys_stride, af::sym::kSymbolOne) == af::TriBool::kTrue &&
+      IsDenseRandOffsetProducer(node, tpipe, output);
 
   std::stringstream ss;
   std::string write_addr = write_offset;
@@ -177,7 +199,10 @@ Status ArangeApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
       break;
     }
   }
-  if (all_vec_strides_zero) {
+  if (dense_offset_only) {
+    ss << output << ".SetValue(static_cast<uint32_t>(" << write_addr << "), static_cast<" << dtype_name << ">((" << base
+       << ") + (" << logical_offset << ") * (" << step << ")));" << std::endl;
+  } else if (all_vec_strides_zero) {
     ss << "  for (int64_t arange_bcast = 0; arange_bcast < KernelUtils::BlkAlign<" << dtype_name
        << ">(1); ++arange_bcast) {" << std::endl;
     ss << "    " << output << ".SetValue(static_cast<uint32_t>(" << write_addr << " + arange_bcast), static_cast<"

@@ -65,6 +65,8 @@ target_link_libraries(test_codegen PRIVATE
 target_link_libraries(codegen_st PRIVATE
         ascendc_api_regbase_extend
         ascendc_api_cube_extend
+        # 复用的 Rand/Randn UT 用例通过 ShareGraph 构造融合图。
+        share_graph
 )
 
 target_sources(codegen_st PRIVATE
@@ -76,10 +78,18 @@ target_sources(codegen_st PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_indirect_load_simt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/st/codegen/test_codegen_indirect_load_embedding_bag.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../ut/codegen/test_codegen_indirect_load_gather_cache_vector_tail.cpp
+        # Rand/Randn seed-offset codegen 用例由 UT 维护，ST 复用同一组用例，
+        # 保证 ST 增量覆盖率覆盖 rand_seed_offset_api_call.cpp 的 dense/legacy 分支。
+        ${CMAKE_CURRENT_SOURCE_DIR}/ut/codegen/reg_api_call/test_codegen_rand_reg_api_call.cpp
 )
 
 target_include_directories(codegen_st PRIVATE
+        ${CODE_ROOT_DIR}/v35
         ${CODE_ROOT_DIR}/v35/codegen/reg_api_call
+        ${CODE_ROOT_DIR}/v35/ascir
+        ${CODE_ROOT_DIR}/ascir
+        ${CODE_ROOT_DIR}/tests/framework/share_graph/include
+        ${CODE_ROOT_DIR}/tests/depends/runtime/src
 )
 
 target_sources(test_ascir_ut PRIVATE

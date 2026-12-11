@@ -14,6 +14,12 @@
 
 namespace codegen {
 
+// 仅当 Arange 的全部消费者都是 Rand/Randn 的 offset 输入, 且这些 Rand/Randn 的 seeded dense
+// 路径确实会被选中时才返回 true。dense 设备端只读取 offset.GetValue(0) (tile 起始元素),
+// ArangeApiCall 可据此只物化首元素, 避免逐元素 SetValue 的 O(tile) 标量开销。
+// 判定与 GenerateSeededRandApiCall 的 is_dense_rand 严格同源, 保证回退 SIMT 时仍物化全量。
+bool IsDenseRandOffsetProducer(const ascir::NodeView &arange_node, const TPipe &tpipe, const Tensor &offset);
+
 class RandSeedOffsetApiCall final : public ApiCall {
  public:
   using ApiCall::Generate;
@@ -24,6 +30,17 @@ class RandSeedOffsetApiCall final : public ApiCall {
   Status Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                   const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                   const std::vector<std::reference_wrapper<const Tensor>> &outputs, std::string &result) const override;
+
+ private:
+  Status GenerateLegacyRandApiCall(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                   const Tensor &output, std::stringstream &ss) const;
+  Status GenerateSeededRandApiCall(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                   const Tensor &seed, const Tensor &offset, const Tensor &y,
+                                   std::stringstream &ss) const;
+  void GenerateSeedOffsetRandApiCall(const std::string &api_name, const bool needs_tmp_buf,
+                                     const std::string &output_param, const std::string &seed_param,
+                                     const std::string &offset_param, const std::string &tmp_buf_name,
+                                     const std::string &actual_size, std::stringstream &ss) const;
 };
 
 }  // namespace codegen
