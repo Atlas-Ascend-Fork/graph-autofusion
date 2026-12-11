@@ -661,6 +661,8 @@ static void BuildScoreSizeVarSubs(const af::AscGraph &graph,
 // 单个 reduce 的强制选择条件文本(带括号的三个子条件 AND): R轴大小>阈值、输入张量规模(所有轴
 // 大小乘积 * sizeof(输入dtype))不小于下限、R轴大小 * sizeof(输入dtype) 小于上限;
 // R 轴经 CalcReduceAxes 推导后查图轴表取乘积, 常量轴经 subs 折叠为字面量, 动态轴替换为 t.<name>;
+// sizeof(dtype) 字面量带 LL 后缀使字节数按 64 位相乘, 否则大张量(如 fp32 2^29 元素)下两个 int 字面量
+// 相乘溢出, host 侧 -Werror 编译失败;
 // 维度不齐或无 R 轴的 reduce 不产生条件(返回空串)
 static Status GetReduceForceSelectCondition(const af::AscNodePtr &node, ascir::ImplGraph &impl_graph,
                                             const std::vector<std::pair<af::Expression, af::Expression>> &subs,
@@ -691,10 +693,11 @@ static Status GetReduceForceSelectCondition(const af::AscNodePtr &node, ascir::I
   const auto dtype_size = ge::GetSizeByDataType(node->inputs[0].attr.dtype);
   const std::string r_size_text(r_size.Subs(subs).Str().get());
   const std::string tensor_size_text(tensor_size.Subs(subs).Str().get());
+  const std::string dtype_size_text = std::to_string(dtype_size) + "LL";
   condition = "(" + r_size_text + " > " + std::to_string(kNormRecomputeForceSelectRSizeThreshold) + "LL) && (" +
-              tensor_size_text + " * " + std::to_string(dtype_size) +
+              tensor_size_text + " * " + dtype_size_text +
               " >= " + std::to_string(kNormRecomputeForceSelectTensorBytesThreshold) + "LL) && (" + r_size_text +
-              " * " + std::to_string(dtype_size) + " < " + std::to_string(kNormRecomputeForceSelectRBytesLimit) + "LL)";
+              " * " + dtype_size_text + " < " + std::to_string(kNormRecomputeForceSelectRBytesLimit) + "LL)";
   return ge::GRAPH_SUCCESS;
 }
 
