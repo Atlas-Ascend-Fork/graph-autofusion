@@ -273,7 +273,7 @@ af::Status ApplySkGraphPass(af::AscGraph &graph, const af::AscNodePtr &indirect_
   }
   is_candidate_legal = false;
   if (!IsSkTemplateCandidateLegal(indirect_load)) {
-    GELOGI("[IndirectLoad] Reject SK candidate for node[%s]: candidate legality check failed.",
+    GELOGI("[IndirectLoad] Reject SK candidate for node[%s]: candidate legality check not satisfied.",
            indirect_load->GetNamePtr());
     return af::SUCCESS;
   }

@@ -30,8 +30,8 @@ using namespace af::ops;
 using namespace af::ascir_op;
 using namespace codegen;
 
-// 构造Data/Load/Mean/Store/Output节点及其tensor属性（轴、repeats、strides、dtype）
-static void AddDoubleTileMeanNodes(af::AscGraph &graph) {
+// 构造Data/Load/Mean/(Ub2ub)/Store/Output节点及其tensor属性（轴、repeats、strides、dtype）
+static void AddDoubleTileMeanNodes(af::AscGraph &graph, bool with_ub2ub) {
   auto s0 = graph.CreateSizeVar("s0");
   auto s1 = graph.CreateSizeVar("s1");
   auto s2 = graph.CreateSizeVar("s2");
@@ -60,9 +60,23 @@ static void AddDoubleTileMeanNodes(af::AscGraph &graph) {
   *rmean_.y.repeats = {One, One, s2};
   *rmean_.y.strides = {Zero, Zero, One};
 
+  Ub2ub ub2ub_("ub2ub");
+  if (with_ub2ub) {
+    graph.AddNode(ub2ub_);
+    ub2ub_.x = rmean_.y;
+    ub2ub_.attr.sched.axis = {z0.id, z1.id, z2.id};
+    *ub2ub_.y.axis = {z0.id, z1.id, z2.id};
+    *ub2ub_.y.repeats = {One, One, s2};
+    *ub2ub_.y.strides = {Zero, Zero, One};
+  }
+
   Store store_("store");
   graph.AddNode(store_);
-  store_.x = rmean_.y;
+  if (with_ub2ub) {
+    store_.x = ub2ub_.y;
+  } else {
+    store_.x = rmean_.y;
+  }
   store_.attr.sched.axis = {z0.id, z1.id, z2.id};
   *store_.y.axis = {z0.id, z1.id, z2.id};
   *store_.y.repeats = {One, One, s2};
@@ -75,7 +89,7 @@ static void AddDoubleTileMeanNodes(af::AscGraph &graph) {
 }
 
 // 设置各节点的api属性（compute_type/api.type/unit）
-static void SetDoubleTileMeanNodeApiAttrs(af::AscGraph &graph) {
+static void SetDoubleTileMeanNodeApiAttrs(af::AscGraph &graph, bool with_ub2ub) {
   auto x = graph.FindNode("x");
   x->attr.api.compute_type = af::ComputeType::kComputeInvalid;
   x->attr.api.type = af::ApiType::kAPITypeBuffer;
@@ -93,6 +107,14 @@ static void SetDoubleTileMeanNodeApiAttrs(af::AscGraph &graph) {
   rmean->attr.api.type = af::ApiType::kAPITypeCompute;
   rmean->attr.api.unit = af::ComputeUnit::kUnitVector;
 
+  if (with_ub2ub) {
+    auto ub2ub = graph.FindNode("ub2ub");
+    ub2ub->attr.api.compute_type = af::ComputeType::kComputeElewise;
+    ub2ub->outputs[0].attr.dtype = ge::DT_FLOAT;
+    ub2ub->attr.api.type = af::ApiType::kAPITypeCompute;
+    ub2ub->attr.api.unit = af::ComputeUnit::kUnitVector;
+  }
+
   auto store = graph.FindNode("store");
   store->attr.api.compute_type = af::ComputeType::kComputeStore;
   store->outputs[0].attr.dtype = ge::DT_FLOAT;
@@ -107,7 +129,7 @@ static void SetDoubleTileMeanNodeApiAttrs(af::AscGraph &graph) {
 
 // 双tile切分（z2/z1各TileSplit，z2T再BlockSplit，z0与z1T归并）并设置vectorized_axis
 // （z1t/z2t两个TileInner轴）与loop_axis
-static void ScheduleAndVectorizeDoubleTileMean(af::AscGraph &graph) {
+static void ScheduleAndVectorizeDoubleTileMean(af::AscGraph &graph, bool with_ub2ub) {
   auto load = graph.FindNode("load");
   auto rmean = graph.FindNode("rmean");
   auto store = graph.FindNode("store");
@@ -146,6 +168,13 @@ static void ScheduleAndVectorizeDoubleTileMean(af::AscGraph &graph) {
   rmean->outputs[0].attr.vectorized_axis = {z1t->id, z2t->id};
   rmean->outputs[0].attr.vectorized_strides = {Zero, One};
 
+  if (with_ub2ub) {
+    auto ub2ub = graph.FindNode("ub2ub");
+    ub2ub->attr.sched.loop_axis = z0z1T->id;
+    ub2ub->outputs[0].attr.vectorized_axis = {z1t->id, z2t->id};
+    ub2ub->outputs[0].attr.vectorized_strides = {Zero, One};
+  }
+
   store->attr.sched.loop_axis = z2Tb->id;
   store->outputs[0].attr.vectorized_axis = {z1t->id, z2t->id};
   store->outputs[0].attr.vectorized_strides = {Zero, One};
@@ -174,8 +203,8 @@ static void SetGlobalTensorMemAttrs(af::AscGraph &graph) {
   store->outputs[0].attr.opt.merge_scope = af::kIdNone;
 }
 
-// 设置UB队列侧tensor（Load输出与Mean输出）的内存/队列/复用属性
-static void SetQueueTensorMemAttrs(af::AscGraph &graph) {
+// 设置UB队列侧tensor（Load输出、Mean输出与可选Ub2ub输出）的内存/队列/复用属性
+static void SetQueueTensorMemAttrs(af::AscGraph &graph, bool with_ub2ub) {
   auto load = graph.FindNode("load");
   load->outputs[0].attr.mem.tensor_id = 1;
   load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
@@ -201,6 +230,21 @@ static void SetQueueTensorMemAttrs(af::AscGraph &graph) {
   rmean->outputs[0].attr.que.buf_num = 2;
   rmean->outputs[0].attr.opt.ref_tensor = af::kIdNone;
   rmean->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  if (with_ub2ub) {
+    auto ub2ub = graph.FindNode("ub2ub");
+    ub2ub->outputs[0].attr.mem.tensor_id = 4;
+    ub2ub->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+    ub2ub->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareUB;
+    ub2ub->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+    ub2ub->outputs[0].attr.buf.id = af::kIdNone;
+    ub2ub->outputs[0].attr.que.id = 2;
+    ub2ub->outputs[0].attr.mem.reuse_id = 2;
+    ub2ub->outputs[0].attr.que.depth = 2;
+    ub2ub->outputs[0].attr.que.buf_num = 2;
+    ub2ub->outputs[0].attr.opt.ref_tensor = af::kIdNone;
+    ub2ub->outputs[0].attr.opt.merge_scope = af::kIdNone;
+  }
 }
 
 // 经Mean的codegen impl计算并追加tmp_buffers
@@ -259,11 +303,11 @@ static ::ascir::FusedScheduledResult BuildDoubleTileMeanFusedScheduleResult(af::
 // 场景与ut/test_codegen_kernel.cpp的DichotomyReduceApiTest_RAPatternReduceMean同构。
 TEST(CodegenReduceEpilogueSt, DoubleTileMeanEmitsDimRecipAndMuls) {
   af::AscGraph graph("double_tile_mean_epilogue_st");
-  AddDoubleTileMeanNodes(graph);
-  SetDoubleTileMeanNodeApiAttrs(graph);
-  ScheduleAndVectorizeDoubleTileMean(graph);
+  AddDoubleTileMeanNodes(graph, false);
+  SetDoubleTileMeanNodeApiAttrs(graph, false);
+  ScheduleAndVectorizeDoubleTileMean(graph, false);
   SetGlobalTensorMemAttrs(graph);
-  SetQueueTensorMemAttrs(graph);
+  SetQueueTensorMemAttrs(graph, false);
   AttachMeanTmpBuffers(graph);
   const auto fused_schedule_result = BuildDoubleTileMeanFusedScheduleResult(graph);
 
@@ -275,6 +319,26 @@ TEST(CodegenReduceEpilogueSt, DoubleTileMeanEmitsDimRecipAndMuls) {
   const std::string kernel_code = ss.str();
   EXPECT_NE(kernel_code.find("dimr_recip"), std::string::npos);
   EXPECT_NE(kernel_code.find("Muls("), std::string::npos);
+}
+
+// Mean→Store 间插入 Ub2ub：reduce 输出只在本循环内消费，收尾 Muls 必须缩放 Ub2ub 搬出的
+// 跨循环张量，并在 Muls 前补 PIPE_V 屏障（覆盖 ResolveMeanScaleTensors 的拷贝带出分支）。
+TEST(CodegenReduceEpilogueSt, DoubleTileMeanCopiedOutEmitsBarrier) {
+  af::AscGraph graph("double_tile_mean_copied_out_st");
+  AddDoubleTileMeanNodes(graph, true);
+  SetDoubleTileMeanNodeApiAttrs(graph, true);
+  ScheduleAndVectorizeDoubleTileMean(graph, true);
+  SetGlobalTensorMemAttrs(graph);
+  SetQueueTensorMemAttrs(graph, true);
+  AttachMeanTmpBuffers(graph);
+  const auto fused_schedule_result = BuildDoubleTileMeanFusedScheduleResult(graph);
+
+  std::stringstream ss;
+  ASSERT_EQ(codegen::Kernel::GenKernelFuncByTilingKey(fused_schedule_result, ss), af::SUCCESS);
+
+  const std::string kernel_code = ss.str();
+  EXPECT_NE(kernel_code.find("Muls("), std::string::npos);
+  EXPECT_NE(kernel_code.find("AscendC::PipeBarrier<PIPE_V>();"), std::string::npos);
 }
 
 namespace {
