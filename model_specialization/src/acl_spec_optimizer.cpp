@@ -399,6 +399,52 @@ bool BuildCompileOptions(const FeatureManager &featureManager, KernelSpecRequest
   return true;
 }
 
+// Launch attributes read from the original task, in query order. Both affect execution, so a task
+// whose query fails keeps its original function instead of silently running with the new
+// function's default value.
+constexpr std::array<aclrtLaunchKernelAttrId, 2> RESTORED_LAUNCH_ATTR_IDS{ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE,
+                                                                          ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE};
+
+// Reads the launch attributes of the original task. GetParams returns an empty cfg, so this is the only
+// source of the values the specialized function has to run with, zero included.
+aclError BuildLaunchAttributes(const KernelSpecRequest &request,
+                               std::array<aclrtLaunchKernelAttr, RESTORED_LAUNCH_ATTR_IDS.size()> &attrs) {
+  for (size_t i = 0; i < RESTORED_LAUNCH_ATTR_IDS.size(); ++i) {
+    const auto attrId = RESTORED_LAUNCH_ATTR_IDS[i];
+    attrs[i].id = attrId;
+    const aclError result = aclmdlRIKernelTaskGetAttribute(request.task, attrId, &attrs[i].value);
+    if (result != ACL_SUCCESS) {
+      MODEL_SPEC_DLOGE("aclmdlRISpecOptimize launch attribute query failed: streamId=%d taskId=%" PRId64
+                       " kernel=%s attrId=%u ret=%d",
+                       request.streamId, request.taskId, request.kernelEntry.c_str(), static_cast<uint32_t>(attrId),
+                       result);
+      return result;
+    }
+  }
+  return ACL_SUCCESS;
+}
+
+// Replaces the task's function with the specialized one. Without the attributes read from the original
+// task, SetParams would fall back to the new function's defaults.
+aclError SetSpecializedTaskParams(const KernelSpecRequest &request) {
+  std::array<aclrtLaunchKernelAttr, RESTORED_LAUNCH_ATTR_IDS.size()> attrs{};
+  aclError result = BuildLaunchAttributes(request, attrs);
+  if (result != ACL_SUCCESS) {
+    return result;
+  }
+  aclrtLaunchKernelCfg cfg{attrs.data(), attrs.size()};
+  auto params = request.originalParams;
+  params.kernelTaskParams.funcHandle = request.specFuncHandle;
+  // SetParams consumes cfg synchronously.
+  params.kernelTaskParams.cfg = &cfg;
+  result = aclmdlRITaskSetParams(request.task, &params);
+  if (result != ACL_SUCCESS) {
+    MODEL_SPEC_DLOGE("aclmdlRISpecOptimize SetParams failed: streamId=%d taskId=%" PRId64 " kernel=%s ret=%d",
+                     request.streamId, request.taskId, request.kernelEntry.c_str(), result);
+  }
+  return result;
+}
+
 }  // namespace
 
 aclError AclSpecOptimizer::Init(aclmdlRI model) {
@@ -757,15 +803,11 @@ aclError AclSpecOptimizer::LoadKernels(std::vector<std::unique_ptr<KernelSpecReq
 aclError AclSpecOptimizer::UpdateTasks(aclmdlRI model, const std::vector<std::unique_ptr<KernelSpecRequest>> &requests,
                                        const std::vector<ScopeTaskRecord> &markersToDisable) const {
   for (const auto &request : requests) {
-    auto params = request->originalParams;
-    params.kernelTaskParams.funcHandle = request->specFuncHandle;
-    const aclError result = aclmdlRITaskSetParams(request->task, &params);
+    const aclError result = SetSpecializedTaskParams(*request);
     if (result != ACL_SUCCESS) {
       // Stop at the first failure without undoing the earlier tasks: they keep their specialized
       // functions, and the caller decides what to do with the model. Their binaries must therefore
       // stay loaded, which is why the caller retains them either way.
-      MODEL_SPEC_DLOGE("aclmdlRISpecOptimize SetParams failed: streamId=%d taskId=%" PRId64 " kernel=%s ret=%d",
-                       request->streamId, request->taskId, request->kernelEntry.c_str(), result);
       return result;
     }
   }

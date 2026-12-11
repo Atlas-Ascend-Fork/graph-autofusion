@@ -113,6 +113,13 @@ struct TaskState {
   aclmdlRITaskType type = ACL_MODEL_RI_TASK_KERNEL;
   aclError typeError = ACL_SUCCESS;
   aclError paramsError = ACL_SUCCESS;
+  uint8_t schemMode = 0;
+  uint32_t dynUBufSize = 0;
+  std::unordered_map<aclrtLaunchKernelAttrId, aclError> attributeErrors;
+  // The scope fixture hands out const task states, while the query stub records every call.
+  mutable std::vector<aclrtLaunchKernelAttrId> attributeQueries;
+  std::vector<aclrtLaunchKernelAttr> launchAttributes;
+  aclrtLaunchKernelCfg launchConfig{};
   std::optional<uint32_t> sequenceId;
   aclError sequenceError = ACL_SUCCESS;
 };
@@ -125,8 +132,37 @@ size_t updateCount = 0;
 aclError SetTaskParams(aclmdlRITask task, aclmdlRITaskParams *params) {
   const size_t index = touched.size();
   touched.push_back(task);
-  static_cast<TaskState *>(task)->params = *params;
+  auto &state = *static_cast<TaskState *>(task);
+  // The production code passes a cfg that is local to the update call, so keep a copy of its attributes.
+  state.launchAttributes.clear();
+  const auto *cfg = params->kernelTaskParams.cfg;
+  if (cfg != nullptr && cfg->numAttrs != 0) {
+    state.launchAttributes.assign(cfg->attrs, cfg->attrs + cfg->numAttrs);
+  }
+  state.params = *params;
+  state.launchConfig = {state.launchAttributes.data(), state.launchAttributes.size()};
+  state.params.kernelTaskParams.cfg = cfg != nullptr ? &state.launchConfig : nullptr;
   return index < setResults.size() ? setResults[index] : ACL_SUCCESS;
+}
+
+aclError GetTaskLaunchAttribute(aclmdlRITask task, aclrtLaunchKernelAttrId attrId, aclrtLaunchKernelAttrValue *value) {
+  const auto &state = *static_cast<TaskState *>(task);
+  state.attributeQueries.push_back(attrId);
+  const auto failure = state.attributeErrors.find(attrId);
+  if (failure != state.attributeErrors.cend()) {
+    return failure->second;
+  }
+  switch (attrId) {
+    case ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE:
+      value->schemMode = state.schemMode;
+      return ACL_SUCCESS;
+    case ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE:
+      value->dynUBufSize = state.dynUBufSize;
+      return ACL_SUCCESS;
+    default:
+      ADD_FAILURE() << "unexpected launch attribute query: " << static_cast<uint32_t>(attrId);
+      return ACL_ERROR_FAILURE;
+  }
 }
 
 aclError UpdateModel(aclmdlRI) {
@@ -188,6 +224,7 @@ class AclSpecOptimizerUpdateTest : public testing::Test {
   void SetUp() override {
     SkUtResetTestControls();
     MOCKER(aclmdlRITaskSetParams).stubs().will(invoke(RecordSetTaskParams));
+    MOCKER(aclmdlRIKernelTaskGetAttribute).stubs().will(invoke(GetTaskLaunchAttribute));
     MOCKER(aclmdlRITaskDisable).stubs().will(invoke(DisableTask));
     MOCKER(aclmdlRIUpdate).stubs().will(invoke(RecordUpdateModel));
     ut_log::LogBuffer::Instance().Clear();
@@ -262,7 +299,68 @@ TEST_F(AclSpecOptimizerUpdateTest, SuccessPreservesAllOtherFieldsAndUpdatesOnce)
     EXPECT_EQ(tasks[index].params.kernelTaskParams.funcHandle, rewrites[index]->specFuncHandle);
     auto restored = tasks[index].params;
     restored.kernelTaskParams.funcHandle = rewrites[index]->originalParams.kernelTaskParams.funcHandle;
+    restored.kernelTaskParams.cfg = rewrites[index]->originalParams.kernelTaskParams.cfg;
     EXPECT_EQ(std::memcmp(&restored, &rewrites[index]->originalParams, sizeof(restored)), 0);
+  }
+}
+
+TEST_F(AclSpecOptimizerUpdateTest, PreservesEachTaskLaunchAttributesWhenGetParamsHasNoCfg) {
+  tasks[0].schemMode = 1;
+  tasks[1].schemMode = 0;
+  tasks[2].schemMode = 1;
+  tasks[0].dynUBufSize = 128;
+  tasks[2].dynUBufSize = 196608;
+  for (auto &request : rewrites) {
+    request->originalParams.kernelTaskParams.cfg = nullptr;
+  }
+  ASSERT_EQ(updater.UpdateTasks(model, rewrites), ACL_SUCCESS);
+  for (const auto &task : tasks) {
+    ASSERT_EQ(task.launchAttributes.size(), 2U);
+    EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
+    EXPECT_EQ(task.launchAttributes[0].value.schemMode, task.schemMode);
+    EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
+    EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, task.dynUBufSize);
+  }
+}
+
+TEST_F(AclSpecOptimizerUpdateTest, IgnoresOriginalCfgAndWritesQueriedValuesIncludingZero) {
+  // GetParams returns an empty cfg. Should the field carry anything, the original task stays the only
+  // source: the given attributes are dropped and a queried zero is written as is.
+  aclrtLaunchKernelAttr attrs[] = {{ACL_RT_LAUNCH_KERNEL_ATTR_ENGINE_TYPE, {}},
+                                   {ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE, {}}};
+  attrs[1].value.schemMode = 1;
+  config = {attrs, std::size(attrs)};
+  ASSERT_EQ(updater.UpdateTasks(model, rewrites), ACL_SUCCESS);
+  for (const auto &task : tasks) {
+    ASSERT_EQ(task.launchAttributes.size(), 2U);
+    EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
+    EXPECT_EQ(task.launchAttributes[0].value.schemMode, 0);
+    EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
+    EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, 0U);
+  }
+}
+
+TEST_F(AclSpecOptimizerUpdateTest, FailedLaunchAttributeQueryStopsUpdateWithoutCommit) {
+  // Each attribute fails with its own error code, so the test also checks that the code is returned as is.
+  const std::pair<aclrtLaunchKernelAttrId, aclError> failures[]{
+      {ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE, ACL_ERROR_FAILURE},
+      {ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE, ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY}};
+  for (const auto &[attrId, error] : failures) {
+    tasks[1].attributeErrors[attrId] = error;
+    touched.clear();
+    updateCount = 0;
+    EXPECT_EQ(updater.UpdateTasks(model, rewrites), error) << "attrId=" << static_cast<uint32_t>(attrId);
+    EXPECT_EQ(touched, (std::vector<aclmdlRITask>{&tasks[0]})) << "attrId=" << static_cast<uint32_t>(attrId);
+    EXPECT_EQ(tasks[1].params.kernelTaskParams.funcHandle, rewrites[1]->originalParams.kernelTaskParams.funcHandle);
+    EXPECT_EQ(updateCount, 0U);
+    // SCHEM_MODE is queried first, so its failure leaves DYN_UBUF_SIZE unqueried.
+    std::vector<aclrtLaunchKernelAttrId> expectedQueries{ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE};
+    if (attrId == ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE) {
+      expectedQueries.push_back(ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
+    }
+    EXPECT_EQ(tasks[1].attributeQueries, expectedQueries) << "attrId=" << static_cast<uint32_t>(attrId);
+    tasks[1].attributeErrors.erase(attrId);
+    tasks[1].attributeQueries.clear();
   }
 }
 
@@ -720,6 +818,7 @@ class AclSpecOptimizerCollectionTest : public testing::Test {
 
   void MockRuntimeCalls() {
     MOCKER(aclmdlRITaskSetParams).stubs().will(invoke(RecordSetTaskParams));
+    MOCKER(aclmdlRIKernelTaskGetAttribute).stubs().will(invoke(GetTaskLaunchAttribute));
     MOCKER(aclmdlRIUpdate).stubs().will(invoke(RecordUpdateModel));
     MOCKER(aclmdlRIGetStreams).stubs().will(invoke(GetStreams));
     MOCKER(aclrtStreamGetId).stubs().will(invoke(GetStreamId));
@@ -988,6 +1087,8 @@ class AclSpecOptimizerScopeTest : public AclSpecOptimizerCollectionTest, public 
     auto restored = updated.params;
     EXPECT_EQ(restored.kernelTaskParams.funcHandle, &staticFunctionToken);
     restored.kernelTaskParams.funcHandle = original.kernelTaskParams.funcHandle;
+    // The update supplies a rebuilt cfg, so only its contents are compared, not the pointer.
+    restored.kernelTaskParams.cfg = original.kernelTaskParams.cfg;
     EXPECT_EQ(std::memcmp(&restored, &original, sizeof(original)), 0);
   }
   void ExpectScopeSelectionLogs() {
@@ -1122,6 +1223,11 @@ TEST_P(AclSpecOptimizerScopeTest, MultiStreamSelectionPreservesOtherTasksAndComm
   EXPECT_EQ(sequenceQueries, stream.tasks.size() + empty.tasks.size() + second.tasks.size());
   EXPECT_EQ(streamIdQueries, model.streams.size());
   ExpectTaskParametersPreserved(task, original);
+  ASSERT_EQ(task.launchAttributes.size(), 2U);
+  EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
+  EXPECT_EQ(task.launchAttributes[0].value.schemMode, task.schemMode);
+  EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
+  EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, task.dynUBufSize);
   EXPECT_EQ(args, originalArgs);
   if (GetParam()) {
     EXPECT_EQ(std::memcmp(&before.params, &original, sizeof(original)), 0);
@@ -1142,6 +1248,15 @@ TEST_P(AclSpecOptimizerScopeTest, MissingStreamIdDoesNotChangeOptimizationBehavi
   if (GetParam()) {
     EXPECT_NE(logs.find("[IN_SCOPE] streamId=-1, taskId=1, type=KERNEL"), std::string::npos);
   }
+}
+
+TEST_P(AclSpecOptimizerScopeTest, FailedLaunchAttributeQueryStopsBeforeDisablingMarkers) {
+  stream.tasks = {&begin, &task, &end};
+  task.attributeErrors[ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE] = ACL_ERROR_FAILURE;
+  EXPECT_EQ(RunEntry(), ACL_ERROR_FAILURE);
+  EXPECT_TRUE(touched.empty());
+  EXPECT_TRUE(disabled.empty());
+  EXPECT_EQ(updateCount, 0U);
 }
 
 TEST_P(AclSpecOptimizerScopeTest, TaskSequenceFailurePreventsCompilationOrMutation) {
