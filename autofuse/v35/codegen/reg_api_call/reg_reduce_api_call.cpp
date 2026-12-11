@@ -115,21 +115,52 @@ Status GetReduceTmpBufferId(const std::unordered_map<int64_t, int64_t> &tmp_buf_
   return af::SUCCESS;
 }
 
+// 与 ReduceMergedSizeCodeGen 的非尾轴分组规则一致，只识别实际累积进 first/first_actual 的轴。
+bool IsAxisInFirstGroup(const Tensor &x, const Tensor &y, ascir::AxisId axis_id) {
+  bool is_first = true;
+  size_t last_not_1_axis_size_index = 0xFFFFFFFF;
+  const size_t num_axes = x.vectorized_axis.size();
+  for (size_t i = 0; i + 1 < num_axes; ++i) {
+    if (x.vectorized_strides[i] == 0 && y.vectorized_strides[i] == 0) {
+      continue;
+    }
+    if (is_first && last_not_1_axis_size_index != 0xFFFFFFFF) {
+      is_first = !((y.vectorized_strides[i] == 0 && y.vectorized_strides[last_not_1_axis_size_index] != 0) ||
+                   (y.vectorized_strides[i] != 0 && y.vectorized_strides[last_not_1_axis_size_index] == 0));
+    }
+    if (!is_first) {
+      break;
+    }
+    if (x.vectorized_axis[i] == axis_id) {
+      return true;
+    }
+    last_not_1_axis_size_index = i;
+  }
+  return false;
+}
+
 Status PrepareReduceApiParam(const TPipe &tpipe, const Tensor &x, const Tensor &y, const std::string &api_name,
                              const std::string &dtype_name, const std::string &x_name_after_reinterpret,
                              int32_t type_value, const std::string &reduce_pattern, const std::string &is_reuse_source,
-                             std::shared_ptr<CodegenApiParam> &api_param) {
+                             ascir::AxisId loop_axis, std::shared_ptr<CodegenApiParam> &api_param) {
   api_param = af::ComGraphMakeShared<CodegenApiParam>();
   GE_ASSERT_NOTNULL(api_param);
 
+  const bool exclude_loop_axis = loop_axis != af::kIdNone;
   ReduceMergedSizeCodeGen(tpipe, api_param->api_pre_process, x, y);
+  if (exclude_loop_axis) {
+    api_param->api_pre_process.emplace_back("uint32_t reduce_a_actual = static_cast<uint32_t>(first_actual / " +
+                                            tpipe.tiler.GetAxis(loop_axis).actual_size.Str() + ");\n");
+  }
   if (y.dtype == ge::DT_BOOL && IsLogicalReduceApi(api_name)) {
     const std::string output_name = y.Str() + "_exec";
     AppendBoolLogicalReducePreprocess(x, y, x_name_after_reinterpret, output_name, api_param->api_pre_process);
   }
-  ReduceDimACodeGen(x, api_name, api_param->api_pre_process);
+  const std::string reduce_a_actual = exclude_loop_axis ? "reduce_a_actual" : "first_actual";
+  ReduceDimACodeGen(x, api_name, api_param->api_pre_process, reduce_a_actual);
+  // ReduceInit 需要给外层循环将访问的所有行补 padding，因此仍使用完整的 first_actual。
   ReduceInitCodeGen(x, y, type_value, api_param->api_pre_process, tpipe, dtype_name, x_name_after_reinterpret);
-  api_param->api_pre_process.emplace_back("uint32_t tmp_reduce_shape[] = {first_actual, last};\n");
+  api_param->api_pre_process.emplace_back("uint32_t tmp_reduce_shape[] = {" + reduce_a_actual + ", last};\n");
   api_param->api_name = api_name == "ReduceMean" ? "ReduceSumExtend" : api_name + "Extend";
   api_param->template_params.emplace_back(dtype_name);
   api_param->template_params.emplace_back(reduce_pattern);
@@ -255,12 +286,16 @@ Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<asc
   const std::string input_name = is_bool_logical_reduce ? x.Str() + "_exec" : x.Str();
   const std::string output_name = is_bool_logical_reduce ? y.Str() + "_exec" : y.Str();
 
+  const bool need_multi_reduce = IsNeedMultiReduce(tpipe.tiler, x, y, current_axis.back());
+  ascir::AxisId loop_axis = af::kIdNone;
+  if (!need_multi_reduce && x.isAr && node != nullptr && IsAxisInFirstGroup(x, y, node->attr.sched.loop_axis)) {
+    loop_axis = node->attr.sched.loop_axis;
+  }
+
   std::shared_ptr<CodegenApiParam> api_param;
   GE_CHK_STATUS_RET(PrepareReduceApiParam(tpipe, x, y, this->api_name_, dtype_name, input_name, type_value,
-                                          reduce_pattern, is_reuse_source_, api_param),
+                                          reduce_pattern, is_reuse_source_, loop_axis, api_param),
                     "Codegen(reg reduce) prepare api param failed for node %s", this->node_name.c_str());
-
-  bool need_multi_reduce = IsNeedMultiReduce(tpipe.tiler, x, y, current_axis.back());
 
   if (need_multi_reduce) {
     int64_t life_time_axis_id = 0L;
