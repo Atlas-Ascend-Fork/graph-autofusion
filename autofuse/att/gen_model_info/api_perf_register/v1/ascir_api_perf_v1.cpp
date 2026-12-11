@@ -715,7 +715,6 @@ Broadcastapi的性能公式：
 af::Status BroadcastApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_shapes,
                         [[maybe_unused]] const std::vector<TensorShapeInfo> &output_shapes,
                         [[maybe_unused]] const NodeInfo &node, PerfOutputInfo &perf_res) {
-  auto const &node_ptr = node.node_ptr;
   GE_ASSERT_TRUE(!output_shapes.empty() && !input_shapes.empty());
   auto input_dims = input_shapes[0].dims;
   auto output_dims = output_shapes[0].dims;
@@ -741,10 +740,10 @@ af::Status BroadcastApi([[maybe_unused]] const std::vector<TensorShapeInfo> &inp
   } else if (input_dims.size() == 1U) {
     GE_ASSERT_SUCCESS(ascendcperf::DuplicatePerf(
                           GenNodeDetail(input_shapes[0].data_type, output_shapes[0].data_type, output_dims), perf_res),
-                      "Gen DuplicateApi perf failed, node name: %s, type: %s", node_ptr->GetNamePtr(),
-                      node_ptr->GetTypePtr());
+                      "Gen DuplicateApi perf failed, input size {%s}, output size {%s}.",
+                      input_shapes[0].GetDimExpr().c_str(), output_shapes[0].GetDimExpr().c_str());
   } else {
-    GELOGW("input_dims.size[%zu] unsupported, input size {%s}, output size {%s}.", input_dims.size(),
+    GELOGW("input_dims.size[%zu] is unsupported, input size {%s}, output size {%s}.", input_dims.size(),
            input_shapes[0].GetDimExpr().c_str(), output_shapes[0].GetDimExpr().c_str());
     perf_res.pipe_res[PipeType::AIV_VEC] = af::sym::kSymbolZero;
   }
@@ -755,8 +754,12 @@ af::Status LogicalCommonApi([[maybe_unused]] const std::vector<TensorShapeInfo> 
                             [[maybe_unused]] const std::vector<TensorShapeInfo> &output_shapes,
                             [[maybe_unused]] const NodeInfo &node, PerfOutputInfo &perf_res,
                             const std::function<af::Status(const NodeDetail &, PerfOutputInfo &)> &calc_func_perf) {
-  auto const &node_ptr = node.node_ptr;
   GE_ASSERT_TRUE(!input_shapes.empty());
+  if (output_shapes.empty()) {
+    GELOGW("LogicalCommonApi expects non-empty output; use zero VEC cost");
+    perf_res.pipe_res[PipeType::AIV_VEC] = CreateExpr(0.0);
+    return af::SUCCESS;
+  }
   Expr data_size;
   Expr max_repeat_size = af::sym::Min(kTempBufSize / kSymPowerofEight, kMaxRepeatTime) * kSymPowerofSeven;
   GE_ASSERT_SUCCESS(ascendcperf::GetDatasize(output_shapes[0], data_size));
@@ -769,21 +772,27 @@ af::Status LogicalCommonApi([[maybe_unused]] const std::vector<TensorShapeInfo> 
   Expr cycle_num = data_size / max_repeat_size;
   GE_ASSERT_SUCCESS(
       ascendcperf::CastPerf(GenNodeDetail(output_shapes[0].data_type, "float16", {max_repeat_size}), cast_perf1),
-      "CastPerf failed, node=[%s,%s]", node_ptr->GetNamePtr(), node_ptr->GetTypePtr());
+      "CastPerf failed, input/output dtype=[%s,%s]", input_shapes[0].data_type.c_str(),
+      output_shapes[0].data_type.c_str());
   GE_ASSERT_SUCCESS(ascendcperf::CastPerf(GenNodeDetail("float16", "uint8", {max_repeat_size}), cast_perf2),
-                    "CastPerf failed, node=[%s,%s]", node_ptr->GetNamePtr(), node_ptr->GetTypePtr());
+                    "CastPerf failed, input/output dtype=[%s,%s]", input_shapes[0].data_type.c_str(),
+                    output_shapes[0].data_type.c_str());
   GE_ASSERT_SUCCESS(
       ascendcperf::CastPerf(
           GenNodeDetail(output_shapes[0].data_type, "float16", {data_size - cycle_num * max_repeat_size}), cast_perf3),
-      "CastPerf failed, node=[%s,%s]", node_ptr->GetNamePtr(), node_ptr->GetTypePtr());
+      "CastPerf failed, input/output dtype=[%s,%s]", input_shapes[0].data_type.c_str(),
+      output_shapes[0].data_type.c_str());
   GE_ASSERT_SUCCESS(
       ascendcperf::CastPerf(GenNodeDetail("float16", "uint8", {data_size - cycle_num * max_repeat_size}), cast_perf4),
-      "CastPerf failed, node=[%s,%s]", node_ptr->GetNamePtr(), node_ptr->GetTypePtr());
+      "CastPerf failed, input/output dtype=[%s,%s]", input_shapes[0].data_type.c_str(),
+      output_shapes[0].data_type.c_str());
   GE_ASSERT_SUCCESS(calc_func_perf(GenNodeDetail("float16", "float16", {max_repeat_size}), mul_perf1),
-                    "Calc func perf failed, node=[%s,%s]", node_ptr->GetNamePtr(), node_ptr->GetTypePtr());
+                    "Calc func perf failed, input/output dtype=[%s,%s]", input_shapes[0].data_type.c_str(),
+                    output_shapes[0].data_type.c_str());
   GE_ASSERT_SUCCESS(
       calc_func_perf(GenNodeDetail("float16", "float16", {data_size - cycle_num * max_repeat_size}), mul_perf2),
-      "Calc func perf failed, node=[%s,%s]", node_ptr->GetNamePtr(), node_ptr->GetTypePtr());
+      "Calc func perf failed, input/output dtype=[%s,%s]", input_shapes[0].data_type.c_str(),
+      output_shapes[0].data_type.c_str());
   perf_res.pipe_res[PipeType::AIV_VEC] =
       kSymTwo * cycle_num * GetPipeCost(cast_perf1, PipeType::AIV_VEC) +
       cycle_num * GetPipeCost(mul_perf1, PipeType::AIV_VEC) + cycle_num * GetPipeCost(cast_perf2, PipeType::AIV_VEC) +
@@ -1273,7 +1282,7 @@ af::Status WhereExtendPerf(const NodeDetail &node_info, PerfOutputInfo &perf) {
   Expr last_axis = node_info.input_dims[kNumOne];
   GELOGD("first_axis is [%s], last_axis is [%s]", af::SymbolicUtils::ToString(first_axis).c_str(),
          af::SymbolicUtils::ToString(last_axis).c_str());
-  Expr element_extent = af::sym::Floor(last_axis / one_rpt_size);
+  Expr element_extent = af::sym::Ceiling(last_axis / one_rpt_size);
   Expr max_buf_size = af::sym::Div(kTempBufSize, kSymEight);
   Expr max_buf_rpt_num = af::sym::Div(max_buf_size, one_rpt_size);
   Expr max_do_rpt_num = af::sym::Min(kMaxRepeatTime, max_buf_rpt_num);
@@ -1306,9 +1315,15 @@ af::Status WhereApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_s
                     [[maybe_unused]] const std::vector<TensorShapeInfo> &output_shapes,
                     [[maybe_unused]] const NodeInfo &node, PerfOutputInfo &perf_res) {
   auto const &node_ptr = node.node_ptr;
-  GE_ASSERT_TRUE(input_shapes.size() >= 3U && !output_shapes.empty());
+  GE_ASSERT_TRUE(input_shapes.size() >= 3U && !output_shapes.empty(),
+                 "Where expects at least 3 inputs and non-empty output, got input size %zu, output size %zu",
+                 input_shapes.size(), output_shapes.size());
   auto merged_output_shapes = output_shapes[0];
-  GE_ASSERT_SUCCESS(MergeTensorContinuousDims(node_ptr, GetNodeOutTensorName(node_ptr, 0), merged_output_shapes));
+  const af::Status merge_status =
+      MergeTensorContinuousDims(node_ptr, GetNodeOutTensorName(node_ptr, 0), merged_output_shapes);
+  if (merge_status != af::SUCCESS) {
+    return merge_status;
+  }
   NodeDetail node_info;
   Expr outer_repeat;
   vector<Expr> used_dims;
@@ -1330,18 +1345,23 @@ af::Status WhereApi([[maybe_unused]] const std::vector<TensorShapeInfo> &input_s
 
 inline af::Status CompareSpecificPerf(const NodeDetail &node_info, const std::string &mode, PerfOutputInfo &perf,
                                       TernaryOpMap &ternary_ops_map) {
+  af::Status compare_status = af::SUCCESS;
   if (mode == kGe) {
-    ascendcperf::CompareGEPerf(node_info, perf);
+    compare_status = ascendcperf::CompareGEPerf(node_info, perf);
   } else if (mode == kEq) {
-    ascendcperf::CompareEQPerf(node_info, perf);
+    compare_status = ascendcperf::CompareEQPerf(node_info, perf);
   } else if (mode == kNe) {
-    ascendcperf::CompareNEPerf(node_info, perf);
+    compare_status = ascendcperf::CompareNEPerf(node_info, perf);
   } else if (mode == kGt) {
-    ascendcperf::CompareGTPerf(node_info, perf);
+    compare_status = ascendcperf::CompareGTPerf(node_info, perf);
   } else if (mode == kLe) {
-    ascendcperf::CompareLEPerf(node_info, perf);
+    compare_status = ascendcperf::CompareLEPerf(node_info, perf);
   } else if (mode == kLt) {
-    ascendcperf::CompareLTPerf(node_info, perf);
+    compare_status = ascendcperf::CompareLTPerf(node_info, perf);
+  }
+  if (compare_status != af::SUCCESS) {
+    GELOGW("CompareSpecificPerf failed for mode %s; use zero branch cost", mode.c_str());
+    return compare_status;
   }
   ternary_ops_map.insert(perf.ternary_ops.begin(), perf.ternary_ops.end());
   return af::SUCCESS;
@@ -1547,12 +1567,19 @@ inline af::Status CompareInt64OrderingPerf(const std::string &mode, const Expr &
   return af::SUCCESS;
 }
 
-inline Expr CompareBranchInputRepeatTimeCost(const NodeDetail &node_info, const std::string &mode,
-                                             const Expr &repeat_times, const Expr &one_rpt_size,
-                                             const Expr &element_extent, TernaryOpMap &ternary_ops_map) {
+inline af::Status CompareBranchInputRepeatTimeCost(const NodeDetail &node_info, const std::string &mode,
+                                                   const Expr &repeat_times, const Expr &one_rpt_size,
+                                                   const Expr &element_extent, TernaryOpMap &ternary_ops_map,
+                                                   Expr &branch_cost) {
   PerfOutputInfo compare_perf;
-  CompareSpecificPerf(GenNodeDetail(node_info.input_dtype[0], node_info.input_dtype[0], {repeat_times * one_rpt_size}),
-                      mode, compare_perf, ternary_ops_map);
+  const af::Status compare_status = CompareSpecificPerf(
+      GenNodeDetail(node_info.input_dtype[0], node_info.input_dtype[0], {repeat_times * one_rpt_size}), mode,
+      compare_perf, ternary_ops_map);
+  if (compare_status != af::SUCCESS) {
+    GELOGW("Compare repeat-time branch failed; use zero VEC cost");
+    branch_cost = CreateExpr(0.0);
+    return af::SUCCESS;
+  }
   Expr compare_cost = GetPipeCost(compare_perf, PipeType::AIV_VEC);
   PerfOutputInfo duplicate_perf;
   ascendcperf::DuplicatePerf(
@@ -1567,15 +1594,22 @@ inline Expr CompareBranchInputRepeatTimeCost(const NodeDetail &node_info, const 
       GenNodeDetail(node_info.input_dtype[0], node_info.output_dtype[0], {repeat_times * one_rpt_size}), cast_perf);
   Expr cast_cost = GetPipeCost(cast_perf, PipeType::AIV_VEC);
   Expr one_cycle_total = compare_cost + duplicate_cost + select_cost + cast_cost;
-  return element_extent * one_cycle_total;
+  branch_cost = element_extent * one_cycle_total;
+  return af::SUCCESS;
 }
 
-inline Expr CompareBranchInputLastAxisCost(const NodeDetail &node_info, const std::string &mode,
-                                           const Expr &repeat_times, const Expr &last_axis,
-                                           TernaryOpMap &ternary_ops_map) {
+inline af::Status CompareBranchInputLastAxisCost(const NodeDetail &node_info, const std::string &mode,
+                                                 const Expr &repeat_times, const Expr &last_axis,
+                                                 TernaryOpMap &ternary_ops_map, Expr &branch_cost) {
   PerfOutputInfo compare_perf;
-  CompareSpecificPerf(GenNodeDetail(node_info.input_dtype[0], node_info.input_dtype[0], {last_axis}), mode,
-                      compare_perf, ternary_ops_map);
+  const af::Status compare_status =
+      CompareSpecificPerf(GenNodeDetail(node_info.input_dtype[0], node_info.input_dtype[0], {last_axis}), mode,
+                          compare_perf, ternary_ops_map);
+  if (compare_status != af::SUCCESS) {
+    GELOGW("Compare last-axis branch failed; use zero VEC cost");
+    branch_cost = CreateExpr(0.0);
+    return af::SUCCESS;
+  }
   Expr compare_cost = GetPipeCost(compare_perf, PipeType::AIV_VEC);
   PerfOutputInfo duplicate_perf;
   ascendcperf::DuplicatePerf(GenNodeDetail(node_info.input_dtype[0], node_info.input_dtype[0], {last_axis}),
@@ -1587,17 +1621,20 @@ inline Expr CompareBranchInputLastAxisCost(const NodeDetail &node_info, const st
   PerfOutputInfo cast_perf;
   ascendcperf::CastPerf(GenNodeDetail(node_info.input_dtype[0], node_info.output_dtype[0], {last_axis}), cast_perf);
   Expr cast_cost = GetPipeCost(cast_perf, PipeType::AIV_VEC);
-  return repeat_times * (compare_cost + duplicate_cost + select_cost + cast_cost);
+  branch_cost = repeat_times * (compare_cost + duplicate_cost + select_cost + cast_cost);
+  return af::SUCCESS;
 }
 
 inline af::Status CompareNormalPerf(const NodeDetail &node_info, const std::string &mode, const Expr &repeat_times,
                                     const Expr &element_extent, const Expr &one_rpt_size, const Expr &last_axis,
                                     PerfOutputInfo &perf) {
-  Expr branch_input_repeat_time_cost =
-      CompareBranchInputRepeatTimeCost(node_info, mode, repeat_times, one_rpt_size, element_extent, perf.ternary_ops);
+  Expr branch_input_repeat_time_cost;
+  GE_ASSERT_SUCCESS(CompareBranchInputRepeatTimeCost(node_info, mode, repeat_times, one_rpt_size, element_extent,
+                                                     perf.ternary_ops, branch_input_repeat_time_cost));
   GELOGD("CompareNormal branch_1: [%s]", af::SymbolicUtils::ToString(branch_input_repeat_time_cost).c_str());
-  Expr branch_input_last_axis_cost =
-      CompareBranchInputLastAxisCost(node_info, mode, repeat_times, last_axis, perf.ternary_ops);
+  Expr branch_input_last_axis_cost;
+  GE_ASSERT_SUCCESS(CompareBranchInputLastAxisCost(node_info, mode, repeat_times, last_axis, perf.ternary_ops,
+                                                   branch_input_last_axis_cost));
   GELOGD("CompareNormal branch_2: [%s]", af::SymbolicUtils::ToString(branch_input_last_axis_cost).c_str());
   Expr res = CreateExpr("compare_node");
   TernaryOp ternary_op = TernaryOp(CondType::K_GT, element_extent, repeat_times, branch_input_last_axis_cost,

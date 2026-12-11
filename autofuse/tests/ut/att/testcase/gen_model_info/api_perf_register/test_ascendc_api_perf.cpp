@@ -2463,6 +2463,284 @@ TEST_F(UTestAscendcApiPerf, TestWhereExtend) {
   EXPECT_EQ(Str(res), "3707.78800158992");
 }
 
+TEST_F(UTestAscendcApiPerf, TestWhereExtendTailNotZero) {
+  std::vector<att::TensorShapeInfo> input_shapes;
+  std::vector<att::TensorShapeInfo> output_shapes;
+
+  att::TensorShapeInfo input;
+  input.data_type = "uint8";
+  input.dims = {CreateExpr(11), CreateExpr(17)};
+  input.repeats = {CreateExpr(11), CreateExpr(17)};
+  input.strides = {CreateExpr(17), CreateExpr(0)};
+  input_shapes.push_back(input);
+  att::TensorShapeInfo input2;
+  input2.data_type = "float16";
+  input2.dims = {CreateExpr(11), CreateExpr(17)};
+  input2.repeats = {CreateExpr(11), CreateExpr(17)};
+  input2.strides = {CreateExpr(17), CreateExpr(0)};
+  input_shapes.push_back(input2);
+  att::TensorShapeInfo input3;
+  input3.data_type = "float16";
+  input3.dims = {CreateExpr(11), CreateExpr(17)};
+  input3.repeats = {CreateExpr(11), CreateExpr(17)};
+  input3.strides = {CreateExpr(17), CreateExpr(0)};
+  input_shapes.push_back(input3);
+
+  att::TensorShapeInfo output;
+  output.data_type = "float16";
+  output.dims = {CreateExpr(11), CreateExpr(17)};
+  output.repeats = {CreateExpr(11), CreateExpr(17)};
+  output.strides = {CreateExpr(17), CreateExpr(0)};
+  output_shapes.push_back(output);
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  std::string op_type = "Where";
+  auto perf = GetPerfFunc(op_type);
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp(op_type, 1, 1);
+  auto result = perf(input_shapes, output_shapes, node, perf_res);
+  Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
+  ASSERT_EQ(result, af::SUCCESS);
+  double cost = 0.0;
+  ASSERT_TRUE(res.GetConstValue(cost));
+  EXPECT_GT(cost, 0.0);
+}
+
+class UTestAscendcApiPerfWhereTail : public UTestAscendcApiPerf, public testing::WithParamInterface<int64_t> {};
+
+TEST_P(UTestAscendcApiPerfWhereTail, TestWhereExtendTailBoundary) {
+  const int64_t tail = GetParam();
+  std::vector<att::TensorShapeInfo> input_shapes;
+  std::vector<att::TensorShapeInfo> output_shapes;
+
+  att::TensorShapeInfo input;
+  input.data_type = "uint8";
+  input.dims = {CreateExpr(11), CreateExpr(tail)};
+  input.repeats = {CreateExpr(11), CreateExpr(tail)};
+  input.strides = {CreateExpr(tail), CreateExpr(0)};
+  input_shapes.push_back(input);
+  att::TensorShapeInfo input2;
+  input2.data_type = "float16";
+  input2.dims = {CreateExpr(11), CreateExpr(tail)};
+  input2.repeats = {CreateExpr(11), CreateExpr(tail)};
+  input2.strides = {CreateExpr(tail), CreateExpr(0)};
+  input_shapes.push_back(input2);
+  att::TensorShapeInfo input3;
+  input3.data_type = "float16";
+  input3.dims = {CreateExpr(11), CreateExpr(tail)};
+  input3.repeats = {CreateExpr(11), CreateExpr(tail)};
+  input3.strides = {CreateExpr(tail), CreateExpr(0)};
+  input_shapes.push_back(input3);
+
+  att::TensorShapeInfo output;
+  output.data_type = "float16";
+  output.dims = {CreateExpr(11), CreateExpr(tail)};
+  output.repeats = {CreateExpr(11), CreateExpr(tail)};
+  output.strides = {CreateExpr(tail), CreateExpr(0)};
+  output_shapes.push_back(output);
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  std::string op_type = "Where";
+  auto perf = GetPerfFunc(op_type);
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp(op_type, 1, 1);
+  auto result = perf(input_shapes, output_shapes, node, perf_res);
+  Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
+  ASSERT_EQ(result, af::SUCCESS);
+  double cost = 0.0;
+  ASSERT_TRUE(res.GetConstValue(cost));
+  EXPECT_GT(cost, 0.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(WhereTailBoundaryValues, UTestAscendcApiPerfWhereTail,
+                         testing::Values(1, 63, 65, 127, 128, 129));
+
+TEST_F(UTestAscendcApiPerf, TestWhereBaseOneDim) {
+  std::vector<att::TensorShapeInfo> input_shapes;
+  std::vector<att::TensorShapeInfo> output_shapes;
+
+  att::TensorShapeInfo input;
+  input.data_type = "uint8";
+  input.dims = {CreateExpr(1), CreateExpr(187)};
+  input.repeats = {CreateExpr(1), CreateExpr(187)};
+  input.strides = {CreateExpr(187), CreateExpr(1)};
+  input_shapes.push_back(input);
+  att::TensorShapeInfo input2;
+  input2.data_type = "float16";
+  input2.dims = {CreateExpr(1), CreateExpr(187)};
+  input2.repeats = {CreateExpr(1), CreateExpr(187)};
+  input2.strides = {CreateExpr(187), CreateExpr(1)};
+  input_shapes.push_back(input2);
+  att::TensorShapeInfo input3;
+  input3.data_type = "float16";
+  input3.dims = {CreateExpr(1), CreateExpr(187)};
+  input3.repeats = {CreateExpr(1), CreateExpr(187)};
+  input3.strides = {CreateExpr(187), CreateExpr(1)};
+  input_shapes.push_back(input3);
+
+  att::TensorShapeInfo output;
+  output.data_type = "float16";
+  output.dims = {CreateExpr(1), CreateExpr(187)};
+  output.repeats = {CreateExpr(1), CreateExpr(187)};
+  output.strides = {CreateExpr(187), CreateExpr(1)};
+  output_shapes.push_back(output);
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  std::string op_type = "Where";
+  auto perf = GetPerfFunc(op_type);
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp(op_type, 1, 1);
+  auto result = perf(input_shapes, output_shapes, node, perf_res);
+  Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
+  ASSERT_EQ(result, af::SUCCESS);
+  const Expr expanded = res.Replace(ConcursiveReplaceVars(perf_res.ternary_ops));
+  const auto ternary_iter = perf_res.ternary_ops.find(res);
+  ASSERT_NE(ternary_iter, perf_res.ternary_ops.end());
+  const auto root = ternary_iter->second.DeepCopyIfCase();
+  ASSERT_FALSE(root->IsLeaf());
+  ASSERT_EQ(root->GetCondType(), CondType::K_LE);
+  int64_t cond_left = 0;
+  int64_t cond_right = 0;
+  ASSERT_TRUE(root->GetCondLeft().GetConstValue(cond_left));
+  ASSERT_TRUE(root->GetCondRight().GetConstValue(cond_right));
+  const auto &selected = cond_left <= cond_right ? root->GetChoiceA() : root->GetChoiceB();
+  ASSERT_TRUE(selected->IsLeaf());
+  double cost = 0.0;
+  ASSERT_TRUE(selected->GetExpr().Simplify().GetConstValue(cost)) << Str(expanded);
+  EXPECT_GT(cost, 0.0) << Str(expanded);
+}
+
+TEST_F(UTestAscendcApiPerf, TestWhereApiRejectsEmptyRepeats) {
+  att::TensorShapeInfo mask;
+  mask.data_type = "uint8";
+  mask.dims = {CreateExpr(32), CreateExpr(64)};
+  mask.repeats = mask.dims;
+  mask.strides = {CreateExpr(64), CreateExpr(1)};
+  att::TensorShapeInfo src;
+  src.data_type = "float16";
+  src.dims = mask.dims;
+  src.repeats = src.dims;
+  src.strides = mask.strides;
+  att::TensorShapeInfo output = src;
+  output.repeats.clear();
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("Where");
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp("Where", 1, 1);
+  auto result = perf({mask, src, src}, {output}, node, perf_res);
+  EXPECT_NE(result, af::SUCCESS);
+}
+
+TEST_F(UTestAscendcApiPerf, TestWhereApiRejectsInsufficientInputs) {
+  att::TensorShapeInfo mask;
+  mask.data_type = "uint8";
+  mask.dims = {CreateExpr(32), CreateExpr(64)};
+  mask.repeats = mask.dims;
+  mask.strides = {CreateExpr(64), CreateExpr(1)};
+  att::TensorShapeInfo src;
+  src.data_type = "float16";
+  src.dims = mask.dims;
+  src.repeats = src.dims;
+  src.strides = mask.strides;
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("Where");
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp("Where", 1, 1);
+  auto result = perf({mask, src}, {src}, node, perf_res);
+  EXPECT_NE(result, af::SUCCESS);
+}
+
+TEST_F(UTestAscendcApiPerf, TestLogicalCommonApiEmptyOutputWarnsAndFallsBack) {
+  att::TensorShapeInfo input;
+  input.data_type = "float16";
+  input.dims = {CreateExpr(32), CreateExpr(64)};
+  input.repeats = input.dims;
+  input.strides = {CreateExpr(64), CreateExpr(1)};
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("LogicalAnd");
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp("LogicalAnd", 1, 1);
+  auto result = perf({input}, {}, node, perf_res);
+  EXPECT_EQ(result, af::SUCCESS);
+  double cost = 0.0;
+  ASSERT_TRUE(perf_res.pipe_res[PipeType::AIV_VEC].GetConstValue(cost));
+  EXPECT_DOUBLE_EQ(cost, 0.0);
+}
+
+TEST_F(UTestAscendcApiPerf, TestLogicalCommonApiAllowsNullNodeOnSuccess) {
+  att::TensorShapeInfo input;
+  input.data_type = "float16";
+  input.dims = {CreateExpr(32), CreateExpr(64)};
+  input.repeats = input.dims;
+  input.strides = {CreateExpr(64), CreateExpr(1)};
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("LogicalAnd");
+  auto result = perf({input}, {input}, node, perf_res);
+  EXPECT_EQ(result, af::SUCCESS);
+}
+
+TEST_F(UTestAscendcApiPerf, TestBroadcastApiAllowsNullNodeOnSuccess) {
+  att::TensorShapeInfo input;
+  input.data_type = "float16";
+  input.dims = {CreateExpr(64)};
+  input.repeats = input.dims;
+  input.strides = {CreateExpr(1)};
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("Broadcast");
+  auto result = perf({input}, {input}, node, perf_res);
+  EXPECT_EQ(result, af::SUCCESS);
+}
+
+TEST_F(UTestAscendcApiPerf, TestLogicalCommonApiNullNodeErrorDoesNotCrash) {
+  att::TensorShapeInfo input;
+  input.data_type = "invalid_dtype";
+  input.dims = {CreateExpr(32), CreateExpr(64)};
+  input.repeats = input.dims;
+  input.strides = {CreateExpr(64), CreateExpr(1)};
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("LogicalAnd");
+  auto result = perf({input}, {input}, node, perf_res);
+  EXPECT_NE(result, af::SUCCESS);
+}
+
+TEST_F(UTestAscendcApiPerf, TestBroadcastApiNullNodeErrorDoesNotCrash) {
+  att::TensorShapeInfo input;
+  input.data_type = "invalid_dtype";
+  input.dims = {CreateExpr(32), CreateExpr(64)};
+  input.repeats = input.dims;
+  input.strides = {CreateExpr(64), CreateExpr(1)};
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("Broadcast");
+  auto result = perf({input}, {input}, node, perf_res);
+  EXPECT_NE(result, af::SUCCESS);
+}
+
+TEST_F(UTestAscendcApiPerf, TestCompareGeApiInvalidDtypeWarnsAndFallsBack) {
+  att::TensorShapeInfo input;
+  input.data_type = "invalid_dtype";
+  input.dims = {CreateExpr(32), CreateExpr(64)};
+  input.repeats = input.dims;
+  input.strides = {CreateExpr(64), CreateExpr(1)};
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  auto perf = GetPerfFunc("Ge");
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp("Ge", 1, 1);
+  auto result = perf({input, input}, {input}, node, perf_res);
+  EXPECT_EQ(result, af::SUCCESS);
+}
+
 // 测试 Constant API
 TEST_F(UTestAscendcApiPerf, TestConstant) {
   std::vector<att::TensorShapeInfo> input_shapes;

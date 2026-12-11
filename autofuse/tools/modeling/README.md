@@ -1,6 +1,6 @@
 # ATT 建模工具
 
-按模型家族组织工具。[V1](v1/README.md) 尚无经过验证的工具；[v35](v35/README.md) 包含 DMA、NDDMA、MTE2 复算、GetOpHeadCost、Gather 和 IsInf。设计、用例和精简结果见[模型归档](../../att/modeling/README.md)。
+按模型家族组织工具。[V1](v1/README.md) 包含 WhereExtend 尾块调整脚本；[v35](v35/README.md) 包含 DMA、NDDMA、MTE2 复算、GetOpHeadCost、Gather 和 IsInf。设计、用例和精简结果见[模型归档](../../att/modeling/README.md)。
 
 原六组工具整体移入 `v35/`，其中 `op_head_cost` 位于 `v35/common/op_head_cost`。各工程保持完整，NDDMA 预测器使用的模型 JSON 一并保留。CLI 参数、target 和数据格式不变，调用者需更新脚本路径；不保留重复工程或新增平台分派。使用私有构建/输出目录和既有共用设备锁，不复制 CANN、不保存张量转储。
 
@@ -8,7 +8,7 @@
 
 ## 模型与复现入口
 
-新增或修改模型时，设计页应指向具体代码分支、合成用例、采集和拟合脚本。记录 dtype、shape、stride、执行路径、计量口径与所需设备环境。工具入口应能反查设计与输入清单。独立关联训练和留出，报告公式、误差、域外控制和生产默认选解。采样、原始 profiling 和拟合产物写入独立输出目录。
+新增或修改模型时，必须同时归档可执行调整脚本，并在设计页指向具体代码分支、合成用例、采集和拟合脚本；后续调整必须更新并复用该归档脚本。记录 dtype、shape、stride、执行路径、计量口径与所需设备环境。工具入口应能反查设计与输入清单。独立关联训练和留出，报告公式、误差、域外控制和生产默认选解。采样、原始 profiling 和拟合产物写入独立输出目录。
 
 [转置与双缓冲 DMA](v35/dma/README.md#rerun-dma-model)提供一套可执行示例。它按场景校验模型映射，允许替换合成 CSV 和拟合项，并保存环境和输入指纹。同一物理调用路径可以扩展用例。新增物理路径需要对应的采集器。公式 UT、离线复算和真机采集应分别记录覆盖范围。
 
@@ -20,6 +20,7 @@
 
 | API | 脚本入口 | 已注册实验 |
 | --- | --- | --- |
+| [v1 WhereExtend](v1/vector/where_extend/run_models.py) | [`run_models.py`](v1/vector/where_extend/run_models.py) | 尾块公式检查、UT 测量与无系数复算 |
 | [v35 NDDMA](v35/nddma/README.md#batch-models) | [`run_models.py`](v35/nddma/run_models.py) | 23 个实验：Round1–5、dense_padded_2d、padded、lanes、direct_store、same_loop_wide_group、wide_ng2、narrow_source、padded_ng2、稀疏与特化 ND 系列 |
 | [v35 Load](v35/load/README.md) | [`run_models.py`](v35/load/run_models.py) | 21 个实验，覆盖小块、低核单行、稠密、跨距、Compact、FP16 紧密二维与 LoopMode |
 | [v35 Store](v35/store/README.md) | [`run_models.py`](v35/store/run_models.py) | 4 个实验，覆盖小块连续、对齐中等负载、对齐高并发及短行 Compact LoopMode |
