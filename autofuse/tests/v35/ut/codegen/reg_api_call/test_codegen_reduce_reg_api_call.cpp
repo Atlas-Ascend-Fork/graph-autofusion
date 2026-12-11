@@ -1556,7 +1556,8 @@ static void SetReduceKahanTensorLayout(ReduceKahanTestEnv &env) {
 }
 
 // 接线 RegReduceApiCall 并发射 kernel 源文本（attr 经 AscTensor 引用写入节点，此处重新取视图）
-static void EmitReduceKahanSum(const ReduceKahanTestEnv &env, std::string &result) {
+static void EmitReduceKahanSum(const ReduceKahanTestEnv &env, std::string &result,
+                               const std::string &api_name = "ReduceSum") {
   af::AscTensor tensor_x = env.node_x->outputs[0];
   af::AscTensor tensor_y = env.sum_node->outputs[0];
   std::string dtype_name;
@@ -1577,10 +1578,10 @@ static void EmitReduceKahanSum(const ReduceKahanTestEnv &env, std::string &resul
   EXPECT_EQ(env.tpipe->AddTensor(input_tensor), 0);
   EXPECT_EQ(env.tpipe->AddTensor(output_tensor), 0);
 
-  RegReduceApiCall call("ReduceSum");
+  RegReduceApiCall call(api_name);
   ASSERT_EQ(call.CallParseAttr(env.sum_node), af::SUCCESS);
   call.unit = af::ComputeUnit::kUnitVector;
-  call.type = "Sum";
+  call.type = api_name == "ReduceMean" ? "Mean" : "Sum";
   call.node = env.sum_node;
   call.node_name = env.sum_node->GetName();
   y_tensor.write = &call;
@@ -1642,4 +1643,169 @@ TEST_F(RegReduceApicallTest, ReduceSumPaddedInputUsesDeclaredRowStride) {
   EXPECT_NE(padded_offsets, baseline_offsets)
       << "reduce input tile offset must respond to declared (padded) row stride; identical offsets "
          "indicate codegen ignores declared vectorized_strides (compact-layout assumption bug)";
+}
+
+TEST_F(RegReduceApicallTest, ReduceSumArLoopAxisOnlyReducesCurrentRow) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+
+  // AR：z0 是保留的 A 轴且已由当前循环逐行遍历，z2 是归约轴。
+  env.sum_node->attr.sched.loop_axis = env.z0.id;
+  env.current_axis = {env.z0.id};
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  tensor_y.attr.repeats = {env.z0.size, One, One};
+  tensor_y.attr.strides = {One, Zero, Zero};
+  tensor_y.attr.vectorized_strides = {One, Zero};
+
+  std::string result;
+  EmitReduceKahanSum(env, result);
+
+  // 单次归约使用剔除循环轴后的 reduce_a_actual；ReduceInit 仍用完整 first_actual 初始化所有行。
+  EXPECT_NE(result.find("uint32_t first_actual = 1 * z0_actual_size;"), std::string::npos) << result;
+  EXPECT_NE(result.find("uint32_t reduce_a_actual = static_cast<uint32_t>(first_actual / z0_actual_size);"),
+            std::string::npos)
+      << result;
+  EXPECT_NE(result.find(", first_actual, last, last_actual,"), std::string::npos) << result;
+  EXPECT_NE(result.find("uint32_t tmp_reduce_shape[] = {reduce_a_actual, last};"), std::string::npos) << result;
+  const auto api_param = CodegenApiParam::GetNodeApiParam(env.sum_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_NE(CollectInputParamOffsets(api_param).find("z0"), std::string::npos);
+}
+
+TEST_F(RegReduceApicallTest, ReduceSumArMiddleLoopAxisExcludedFromFirstGroup) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+
+  // z0、z1 都是 first 组中的 A 轴，z2 是归约轴；外层循环遍历中间的 z1。
+  env.sum_node->attr.sched.loop_axis = env.z1.id;
+  env.current_axis = {env.z1.id};
+  af::AscTensor tensor_x = env.node_x->outputs[0];
+  tensor_x.attr.vectorized_axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_x.attr.vectorized_strides = {One, One, One};
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  tensor_y.attr.vectorized_axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_y.attr.repeats = {env.z0.size, env.z1.size, One};
+  tensor_y.attr.strides = {One, One, Zero};
+  tensor_y.attr.vectorized_strides = {One, One, Zero};
+
+  std::string result;
+  EmitReduceKahanSum(env, result);
+
+  // first_actual 保留完整 tile，reduce_a_actual 只剔除循环轴 z1；输入偏移仍保留 z1。
+  EXPECT_NE(result.find("uint32_t first_actual = 1 * z0_actual_size * z1_actual_size;"), std::string::npos) << result;
+  EXPECT_NE(result.find("uint32_t reduce_a_actual = static_cast<uint32_t>(first_actual / z1_actual_size);"),
+            std::string::npos)
+      << result;
+  EXPECT_NE(result.find("uint32_t tmp_reduce_shape[] = {reduce_a_actual, last};"), std::string::npos) << result;
+  const auto api_param = CodegenApiParam::GetNodeApiParam(env.sum_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_NE(CollectInputParamOffsets(api_param).find("z1"), std::string::npos);
+}
+
+TEST_F(RegReduceApicallTest, ReduceSumArSkipsSizeOneAxisBeforeLoopAxis) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+
+  // z0 在输入和输出上的 stride 都为 0，应被视为长度为 1 的退化轴并跳过；
+  // 后续 z1 仍属于 first 组，作为循环轴需要从单次 Reduce shape 中剔除。
+  env.sum_node->attr.sched.loop_axis = env.z1.id;
+  env.current_axis = {env.z1.id};
+  af::AscTensor tensor_x = env.node_x->outputs[0];
+  tensor_x.attr.vectorized_axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_x.attr.repeats = {One, env.z1.size, env.z2.size};
+  tensor_x.attr.vectorized_strides = {Zero, One, One};
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  tensor_y.attr.vectorized_axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_y.attr.repeats = {One, env.z1.size, One};
+  tensor_y.attr.strides = {Zero, One, Zero};
+  tensor_y.attr.vectorized_strides = {Zero, One, Zero};
+
+  std::string result;
+  EmitReduceKahanSum(env, result);
+
+  EXPECT_NE(result.find("uint32_t first_actual = 1 * z1_actual_size;"), std::string::npos) << result;
+  EXPECT_NE(result.find("uint32_t reduce_a_actual = static_cast<uint32_t>(first_actual / z1_actual_size);"),
+            std::string::npos)
+      << result;
+  EXPECT_NE(result.find("uint32_t tmp_reduce_shape[] = {reduce_a_actual, last};"), std::string::npos) << result;
+  const auto api_param = CodegenApiParam::GetNodeApiParam(env.sum_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_EQ(api_param->semantic_feature, "AR/ReuseSrc");
+  EXPECT_NE(CollectInputParamOffsets(api_param).find("z1"), std::string::npos);
+}
+
+TEST_F(RegReduceApicallTest, ReduceSumArLoopAxisOutsideFirstGroupKeepsFullShape) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+
+  // z0 是 first 组，z1 从输出 stride 变化处开始属于 last 组；循环 z1 时不能剔除它。
+  env.sum_node->attr.sched.loop_axis = env.z1.id;
+  env.current_axis = {env.z1.id};
+  af::AscTensor tensor_x = env.node_x->outputs[0];
+  tensor_x.attr.vectorized_axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_x.attr.vectorized_strides = {One, One, One};
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  tensor_y.attr.vectorized_axis = {env.z0.id, env.z1.id, env.z2.id};
+  tensor_y.attr.repeats = {env.z0.size, env.z1.size, One};
+  tensor_y.attr.strides = {Zero, One, Zero};
+  tensor_y.attr.vectorized_strides = {Zero, One, Zero};
+
+  std::string result;
+  EmitReduceKahanSum(env, result);
+
+  EXPECT_EQ(result.find("reduce_a_actual"), std::string::npos) << result;
+  EXPECT_NE(result.find("uint32_t tmp_reduce_shape[] = {first_actual, last};"), std::string::npos) << result;
+  const auto api_param = CodegenApiParam::GetNodeApiParam(env.sum_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_NE(CollectInputParamOffsets(api_param).find("z1"), std::string::npos);
+}
+
+TEST_F(RegReduceApicallTest, ReduceRaLoopAxisDoesNotExcludeLoopAxis) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+
+  // 保留 y 的尾轴 stride，使当前路径为 RA；RA 不使用 AR 循环轴剔除逻辑。
+  env.sum_node->attr.sched.loop_axis = env.z0.id;
+  env.current_axis = {env.z0.id};
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  tensor_y.attr.repeats = {One, One, env.z2.size};
+  tensor_y.attr.strides = {Zero, Zero, One};
+  tensor_y.attr.vectorized_strides = {Zero, One};
+
+  std::string result;
+  EmitReduceKahanSum(env, result);
+
+  EXPECT_EQ(result.find("reduce_a_actual"), std::string::npos) << result;
+  EXPECT_NE(result.find("uint32_t tmp_reduce_shape[] = {first_actual, last};"), std::string::npos) << result;
+}
+
+TEST_F(RegReduceApicallTest, ReduceMeanArLoopAxisUsesReducedShapeAndPostProcess) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+
+  env.sum_node->attr.sched.loop_axis = env.z0.id;
+  env.current_axis = {env.z0.id};
+  af::AscTensor tensor_y = env.sum_node->outputs[0];
+  tensor_y.attr.repeats = {env.z0.size, One, One};
+  tensor_y.attr.strides = {One, Zero, Zero};
+  tensor_y.attr.vectorized_strides = {One, Zero};
+
+  std::string result;
+  EmitReduceKahanSum(env, result, "ReduceMean");
+
+  // shape 和 Mean 后处理使用 reduce_a_actual；ReduceInit 保留完整 first_actual 来初始化所有行。
+  EXPECT_NE(result.find("uint32_t first_actual = 1 * z0_actual_size;"), std::string::npos) << result;
+  EXPECT_NE(result.find(", first_actual, last, last_actual,"), std::string::npos) << result;
+  const auto reduced_dim = result.find("reduce_dim_a = reduce_a_actual;");
+  ASSERT_NE(reduced_dim, std::string::npos) << result;
+  EXPECT_EQ(result.find("reduce_dim_a = first_actual;"), std::string::npos)
+      << "Mean should use the per-loop reduction size directly";
+  EXPECT_NE(result.find("SizeAlign(reduce_dim_a"), std::string::npos) << result;
+  EXPECT_NE(result.find("uint32_t tmp_reduce_shape[] = {reduce_a_actual, last};"), std::string::npos) << result;
 }

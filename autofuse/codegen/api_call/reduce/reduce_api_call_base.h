@@ -65,7 +65,8 @@ void ReduceMeanCodeGen(std::string &dtype_name, const TPipe &tpipe, const Tensor
 void ReduceInitCodeGen(const Tensor &x, const Tensor &y, const int &type_value, std::vector<std::string> &lines,
                        const TPipe &tpipe, const std::string &dtype_name,
                        const std::string &x_name_after_reinterpret = "");
-void ReduceDimACodeGen(const Tensor &x, const std::string &apiName, std::vector<std::string> &lines);
+void ReduceDimACodeGen(const Tensor &x, const std::string &apiName, std::vector<std::string> &lines,
+                       const std::string &ar_reduce_dim = "first_actual");
 Status GetDtypeNameForReduce(const std::string &api_name, const Tensor &x, const Tensor &y, std::string &dtype_name);
 void GenAccumulatedOffsetDeclForArgmax(const std::string &api_name, const Tensor &x, const Tensor &y,
                                        const TPipe &tpipe, std::vector<std::string> &lines);

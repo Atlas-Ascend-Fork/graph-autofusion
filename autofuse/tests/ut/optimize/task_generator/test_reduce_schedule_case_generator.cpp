@@ -1680,4 +1680,80 @@ TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormRecompute_NestedForkResid
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kCommon));
   EXPECT_TRUE(HasReduceTemplateType(tasks, ReduceTemplateType::kAllLoad));
 }
+
+// 在已登记循环轴的 builder 上补齐 norm 环(mean/var 两个 reduce 的输入均为 fp32 [轴0, 轴1], 规约轴 1):
+//   load0 ──► mean ──► center = load1 - mean ──► a = abs ──► sq = a * a ──► var ──┐
+//                                       └──► z = relu ──► merge = z * var ◄────────┘ ──► store ──► output
+void AddNormRecomputeScoreBody(AscGraphBuilder &builder) {
+  builder.Data("data0", 0)
+      .Load("load0", "data0")
+      .Sum("mean", "load0", {1})
+      .Data("data1", 1)
+      .Load("load1", "data1")
+      .Sub("center", "load1", "mean")
+      .Abs("a", "center")
+      .Mul("sq", "a", "a")
+      .Sum("var", "sq", {1})
+      .Relu("z", "center")
+      .Mul("merge", "z", "var")
+      .Store("store", "merge")
+      .Output("output", "store", 0);
+}
+
+// 强制选择条件里的字节数(元素数 * sizeof(dtype))必须按 64 位相乘: 输入 fp32 [256, 2^21] 时张量为
+// 2^29 元素(2 GiB), 发射成 `536870912 * 4` 则两个 int 字面量相乘溢出 int32, host 侧编译带 -Werror
+// (含 -Woverflow)直接报错, 整图编译失败; 放行后也是未定义行为, 条件恒假使强制选择静默失效。
+// dtype 字面量带 LL 后缀后乘法提升为 64 位, 条件按真值求值为 1
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormRecompute_ScoreFuncMultipliesBytesInInt64) {
+  AscGraphBuilder builder("reduce_norm_recompute_score_int64_bytes");
+  builder.Loops({Sym(256), Sym(2097152)});
+  AddNormRecomputeScoreBody(builder);
+  auto graph = builder.Build();
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+
+  const ScheduleTask *recompute_task =
+      FindTaskBySemanticName(tasks, ascgen_utils::template_semantic::kReduceNormRecompute);
+  ASSERT_NE(recompute_task, nullptr);
+  // 重计算图的每个 reduce 各产生一个条件: R 轴 2^21 > 6655, 张量 2^21 * 256 = 2^29 元素, R 轴 2^21 * 4 字节 < 192 MiB
+  const std::string condition =
+      "(2097152 > 6655LL) && (536870912 * 4LL >= 100663296LL) && (2097152 * 4LL < 201326592LL)";
+  const std::string expected =
+      "int32_t CalcScore(const AutofuseTilingData &tiling_data) {\n"
+      "  return (" +
+      condition + " && " + condition + " && " + condition + ") ? 1 : 0;\n}\n";
+  EXPECT_EQ(recompute_task->score_func, expected);
+}
+
+// 动态 R 轴: 元素数取本组 tiling data 的运行期值(static_cast<int64_t>), 字节数同样带 LL 后缀按 64 位
+// 相乘; 条件含动态轴时才绑定组 tiling data(全常量的上一用例不绑定)
+TEST_F(ReduceScheduleCaseGeneratorTest, TestReduce_NormRecompute_ScoreFuncDynamicAxisSizeUsesInt64Bytes) {
+  AscGraphBuilder builder("reduce_norm_recompute_score_dynamic_r");
+  const af::Expression r_size = builder.SizeVar("ks_r");
+  builder.Loops({Sym(256), r_size});
+  AddNormRecomputeScoreBody(builder);
+  auto graph = builder.Build();
+  std::vector<ScheduleTask> tasks;
+  ReducePartitionCaseGenerator generator;
+  OptimizerOptions options;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, options), af::SUCCESS);
+
+  const ScheduleTask *recompute_task =
+      FindTaskBySemanticName(tasks, ascgen_utils::template_semantic::kReduceNormRecompute);
+  ASSERT_NE(recompute_task, nullptr);
+  const std::string condition =
+      "(static_cast<int64_t>(t.ks_r) > 6655LL) && "
+      "((256 * static_cast<int64_t>(t.ks_r)) * 4LL >= 100663296LL) && "
+      "(static_cast<int64_t>(t.ks_r) * 4LL < 201326592LL)";
+  const std::string expected =
+      "int32_t CalcScore(const AutofuseTilingData &tiling_data) {\n"
+      "  const auto &t = tiling_data." +
+      std::string(ascgen_utils::kGroupTilingDataPlaceholder) +
+      ";\n"
+      "  return (" +
+      condition + " && " + condition + " && " + condition + ") ? 1 : 0;\n}\n";
+  EXPECT_EQ(recompute_task->score_func, expected);
+}
 }  // namespace schedule

@@ -2450,6 +2450,43 @@ const std::vector<int64_t> kSmallPlaneTableStrides = {1L, 100L, 20L, 5L};
 // 0136 形态 [1,51,51,20] f32 沿 dim1 归约：尾轴口径 5×80+32K≈33KB 判可行，平面口径
 // 5×208080+32K≈1.07MB 判不可行；同一张表沿尾轴归约仍按尾轴计（可行）；小表平面可行。
 // index 源头收敛，SK 窗口触发器不命中——中间轴归约形态此前无任何触发器可用。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkMaterializeRedirectRequiredDetectsBroadcastNonInlinableIndex) {
+  af::AscGraph graph("sk_materialize_redirect_ut");
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  AddPlaneGather(graph, kSmallPlaneTableSizes, kSmallPlaneTableStrides, indirect_load);
+  const auto bc = graph.FindNode("index_broadcast");
+  const auto table_load = graph.FindNode("table_load");
+  const auto il = graph.FindNode("indirect_load");
+  ASSERT_NE(bc, nullptr);
+  ASSERT_NE(table_load, nullptr);
+  ASSERT_NE(il, nullptr);
+  EXPECT_TRUE(optimize::indirect_load_detail::IsSimtIndexNodeInlinable(table_load));
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSimtIndexNodeInlinable(bc));
+  const auto &bc_view = bc->outputs()[0]->attr;
+  af::ascir_op::Fmod fmod("materialize_fmod");
+  SetNodeView(fmod, af::DT_INT32, bc_view.axis, bc_view.repeats, bc_view.strides);
+  SetVectorApi(fmod);
+  graph.AddNode(fmod);
+  const auto fmod_node = graph.FindNode("materialize_fmod");
+  ASSERT_NE(fmod_node, nullptr);
+  ASSERT_EQ(af::GraphUtils::AddEdge(bc->GetOutDataAnchor(0UL), fmod_node->GetInDataAnchor(0UL)), ge::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(table_load->GetOutDataAnchor(0UL), fmod_node->GetInDataAnchor(1UL)),
+            ge::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::ReplaceEdgeSrc(bc->GetOutDataAnchor(0UL), il->GetInDataAnchor(1UL),
+                                           fmod_node->GetOutDataAnchor(0UL)),
+            ge::GRAPH_SUCCESS);
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSimtIndexNodeInlinable(fmod_node));
+  EXPECT_TRUE(optimize::indirect_load_detail::IsSkMaterializeRedirectRequired(il));
+
+  af::AscGraph norm_graph("sk_materialize_redirect_norm_ut");
+  af::ascir_op::IndirectLoad norm_il("indirect_load");
+  const auto norm_view = AddPlaneGather(norm_graph, kSmallPlaneTableSizes, kSmallPlaneTableStrides, norm_il);
+  AddPlaneReduceTail(norm_il.y, norm_view, 1UL);
+  const auto norm_il_node = norm_graph.FindNode("indirect_load");
+  ASSERT_NE(norm_il_node, nullptr);
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSkMaterializeRedirectRequired(norm_il_node));
+}
+
 TEST(IndirectLoadScheduleCaseGeneratorTest, SimtUbInfeasibleCountsBoundaryPlaneForMiddleAxisReduce) {
   PlatformContextReset platform_reset;
   SetBoundaryPlanePlatform(256 * 1024);

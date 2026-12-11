@@ -570,10 +570,11 @@ void ReduceInitCodeGen(const Tensor &x, const Tensor &y, const int &type_value, 
   return;
 }
 
-void ReduceDimACodeGen(const Tensor &x, const std::string &apiName, std::vector<std::string> &lines) {
+void ReduceDimACodeGen(const Tensor &x, const std::string &apiName, std::vector<std::string> &lines,
+                       const std::string &ar_reduce_dim) {
   if (apiName == "ReduceMean") {
     if (x.isAr) {
-      lines.emplace_back("reduce_dim_a = first_actual;\n");
+      lines.emplace_back("reduce_dim_a = " + ar_reduce_dim + ";\n");
     } else {
       lines.emplace_back("reduce_dim_a = last_actual;\n");
     }

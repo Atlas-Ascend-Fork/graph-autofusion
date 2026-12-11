@@ -706,6 +706,19 @@ af::Status ApplyGraphPassGroup(af::AscGraph &graph, const IndirectLoadGroup &gro
     for (size_t index = 1UL; index < members.size(); ++index) {
       GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetSimtFusedMemberEmitted(members[index]));
     }
+    // [SIMT 融合组·primary 先于成员] 仅 L3 UB 归并时判定（register_merge 此时已是降级后的终值，
+    // PlanSimtEmission 之后；L2 成员 value 不落 UB，不受影响）。只给"下游链上有不依赖 primary 的
+    // 真读者"的成员加边（per-member），无风险成员的 branch_width 不受扰动。
+    if (!merge_info.register_merge) {
+      const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+      if (!risky.empty()) {
+        size_t added = 0UL;
+        GE_ASSERT_SUCCESS(AddPrimaryFirstControlEdges(members, risky, added));
+        if (added > 0UL) {
+          GE_ASSERT_SUCCESS(ScheduleUtils::TopologicalSorting(graph));
+        }
+      }
+    }
   }
   return af::SUCCESS;
 }

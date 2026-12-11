@@ -289,5 +289,67 @@ bool IsGroupUbAbsoluteDoomed(const std::vector<af::AscNodePtr> &members) {
   }
   return kIndirectLoadUbReservedBytes + static_cast<int64_t>(members.size()) * 32L > ub_size;
 }
+namespace {
+// Whether the IL downstream data closure still contains a Reduce. The materialize redirect only
+// targets the plain "gather -> (elementwise) -> store" shape; if a Reduce remains downstream (even
+// when a non-whitelist node such as Transpose/Concat makes IsNormRegionDag false) the segmented
+// SIMT gather would need PartitionNormReduceBoundaries, which the materialize branch does not run.
+bool HasDownstreamReduce(const af::AscNodePtr &indirect_load) {
+  std::vector<af::AscNodePtr> pending;
+  NodeSet visited;
+  for (const auto &consumer : indirect_load->GetOutDataNodes()) {
+    pending.emplace_back(std::dynamic_pointer_cast<af::AscNode>(consumer));
+  }
+  while (!pending.empty()) {
+    const af::AscNodePtr node = pending.back();
+    pending.pop_back();
+    if (node == nullptr || !visited.emplace(node.get()).second) {
+      continue;
+    }
+    if (node->attr.api.compute_type == af::ComputeType::kComputeReduce) {
+      return true;
+    }
+    for (const auto &consumer : node->GetOutDataNodes()) {
+      pending.emplace_back(std::dynamic_pointer_cast<af::AscNode>(consumer));
+    }
+  }
+  return false;
+}
+}  // namespace
+
+bool IsSkMaterializeRedirectRequired(const af::AscNodePtr &indirect_load) {
+  if (HasDownstreamReduce(indirect_load)) {
+    return false;
+  }
+  auto index_has_non_emittable = [&]() {
+    NodeSet visited;
+    std::vector<af::AscNodePtr> pending;
+    pending.emplace_back(
+        ascgen_utils::indirect_load::GetInputProducer(indirect_load, ascgen_utils::indirect_load::kIndexTensorIndex));
+    while (!pending.empty()) {
+      const af::AscNodePtr node = pending.back();
+      pending.pop_back();
+      if (node == nullptr || !visited.emplace(node.get()).second) {
+        continue;
+      }
+      if (af::ops::IsOps<af::ascir_op::Data>(node)) {
+        continue;
+      }
+      if (!IsSimtIndexNodeInlinable(node)) {
+        return true;
+      }
+      for (size_t input_idx = 0UL; input_idx < node->inputs.Size(); ++input_idx) {
+        pending.emplace_back(ascgen_utils::indirect_load::GetInputProducer(node, input_idx));
+      }
+    }
+    return false;
+  };
+  NodeSet broadcast_visited;
+  return HasBroadcastMultiInputNode(ascgen_utils::indirect_load::GetInputProducer(
+                                        indirect_load, ascgen_utils::indirect_load::kIndexTensorIndex),
+                                    broadcast_visited) &&
+         index_has_non_emittable();
+}
+
 }  // namespace indirect_load_detail
 }  // namespace optimize

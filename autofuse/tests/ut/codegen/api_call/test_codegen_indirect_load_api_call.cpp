@@ -24,7 +24,10 @@
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "graph/utils/graph_utils.h"
 #include "indirect_load_utils.h"
+#include "task_generator/indirect_load/indirect_load_simt_emission.h"
+#include "buffer_allocate/buf_que_allocator.h"
 #include "platform_context.h"
+#include "schedule_utils.h"
 #include "runtime_stub.h"
 #include "utils/api_call_factory.h"
 #include "v35/ascir/generator/v2_ascir_codegen_impl.h"
@@ -4742,6 +4745,426 @@ TEST_F(IndirectLoadConstructFromNodesTest, DeclaresSimtFusedUbMergeGroupInLoopBo
   ApiCall *member_call = FindCallByNodeName(kernel.root_loop, "indirect_load1");
   ASSERT_NE(member_call, nullptr);
   EXPECT_TRUE(member_call->skip_api_emit);
+}
+
+// ======================== SIMT 融合组·primary 先于成员（控制边，per-member）========================
+// 调度后节点序里成员可排在 primary 之前，而成员 body 只输出注释、加载全在 primary 的 fused 调用——
+// 成员在前即其下游消费者先于加载执行（先读后写）。方案：只给"下游链上有不依赖 primary 的真读者"
+// 的成员加 primary→member 控制边。以下用例把拓扑序在后的 indirect_load1 设为唯一 primary，
+// indirect_load0 成为"排在 primary 之前的成员"（members 下标 1）。
+
+void BuildMemberBeforePrimaryGraph(ILTestGraph &g) {
+  BuildSimtFusedGroupGraph(g, true);
+  AnnotateSimtFusedUbMergeGroupTemplate(g);
+  for (const char *name : {"indirect_load0", "indirect_load1"}) {
+    ASSERT_EQ(SetTemplateRole(g.graph.FindNode(name), TemplateRole::kSimtOp), af::SUCCESS);
+  }
+  auto old_primary = g.graph.FindNode("indirect_load0");
+  ASSERT_NE(old_primary, nullptr);
+  ASSERT_TRUE(old_primary->GetOpDesc()->SetExtAttr("af.internal.indirect_load.simt_fused_primary", false));
+  ASSERT_EQ(SetSimtFusedMemberEmitted(old_primary), af::SUCCESS);
+  auto new_primary = g.graph.FindNode("indirect_load1");
+  ASSERT_NE(new_primary, nullptr);
+  ASSERT_EQ(SetSimtFusedPrimary(new_primary, {"indirect_load1", "indirect_load0"}), af::SUCCESS);
+  SimtFusedMergeInfo merge_info;
+  merge_info.member_count = 2U;
+  ASSERT_EQ(SetSimtFusedMergeInfo(new_primary, merge_info), af::SUCCESS);
+  auto set_ub_buf = [&g](const char *name, int64_t buf_id) {
+    auto node = g.graph.FindNode(name);
+    ASSERT_NE(node, nullptr);
+    node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+    node->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareUB;
+    node->outputs[0].attr.mem.position = af::Position::kPositionVecCalc;
+    node->outputs[0].attr.que.id = af::kIdNone;
+    node->outputs[0].attr.buf.id = buf_id;
+    node->outputs[0].attr.opt.merge_scope = af::kIdNone;
+  };
+  set_ub_buf("indirect_load0", 0);
+  set_ub_buf("indirect_load1", 1);
+}
+
+// 在 src → dst.in[dst_in_index] 的数据边上插入 unary 算子 op：
+//   op.in0 ← src，dst.in[dst_in_index] ← op。kind: "Add"（in1 接 scalar_name）/ "Transpose" / "Broadcast"。
+// 接线统一用 GraphUtils::ReplaceEdgeSrc + AddEdge（与本文件既有用例同法），构造完做拓扑排序。
+af::AscNodePtr InsertUnaryOnEdge(ILTestGraph &g, const char *src, const char *dst, int64_t dst_in_index,
+                                 const char *op_name, const char *kind, const char *scalar_name = nullptr) {
+  const auto &src_node = g.graph.FindNode(src);
+  const auto &dst_node = g.graph.FindNode(dst);
+  EXPECT_NE(src_node, nullptr);
+  EXPECT_NE(dst_node, nullptr);
+  if (std::string(kind) == "Transpose") {
+    Transpose op(op_name);
+    g.graph.AddNode(op);
+  } else if (std::string(kind) == "Broadcast") {
+    Broadcast op(op_name);
+    g.graph.AddNode(op);
+  } else {
+    Add op(op_name);
+    g.graph.AddNode(op);
+  }
+  const auto node = g.graph.FindNode(op_name);
+  EXPECT_NE(node, nullptr);
+  if (node == nullptr || src_node == nullptr || dst_node == nullptr) {
+    return nullptr;
+  }
+  // op.in0 ← src（先建这条，ReplaceEdgeSrc 只改 dst 那头的源，不给 op 接输入）
+  EXPECT_EQ(af::GraphUtils::AddEdge(src_node->GetOutDataAnchor(0), node->GetInDataAnchor(0)), af::SUCCESS);
+  if (std::string(kind) == "Add" && scalar_name != nullptr) {
+    const auto &scalar_node = g.graph.FindNode(scalar_name);
+    EXPECT_NE(scalar_node, nullptr);
+    if (scalar_node != nullptr) {
+      EXPECT_EQ(af::GraphUtils::AddEdge(scalar_node->GetOutDataAnchor(0), node->GetInDataAnchor(1)), af::SUCCESS);
+    }
+  }
+  // ReplaceEdgeSrc: dst.in[dst_in_index] 从 src 改接 op —— 它会把 op.in0 连到 src.out0
+  EXPECT_EQ(af::GraphUtils::ReplaceEdgeSrc(src_node->GetOutDataAnchor(0), dst_node->GetInDataAnchor(dst_in_index),
+                                           node->GetOutDataAnchor(0)),
+            af::SUCCESS);
+  node->attr.sched.axis = src_node->attr.sched.axis;
+  node->outputs[0].attr = src_node->outputs[0].attr;
+  EXPECT_EQ(af::AscGraphUtils::GetComputeGraph(g.graph)->TopologicalSorting(), af::SUCCESS);
+  return node;
+}
+
+// [primary, member...]，按 SetSimtFusedPrimary 的名表顺序。
+std::vector<af::AscNodePtr> GetFusedMembers(const af::AscGraph &graph) {
+  std::vector<af::AscNodePtr> members;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (!af::ops::IsOps<af::ascir_op::IndirectLoad>(node) || !ascgen_utils::indirect_load::IsSimtFusedPrimary(node)) {
+      continue;
+    }
+    members.emplace_back(node);
+    for (const auto &name : ascgen_utils::indirect_load::GetSimtFusedMemberNames(node)) {
+      if (name == node->GetName()) {
+        continue;
+      }
+      members.emplace_back(std::dynamic_pointer_cast<af::AscNode>(graph.FindNode(name.c_str())));
+    }
+    break;
+  }
+  return members;
+}
+
+using optimize::indirect_load_detail::AddPrimaryFirstControlEdges;
+using optimize::indirect_load_detail::FindMembersNeedingPrimaryFirstEdge;
+
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_NoEdge_MemberDirectToMerge) {
+  ILTestGraph g("pfe_direct");
+  BuildMemberBeforePrimaryGraph(g);
+  const auto members = GetFusedMembers(g.graph);
+  ASSERT_EQ(members.size(), 2UL);
+  // 成员输出直接进归并节点（依赖 primary 和 member 两者）：纯 member 分支为空，不加边。
+  const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+  EXPECT_TRUE(risky.empty());
+  size_t added = 0UL;
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, risky, added), af::SUCCESS);
+  EXPECT_EQ(added, 0UL);
+}
+
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_ElementwiseOnMemberBranch) {
+  ILTestGraph g("pfe_elewise");
+  BuildMemberBeforePrimaryGraph(g);
+  Scalar scalar_c("scalar_c", g.graph);
+  scalar_c.ir_attr.SetValue("1.0");
+  scalar_c.y.dtype = af::DT_FLOAT16;
+  ASSERT_NE(InsertUnaryOnEdge(g, "indirect_load0", "merge_add", 0, "member_add", "Add", "scalar_c"), nullptr);
+  const auto members = GetFusedMembers(g.graph);
+  ASSERT_EQ(members.size(), 2UL);
+  const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+  // member_add 只依赖成员与常量，不依赖 primary → 真读者，命中成员下标 1。
+  ASSERT_EQ(risky.size(), 1UL);
+  EXPECT_EQ(risky[0], 1UL);
+  EXPECT_EQ(members[1]->GetInControlNodesSize(), 0U);
+  size_t added = 0UL;
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, risky, added), af::SUCCESS);
+  EXPECT_EQ(added, 1UL);
+  EXPECT_EQ(members[1]->GetInControlNodesSize(), 1U);
+  ASSERT_EQ(optimize::ScheduleUtils::TopologicalSorting(g.graph), af::SUCCESS);
+  // primary 排到成员之前。
+  int primary_pos = -1;
+  int member_pos = -1;
+  int pos = 0;
+  for (const auto &node : g.graph.GetAllNodes()) {
+    if (node->GetName() == members[0]->GetName()) {
+      primary_pos = pos;
+    }
+    if (node->GetName() == members[1]->GetName()) {
+      member_pos = pos;
+    }
+    ++pos;
+  }
+  EXPECT_GE(primary_pos, 0);
+  EXPECT_GE(member_pos, 0);
+  EXPECT_LT(primary_pos, member_pos);
+}
+
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_TransposeOnMemberBranch) {
+  ILTestGraph g("pfe_transpose");
+  BuildMemberBeforePrimaryGraph(g);
+  ASSERT_NE(InsertUnaryOnEdge(g, "indirect_load0", "merge_add", 0, "member_transpose", "Transpose"), nullptr);
+  const auto members = GetFusedMembers(g.graph);
+  // Transpose 在 L3 发 ConfusionTranspose，读成员 UB → 真读者。
+  const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+  ASSERT_EQ(risky.size(), 1UL);
+  EXPECT_EQ(risky[0], 1UL);
+}
+
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_TensorBroadcastOnMemberBranch) {
+  ILTestGraph g("pfe_brc");
+  BuildMemberBeforePrimaryGraph(g);
+  ASSERT_NE(InsertUnaryOnEdge(g, "indirect_load0", "merge_add", 0, "member_brc", "Broadcast"), nullptr);
+  const auto members = GetFusedMembers(g.graph);
+  // Broadcast 输入是真张量（成员输出）：走 BroadcastScalar else 分支 GetValue(0)，读 UB → 真读者。
+  const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+  ASSERT_EQ(risky.size(), 1UL);
+  EXPECT_EQ(risky[0], 1UL);
+}
+
+// 环防护：成员沿数据边可达 primary 时跳过加边（否则成环）。构造链式 gather：
+// primary(indirect_load1) 的 value 输入改接成员(indirect_load0) 的输出。
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_CycleGuard_SkipsReachableMember) {
+  ILTestGraph g("pfe_cycle");
+  BuildMemberBeforePrimaryGraph(g);
+  const auto members = GetFusedMembers(g.graph);
+  ASSERT_EQ(members.size(), 2UL);
+  // primary 的 x1 原接 x_load1；改成接成员输出，使成员 → primary 有数据路径
+  const auto &primary = members[0];
+  const auto &member = members[1];
+  const auto old_src = primary->GetInDataAnchor(0)->GetPeerOutAnchor()->GetOwnerNodeBarePtr();
+  ASSERT_NE(old_src, nullptr);
+  EXPECT_EQ(af::GraphUtils::ReplaceEdgeSrc(old_src->GetOutDataAnchor(0), primary->GetInDataAnchor(0),
+                                           member->GetOutDataAnchor(0)),
+            af::SUCCESS);
+  EXPECT_EQ(af::AscGraphUtils::GetComputeGraph(g.graph)->TopologicalSorting(), af::SUCCESS);
+  // 成员下游（merge_add、primary）都数据可达 primary：无风险；即便强行传入，环防护也跳过
+  const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+  EXPECT_TRUE(risky.empty());
+  size_t added = 0UL;
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, {1UL}, added), af::SUCCESS);
+  EXPECT_EQ(added, 0UL);
+  EXPECT_EQ(member->GetInControlNodesSize(), 0U);
+}
+
+// ======================== 定时炸弹回归：控制边能否活过 BufQueAllocator 的优先级排序 ========================
+// TopoSortByLoadPriority 末尾是 nodes_.sort(func) 的普通排序：IsLoad 且出度==1 的节点进 priority，
+// 排在非 priority 节点之前。primary 出度>1 时不进 priority、成员出度 1 进 priority → 成员被浮到
+// primary 之前，加边后的顺序被抹掉。0294 里两路出度都是 1 走 op-id 比较才碰巧没翻。
+// 本用例构造 primary 扇出（出度 2），走完整 AllocateWithinGroup 链路断言最终顺序。
+
+// primary(indirect_load1) 的输出再接一个消费者，使出度 = 2
+void MakePrimaryFanOut(ILTestGraph &g) {
+  // TopoSortByLoadPriority 只认 IsLoad(compute_type==kComputeLoad)。真实流水线由
+  // ascgraph_info_complete 填，fixture 须显式设，否则 IL 不进 priority、测不到翻序路径。
+  for (const char *name : {"indirect_load0", "indirect_load1"}) {
+    g.graph.FindNode(name)->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  }
+  Abs fanout_abs("fanout_abs");
+  g.graph.AddNode(fanout_abs);
+  const auto &primary = g.graph.FindNode("indirect_load1");
+  ASSERT_NE(primary, nullptr);
+  EXPECT_EQ(af::GraphUtils::AddEdge(primary->GetOutDataAnchor(0), g.graph.FindNode("fanout_abs")->GetInDataAnchor(0)),
+            af::SUCCESS);
+  g.graph.FindNode("fanout_abs")->attr.sched.axis = primary->attr.sched.axis;
+  g.graph.FindNode("fanout_abs")->outputs[0].attr = primary->outputs[0].attr;
+  EXPECT_EQ(af::AscGraphUtils::GetComputeGraph(g.graph)->TopologicalSorting(), af::SUCCESS);
+}
+
+// 方案 B 回归：primary 扇出（出度 2）+ 成员出度 1。TopoSortByLoadPriority 的 func 是普通 sort，
+// 修复前成员进 priority、扇出 primary 不进 → 成员浮到 primary 前，控制边被抹掉。方案 B 让
+// IsSimtFusedMemberEmitted 的成员不进 priority，顺序保持。
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_LoadPriorityKeepsFanoutPrimaryFirst) {
+  ILTestGraph g("pfe_fanout_probe");
+  BuildMemberBeforePrimaryGraph(g);
+  Scalar scalar_c("scalar_c", g.graph);
+  scalar_c.ir_attr.SetValue("1.0");
+  scalar_c.y.dtype = af::DT_FLOAT16;
+  ASSERT_NE(InsertUnaryOnEdge(g, "indirect_load0", "merge_add", 0, "member_add", "Add", "scalar_c"), nullptr);
+  MakePrimaryFanOut(g);
+  EXPECT_EQ(g.graph.FindNode("indirect_load1")->GetOutDataNodesSize(), 2U);
+  EXPECT_EQ(g.graph.FindNode("indirect_load0")->GetOutDataNodesSize(), 1U);
+  // 先加边把 primary 排到前面
+  const auto members = GetFusedMembers(g.graph);
+  size_t added = 0UL;
+  ASSERT_EQ(AddPrimaryFirstControlEdges(members, {1UL}, added), af::SUCCESS);
+  ASSERT_EQ(added, 1UL);
+  ASSERT_EQ(optimize::ScheduleUtils::TopologicalSorting(g.graph), af::SUCCESS);
+  auto order = [&g](const char *a, const char *b) {
+    int pa = -1;
+    int pb = -1;
+    int pos = 0;
+    for (const auto &node : g.graph.GetAllNodes()) {
+      if (node->GetName() == a) pa = pos;
+      if (node->GetName() == b) pb = pos;
+      ++pos;
+    }
+    return pa < pb;
+  };
+  EXPECT_TRUE(order("indirect_load1", "indirect_load0")) << "control edge did not move primary first";
+  // 方案 B：SIMT 融合组成员不参与 LoadPriority 浮起——控制边给的顺序必须活过这一步。
+  // 修复前这里会翻（成员出度 1 进 priority、扇出 primary 不进 → 成员浮到前面）。
+  EXPECT_EQ(optimize::BufQueAllocator::TopoSortByLoadPriority(g.graph), af::SUCCESS);
+  EXPECT_TRUE(order("indirect_load1", "indirect_load0"))
+      << "control edge lost: TopoSortByLoadPriority floated member before fanout primary";
+}
+
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_SurvivesBufQueLoadPrioritySort) {
+  ILTestGraph g("pfe_bufq_fanout");
+  BuildMemberBeforePrimaryGraph(g);
+  Scalar scalar_c("scalar_c", g.graph);
+  scalar_c.ir_attr.SetValue("1.0");
+  scalar_c.y.dtype = af::DT_FLOAT16;
+  ASSERT_NE(InsertUnaryOnEdge(g, "indirect_load0", "merge_add", 0, "member_add", "Add", "scalar_c"), nullptr);
+  MakePrimaryFanOut(g);
+  ASSERT_EQ(g.graph.FindNode("indirect_load1")->GetOutDataNodesSize(), 2U);
+  ASSERT_EQ(g.graph.FindNode("indirect_load0")->GetOutDataNodesSize(), 1U);
+  const auto members = GetFusedMembers(g.graph);
+  ASSERT_EQ(members.size(), 2UL);
+  const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+  ASSERT_EQ(risky.size(), 1UL);
+  size_t added = 0UL;
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, risky, added), af::SUCCESS);
+  ASSERT_EQ(added, 1UL);
+  ASSERT_EQ(optimize::ScheduleUtils::TopologicalSorting(g.graph), af::SUCCESS);
+  auto order = [&g](const char *a, const char *b) {
+    int pa = -1;
+    int pb = -1;
+    int pos = 0;
+    for (const auto &node : g.graph.GetAllNodes()) {
+      if (node->GetName() == a) pa = pos;
+      if (node->GetName() == b) pb = pos;
+      ++pos;
+    }
+    return pa < pb;
+  };
+  // 拓扑排序后 primary 在前（控制边生效）
+  EXPECT_TRUE(order("indirect_load1", "indirect_load0"));
+  // 走 BufQueAllocator 的 load-priority 排序——这是 codegen 前的最后一刀
+  EXPECT_EQ(optimize::BufQueAllocator::TopoSortByLoadPriority(g.graph), af::SUCCESS);
+  // 回归点：控制边必须活过这一步
+  EXPECT_TRUE(order("indirect_load1", "indirect_load0"))
+      << "control edge lost after TopoSortByLoadPriority: member floated before primary";
+}
+
+// ======================== codegen 断言：offset 透传 与 早位声明去重 ========================
+
+// 成员 value 输入的 Load 带非零 offset 时，FusedCtx.in{k} 发射为 ((__gm__ T *)X.GetPhyAddr() + off)——
+// 先转元素指针再相加（offset 为线性元素偏移，与单 gather 路径同契约），不得加在字节地址上。
+TEST_F(IndirectLoadConstructFromNodesTest, FusedInputOffset_EmittedOnElementPointer) {
+  ILTestGraph g("fused_off_nonzero");
+  BuildSimtFusedGroupGraph(g, true);
+  AnnotateSimtFusedUbMergeGroupTemplate(g);
+  // 成员 indirect_load1 的 value 输入是 x_load1；给它一个非零 offset
+  auto x_load1 = g.graph.FindNode("x_load1");
+  ASSERT_NE(x_load1, nullptr);
+  ASSERT_EQ(dynamic_cast<Load::AscLoadIrAttrDef &>(*x_load1->attr.ir_attr).SetOffset(af::Symbol(8580L)), af::SUCCESS);
+  Kernel kernel("fused_off_nonzero");
+  std::string generated;
+  ASSERT_EQ(ParseGraphAndGenerateLoop(g, {"x0", "x1", "idx0", "idx1"}, kernel, generated), af::SUCCESS);
+  const auto fctx = generated.find("FusedCtx");
+  ASSERT_NE(fctx, std::string::npos);
+  // 成员那路：先转元素指针再加 offset（与单 gather GeneratesSimtInputPtrWithViewOffsetFromBoundaryLoad 同形）
+  const std::string expect = "(__gm__ half *)global_6.GetPhyAddr() + static_cast<uint64_t>(8580)";
+  EXPECT_NE(generated.find(expect, fctx), std::string::npos)
+      << "member FusedCtx.in1 must carry element-pointer offset:\n"
+      << generated.substr(fctx, 500);
+  // 不得出现"先加后转"的字节地址形态
+  EXPECT_EQ(generated.find("GetPhyAddr() + static_cast<uint64_t>(8580))", fctx), std::string::npos);
+}
+
+// 所有 Load offset 为 0 时，FusedCtx.in{k} 与改动前逐字节一致：(__gm__ half *)X.GetPhyAddr()，无括号包着加法。
+TEST_F(IndirectLoadConstructFromNodesTest, FusedInputOffset_ZeroOffsetUnchanged) {
+  ILTestGraph g("fused_off_zero");
+  BuildSimtFusedGroupGraph(g, true);
+  AnnotateSimtFusedUbMergeGroupTemplate(g);
+  Kernel kernel("fused_off_zero");
+  std::string generated;
+  ASSERT_EQ(ParseGraphAndGenerateLoop(g, {"x0", "x1", "idx0", "idx1"}, kernel, generated), af::SUCCESS);
+  const auto fctx = generated.find("FusedCtx");
+  ASSERT_NE(fctx, std::string::npos);
+  // 无 "+ offset" 后缀，无 "(GetPhyAddr() + …)" 字节地址形态
+  EXPECT_EQ(generated.find("GetPhyAddr() +", fctx), std::string::npos);
+  EXPECT_EQ(generated.find("GetPhyAddr() + static_cast", fctx), std::string::npos);
+  EXPECT_NE(generated.find("(__gm__ half *)", fctx), std::string::npos);
+}
+
+// 成员排在 primary 之前时的行为契约：成员输出声明只出现一次、且早于 fused 调用。
+// 本 fixture 下成员与 primary 同嵌套于子 loop，声明可能由祖先 cross-loop（#2914）或早位自声明
+// （本 PR）两条路径之一承担——两者互斥且都保证"一次且早于 fused"，不绑定具体路径。
+TEST_F(IndirectLoadConstructFromNodesTest, EarlierMemberOutput_DeclaredOnceBeforeConsumer) {
+  ILTestGraph g("earlier_decl");
+  BuildMemberBeforePrimaryGraph(g);
+  ASSERT_EQ(optimize::ScheduleUtils::TopologicalSorting(g.graph), af::SUCCESS);
+  int primary_pos = -1;
+  int member_pos = -1;
+  int pos = 0;
+  for (const auto &node : g.graph.GetAllNodes()) {
+    if (node->GetName() == "indirect_load1") primary_pos = pos;
+    if (node->GetName() == "indirect_load0") member_pos = pos;
+    ++pos;
+  }
+  ASSERT_LT(member_pos, primary_pos) << "fixture must place member before primary after sorting";
+  Kernel kernel("earlier_decl");
+  std::string generated;
+  ASSERT_EQ(ParseGraphAndGenerateLoop(g, {"x0", "x1", "idx0", "idx1"}, kernel, generated), af::SUCCESS);
+  ApiCall *member_call = FindCallByNodeName(kernel.root_loop, "indirect_load0");
+  ASSERT_NE(member_call, nullptr);
+  const auto *t = kernel.tpipe.GetTensor(member_call->outputs[0].id);
+  ASSERT_NE(t, nullptr);
+  const std::string size_name = t->actual_size.Str();
+  const auto decl_pos = generated.find(size_name + " = ");
+  ASSERT_NE(decl_pos, std::string::npos) << size_name;
+  EXPECT_EQ(generated.find(size_name + " = ", decl_pos + 1), std::string::npos) << "duplicate declaration";
+  const auto fused_pos = generated.find("// IndirectLoad SIMT Fused");
+  ASSERT_NE(fused_pos, std::string::npos);
+  EXPECT_LT(decl_pos, fused_pos) << "member actual_size must be declared before fused call";
+}
+
+// 边界：控制边已存在时跳过（同图重入），不重复加边、不报错。
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_SkipsWhenEdgeAlreadyExists) {
+  ILTestGraph g("pfe_dup_edge");
+  BuildMemberBeforePrimaryGraph(g);
+  const auto members = GetFusedMembers(g.graph);
+  size_t added = 0UL;
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, {1UL}, added), af::SUCCESS);
+  ASSERT_EQ(added, 1UL);
+  EXPECT_EQ(members[1]->GetInControlNodesSize(), 1U);
+  // 第二次：边已存在，跳过，不叠加
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, {1UL}, added), af::SUCCESS);
+  EXPECT_EQ(added, 0UL);
+  EXPECT_EQ(members[1]->GetInControlNodesSize(), 1U) << "control edge must not be duplicated";
+}
+
+// 边界：risky_indices 含 0（primary 自身）或越界下标时跳过；members 为空直接返回。
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_SkipsInvalidIndices) {
+  ILTestGraph g("pfe_bad_idx");
+  BuildMemberBeforePrimaryGraph(g);
+  const auto members = GetFusedMembers(g.graph);
+  size_t added = 0UL;
+  // 0（primary 自身）和越界下标 99 都应跳过
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, {0UL, 99UL}, added), af::SUCCESS);
+  EXPECT_EQ(added, 0UL);
+  EXPECT_EQ(members[1]->GetInControlNodesSize(), 0U);
+  // 空成员列表：直接返回 SUCCESS
+  EXPECT_EQ(AddPrimaryFirstControlEdges({}, {1UL}, added), af::SUCCESS);
+  EXPECT_EQ(added, 0UL);
+  // 空 risky 列表
+  EXPECT_EQ(AddPrimaryFirstControlEdges(members, {}, added), af::SUCCESS);
+  EXPECT_EQ(added, 0UL);
+}
+
+// 常量 Scalar 是 side chain 的 producer，不是成员的数据下游：不在候选集里，不影响判定。
+TEST_F(IndirectLoadConstructFromNodesTest, PrimaryFirstEdge_ScalarConstantNotInCandidates) {
+  ILTestGraph g("pfe_scalar_side");
+  BuildMemberBeforePrimaryGraph(g);
+  Scalar side("side_const", g.graph);
+  side.ir_attr.SetValue("3.0");
+  side.y.dtype = af::DT_FLOAT16;
+  ASSERT_NE(InsertUnaryOnEdge(g, "indirect_load0", "merge_add", 0, "member_add", "Add", "side_const"), nullptr);
+  const auto members = GetFusedMembers(g.graph);
+  const auto risky = FindMembersNeedingPrimaryFirstEdge(members);
+  // member_add 命中（它读成员 UB）；side_const 不在候选集。命中仍只有成员 1。
+  ASSERT_EQ(risky.size(), 1UL);
+  EXPECT_EQ(risky[0], 1UL);
 }
 
 // L4（V2 逐成员发射）标注：成员携带组员标记与 lowering 元数据，但不设 fused

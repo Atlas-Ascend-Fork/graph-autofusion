@@ -1339,6 +1339,7 @@ std::shared_ptr<af::AscGraph> BuildRankFiveDistinctGeometryGraph(const size_t me
   AddChainStoreOutput(*graph, axes, sizes, output_strides, member_count);
   return graph;
 }
+
 }  // namespace
 
 // [P1-1 回归] policy TBuf（连同 InitBuffer）必须位于循环嵌套之外、每 kernel 声明一次：逐 tile

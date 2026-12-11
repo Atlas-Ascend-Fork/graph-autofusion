@@ -111,28 +111,42 @@ af::Status InsertWorkspaceBoundary(af::AscGraph &graph, const af::AscNodePtr &sr
   return af::SUCCESS;
 }
 
+// [SK materialize] Insert workspace boundaries for the value/index inputs. skip_value_boundary keeps the
+// value path as-is (GM-direct read) so only the index is materialized.
+af::Status InsertSkInputWorkspaceBoundaries(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                            bool align_input_path, bool align_index_path, bool skip_input_boundaries,
+                                            bool skip_value_boundary) {
+  if (skip_input_boundaries) {
+    return af::SUCCESS;
+  }
+  for (size_t input_idx = 0UL; input_idx < kIndirectLoadInputCount; ++input_idx) {
+    if (skip_value_boundary && input_idx == ascgen_utils::indirect_load::kInputTensorIndex) {
+      continue;
+    }
+    const auto input_anchor = indirect_load->GetInDataAnchor(input_idx);
+    GE_ASSERT_NOTNULL(input_anchor);
+    const auto peer_out_anchor = input_anchor->GetPeerOutAnchor();
+    GE_ASSERT_NOTNULL(peer_out_anchor);
+    auto producer = std::dynamic_pointer_cast<af::AscNode>(peer_out_anchor->GetOwnerNode());
+    GE_ASSERT_NOTNULL(producer);
+    const std::string role = input_idx == ascgen_utils::indirect_load::kInputTensorIndex ? "input" : "index";
+    const bool align_path =
+        input_idx == ascgen_utils::indirect_load::kInputTensorIndex ? align_input_path : align_index_path;
+    GE_ASSERT_SUCCESS(
+        InsertWorkspaceBoundary(graph, producer, static_cast<size_t>(peer_out_anchor->GetIdx()), indirect_load,
+                                input_idx, indirect_load->GetName() + "_sk_" + role, align_path,
+                                input_idx == ascgen_utils::indirect_load::kIndexTensorIndex && align_path));
+  }
+  return af::SUCCESS;
+}
+
 af::Status PartitionSkGraph(af::AscGraph &graph, const af::AscNodePtr &indirect_load, bool align_input_path,
-                            bool align_index_path, bool skip_input_boundaries) {
+                            bool align_index_path, bool skip_input_boundaries, bool skip_value_boundary) {
   // [SK段SIMT化] 窗口超限形态：input/index 不插 workspace 边界（IL 段以 SIMT 语义
   // 从 GM 直读原输入），仅保留 output 边界连接消费子图（Reduce/Norm 段独立调度，
   // 承载 R 轴分 tile 归约）。
-  if (!skip_input_boundaries) {
-    for (size_t input_idx = 0UL; input_idx < kIndirectLoadInputCount; ++input_idx) {
-      const auto input_anchor = indirect_load->GetInDataAnchor(input_idx);
-      GE_ASSERT_NOTNULL(input_anchor);
-      const auto peer_out_anchor = input_anchor->GetPeerOutAnchor();
-      GE_ASSERT_NOTNULL(peer_out_anchor);
-      auto producer = std::dynamic_pointer_cast<af::AscNode>(peer_out_anchor->GetOwnerNode());
-      GE_ASSERT_NOTNULL(producer);
-      const std::string role = input_idx == ascgen_utils::indirect_load::kInputTensorIndex ? "input" : "index";
-      const bool align_path =
-          input_idx == ascgen_utils::indirect_load::kInputTensorIndex ? align_input_path : align_index_path;
-      GE_ASSERT_SUCCESS(
-          InsertWorkspaceBoundary(graph, producer, static_cast<size_t>(peer_out_anchor->GetIdx()), indirect_load,
-                                  input_idx, indirect_load->GetName() + "_sk_" + role, align_path,
-                                  input_idx == ascgen_utils::indirect_load::kIndexTensorIndex && align_path));
-    }
-  }  // skip_input_boundaries
+  GE_ASSERT_SUCCESS(InsertSkInputWorkspaceBoundaries(graph, indirect_load, align_input_path, align_index_path,
+                                                     skip_input_boundaries, skip_value_boundary));
   const auto output_anchor = indirect_load->GetOutDataAnchor(0UL);
   GE_ASSERT_NOTNULL(output_anchor);
   const auto peer_input_anchors = output_anchor->GetPeerInDataAnchors();

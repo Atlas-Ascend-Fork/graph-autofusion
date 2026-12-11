@@ -227,6 +227,7 @@ struct ShareGraph {
   static af::ComputeGraphPtr BF16RsqrtFusedGraph(size_t dims_size);
   static af::ComputeGraphPtr BF16SigmoidFusedGraph(size_t dims_size);
   static af::ComputeGraphPtr LoadCompareScalarWhereFusedGraph();
+  static af::ComputeGraphPtr LoadCompareScalarWhereFloatFusedGraph(bool is_static = false, bool use_ne = false);
   static af::ComputeGraphPtr LoadCompareWhereFusedGraph();
   static af::ComputeGraphPtr BoolMaskFlowFusedGraph();
   static af::ComputeGraphPtr TransposeBoolFusedGraph();

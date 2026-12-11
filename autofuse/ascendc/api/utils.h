@@ -168,6 +168,19 @@ constexpr inline __aicore__ uint32_t MaxRptSize() {
   return MAX_REPEAT_TIME * RptSize<DataType>();
 }
 
+// bit掩码按bit连续排布，每个向量repeat占RptSize<T> / 8字节；Compare/Select要求掩码起始地址32B对齐，
+// 因此掩码槽位与单次调用的repeat数都按4个repeat（32B）对齐
+constexpr inline __aicore__ uint32_t BitMaskAlignedSlot(const uint32_t slot) {
+  return (slot + 3U) / 4U * 4U;
+}
+
+constexpr inline __aicore__ uint32_t BitMaskMaxRepeatNum(const uint32_t limit_rpt_num) {
+  return Min(limit_rpt_num, static_cast<uint32_t>(MAX_REPEAT_TIME)) / 4U * 4U;
+}
+
+// repeat stride字段类型为uint8_t，以32B为单位，最多表示255个block
+constexpr inline __aicore__ uint32_t kMaxRepStrideBlocks = 255U;
+
 template <typename DataType>
 constexpr inline __aicore__ uint32_t BlkAlign(uint32_t size) {
   return (size * sizeof(DataType) + ONE_BLK_SIZE - 1) / ONE_BLK_SIZE * ONE_BLK_SIZE / sizeof(DataType);

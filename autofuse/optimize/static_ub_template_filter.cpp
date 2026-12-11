@@ -62,9 +62,20 @@ struct UbLimitResult {
   int64_t ub_size = 0;
 };
 
+// 表达式是否为 nan 或复数无穷(如 0/0、1/0 代入后的结果)。这类值再调用 IsConstExpr / GetExprType /
+// Str 会按“不支持的类型”打印错误日志, 因此先用不触发类型判断的方式识别: 与同类常量直接比较。
+bool IsUndefinedConstExpr(const af::Expression &expr) {
+  static const af::Expression kNaN = af::sym::Div(af::Symbol(0), af::Symbol(0));
+  static const af::Expression kComplexInfinity = af::sym::Div(af::Symbol(1), af::Symbol(0));
+  return !expr.IsValid() || expr == kNaN || expr == kComplexInfinity;
+}
+
 std::string ExprToString(const af::Expression &expr) {
   if (!expr.IsValid()) {
     return "<invalid>";
+  }
+  if (IsUndefinedConstExpr(expr)) {
+    return "<undefined>";
   }
   const auto expr_str_ptr = expr.Str();
   if (expr_str_ptr == nullptr || expr_str_ptr.get() == nullptr) {
@@ -141,7 +152,7 @@ af::Expression ApplyReplacements(const af::Expression &expr,
 }
 
 bool TryGetConstInt64(const af::Expression &expr, int64_t &value) {
-  if (!expr.IsValid() || !expr.IsConstExpr()) {
+  if (IsUndefinedConstExpr(expr) || !expr.IsConstExpr()) {
     return false;
   }
   if (expr.GetExprType() == af::ExprType::kExprConstantInteger) {

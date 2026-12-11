@@ -427,7 +427,7 @@ std::string EmitStructuralFallbackScoreFunc(const GroupCandidateForm form, const
            "}\n";
   };
   if (!is_simd && !is_simt) {
-    return emit_constant(0);  // SK：无平局项
+    return emit_constant(-1);  // SK：无平局项
   }
   // SIMD 让位：strided 降级形态下 SIMD 不参与平局加分（与静态同口径）
   const bool simd_yields = simd_lowers_to_strided && is_simd;

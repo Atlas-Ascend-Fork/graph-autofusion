@@ -39,6 +39,12 @@ bool IsSkWindowUbInfeasible(const af::AscNodePtr &indirect_load);
 // 此限。
 bool IsSkRedirectRequiredForDynamicTail(const af::AscGraph &graph, const af::AscNodePtr &indirect_load);
 
+// [SK materialize] SK candidate whose downstream closure has no Reduce and whose index chain has a Broadcast
+// multi-input dependency plus a node not inlinable into SIMT scalar codegen (e.g. randint/IndexExpr):
+// redirect to SIMT and
+// materialize only the index. Shares IsSimtIndexNodeInlinable with ValidateSimtTemplateRegion.
+bool IsSkMaterializeRedirectRequired(const af::AscNodePtr &indirect_load);
+
 // [SK段SIMT化·R 域] fused SIMT 必须整段驻留 UB 的 R 域：尾轴归约时为尾轴（每个外层
 // 坐标下一行 R）；归约轴不在尾轴（中间轴归约，边界化形态）时，每个外层坐标下
 // "归约轴 × 后缀"整平面进 UB 才能完成归约，R 域为该平面。rank/dtype 为 IL 输出秩与

@@ -11,6 +11,7 @@
 #include "api_call_utils.h"
 #include "graph/symbolizer/symbolic_utils.h"
 #include "common_utils.h"
+#include "optimize/graph_pass/compare_select_bit_mask_pass.h"
 
 using namespace af::ops;
 
@@ -559,6 +560,124 @@ bool GenerateVectorizedAxisMergeStatus(const std::vector<Tensor> &inputs, const 
     std::reverse(merge_info.outputs_strides[i].begin(), merge_info.outputs_strides[i].end());
   }
   return true;
+}
+
+Tensor MakeBitMaskContiguousView(Tensor tensor) {
+  for (int64_t i = static_cast<int64_t>(tensor.vectorized_strides.size()) - 2; i >= 0; i--) {
+    tensor.vectorized_strides[i] =
+        tensor.vectorized_strides[i + 1] * tensor.axis_size[tensor.vectorized_axis_pos[i + 1]];
+  }
+  return tensor;
+}
+
+namespace {
+// repeat stride字段类型为uint8_t，以32B为单位，最多表示255个block
+constexpr int64_t kMaxRepStrideBlocks = 255;
+constexpr int64_t kUbBlockSize = 32;
+
+bool SaveBitMaskMergeStatus(const TPipe &tpipe, const std::vector<Tensor> &inputs, const std::vector<Tensor> &outputs,
+                            VectorizedAxisLoopMergeStatus &merge_info, ApiLoopParams &param) {
+  if (!GenerateVectorizedAxisMergeStatus(inputs, outputs, merge_info, tpipe)) {
+    return false;
+  }
+  SaveApiLoopAxisParams(merge_info, param);
+  return true;
+}
+
+// 两次轴合并的层数以及每一层的repeat逐项相同，两侧才会按相同的行结构读写掩码
+bool IsSameMergeStructure(const VectorizedAxisLoopMergeStatus &lhs, const VectorizedAxisLoopMergeStatus &rhs) {
+  if (lhs.merge_repeats.size() != rhs.merge_repeats.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < lhs.merge_repeats.size(); i++) {
+    if (af::SymbolicUtils::StaticCheckEq(lhs.merge_repeats[i], rhs.merge_repeats[i]) != af::TriBool::kTrue) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 行间repeat stride必须在编译期可确认按32B对齐且不超过255个block，否则转成uint8_t后会截断成错误的地址
+bool IsRepStrideValid(const std::vector<ascir::SizeExpr> &strides, const ge::DataType dtype) {
+  if (strides.empty()) {
+    return false;
+  }
+  int64_t stride = 0;
+  if (!strides.back().Simplify().GetConstValue(stride)) {
+    return false;
+  }
+  const int64_t stride_bytes = stride * static_cast<int64_t>(af::GetSizeByDataType(dtype));
+  return stride > 0 && stride_bytes % kUbBlockSize == 0 && stride_bytes / kUbBlockSize <= kMaxRepStrideBlocks;
+}
+
+BitMaskLayout GetBitMaskLayout(const TPipe &tpipe, const Tensor &cmp_x1, const Tensor &bit_mask,
+                               const std::vector<Tensor> &select_data_inputs, const Tensor &select_output) {
+  // bit掩码不按字节掩码的行步长访问，掩码以连续视图参与两侧的轴合并判断
+  std::vector<Tensor> cmp_inputs;
+  cmp_inputs.push_back(cmp_x1);
+  std::vector<Tensor> cmp_outputs;
+  cmp_outputs.push_back(MakeBitMaskContiguousView(bit_mask));
+  std::vector<Tensor> select_inputs;
+  select_inputs.push_back(MakeBitMaskContiguousView(bit_mask));
+  for (const Tensor &data_input : select_data_inputs) {
+    select_inputs.push_back(data_input);
+  }
+  std::vector<Tensor> select_outputs;
+  select_outputs.push_back(select_output);
+  VectorizedAxisLoopMergeStatus cmp_merge_info;
+  ApiLoopParams cmp_param;
+  VectorizedAxisLoopMergeStatus select_merge_info;
+  ApiLoopParams select_param;
+  if (!SaveBitMaskMergeStatus(tpipe, cmp_inputs, cmp_outputs, cmp_merge_info, cmp_param) ||
+      !SaveBitMaskMergeStatus(tpipe, select_inputs, select_outputs, select_merge_info, select_param)) {
+    return BitMaskLayout::kNone;
+  }
+  const bool cmp_is_flat = cmp_param.outer_repeats.empty();
+  const bool select_is_flat = select_param.outer_repeats.empty();
+  if (cmp_is_flat && select_is_flat) {
+    return BitMaskLayout::kFlat;
+  }
+  // 只有一侧能整体合并时，两侧对掩码的排布无法配套
+  if (cmp_is_flat || select_is_flat || !IsSameMergeStructure(cmp_merge_info, select_merge_info) ||
+      !IsRepStrideValid(cmp_param.inputs_strides[0], cmp_x1.dtype) ||
+      !IsRepStrideValid(select_param.outputs_strides[0], select_output.dtype)) {
+    return BitMaskLayout::kNone;
+  }
+  for (size_t i = 0; i < select_data_inputs.size(); i++) {
+    if (!IsRepStrideValid(select_param.inputs_strides[i + 1U], select_data_inputs[i].dtype)) {
+      return BitMaskLayout::kNone;
+    }
+  }
+  return BitMaskLayout::kTwoAxis;
+}
+}  // namespace
+
+BitMaskLayout GetBitMaskLayoutForCompare(const TPipe &tpipe, const af::AscNodePtr &compare_node, const Tensor &x1,
+                                         const Tensor &bit_mask) {
+  const af::AscNodePtr consumer = optimize::GetBitMaskSelectConsumer(compare_node);
+  if (consumer == nullptr) {
+    return BitMaskLayout::kNone;
+  }
+  std::vector<Tensor> data_inputs;
+  for (const size_t input_index : {1UL, 2UL}) {
+    const Tensor *tensor = tpipe.GetTensor(consumer->inputs[input_index].attr.mem.tensor_id);
+    if (tensor == nullptr) {
+      return BitMaskLayout::kNone;
+    }
+    data_inputs.push_back(*tensor);
+  }
+  const Tensor *output = tpipe.GetTensor(consumer->outputs[0].attr.mem.tensor_id);
+  return output == nullptr ? BitMaskLayout::kNone : GetBitMaskLayout(tpipe, x1, bit_mask, data_inputs, *output);
+}
+
+BitMaskLayout GetBitMaskLayoutForSelect(const TPipe &tpipe, const af::AscNodePtr &select_node, const Tensor &bit_mask,
+                                        const std::vector<Tensor> &data_inputs, const Tensor &output) {
+  const af::AscNodePtr producer = optimize::GetBitMaskCompareProducer(select_node);
+  if (producer == nullptr || data_inputs.size() != 2UL) {
+    return BitMaskLayout::kNone;
+  }
+  const Tensor *x1 = tpipe.GetTensor(producer->inputs[0].attr.mem.tensor_id);
+  return x1 == nullptr ? BitMaskLayout::kNone : GetBitMaskLayout(tpipe, *x1, bit_mask, data_inputs, output);
 }
 
 bool GetMaxDtypeSize(const ge::DataType input_data_type, const ge::DataType out_put_data_type,

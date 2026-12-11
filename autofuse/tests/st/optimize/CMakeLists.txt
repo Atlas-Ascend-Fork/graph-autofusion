@@ -12,6 +12,10 @@ add_executable(optimize_st
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_schedule_graph_validator.cpp
         # Bool Select Cast 消除契约由 UT 维护，ST 复用同一组用例以保证 ST 增量覆盖率覆盖图改写分支。
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_bool_select_cast_elimination_pass.cpp
+        # 比较结果bit掩码直通Select的标记契约与掩码布局判定契约由UT维护，ST复用同一组用例，
+        # 保证ST增量覆盖率覆盖标记、布局配套与回退分支。
+        ${CODE_ROOT_DIR}/tests/ut/optimize/test_compare_select_bit_mask_pass.cpp
+        ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_compare_api_call.cpp
         # Gather padded 尾轴 codegen 用例由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖 codegen host 路径。
         ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_load_gather_api_call.cpp
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_base_template_generator.cpp
@@ -20,6 +24,7 @@ add_executable(optimize_st
         # Arange 视图归一化(退化尾轴/1D 补齐/各非法分支)用例由 UT 维护，ST 复用同一组用例以保证
         # ST 增量覆盖率覆盖 NormalizeArangeBroadcastViews 的各分支。
         ${CODE_ROOT_DIR}/tests/v35/ut/optimize/test_vf_partition_arange.cpp
+        ${CODE_ROOT_DIR}/tests/v35/ut/optimize/test_cube_schedule_case_generator.cpp
         # L2 cache hint 豁免用例由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖 L2 hint 管理路径。
         ${CODE_ROOT_DIR}/tests/ut/optimize/test_l2_cache_hint_manager.cpp
         # Loop group 分组/重编号/组排序契约由 UT 维护，ST 复用同一组用例，保证 ST 增量覆盖率覆盖
@@ -30,6 +35,11 @@ add_executable(optimize_st
         # SIMT 内联 Scalar 在 ParseGraph 常量收集处跳过（ShouldSkipTpipeTensorCollection 为真 → continue）
         # 的用例由 UT 维护，ST 复用以覆盖 codegen_kernel.cpp 收集循环的该分支，满足 ST 增量覆盖率门禁。
         ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_scalar_simt_constant.cpp
+        # SIMT 融合组成员先于 primary（早位成员声明 / primary-first 控制边 / L3 成员不参与
+        # load-priority 浮起）的用例由 UT 维护，ST 复用以覆盖 codegen_kernel_loop.cpp 的
+        # 早位分支、indirect_load_simt_emission.cpp 的控制边判定/加边/环防护、
+        # buf_que_allocator.cpp 的 L3 成员名收集，满足 ST 增量覆盖率门禁。
+        ${CODE_ROOT_DIR}/tests/ut/codegen/api_call/test_codegen_indirect_load_api_call.cpp
 )
 
 if (ENABLE_ASAN)
@@ -57,6 +67,8 @@ set(ASCGEN_COMMON_LINK_OPTION
 target_include_directories(optimize_st PRIVATE
         ${CODE_ROOT_DIR}/../../..
         ${CODE_ROOT_DIR}/optimize
+        ${CODE_ROOT_DIR}/ascir
+        ${CODE_ROOT_DIR}/v35/ascir
         ${CODE_ROOT_DIR}/tests/framework/easy_asc_graph
         ${CODE_ROOT_DIR}/tests/depends/runtime/src
         ${ASCEND_INSTALL_PATH}/x86_64-linux/include/acl/error_codes

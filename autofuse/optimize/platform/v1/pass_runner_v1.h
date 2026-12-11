@@ -22,6 +22,7 @@
 #include "optimize/graph_pass/expand_dims_for_all_reduce.h"
 #include "optimize/graph_pass/pow_equiv_substitution_pass.h"
 #include "optimize/graph_pass/masked_fill_input_reorder_pass.h"
+#include "optimize/graph_pass/compare_select_bit_mask_pass.h"
 
 namespace optimize {
 class PassRunnerV1 final : public BasePassRunner {
@@ -37,6 +38,7 @@ class PassRunnerV1 final : public BasePassRunner {
     this->RegisterPass<ScalarBroadcastOptimizationPass>();
     this->RegisterPass<MaskedFillInputReorderPass>();
     this->RegisterPass<ExpandDimsForAllReducePass>();
+    this->RegisterPass<CompareSelectBitMaskPass>();
   }
 };
 }  // namespace optimize

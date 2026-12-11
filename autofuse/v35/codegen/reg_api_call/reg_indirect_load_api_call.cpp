@@ -3760,6 +3760,11 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       int64_t axis;
       // [负索引支持] 成员间开关独立：每成员单独读取，FusedEval 内按成员转正。
       bool negative_index_support;
+      // [value 输入视图偏移] 成员 value 输入为 split/slice 视图时，其 Load 节点的 "offset" 属性
+      // 携带基址偏移（与单 gather 路径 load_offset 同源）。fused 从 GM 直读，须把该偏移加到
+      // in{k} 指针上；此前直接取张量裸基址，丢失偏移导致成员读到错误的数据段。
+      af::Expression input_offset = af::ops::Zero;
+      std::string input_offset_expr;
     };
     std::vector<FusedMemberData> members;
     members.reserve(member_count);
@@ -3775,6 +3780,23 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       FusedMemberData md;
       md.input_tensor = ResolveFusedMemberInputTensor(tpipe, member_node);
       GE_ASSERT_NOTNULL(md.input_tensor, "Member[%s] input tensor missing.", member_name.c_str());
+      {
+        // 与单 gather 路径同法：沿 skips_api_emit 单输入链回溯到 Load/Data（Load 前的
+        // Transpose/Broadcast 是纯视图变换，不改变基址语义），仅当边界为 Load 时读 offset。
+        // 只读直接生产者会在 Load→Transpose→IL 形态下静默丢偏移。
+        af::AscNodePtr value_producer =
+            ascgen_utils::indirect_load::GetInputProducer(member_node, ascgen_utils::indirect_load::kInputTensorIndex);
+        while (value_producer != nullptr && !af::ops::IsOps<af::ascir_op::Load>(value_producer) &&
+               !af::ops::IsOps<af::ascir_op::Data>(value_producer) &&
+               ascgen_utils::indirect_load::GetTemplateBehavior(value_producer).skips_api_emit &&
+               value_producer->inputs().size() == 1UL) {
+          value_producer = ascgen_utils::indirect_load::GetInputProducer(value_producer, 0UL);
+        }
+        if (value_producer != nullptr && af::ops::IsOps<af::ascir_op::Load>(value_producer) &&
+            value_producer->attr.ir_attr != nullptr) {
+          (void)value_producer->attr.ir_attr->GetAttrValue("offset", md.input_offset);
+        }
+      }
       GE_ASSERT_TRUE(!meta.simt.output_chains.empty() && meta.simt.output_chains[0].local_target,
                      "Member[%s] has no local_target output chain.", member_name.c_str());
       md.ub_target = tpipe.GetTensor(meta.simt.output_chains[0].target_tensor_id);
@@ -4001,6 +4023,13 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       std::stringstream scratch;
       SimtLoadIndexOffsetExpressions scratch_offsets;
       for (size_t k = 0; k < member_count; ++k) {
+        if (af::SymbolicUtils::StaticCheckEq(members[k].input_offset, af::ops::Zero) != af::TriBool::kTrue) {
+          // 基址偏移是输入张量上的线性元素偏移，与 gather 自身的 index 寻址宽度无关：
+          // 固定 uint64_t（与单 gather 路径 PromoteSizeExpr(..., "uint64_t") 同口径），否则
+          // 大输入（>2^32 元素）上的小 gather 会被 policy 的 uint32 截断。
+          members[k].input_offset_expr =
+              fused_runtime_sizes.InlineOrContext(members[k].input_offset, tpipe, "uint64_t");
+        }
         SimtLoadMetadataMap load_map;
         for (const auto &load : members[k].index_loads) {
           load_map.emplace(load.node_name, load);
@@ -4314,7 +4343,11 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       ss << "  };\n";
       ss << "  FusedCtx" << body_suffix << " fctx" << body_suffix << " = {\n";
       for (size_t k = 0UL; k < member_count; ++k) {
-        ss << "    (__gm__ " << members[k].dtype_name << " *)" << members[k].input_tensor->name << ".GetPhyAddr(),\n";
+        // offset 为线性元素偏移（与单 gather 路径同契约）：先转元素指针再相加，
+        // 不得加在 GetPhyAddr() 的字节地址上。
+        // 与单 gather 路径同形：( __gm__ T *)X.GetPhyAddr() + off —— 开头一个 "(" 转型，不在整体外加括号
+        ss << "    (__gm__ " << members[k].dtype_name << " *)" << members[k].input_tensor->name << ".GetPhyAddr()"
+           << (members[k].input_offset_expr.empty() ? "" : " + " + members[k].input_offset_expr) << ",\n";
         if (!fused_ub_transit) {
           ss << "    {" << GetSimtPolicyParams(members[k].policy, tpipe, body_offset_type) << "},\n";
         }

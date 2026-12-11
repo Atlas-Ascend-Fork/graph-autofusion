@@ -226,8 +226,8 @@ Status WhereApiCall::GenerateX3ScalarCase(const TPipe &tpipe, const ApiLoopParam
 }
 
 Status WhereApiCall::GenerateNormalCase(const TPipe &tpipe, const ApiLoopParams &param, const Tensor &x1,
-                                        const Tensor &x2, const Tensor &x3, const Tensor &y, const int64_t id,
-                                        std::stringstream &ss) const {
+                                        const Tensor &x2, const Tensor &x3, const Tensor &y, const bool use_bit_mask,
+                                        const int64_t id, std::stringstream &ss) const {
   stringstream ss1;
   std::string dtype_name;
   GE_CHK_STATUS_RET(Tensor::DtypeName(y.dtype, dtype_name), "Codegen get data type:%d failed",
@@ -256,15 +256,24 @@ Status WhereApiCall::GenerateNormalCase(const TPipe &tpipe, const ApiLoopParams 
                                                     param.inputs_strides[index].begin() + input2_strides_size - 1);
   std::string input2_inner_offset = input2_strides_size == 1 ? "0" : CalcInnerOffset(tpipe, inner2_input_strides);
 
-  ss1 << this->api_name_ << "<false, false>(" << y << "[" << output_inner_offset << "], " << x1 << "["
-      << input0_inner_offset << "], " << x2 << "[" << input1_inner_offset << "], " << x3 << "[" << input2_inner_offset
-      << "], " << param.outer_repeats[param.outer_repeats.size() - 1] << ", "
-      << GetCVAlignedSize(this->api_call_context, y, tpipe.tiler.ActualSize(param.cal_count)) << ", "
-      << tpipe.tiler.Size(param.output_second_to_last_stride) << ", "
-      << tpipe.tiler.Size(param.input_second_to_last_stride) << ", "
-      << tpipe.tiler.Size(param.output_second_to_last_stride) << ", "
-      << tpipe.tiler.Size(param.output_second_to_last_stride) << ", " << tpipe.tmp_buf << "_" << std::to_string(id)
-      << ", 0);" << std::endl;
+  if (use_bit_mask) {
+    ss1 << "WhereBitMask(" << y << "[" << output_inner_offset << "], " << x1 << "[" << input0_inner_offset << "], "
+        << x2 << "[" << input1_inner_offset << "], " << x3 << "[" << input2_inner_offset << "], "
+        << param.outer_repeats[param.outer_repeats.size() - 1] << ", " << tpipe.tiler.ActualSize(param.cal_count)
+        << ", " << tpipe.tiler.Size(param.outputs_strides[0].back()) << ", "
+        << tpipe.tiler.Size(param.inputs_strides[1].back()) << ", " << tpipe.tiler.Size(param.inputs_strides[2].back())
+        << ");" << std::endl;
+  } else {
+    ss1 << this->api_name_ << "<false, false>(" << y << "[" << output_inner_offset << "], " << x1 << "["
+        << input0_inner_offset << "], " << x2 << "[" << input1_inner_offset << "], " << x3 << "[" << input2_inner_offset
+        << "], " << param.outer_repeats[param.outer_repeats.size() - 1] << ", "
+        << GetCVAlignedSize(this->api_call_context, y, tpipe.tiler.ActualSize(param.cal_count)) << ", "
+        << tpipe.tiler.Size(param.output_second_to_last_stride) << ", "
+        << tpipe.tiler.Size(param.input_second_to_last_stride) << ", "
+        << tpipe.tiler.Size(param.output_second_to_last_stride) << ", "
+        << tpipe.tiler.Size(param.output_second_to_last_stride) << ", " << tpipe.tmp_buf << "_" << std::to_string(id)
+        << ", 0);" << std::endl;
+  }
 
   if (param.outer_repeats.size() == 1) {
     ss << ss1.str();
@@ -273,6 +282,52 @@ Status WhereApiCall::GenerateNormalCase(const TPipe &tpipe, const ApiLoopParams 
   }
 
   return af::SUCCESS;
+}
+
+Status WhereApiCall::GenerateSceneCase(const TPipe &tpipe, const ApiLoopParams &param,
+                                       const std::vector<ascir::AxisId> &current_axis, const Tensor &x1,
+                                       const Tensor &x2, const Tensor &x3, const Tensor &y, const bool use_bit_mask,
+                                       const std::string &x2_scalar, const std::string &x3_scalar, const int64_t id,
+                                       std::stringstream &ss) const {
+  const bool x2_is_scalar_scene = x2.IsAnyScalar();
+  const bool x3_is_scalar_scene = x3.IsAnyScalar();
+  if (param.outer_repeats.size() == 0) {
+    GE_CHK_STATUS_RET(GenerateNoLoopCase(tpipe, current_axis, x1, x2, x3, y, x2_scalar, x3_scalar, id, ss));
+  } else if (x2_is_scalar_scene && x3_is_scalar_scene) {
+    std::string scalar_local_blk_tensor_name_x2 = x2.IsConstScalar() ? "local_blk_tensor_of_" + x2.name : x2.name;
+    std::string scalar_local_blk_tensor_name_x3 = x3.IsConstScalar() ? "local_blk_tensor_of_" + x3.name : x3.name;
+    GE_CHK_STATUS_RET(GenerateBothScalarCase(tpipe, param, x1, y, scalar_local_blk_tensor_name_x2,
+                                             scalar_local_blk_tensor_name_x3, id, ss));
+  } else if (x2_is_scalar_scene) {
+    std::string scalar_local_blk_tensor_name_x2 = x2.IsConstScalar() ? "local_blk_tensor_of_" + x2.name : x2.name;
+    GE_CHK_STATUS_RET(GenerateX2ScalarCase(tpipe, param, x1, x3, y, scalar_local_blk_tensor_name_x2, id, ss));
+  } else if (x3_is_scalar_scene) {
+    std::string scalar_local_blk_tensor_name_x3 = x3.IsConstScalar() ? "local_blk_tensor_of_" + x3.name : x3.name;
+    GE_CHK_STATUS_RET(GenerateX3ScalarCase(tpipe, param, x1, x2, y, scalar_local_blk_tensor_name_x3, id, ss));
+  } else {
+    GE_CHK_STATUS_RET(GenerateNormalCase(tpipe, param, x1, x2, x3, y, use_bit_mask, id, ss));
+  }
+  return af::SUCCESS;
+}
+
+bool WhereApiCall::GenerateFlatBitMaskCase(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                           const Tensor &x1, const Tensor &x2, const Tensor &x3, const Tensor &y,
+                                           BitMaskLayout &bit_mask_layout, std::stringstream &ss) const {
+  bit_mask_layout = BitMaskLayout::kNone;
+  const bool scalar_scene = x2.IsAnyScalar() || x3.IsAnyScalar();
+  if (scalar_scene || IsCVFusionStage(this->api_call_context)) {
+    return false;
+  }
+  const std::vector<Tensor> data_inputs = {x2, x3};
+  bit_mask_layout = GetBitMaskLayoutForSelect(tpipe, this->node, x1, data_inputs, y);
+  if (bit_mask_layout != BitMaskLayout::kFlat) {
+    return false;
+  }
+  ss << "WhereBitMask(" << y << "[" << tpipe.tiler.TensorVectorizedOffset(current_axis, y) << "], " << x1 << "["
+     << tpipe.tiler.TensorVectorizedOffset(current_axis, x1) << "], " << x2 << "["
+     << tpipe.tiler.TensorVectorizedOffset(current_axis, x2) << "], " << x3 << "["
+     << tpipe.tiler.TensorVectorizedOffset(current_axis, x3) << "], " << y.actual_size.Str() << ");" << std::endl;
+  return true;
 }
 
 Status WhereApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
@@ -296,9 +351,6 @@ Status WhereApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisI
 
   stringstream ss;
 
-  const bool x2_is_scalar_scene = x2->IsAnyScalar();
-  const bool x3_is_scalar_scene = x3->IsAnyScalar();
-
   std::string x2_dtype_name;
   std::string x3_dtype_name;
   GE_CHK_STATUS_RET(Tensor::DtypeName(x2->dtype, x2_dtype_name), "Codegen get data type:%d failed",
@@ -313,21 +365,10 @@ Status WhereApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::AxisI
   std::string x3_scalar =
       x3->need_gen_get_value_of_ub_scalar ? ("(" + x3_dtype_name + ")" + x3->ub_scalar_name) : x3->Str();
 
-  if (param.outer_repeats.size() == 0) {
-    GE_CHK_STATUS_RET(GenerateNoLoopCase(tpipe, current_axis, *x1, *x2, *x3, *y, x2_scalar, x3_scalar, id, ss));
-  } else if (x2_is_scalar_scene && x3_is_scalar_scene) {
-    std::string scalar_local_blk_tensor_name_x2 = x2->IsConstScalar() ? "local_blk_tensor_of_" + x2->name : x2->name;
-    std::string scalar_local_blk_tensor_name_x3 = x3->IsConstScalar() ? "local_blk_tensor_of_" + x3->name : x3->name;
-    GE_CHK_STATUS_RET(GenerateBothScalarCase(tpipe, param, *x1, *y, scalar_local_blk_tensor_name_x2,
-                                             scalar_local_blk_tensor_name_x3, id, ss));
-  } else if (x2_is_scalar_scene) {
-    std::string scalar_local_blk_tensor_name_x2 = x2->IsConstScalar() ? "local_blk_tensor_of_" + x2->name : x2->name;
-    GE_CHK_STATUS_RET(GenerateX2ScalarCase(tpipe, param, *x1, *x3, *y, scalar_local_blk_tensor_name_x2, id, ss));
-  } else if (x3_is_scalar_scene) {
-    std::string scalar_local_blk_tensor_name_x3 = x3->IsConstScalar() ? "local_blk_tensor_of_" + x3->name : x3->name;
-    GE_CHK_STATUS_RET(GenerateX3ScalarCase(tpipe, param, *x1, *x2, *y, scalar_local_blk_tensor_name_x3, id, ss));
-  } else {
-    GE_CHK_STATUS_RET(GenerateNormalCase(tpipe, param, *x1, *x2, *x3, *y, id, ss));
+  BitMaskLayout bit_mask_layout = BitMaskLayout::kNone;
+  if (!GenerateFlatBitMaskCase(tpipe, current_axis, *x1, *x2, *x3, *y, bit_mask_layout, ss)) {
+    GE_CHK_STATUS_RET(GenerateSceneCase(tpipe, param, current_axis, *x1, *x2, *x3, *y,
+                                        bit_mask_layout == BitMaskLayout::kTwoAxis, x2_scalar, x3_scalar, id, ss));
   }
 
   result = ss.str();

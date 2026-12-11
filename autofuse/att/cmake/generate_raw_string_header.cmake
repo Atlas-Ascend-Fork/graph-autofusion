@@ -1,30 +1,40 @@
+# -----------------------------------------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
 # 简化版本，使用 echo 和 cat 组合
 function(generate_raw_string_header TARGET_NAME OUTPUT_FILE)
     # 解析参数
     set(INPUT_FILES ${ARGN})
-    
+
     # 检查是否提供了起始和结束标记
     list(LENGTH INPUT_FILES NUM_ARGS)
     set(START_PATTERN "")
     set(END_PATTERN "")
     set(REAL_INPUT_FILES "")
-    
+
     if(NUM_ARGS GREATER 1)
         # 最后两个参数可能是 START_PATTERN 和 END_PATTERN
         list(GET INPUT_FILES -1 LAST_ARG)
         list(GET INPUT_FILES -2 SECOND_LAST_ARG)
-        
+
         # 检查这两个参数是否看起来像标记（不是文件路径）
         if(NOT LAST_ARG MATCHES "\\.h$" AND NOT LAST_ARG MATCHES "\\.cpp$")
             set(END_PATTERN ${LAST_ARG})
             list(REMOVE_AT INPUT_FILES -1)
         endif()
-        
+
         if(NOT SECOND_LAST_ARG MATCHES "\\.h$" AND NOT SECOND_LAST_ARG MATCHES "\\.cpp$")
             set(START_PATTERN ${SECOND_LAST_ARG})
             list(REMOVE_AT INPUT_FILES -1)
         endif()
-        
+
         set(REAL_INPUT_FILES ${INPUT_FILES})
     else()
         set(REAL_INPUT_FILES ${INPUT_FILES})
