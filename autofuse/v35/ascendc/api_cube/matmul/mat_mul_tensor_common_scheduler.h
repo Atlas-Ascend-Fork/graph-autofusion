@@ -53,9 +53,12 @@ class TensorCommonBlockScheduler {
   };
 
  public:
-  __aicore__ inline TensorCommonBlockScheduler(const ProblemShape &shape, const Params &params) {
+  __aicore__ inline TensorCommonBlockScheduler(const ProblemShape &shape, const Params &params,
+                                               bool batchedResident = false) {
     k_ = asc::te::get<MNK_K>(shape);
     batch_ = AscendC::Std::max(asc::te::get<MNK_B>(shape), 1L);
+    // A single batch keeps the native multi-core tail-split distribution.
+    batchedResident_ = batchedResident && batch_ > 1;
     innerBatch_ = params.innerBatch;
     mL1_ = params.mL1;
     nL1_ = params.nL1;
@@ -107,7 +110,7 @@ class TensorCommonBlockScheduler {
      获取总的分块数
   */
   __aicore__ inline int64_t GetBlockNums() {
-    const int64_t tiles = blockNums_ * batch_;
+    const int64_t tiles = batchedResident_ ? CeilDiv(batch_, blockNum_) * blockNum_ * blockNums_ : blockNums_ * batch_;
     return tiles / blockNum_ * launchBlockNum_ + tiles % blockNum_;
   }
 
@@ -115,6 +118,9 @@ class TensorCommonBlockScheduler {
      获取需要的核数
   */
   __aicore__ inline int64_t GetCoreNums() {
+    if (batchedResident_) {
+      return AscendC::Std::min(batch_, blockNum_);
+    }
     int64_t tilingBlockNum = 0;
     if (blockNums_ * batch_ < blockNum_) {
       tilingBlockNum = blockNums_ * batch_;
@@ -128,6 +134,9 @@ class TensorCommonBlockScheduler {
   __aicore__ inline BlockShape GetBlockShape(int64_t blockIdx) {
     blockIdx = MapBlockIndex(blockIdx);
     UpdateMNBlockIdx(blockIdx);
+    if (batchedResident_ && residentBatchIdx_ >= batch_) {
+      return {0, 0, k_, batch_};
+    }
     int64_t blkM = mL1_;
     int64_t blkN = nL1_;
     int64_t nAlignSize;
@@ -175,7 +184,12 @@ class TensorCommonBlockScheduler {
     blockIdx = MapBlockIndex(blockIdx);
     UpdateMNBlockIdx(blockIdx);
     int64_t batchIdx = 0;
-    if (batch_ > 1) {
+    if (batchedResident_) {
+      batchIdx = residentBatchIdx_;
+      if (batchIdx >= batch_) {
+        return {0, 0, 0, batchIdx};
+      }
+    } else if (batch_ > 1) {
       batchIdx = blockIdx / blockNums_;
     }
 
@@ -206,7 +220,19 @@ class TensorCommonBlockScheduler {
     }
     lastBlockIdx_ = tmpBlockIdx;
 
-    int64_t blockIdx = tmpBlockIdx % blockNums_;
+    int64_t blockIdx;
+    if (batchedResident_) {
+      // Match the native full-load kernels: finish one batch's tiles before rotating slots.
+      const int64_t localTask = tmpBlockIdx / blockNum_;
+      const int64_t coreIdx = tmpBlockIdx % blockNum_;
+      residentBatchIdx_ = (localTask / blockNums_) * blockNum_ + coreIdx;
+      if (residentBatchIdx_ >= batch_) {
+        return;
+      }
+      blockIdx = localTask % blockNums_;
+    } else {
+      blockIdx = tmpBlockIdx % blockNums_;
+    }
     if (blockIdx / blockNum_ == (perCoreBlockNums_ - 1) && tailCnt_ > 1) {
       blockIdx = (perCoreBlockNums_ - 1) * blockNum_ + oriBlockIdx_ / tailCnt_;
     }
@@ -239,6 +265,8 @@ class TensorCommonBlockScheduler {
   int64_t blockNum_{0};
   int64_t launchBlockNum_{0};
   int64_t batch_{0};
+  int64_t residentBatchIdx_{0};
+  bool batchedResident_{false};
   int64_t innerBatch_{0};
   int64_t k_{0};
   int64_t tailL1M_{0};
