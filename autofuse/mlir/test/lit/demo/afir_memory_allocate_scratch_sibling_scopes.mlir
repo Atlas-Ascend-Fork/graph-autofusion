@@ -27,6 +27,13 @@ module {
   }
 }
 // CHECK-LABEL: func.func private @sibling_scopes
+// Ordinary data buffers precede scratch even when scratch has a smaller ID.
+// CHECK: %[[INPUT_SIZE:.*]] = arith.constant 64 : index
+// CHECK: ascendc.pipe.init_buffer %{{.*}}, %{{.*}}, %[[INPUT_SIZE]]
+// CHECK: %[[DST_SIZE:.*]] = arith.constant 32 : index
+// CHECK: ascendc.pipe.init_buffer %{{.*}}, %{{.*}}, %[[DST_SIZE]]
+// CHECK: %[[SCRATCH_SIZE:.*]] = arith.constant 256 : index
+// CHECK: ascendc.pipe.init_buffer %{{.*}}, %{{.*}}, %[[SCRATCH_SIZE]]
 // CHECK: ascendc.tbuf.get_tensor
 // CHECK: scf.for
 // CHECK: ascendc.reinterpret_cast %[[RAW:[a-zA-Z0-9_]+]]
