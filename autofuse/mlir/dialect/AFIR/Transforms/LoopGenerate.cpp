@@ -28,6 +28,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -558,7 +559,13 @@ class FunctionLoopGenerator {
       if (requiresCompletedReduction && !needsCompletedReduction) {
         continue;
       }
-      if (otherStride == AxisStride::Unknown || (producerScope != current && !needsCompletedReduction) ||
+      // A completed sibling reduction lets the existing tile-input placement
+      // move the streaming input chain into the current loop.
+      const bool hasCompletedReduction =
+          producerScope != current && otherStride == AxisStride::Invariant &&
+          isCompletedSiblingReduction(otherProducer, operationPlacement.lookup(otherProducer), current);
+      if (otherStride == AxisStride::Unknown ||
+          (producerScope != current && !needsCompletedReduction && !hasCompletedReduction) ||
           (needsCompletedReduction && !separateCompletedReduction(op, producer, otherProducer, current))) {
         return;
       }
@@ -589,6 +596,10 @@ class FunctionLoopGenerator {
     if (producerScope != scope && isAncestor(producerScope, scope)) {
       return true;
     }
+    return isCompletedSiblingReduction(producer, producerScope, scope);
+  }
+
+  static bool isCompletedSiblingReduction(Operation *producer, LoopTreeNode *producerScope, LoopTreeNode *scope) {
     if (!isPrecedingSiblingLoop(producerScope, scope)) {
       return false;
     }
@@ -637,12 +648,12 @@ class FunctionLoopGenerator {
     return failure();
   }
 
-  static FailureOr<SmallVector<Operation *>> orderClosedPrivateTileSubgraph(Operation *producer, Operation *consumer,
-                                                                            LoopTreeNode *scope,
-                                                                            const PrivateTileOpSet &visited) {
+  static FailureOr<SmallVector<Operation *>> orderClosedPrivateTileSubgraph(
+      Operation *producer, llvm::function_ref<bool(Operation *)> isTargetUser, LoopTreeNode *scope,
+      const PrivateTileOpSet &visited) {
     for (Operation *node : visited) {
       const bool closedToConsumer = llvm::all_of(node->getResult(0).getUsers(), [&](Operation *user) {
-        return node == producer ? user == consumer : visited.contains(user);
+        return node == producer ? isTargetUser(user) : visited.contains(user);
       });
       if (!closedToConsumer) {
         return failure();
@@ -664,8 +675,8 @@ class FunctionLoopGenerator {
 
   // Collect a closed private tile subgraph (including multi-input and repeated-operand
   // streaming binary ops) that can read the same GM tile(s) again after a reduction.
-  FailureOr<SmallVector<Operation *>> collectPrivateTileChain(Operation *producer, Operation *consumer,
-                                                              LoopTreeNode *scope) {
+  FailureOr<SmallVector<Operation *>> collectPrivateTileChain(Operation *producer, LoopTreeNode *scope,
+                                                              llvm::function_ref<bool(Operation *)> isTargetUser) {
     auto schedule = producer->getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
     if (!schedule) {
       return failure();
@@ -695,23 +706,38 @@ class FunctionLoopGenerator {
         }
       }
     }
-    return orderClosedPrivateTileSubgraph(producer, consumer, scope, visited);
+    return orderClosedPrivateTileSubgraph(producer, isTargetUser, scope, visited);
+  }
+
+  FailureOr<SmallVector<Operation *>> collectPrivateTileChain(Operation *producer, Operation *consumer,
+                                                              LoopTreeNode *scope) {
+    return collectPrivateTileChain(producer, scope, [&](Operation *user) { return user == consumer; });
   }
 
   static bool isChainSuffixAfterReduce(const LoopTreeNode *current, Operation *reduce, ArrayRef<Operation *> chain) {
     if (current->items.size() <= chain.size()) {
       return false;
     }
-    const size_t reduceIndex = current->items.size() - chain.size() - 1;
-    if (current->items[reduceIndex].operation != reduce) {
+    auto suffix = ArrayRef<LoopTreeItem>(current->items).take_back(chain.size());
+    if (!std::equal(suffix.begin(), suffix.end(), chain.begin(),
+                    [](const LoopTreeItem &item, Operation *op) { return item.operation == op; })) {
       return false;
     }
-    for (size_t i = 0; i < chain.size(); ++i) {
-      if (current->items[reduceIndex + 1 + i].operation != chain[i]) {
+    // The closed suffix has no users in the retained loop. Its external reads
+    // are invariant, and every retained op already precedes the suffix in the
+    // last iteration. Splitting preserves that order and relies on the planned
+    // UB lifetimes for values that outlive the loop. Do not split across explicit
+    // synchronization or nested loops.
+    auto prefix = ArrayRef<LoopTreeItem>(current->items).drop_back(chain.size());
+    for (const LoopTreeItem &item : llvm::reverse(prefix)) {
+      if (!item.operation || isSynchronizationOperation(*item.operation)) {
         return false;
       }
+      if (item.operation == reduce) {
+        return true;
+      }
     }
-    return true;
+    return false;
   }
 
   FailureOr<SmallVector<Operation *>> getStreamingTileOperations(Operation *producer, Operation *reduce,
@@ -764,7 +790,7 @@ class FunctionLoopGenerator {
     return buffer.getBufferId();
   }
 
-  static void collectWrittenNonQueueUbBufferIds(Operation *op, UbBufferIdSet &ids) {
+  static void collectWrittenNonQueueUbBufferIds(Operation *op, UbBufferIdSet &ids, bool includeTemporary = true) {
     auto partition = afir::getOperandPartition(op);
     if (failed(partition)) {
       return;
@@ -773,6 +799,9 @@ class FunctionLoopGenerator {
       if (auto id = getNonQueueUbBufferId(dest)) {
         ids.insert(*id);
       }
+    }
+    if (!includeTemporary) {
+      return;
     }
     const unsigned tmpBegin = partition->inputCount + partition->destinationCount;
     for (Value tmp : op->getOperands().slice(tmpBegin, partition->tmpBufferCount)) {
@@ -1247,6 +1276,88 @@ class FunctionLoopGenerator {
     }
   }
 
+  // The cross-loop reuse check protects external inputs and live-out values.
+  // Within the target loop, protect prefix destinations at insertion and keep
+  // the shared result live through its last user.
+  static bool preservesSharedTileLifetime(ArrayRef<Operation *> chain, const LoopTreeNode &target, size_t firstUse,
+                                          size_t lastUse, Value result) {
+    UbBufferIdSet tileWrittenIds;
+    for (Operation *op : chain) {
+      collectWrittenNonQueueUbBufferIds(op, tileWrittenIds);
+    }
+    auto resultId = getNonQueueUbBufferId(result);
+    for (auto [index, item] : llvm::enumerate(ArrayRef<LoopTreeItem>(target.items).take_front(lastUse))) {
+      if (!item.operation) {
+        return false;
+      }
+      UbBufferIdSet writes;
+      // Temporaries used before insertion are released by the time the chain runs.
+      // After insertion a temporary write can overwrite the still-live shared result.
+      collectWrittenNonQueueUbBufferIds(item.operation, writes, /*includeTemporary=*/index >= firstUse);
+      if (index < firstUse && llvm::any_of(writes, [&](int64_t id) { return tileWrittenIds.contains(id); })) {
+        return false;
+      }
+      if (index >= firstUse && resultId && writes.contains(*resultId)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Finish placement before considering fan-out. All users must consume the
+  // same tile in a later sibling loop. Move the closed chain before its first use.
+  void placeSharedTileInputChains(Block &block) {
+    for (Operation &op : block) {
+      LoopTreeNode *source = operationPlacement.lookup(&op);
+      if (!source || !(isUnaryStreamingTileOp(&op) || isStreamingBinaryOp(&op))) {
+        continue;
+      }
+      Value result = op.getResult(0);
+      if (result.use_empty() || result.hasOneUse()) {
+        continue;
+      }
+      LoopTreeNode *target = operationPlacement.lookup(*result.getUsers().begin());
+      if (!isPrecedingSiblingLoop(source, target)) {
+        continue;
+      }
+      auto axis = graphAxesById.lookup(source->axisId);
+      if (!axis || (axis.getAxisType() != afir::AxisType::TileOuter && axis.getAxisType() != afir::AxisType::Merged)) {
+        continue;
+      }
+      auto schedule = op.getAttrOfType<afir::ScheduleAttr>(afir::kSchedAttrName);
+      auto chain = collectPrivateTileChain(&op, source, [&](Operation *user) {
+        return operationPlacement.lookup(user) == target && user->getAttr(afir::kSchedAttrName) == schedule;
+      });
+      if (failed(chain)) {
+        continue;
+      }
+      auto usesResult = [&](const LoopTreeItem &item) {
+        return item.operation && llvm::is_contained(item.operation->getOperands(), result);
+      };
+      auto firstUseIt = llvm::find_if(target->items, usesResult);
+      if (firstUseIt == target->items.end()) {
+        continue;
+      }
+      auto lastUseIt = llvm::find_if(llvm::reverse(target->items), usesResult);
+      const size_t firstUse = std::distance(target->items.begin(), firstUseIt);
+      const size_t lastUse = std::distance(target->items.begin(), std::prev(lastUseIt.base()));
+      if (!preservesSharedTileLifetime(*chain, *target, firstUse, lastUse, result) ||
+          hasConflictingNonQueueUbReuse(*chain, *firstUseIt->operation, nullptr, source, target)) {
+        continue;
+      }
+      llvm::erase_if(source->items,
+                     [&](const LoopTreeItem &item) { return llvm::is_contained(*chain, item.operation); });
+      removeEmptyLoopNode(source);
+      SmallVector<LoopTreeItem> moved;
+      for (Operation *node : *chain) {
+        moved.emplace_back(node);
+        operationPlacement[node] = target;
+      }
+      target->items.insert(target->items.begin() + firstUse, std::make_move_iterator(moved.begin()),
+                           std::make_move_iterator(moved.end()));
+    }
+  }
+
   static bool keepsLoadCacheCondition(afir::ScheduleAttr loadSchedule, Operation &consumer) {
     if (loadSchedule.getExecCondition() == afir::ExecCondition::NoCache) {
       return true;
@@ -1301,6 +1412,7 @@ class FunctionLoopGenerator {
       scheduledOperations.insert(&operation);
     }
 
+    placeSharedTileInputChains(block);
     placeMaterializationBoundaries(block);
     return success();
   }
