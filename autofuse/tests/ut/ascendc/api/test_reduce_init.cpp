@@ -264,13 +264,14 @@ INSTANTIATE_TEST_SUITE_P(CalcWithDifferentShape, TestApiReduceInit_RepeatStrideO
 // dim_a 超过单条 Duplicate 的最大 repeat 次数（255），且本 tile 的行内有效长度 dim_r_current 小于对齐长度 dim_r
 class TestApiReduceInit_DimAOverLimit : public testing::Test, public testing::WithParamInterface<std::vector<int>> {};
 
-TEST_P(TestApiReduceInit_DimAOverLimit, Test_reduce_init_sum) {
+// 构造输入并校验 ReduceInit 的补零结果，参数依次为 dim_a、dim_r、dim_r_current、inner_r、is_tail_last
+static void RunReduceInitSumCase(const std::vector<int> &param) {
   // 构造测试输入和预期结果
-  int32_t dim_a = this->GetParam()[0];
-  int32_t dim_r = this->GetParam()[1];
-  int32_t dim_r_current = this->GetParam()[2];
-  int32_t inner_r = this->GetParam()[3];
-  int32_t is_tail_last = this->GetParam()[4];
+  int32_t dim_a = param[0];
+  int32_t dim_r = param[1];
+  int32_t dim_r_current = param[2];
+  int32_t inner_r = param[3];
+  int32_t is_tail_last = param[4];
   int32_t inner_r_align = (inner_r + 7) / 8 * 8;
   auto *x = (float *)AscendC::GmAlloc(sizeof(float) * dim_a * dim_r);
   float expect[dim_a * dim_r];
@@ -328,6 +329,24 @@ TEST_P(TestApiReduceInit_DimAOverLimit, Test_reduce_init_sum) {
   EXPECT_EQ(diff_count, 0);
 }
 
+TEST_P(TestApiReduceInit_DimAOverLimit, Test_reduce_init_sum) {
+  RunReduceInitSumCase(this->GetParam());
+}
+
 INSTANTIATE_TEST_SUITE_P(CalcWithDifferentShape, TestApiReduceInit_DimAOverLimit,
                          ::testing::Values(std::vector<int>{321, 24, 16, 9, 1}, std::vector<int>{600, 24, 16, 9, 1},
                                            std::vector<int>{321, 96, 24, 24, 0}));
+
+// tile 的一行超过单条 Duplicate 的最大 repeat 间隔（255 个块），且尾块不满：组内尾部 [inner_r, inner_r_align) 与行尾
+// [dim_r_current, dim_r) 都需要补零
+class TestApiReduceInit_RowStrideOverLimit : public testing::Test,
+                                             public testing::WithParamInterface<std::vector<int>> {};
+
+TEST_P(TestApiReduceInit_RowStrideOverLimit, Test_reduce_init_sum) {
+  RunReduceInitSumCase(this->GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(CalcWithDifferentShape, TestApiReduceInit_RowStrideOverLimit,
+                         ::testing::Values(std::vector<int>{4, 2136, 2080, 2080, 1},
+                                           std::vector<int>{8, 2136, 1920, 1920, 1},
+                                           std::vector<int>{2, 3808, 80, 76, 1}));

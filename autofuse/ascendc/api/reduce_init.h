@@ -53,6 +53,12 @@ __aicore__ inline void ReduceInitRowTail(const LocalTensor<T> &dst, const uint64
   const uint64_t align_num = kOneBlockSize / sizeof(T);
   const uint64_t elem_num_one_repeat = kOneRepeatMaxSize / sizeof(T);
   uint64_t dim_r_diff = dim_r - dim_r_current;
+  if (dim_r / align_num > kMaxRepeatStride) {
+    for (uint64_t i = 0; i < dim_a; i++) {
+      Duplicate(dst[i * dim_r + dim_r_current], pad_value, dim_r_diff);
+    }
+    return;
+  }
   uint64_t repeat_count = (dim_r_diff + elem_num_one_repeat - 1) / elem_num_one_repeat;
   if (repeat_count >= dim_a) {
     uint64_t dim_a_loop_times = dim_a / kMaxRepeatTimes;
@@ -127,8 +133,9 @@ __aicore__ inline void ReduceInitInnerTail(const LocalTensor<T> &dst, const uint
                 reminder, 1, repeat_stride_tail);
     } else {
       for (uint64_t i = 0; i < reminder; i++) {
-        Duplicate(dst[repeat_time * repeat_stride * align_num + (i + 1) * inner_r_align - align_num], pad_value,
-                  tail_mask, 1, 1, repeat_stride_tail);
+        Duplicate(dst[repeat_time * repeat_stride * align_num + i * repeat_stride_tail * align_num + inner_r_align -
+                      align_num],
+                  pad_value, tail_mask, 1, 1, repeat_stride_tail);
       }
     }
   }
