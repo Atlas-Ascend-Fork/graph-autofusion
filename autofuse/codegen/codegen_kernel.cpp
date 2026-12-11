@@ -2272,9 +2272,6 @@ Status TPipe::TensorAlloc(const Tensor &tensor, std::string &result) const {
   }
 
   std::stringstream ss;
-  if (this->cv_fusion_type != ascir::CubeTemplateType::kUBFuse) {
-    ss << tensor.Define() << std::endl;
-  }
 
   const Variable *buf;
   if (tensor.alloc_type == af::AllocType::kAllocTypeBuffer) {
@@ -2379,7 +2376,7 @@ std::string TPipe::TensorActualSizeCalc(const ascir::TensorId id) const {
   GE_CHK_BOOL_EXEC(t_ptr != nullptr, return "", "t_ptr nullptr");
   auto &t = *t_ptr;
   if (this->cv_fusion_type != ascir::CubeTemplateType::kUBFuse) {
-    ss << t.actual_size.DefineConst(this->tiler.TensorActualSize(t));
+    ss << t.actual_size.Str() << " = " << this->tiler.TensorActualSize(t) << ";";
   } else if (!this->is_inductor && !this->is_dynamic && cv_output_broadcast) {
     const auto rows = CvRows(t);
     const auto columns = CvColumns(t);
@@ -2832,7 +2829,27 @@ Status TPipe::LocalTensorQueBufAlloc(std::string &result) const {
   ss << tmp;
   GE_CHK_STATUS_RET(this->LocalTBufAllocLoopTwice(tmp), "Codegen alloc local tbuf failed");
   ss << tmp << std::endl;
+  if (this->cv_fusion_type != ascir::CubeTemplateType::kUBFuse) {
+    GE_CHK_STATUS_RET(this->SiteAllocTensorDefine(tmp), "Codegen define site alloc tensor failed");
+    ss << tmp << std::endl;
+  }
 
+  result = ss.str();
+  return af::SUCCESS;
+}
+
+Status TPipe::SiteAllocTensorDefine(std::string &result) const {
+  stringstream ss;
+  for (const auto &pair : this->tensors) {
+    const auto &t = pair.second;
+    if (t.alloc_type != af::AllocType::kAllocTypeQueue && t.alloc_type != af::AllocType::kAllocTypeBuffer) {
+      continue;
+    }
+    if (!t.is_constant && !t.no_need_realloc) {
+      ss << t.AsArg() << ";" << std::endl;
+    }
+    ss << t.actual_size.AsArg() << ";" << std::endl;
+  }
   result = ss.str();
   return af::SUCCESS;
 }

@@ -685,9 +685,8 @@ void ExpectSimdFramework(const std::string &kernel) {
   const std::vector<std::string> arguments = GetCallArguments(function, simd_api);
   ASSERT_GT(arguments.size(), 4UL);
   const std::string &actual_size = arguments[3UL];
-  EXPECT_NE(
-      function.find("const uint32_t " + actual_size + " = (z6_actual_size - 1) * t->s7 + (z7_actual_size - 1) + 1"),
-      std::string::npos);
+  EXPECT_NE(function.find(actual_size + " = (z6_actual_size - 1) * t->s7 + (z7_actual_size - 1) + 1"),
+            std::string::npos);
   EXPECT_TRUE(ContainsInOrder(arguments[4UL], {"indirect_load_outerTB", "t->s6 * t->s7", "indirect_load_outerTb",
                                                "t->s6 * t->s7", "indirect_load_outert", "t->s6 * t->s7"}));
 }
@@ -2532,8 +2531,8 @@ void CheckSimdKernel(const std::string &kernel) {
     EXPECT_NE(kernel.find(", 20, 10, 10, 20, 20, 4000, 400, 20, 1);"), std::string::npos);
     EXPECT_NE(kernel.find("Duplicate(local_7[0], local_6.GetValue(0), local_7_actual_size);"), std::string::npos);
     EXPECT_NE(kernel.find("Duplicate(local_9[0], local_8.GetValue(0), local_9_actual_size);"), std::string::npos);
-    EXPECT_NE(kernel.find("const uint32_t local_7_actual_size = (400 - 1) + 1;"), std::string::npos);
-    EXPECT_NE(kernel.find("const uint32_t local_9_actual_size = (400 - 1) + 1;"), std::string::npos);
+    EXPECT_NE(kernel.find("local_7_actual_size = (400 - 1) + 1;"), std::string::npos);
+    EXPECT_NE(kernel.find("local_9_actual_size = (400 - 1) + 1;"), std::string::npos);
   } else {
 #if IL_BROADCAST_POST_REDUCE
     EXPECT_NE(kernel.find("ReduceSum"), std::string::npos);
