@@ -46,6 +46,24 @@ af::Status AnnotateSimtGroupFanoutBranches(const std::vector<af::AscNodePtr> &me
 af::Status PlanSimtFusedEmission(const af::AscGraph &graph, const std::vector<af::AscNodePtr> &members,
                                  ascgen_utils::indirect_load::SimtFusedMergeInfo &merge_info);
 
+// [SIMT 融合组·primary 先于成员·per-member] 找出需要加 primary→member 控制边的成员下标。
+// 组级条件：多成员融合发射 + L3 UB 归并（register_merge=false，含 L2 压力降级）——由调用方判定。
+// 成员级条件：该成员沿数据边前向可达的节点里，存在"不传递依赖 primary"的节点——即该成员的
+// 下游链上有真正读其 UB 目标、且不依赖 primary 的消费者。保守判读者：除输入为 Scalar/ScalarData
+// 外一律当读者。只给命中的成员加边：无风险成员的 branch_width 不受扰动。
+// L2 成员 value 不落 UB、L4 成员各自独立发射，均不受成员先于 primary 的影响。
+std::vector<size_t> FindMembersNeedingPrimaryFirstEdge(const std::vector<af::AscNodePtr> &members);
+
+// [SIMT 融合组·primary 先于成员·per-member] 给 risky_indices 指定的成员加 primary→member 控制边，
+// 使拓扑排序把 primary 排到它们之前。成员 body 只输出注释、加载全在 primary 的 fused 调用：成员
+// 排前即其消费者先于加载执行（先读后写，精度错误）。控制边让该成员的一切下游传递依赖 primary，
+// fused 调用仍是原子的一次、仍在 primary 的 body 发射、各节点仍按自身 sched.axis 进层。
+// 加边前做环防护：该成员数据可达 primary 时不加并告警。AddEdge 失败以 af::FAILED 向上传播
+// （不用 size_t 返回 + GE_ASSERT：ErrorResult::operator T() 会把失败静默变成 0）。
+// 实际加边数经 added 出参返回。
+af::Status AddPrimaryFirstControlEdges(const std::vector<af::AscNodePtr> &members,
+                                       const std::vector<size_t> &risky_indices, size_t &added);
+
 // force_l3：调用方已确定最终布局为 L3（如 L2 预判降级且真实 boundary=rank-1）时置 true。
 // 此时即使 L2 结构合法且按真实位宽可行，也不得重新选择 L2 寄存器归并；demand/线程档
 // 仍按真实位宽计算，保证 plan 与最终布局同源。

@@ -9,6 +9,8 @@
  */
 
 #include "task_generator/indirect_load/indirect_load_simt_emission.h"
+#include <algorithm>
+#include "graph/utils/graph_utils.h"
 #include "task_generator/indirect_load/indirect_load_graph_utils.h"
 #include "task_generator/indirect_load/indirect_load_view_layout.h"
 #include "task_generator/indirect_load/indirect_load_input_path.h"
@@ -85,6 +87,157 @@ af::Status AnnotateSimtGroupFanoutBranches(const std::vector<af::AscNodePtr> &me
         roots.emplace_back(consumer);
       }
     }
+  }
+  return af::SUCCESS;
+}
+
+namespace {
+// 沿数据边前向可达（不含起点），pre-edge 计算，不混入控制边。
+std::unordered_set<af::AscNode *> DataReachForward(const std::vector<af::AscNodePtr> &roots) {
+  std::unordered_set<af::AscNode *> visited;
+  std::vector<af::AscNodePtr> pending(roots.begin(), roots.end());
+  for (size_t cursor = 0UL; cursor < pending.size(); ++cursor) {
+    // 按值取：循环体内 pending.emplace_back 会 realloc，引用会悬垂
+    const auto node = pending[cursor];
+    if (node == nullptr || !visited.emplace(node.get()).second) {
+      continue;
+    }
+    const auto outs = node->GetOutDataNodes();
+    for (const auto &out : outs) {
+      pending.emplace_back(std::dynamic_pointer_cast<af::AscNode>(out));
+    }
+  }
+  return visited;
+}
+
+// from 沿数据边能否到达 to（不含 from == to）。
+bool DataReachable(const af::AscNodePtr &from, af::AscNode *to) {
+  if (from == nullptr || to == nullptr || from.get() == to) {
+    return false;
+  }
+  return DataReachForward({from}).count(to) != 0UL;
+}
+
+// 沿数据边反向可达：node 的上游里是否含 target（node 是否数据依赖 target）。
+bool DataDependsOn(const af::AscNode *node, const af::AscNode *target) {
+  if (node == nullptr || target == nullptr || node == target) {
+    return false;
+  }
+  std::unordered_set<af::Node *> visited;
+  std::vector<af::NodePtr> pending;
+  // 先把 Vistor 存下来再遍历：两次独立调用的 begin/end 不保证配对
+  const auto ins0 = node->GetInDataNodes();
+  pending.assign(ins0.begin(), ins0.end());
+  for (size_t cursor = 0UL; cursor < pending.size(); ++cursor) {
+    // 按值取：循环体内 pending.emplace_back 会 realloc，引用会悬垂
+    const auto cur = pending[cursor];
+    if (cur == nullptr || !visited.emplace(cur.get()).second) {
+      continue;
+    }
+    if (cur.get() == target) {
+      return true;
+    }
+    const auto cur_asc = std::dynamic_pointer_cast<af::AscNode>(cur);
+    if (cur_asc == nullptr) {
+      continue;
+    }
+    const auto ins = cur_asc->GetInDataNodes();
+    for (const auto &in : ins) {
+      pending.emplace_back(in);
+    }
+  }
+  return false;
+}
+
+bool IsScalarConstantInput(const af::AscNode *node) {
+  const auto &inputs = node->GetInDataNodes();
+  if (inputs.empty()) {
+    return false;
+  }
+  return std::all_of(inputs.begin(), inputs.end(), [](const af::NodePtr &in) {
+    return af::ops::IsOps<af::ascir_op::Scalar>(in) || af::ops::IsOps<af::ascir_op::ScalarData>(in);
+  });
+}
+}  // namespace
+
+std::vector<size_t> FindMembersNeedingPrimaryFirstEdge(const std::vector<af::AscNodePtr> &members) {
+  std::vector<size_t> risky;
+  if (members.size() < 2UL) {
+    return risky;
+  }
+  const auto &primary = members.front();
+  for (size_t index = 1UL; index < members.size(); ++index) {
+    const auto &member = members[index];
+    // 候选集：该成员的直接消费者沿数据边前向可达（不含成员自身）
+    std::vector<af::AscNodePtr> roots;
+    for (const auto &out : member->GetOutDataNodes()) {
+      roots.emplace_back(std::dynamic_pointer_cast<af::AscNode>(out));
+    }
+    const auto candidates = DataReachForward(roots);
+    for (const auto *node : candidates) {
+      // primary 自身可出现在成员候选集里（链式 gather：primary 的 value 输入来自成员），
+      // 它不是"读成员 UB 的下游消费者"，跳过；DataDependsOn 对 node==target 返回 false，不能靠它。
+      if (node == primary.get()) {
+        continue;
+      }
+      // 数据依赖 primary：拓扑序天然在其后，安全
+      if (DataDependsOn(node, primary.get())) {
+        continue;
+      }
+      // 输入全为 Scalar/ScalarData 的常量广播：不读 UB
+      if (IsScalarConstantInput(node)) {
+        continue;
+      }
+      GELOGI(
+          "[IndirectLoad] SIMT fused group: member[%s] branch node[%s] reads member UB before primary[%s]; "
+          "primary-first control edge required.",
+          member->GetNamePtr(), node->GetNamePtr(), primary->GetNamePtr());
+      risky.emplace_back(index);
+      break;
+    }
+  }
+  return risky;
+}
+
+af::Status AddPrimaryFirstControlEdges(const std::vector<af::AscNodePtr> &members,
+                                       const std::vector<size_t> &risky_indices, size_t &added) {
+  added = 0UL;
+  if (members.empty()) {
+    return af::SUCCESS;
+  }
+  const auto &primary = members.front();
+  for (const size_t index : risky_indices) {
+    if (index >= members.size() || index == 0UL) {
+      continue;
+    }
+    const auto &member = members[index];
+    // 环防护：成员沿数据边可达 primary 时，加边会成环，跳过。必须在加边前查。
+    if (DataReachable(member, primary.get())) {
+      GELOGW("[IndirectLoad] SIMT fused group: member[%s] reaches primary[%s] via data edges; skip control edge.",
+             member->GetNamePtr(), primary->GetNamePtr());
+      continue;
+    }
+    // 控制边已存在（同图重入）时跳过，不把 AddEdge 的重复失败当错误。
+    bool edge_exists = false;
+    for (const auto &in_ctrl : member->GetInControlNodes()) {
+      if (in_ctrl != nullptr && in_ctrl->GetName() == primary->GetName()) {
+        edge_exists = true;
+        break;
+      }
+    }
+    if (edge_exists) {
+      GELOGW("[IndirectLoad] SIMT fused group: control edge primary[%s] -> member[%s] already exists; skip.",
+             primary->GetNamePtr(), member->GetNamePtr());
+      continue;
+    }
+    const auto rc = af::GraphUtils::AddEdge(primary->GetOutControlAnchor(), member->GetInControlAnchor());
+    GE_ASSERT_TRUE(rc == af::GRAPH_SUCCESS, "Add primary[%s] -> member[%s] control edge failed.", primary->GetNamePtr(),
+                   member->GetNamePtr());
+    ++added;
+  }
+  if (added > 0UL) {
+    GELOGI("[IndirectLoad] SIMT fused group: added %zu primary-first control edge(s) for primary[%s].", added,
+           primary->GetNamePtr());
   }
   return af::SUCCESS;
 }

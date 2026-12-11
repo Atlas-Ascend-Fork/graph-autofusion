@@ -1307,6 +1307,22 @@ bool CanEmitSimtScalar(const af::AscNodePtr &node) {
   return v2_impl != nullptr && v2_impl->IsSimtScalarSupported(*node);
 }
 
+bool IsSimtIndexNodeInlinable(const af::AscNodePtr &node) {
+  if (GetLoadTransposeSource(node) != nullptr) {
+    return true;
+  }
+  if (af::ops::IsOps<af::ascir_op::ScalarData>(node) || HasControlEdge(node)) {
+    return false;
+  }
+  if (af::ops::IsOps<af::ascir_op::Load>(node) || af::ops::IsOps<af::ascir_op::Store>(node)) {
+    return true;
+  }
+  if (af::ops::IsOps<af::ascir_op::Scalar>(node)) {
+    return true;
+  }
+  return CanEmitSimtScalar(node);
+}
+
 // [边界化判定] 扫描 SIMT 标量求值器消费集（输出链 backward 闭包，含汇入链中的
 // side-input）内节点的可发射性。豁免集与发射期 EmitSimtEvaluatorNodes 的专用路径
 // 分流保持一致（单一事实源）：Load（GM 直读）/Scalar/ScalarData/Store/Transpose 的

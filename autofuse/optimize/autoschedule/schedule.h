@@ -74,6 +74,9 @@ class Scheduler {
  private:
   // ub 切分
   Status TileSplit();
+  // TileSplit 逐节点尾段：输出向量化视图回写（模板向量化轴 ∩ 节点归约组轴）
+  Status WriteBackNodeVectorizedView(const af::AscNodePtr &node,
+                                     const std::vector<ascir::AxisId> &sorted_node_vectorized_axes, bool has_reduce);
   static std::vector<ascir::AxisId> GetSortedNodeVectorizedAxes(Scheduler &scheduler);
   // block 切分
   Status BlockSplit(std::vector<ascir::AxisId> &tile_out_axes);

@@ -2450,6 +2450,43 @@ const std::vector<int64_t> kSmallPlaneTableStrides = {1L, 100L, 20L, 5L};
 // 0136 形态 [1,51,51,20] f32 沿 dim1 归约：尾轴口径 5×80+32K≈33KB 判可行，平面口径
 // 5×208080+32K≈1.07MB 判不可行；同一张表沿尾轴归约仍按尾轴计（可行）；小表平面可行。
 // index 源头收敛，SK 窗口触发器不命中——中间轴归约形态此前无任何触发器可用。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkMaterializeRedirectRequiredDetectsBroadcastNonInlinableIndex) {
+  af::AscGraph graph("sk_materialize_redirect_ut");
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  AddPlaneGather(graph, kSmallPlaneTableSizes, kSmallPlaneTableStrides, indirect_load);
+  const auto bc = graph.FindNode("index_broadcast");
+  const auto table_load = graph.FindNode("table_load");
+  const auto il = graph.FindNode("indirect_load");
+  ASSERT_NE(bc, nullptr);
+  ASSERT_NE(table_load, nullptr);
+  ASSERT_NE(il, nullptr);
+  EXPECT_TRUE(optimize::indirect_load_detail::IsSimtIndexNodeInlinable(table_load));
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSimtIndexNodeInlinable(bc));
+  const auto &bc_view = bc->outputs()[0]->attr;
+  af::ascir_op::Fmod fmod("materialize_fmod");
+  SetNodeView(fmod, af::DT_INT32, bc_view.axis, bc_view.repeats, bc_view.strides);
+  SetVectorApi(fmod);
+  graph.AddNode(fmod);
+  const auto fmod_node = graph.FindNode("materialize_fmod");
+  ASSERT_NE(fmod_node, nullptr);
+  ASSERT_EQ(af::GraphUtils::AddEdge(bc->GetOutDataAnchor(0UL), fmod_node->GetInDataAnchor(0UL)), ge::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(table_load->GetOutDataAnchor(0UL), fmod_node->GetInDataAnchor(1UL)),
+            ge::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::ReplaceEdgeSrc(bc->GetOutDataAnchor(0UL), il->GetInDataAnchor(1UL),
+                                           fmod_node->GetOutDataAnchor(0UL)),
+            ge::GRAPH_SUCCESS);
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSimtIndexNodeInlinable(fmod_node));
+  EXPECT_TRUE(optimize::indirect_load_detail::IsSkMaterializeRedirectRequired(il));
+
+  af::AscGraph norm_graph("sk_materialize_redirect_norm_ut");
+  af::ascir_op::IndirectLoad norm_il("indirect_load");
+  const auto norm_view = AddPlaneGather(norm_graph, kSmallPlaneTableSizes, kSmallPlaneTableStrides, norm_il);
+  AddPlaneReduceTail(norm_il.y, norm_view, 1UL);
+  const auto norm_il_node = norm_graph.FindNode("indirect_load");
+  ASSERT_NE(norm_il_node, nullptr);
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSkMaterializeRedirectRequired(norm_il_node));
+}
+
 TEST(IndirectLoadScheduleCaseGeneratorTest, SimtUbInfeasibleCountsBoundaryPlaneForMiddleAxisReduce) {
   PlatformContextReset platform_reset;
   SetBoundaryPlanePlatform(256 * 1024);
@@ -6727,6 +6764,67 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, DualGatherL2DegradesToL3AndResetsCha
   EXPECT_EQ(ascgen_utils::indirect_load::GetTemplateRole(store), ascgen_utils::indirect_load::TemplateRole::kNone);
   EXPECT_TRUE(store->outputs()[0]->attr.vectorized_axis.empty())
       << "degraded store must not keep the L2-phase seeding (native-L3 equivalence).";
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, DualGatherUbMergeNoReduceUsesSolvableTile) {
+  // [L3 UB 归并无共享 Reduce·可求解 tile] 未设平台时 CanEmitSimtScalar 恒 false → l2_structural=false
+  // → 候选为原生 L3（boundary=rank-1：outer=行批、inner=尾轴）。codegen 对该形态逐 tile 调用
+  // （actual_size = k × R），固定单行 tile 会使每核按行循环——SIMT VF_CALL 与输出链的向量发射
+  // 逐行重复（baize rand_fuzz_0017：每核 1299 次 3 元素调用，ratio 0.2）。tile 行数须交调度期
+  // 按 UB 容量求解：TemplateAxes 不预建 tile 轴（与 AR post-Reduce / 边界化同款）
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  auto graphs = GenerateDualGatherCases();
+  const auto simt_iter = std::find_if(graphs.begin(), graphs.end(), [](const af::AscGraph &candidate) {
+    const auto il0 = candidate.FindNode("dual_indirect_load0");
+    return il0 != nullptr && ascir::GetTemplateIdOrDefault(*il0) == ascir::TemplateId::kIndirectLoadSimt;
+  });
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto il0 = simt_iter->FindNode("dual_indirect_load0");
+  ASSERT_NE(il0, nullptr);
+  EXPECT_TRUE(ascgen_utils::indirect_load::IsSimtFusedPrimary(il0));
+  EXPECT_FALSE(ascgen_utils::indirect_load::GetSimtFusedMergeInfo(il0).register_merge);
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(il0, axes), af::SUCCESS);
+  EXPECT_EQ(axes.tile_outer_axis, af::kIdNone);
+  EXPECT_EQ(axes.tile_inner_axis, af::kIdNone);
+  ExpectAxisNames(*simt_iter, {axes.outer_axis}, {"z2"});
+  ExpectAxisNames(*simt_iter, {axes.inner_axis}, {"z3"});
+  // 成员共享同一模板轴表（无预建 tile 轴）
+  const auto il1 = simt_iter->FindNode("dual_indirect_load1");
+  ASSERT_NE(il1, nullptr);
+  ascgen_utils::indirect_load::TemplateAxes axes1;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(il1, axes1), af::SUCCESS);
+  EXPECT_EQ(axes1.tile_outer_axis, af::kIdNone);
+  EXPECT_EQ(axes1.tile_inner_axis, af::kIdNone);
+  EXPECT_EQ(axes1.outer_axis, axes.outer_axis);
+  EXPECT_EQ(axes1.inner_axis, axes.inner_axis);
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, DualGatherRegisterMergeKeepsFixedTile) {
+  // [L2 寄存器归并] 整核一次调用、不依赖向量化视图：boundary=输出 rank 与固定 tile inner=1
+  // 保持原语义，不随 L3 可求解 tile 改动
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  auto graphs = GenerateDualGatherCases();
+  const auto simt_iter = std::find_if(graphs.begin(), graphs.end(), [](const af::AscGraph &candidate) {
+    const auto il0 = candidate.FindNode("dual_indirect_load0");
+    return il0 != nullptr && ascir::GetTemplateIdOrDefault(*il0) == ascir::TemplateId::kIndirectLoadSimt;
+  });
+  ASSERT_NE(simt_iter, graphs.end());
+  const auto il0 = simt_iter->FindNode("dual_indirect_load0");
+  ASSERT_NE(il0, nullptr);
+  EXPECT_TRUE(ascgen_utils::indirect_load::GetSimtFusedMergeInfo(il0).register_merge);
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(il0, axes), af::SUCCESS);
+  EXPECT_NE(axes.tile_outer_axis, af::kIdNone);
+  EXPECT_NE(axes.tile_inner_axis, af::kIdNone);
+  ExpectFixedTileSplit(*simt_iter, axes.outer_axis);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, SimtSeedingAfterPlanMatchesRoleFinalState) {

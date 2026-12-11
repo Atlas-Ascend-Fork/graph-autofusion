@@ -1138,8 +1138,29 @@ Status BufQueAllocator::ShortenVecoutLifetime(af::AscGraph &graph, size_t max_qu
 Status BufQueAllocator::TopoSortByLoadPriority(af::AscGraph &graph) {
   GE_ASSERT_GRAPH_SUCCESS(ScheduleUtils::TopologicalSorting(graph, true));
   std::unordered_set<af::Node *> priority_sequences;
+  // [SIMT 融合组·成员不参与浮起] 先收集 L3 UB 归并组（register_merge=false）的全部成员名。
+  // 本函数末尾是 nodes_.sort(func) 的普通排序（非拓扑）：进 priority 的节点浮到非 priority
+  // 节点之前。L3 组成员 body 只输出注释、加载全在 primary 的 fused 调用——成员出度 1 进
+  // priority、扇出 primary（出度>1）不进时，成员被浮到 primary 之前，把调度期加的
+  // primary→member 控制边在 codegen 前抹掉（先读后写）。L2 寄存器归并的成员同样带
+  // IsSimtFusedMemberEmitted 标记，但 value 不落 UB、不受此影响，不收窄。
+  std::unordered_set<std::string> l3_member_names;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (!IsOps<IndirectLoad>(node) || !ascgen_utils::indirect_load::IsSimtFusedPrimary(node) ||
+        ascgen_utils::indirect_load::GetSimtFusedMergeInfo(node).register_merge) {
+      continue;
+    }
+    for (const auto &name : ascgen_utils::indirect_load::GetSimtFusedMemberNames(node)) {
+      if (name != node->GetName()) {
+        l3_member_names.emplace(name);
+      }
+    }
+  }
   for (const auto &node : graph.GetAllNodes()) {
     if (!ScheduleUtils::IsLoad(node) || node->GetOutDataNodesSize() > 1UL) {
+      continue;
+    }
+    if (l3_member_names.count(node->GetName()) != 0UL) {
       continue;
     }
     auto load_after = node->GetOutDataNodesPtr()[0];

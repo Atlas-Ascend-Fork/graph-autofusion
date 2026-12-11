@@ -474,6 +474,121 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexMultiGatherGraph(const size_t memb
   return graph;
 }
 
+// ───────── L3 UB 归并（无共享 Reduce）多行 tile 构图 ─────────
+// 归并链含 Pow（无 V2 标量实现）→ 归并树不可标量折叠 → 候选为原生 L3（UB 归并），与 baize
+// rand_fuzz 的不可标量输出链同构。指数取 1.26：PowEquivSubstitutionPass 会把 0.5/±1/±2/3/4 折成
+// Sqrt/Mul 等可标量发射算子（实测 0.5 → Sqrt → 退回 L2 整核形态）。行数可配：行数远多于核数时
+// tile 行数 k > 1 不可回避。
+struct L3GatherGraphCtx {
+  af::AxisId row_axis;
+  af::AxisId col_axis;
+  af::Expression rows;
+  af::Expression width;
+  af::Expression input_width;
+};
+
+template <typename T>
+void SetL3GatherView(T &op, const std::vector<af::AxisId> &axes, const std::vector<af::Expression> &repeats,
+                     const std::vector<af::Expression> &strides, const ge::DataType dtype) {
+  op.y.dtype = dtype;
+  op.attr.sched.axis = axes;
+  *op.y.axis = axes;
+  *op.y.repeats = repeats;
+  *op.y.strides = strides;
+}
+
+// 一路 gather 成员：Data → Load → IndirectLoad（沿列轴 gather，消费共享 index）。
+void AddL3GatherMember(const std::shared_ptr<af::AscGraph> &graph, const char *suffix, const int32_t input_index,
+                       const af::AscOpOutput &index, const L3GatherGraphCtx &ctx) {
+  const std::vector<af::AxisId> axes = {ctx.row_axis, ctx.col_axis};
+  const std::vector<af::Expression> table_repeats = {ctx.rows, ctx.input_width};
+  const std::vector<af::Expression> table_strides = {ctx.input_width, af::ops::One};
+  const std::vector<af::Expression> output = {ctx.rows, ctx.width};
+  const std::vector<af::Expression> output_strides = {ctx.width, af::ops::One};
+  const std::string input_name = std::string("l3_input") + suffix;
+  const std::string load_name = std::string("l3_input_load") + suffix;
+  const std::string il_name = std::string("l3_indirect_load") + suffix;
+  af::ascir_op::Data input(input_name.c_str(), *graph);
+  input.ir_attr.SetIndex(input_index);
+  SetL3GatherView(input, axes, table_repeats, table_strides, ge::DT_FLOAT16);
+  af::ascir_op::Load input_load(load_name.c_str());
+  graph->AddNode(input_load);
+  input_load.x = input.y;
+  SetL3GatherView(input_load, axes, table_repeats, table_strides, ge::DT_FLOAT16);
+  af::ascir_op::IndirectLoad indirect_load(il_name.c_str());
+  graph->AddNode(indirect_load);
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = index;
+  indirect_load.ir_attr.SetAxis(1);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(ctx.input_width);
+  SetL3GatherView(indirect_load, axes, output, output_strides, ge::DT_FLOAT16);
+}
+
+// 归并尾链：Add → Pow(广播标量) → Store → Output。
+void AddL3MergeTail(const std::shared_ptr<af::AscGraph> &graph, af::Operator &member0, af::Operator &member1,
+                    const L3GatherGraphCtx &ctx) {
+  const std::vector<af::AxisId> axes = {ctx.row_axis, ctx.col_axis};
+  const std::vector<af::Expression> output = {ctx.rows, ctx.width};
+  const std::vector<af::Expression> output_strides = {ctx.width, af::ops::One};
+  af::ascir_op::Add add("l3_add");
+  graph->AddNode(add);
+  add.x1 = af::AscOpOutput(&member0, 0U);
+  add.x2 = af::AscOpOutput(&member1, 0U);
+  SetL3GatherView(add, axes, output, output_strides, ge::DT_FLOAT16);
+  af::ascir_op::Scalar scale("l3_scale", *graph);
+  scale.ir_attr.SetValue("1.26");
+  scale.y.dtype = ge::DT_FLOAT16;
+  af::ascir_op::Broadcast scale_broadcast("l3_scale_broadcast");
+  graph->AddNode(scale_broadcast);
+  scale_broadcast.x = scale.y;
+  SetL3GatherView(scale_broadcast, axes, output, output_strides, ge::DT_FLOAT16);
+  af::ascir_op::Pow merge_pow("l3_merge_pow");
+  graph->AddNode(merge_pow);
+  merge_pow.x1 = add.y;
+  merge_pow.x2 = scale_broadcast.y;
+  SetL3GatherView(merge_pow, axes, output, output_strides, ge::DT_FLOAT16);
+  af::ascir_op::Store store("l3_store");
+  graph->AddNode(store);
+  store.x = merge_pow.y;
+  SetL3GatherView(store, axes, output, output_strides, ge::DT_FLOAT16);
+  af::ascir_op::Output output_node("l3_output");
+  graph->AddNode(output_node);
+  output_node.ir_attr.SetIndex(0);
+  output_node.x = store.y;
+  output_node.y.dtype = ge::DT_FLOAT16;
+}
+
+std::shared_ptr<af::AscGraph> BuildUbMergeNoReduceDualGatherGraph(const int64_t row_count) {
+  auto graph = std::make_shared<af::AscGraph>("fused_group_l3_multi_row_ut_graph");
+  const af::Expression rows = graph->CreateSizeVar(row_count);
+  const af::Expression width = graph->CreateSizeVar(16L);
+  const af::Expression input_width = graph->CreateSizeVar(64L);
+  const L3GatherGraphCtx ctx{graph->CreateAxis("l3_z0", rows).id, graph->CreateAxis("l3_z1", width).id, rows, width,
+                             input_width};
+  const std::vector<af::AxisId> axes = {ctx.row_axis, ctx.col_axis};
+  const std::vector<af::Expression> output = {ctx.rows, ctx.width};
+  const std::vector<af::Expression> output_strides = {ctx.width, af::ops::One};
+  af::ascir_op::Data indices("l3_indices", *graph);
+  indices.ir_attr.SetIndex(2);
+  SetL3GatherView(indices, axes, output, output_strides, ge::DT_INT64);
+  af::ascir_op::Load index_load("l3_index_load");
+  graph->AddNode(index_load);
+  index_load.x = indices.y;
+  SetL3GatherView(index_load, axes, output, output_strides, ge::DT_INT64);
+  AddL3GatherMember(graph, "0", 0, index_load.y, ctx);
+  AddL3GatherMember(graph, "1", 1, index_load.y, ctx);
+  const af::AscNodePtr il0_node = graph->FindNode("l3_indirect_load0");
+  const af::AscNodePtr il1_node = graph->FindNode("l3_indirect_load1");
+  if (il0_node == nullptr || il1_node == nullptr) {
+    return nullptr;
+  }
+  af::Operator member0 = af::OpDescUtils::CreateOperatorFromNode(il0_node);
+  af::Operator member1 = af::OpDescUtils::CreateOperatorFromNode(il1_node);
+  AddL3MergeTail(graph, member0, member1, ctx);
+  return graph;
+}
+
 TEST(IndirectLoadCodegenFusedGroupTest, GeneratesFusedSimtGroupKernel) {
   // fused 组 SIMT 的 codegen 级端到端（生产同款管线）：Optimizer::Optimize（候选
   // 生成 → 调度 → 内存计划/张量 id 分配 → IO 收集）→ Codegen::Generate。该链路此前
@@ -1224,6 +1339,142 @@ std::shared_ptr<af::AscGraph> BuildRankFiveDistinctGeometryGraph(const size_t me
   AddChainStoreOutput(*graph, axes, sizes, output_strides, member_count);
   return graph;
 }
+
+// ======================== SIMT 融合组·成员先于 primary（全管线 ST）========================
+// 背景：L3 UB 归并的成员 body 只输出注释、加载全在 primary 的 fused 调用。成员排在 primary
+// 之前时，其下游消费者（scale_mul 只依赖成员 0 + 常量）读到尚未写入的 UB 目标（先读后写），
+// 且成员输出声明晚于消费（use-before-declaration）。修复：早位成员在自身位置先声明；
+// 调度期给"下游有不依赖 primary 的真读者"的成员加 primary→member 控制边；BufQueAllocator
+// 的 load-priority 排序让 L3 成员不参与浮起。本组用例走 Optimize→Schedule→Codegen 全管线。
+
+namespace {
+// 跑全管线并返回 kernel 文本；断言各阶段成功。
+std::string RunPrimaryFirstPipeline(const char *host_name, const bool with_post_reduce, const bool reverse_members,
+                                    ascir::FusedScheduledResult &scheduled_result) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  AscBackendGraph backend(host_name, {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64}, {ge::DT_FLOAT16});
+  const auto graph = backend.Finalize(BuildSharedIndexDualGatherGraph(with_post_reduce, false, false, reverse_members));
+  if (graph == nullptr) {
+    return "";
+  }
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  if (optimizer.Optimize(graph, scheduled_result) != af::SUCCESS) {
+    return "";
+  }
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  if (codegen.Generate({}, scheduled_result, result) != af::SUCCESS) {
+    return "";
+  }
+  return result.kernel;
+}
+
+// 在 impl 图里找 primary，返回其 register_merge（找不到返回 -1）。
+int PrimaryRegisterMerge(const ascir::FusedScheduledResult &scheduled_result) {
+  for (const auto &candidates : scheduled_result.node_idx_to_scheduled_results) {
+    for (const auto &candidate : candidates) {
+      for (const auto &group : candidate.schedule_groups) {
+        for (const auto &impl_graph : group.impl_graphs) {
+          const auto indirect_load = ascgen_utils::indirect_load::FindIndirectLoadNode(impl_graph);
+          if (indirect_load != nullptr && ascgen_utils::indirect_load::IsSimtFusedPrimary(indirect_load)) {
+            return ascgen_utils::indirect_load::GetSimtFusedMergeInfo(indirect_load).register_merge ? 1 : 0;
+          }
+        }
+      }
+    }
+  }
+  return -1;
+}
+}  // namespace
+
+// [成员先于 primary·L3·全管线] 反转建图序使 IL_1 为 primary、IL_0 为成员，带 post-Reduce
+// 走 L3。scale_mul 只依赖成员 IL_0 → 纯 member 分支非空 → 调度期应加控制边并重排。
+// 断言：全管线成功、L3、fused 只发一次、成员 *_actual_size 声明早于 fused 且只一次。
+TEST(IndirectLoadCodegenFusedGroupTest, EarlierMemberL3SurvivesFullPipeline) {
+  ascir::FusedScheduledResult scheduled_result;
+  const std::string kernel =
+      RunPrimaryFirstPipeline("fused_group_earlier_member_l3_host", true, true, scheduled_result);
+  ASSERT_FALSE(kernel.empty()) << "full pipeline (Optimize→Schedule→Codegen) must succeed.";
+  EXPECT_EQ(PrimaryRegisterMerge(scheduled_result), 0) << "post-reduce form must be L3 (register_merge=false).";
+  // fused 只发一次
+  const auto fused_pos = kernel.find("// IndirectLoad SIMT Fused");
+  ASSERT_NE(fused_pos, std::string::npos);
+  EXPECT_EQ(kernel.find("// IndirectLoad SIMT Fused", fused_pos + 1), std::string::npos);
+  // 成员 IL_0 的 actual_size 声明只出现一次，且早于 fused
+  const auto member_size_pos = kernel.find("_actual_size = ", kernel.find("local_"));
+  ASSERT_NE(member_size_pos, std::string::npos);
+  // 遍历 impl 图找成员输出张量名
+  std::string member_tensor;
+  for (const auto &candidates : scheduled_result.node_idx_to_scheduled_results) {
+    for (const auto &candidate : candidates) {
+      for (const auto &group : candidate.schedule_groups) {
+        for (const auto &impl_graph : group.impl_graphs) {
+          const auto member = impl_graph.FindNode("indirect_load0");
+          if (member != nullptr && ascgen_utils::indirect_load::IsSimtFusedMemberEmitted(member)) {
+            member_tensor = "local_" + std::to_string(member->outputs()[0]->attr.mem.tensor_id);
+          }
+        }
+      }
+    }
+  }
+  ASSERT_FALSE(member_tensor.empty()) << "indirect_load0 must be the emitted member.";
+  // kernel 文本包含全部候选（SIMD×N + SIMT）的生成结果，同名的 local_N 在各候选里各自声明。
+  // 只在 SIMT 候选的区段内断言：从 fused_pos 往前找最近的声明，它必须早于 fused；fused 之后
+  // 到下一个候选之间不得再出现（防 primary 发射点重复补发）。
+  const std::string size_decl = member_tensor + "_actual_size = ";
+  const auto decl_pos = kernel.rfind(size_decl, fused_pos);
+  ASSERT_NE(decl_pos, std::string::npos) << size_decl;
+  EXPECT_LT(decl_pos, fused_pos);
+  // fused 之后到 kernel 末尾不应再有同名声明
+  EXPECT_EQ(kernel.find(size_decl, fused_pos), std::string::npos)
+      << "member actual_size re-declared after fused (duplicate emission at primary).";
+}
+
+// [成员先于 primary·L2 对照] 无 post-Reduce 时该形态保持 L2（寄存器归并）：成员 value 不落
+// UB，不受先读后写影响，不应加控制边。全管线成功、L2、fused 只发一次。
+TEST(IndirectLoadCodegenFusedGroupTest, EarlierMemberL2UnaffectedThroughFullPipeline) {
+  ascir::FusedScheduledResult scheduled_result;
+  const std::string kernel =
+      RunPrimaryFirstPipeline("fused_group_earlier_member_l2_host", false, true, scheduled_result);
+  ASSERT_FALSE(kernel.empty()) << "full pipeline must succeed.";
+  EXPECT_EQ(PrimaryRegisterMerge(scheduled_result), 1) << "no-reduce form should stay L2 (register_merge=true).";
+  const auto fused_pos = kernel.find("// IndirectLoad SIMT Fused");
+  ASSERT_NE(fused_pos, std::string::npos);
+  EXPECT_EQ(kernel.find("// IndirectLoad SIMT Fused", fused_pos + 1), std::string::npos);
+  // L2 门控断言：早位声明分支不触发——fused 之前不得出现成员的 *_actual_size 声明
+  // （L2 成员 value 不落 UB，链折叠进 evaluator，无独立消费者，无需早位声明）。
+  // fused 前最近一行是 indirect_load_outerTb_actual_size（循环变量）或 TBuf 组级声明。
+  const auto last_fused = kernel.rfind("// IndirectLoad SIMT Fused");
+  ASSERT_NE(last_fused, std::string::npos);
+  const auto preceding = kernel.substr(last_fused > 200 ? last_fused - 200 : 0, 200);
+  EXPECT_EQ(preceding.find("outputs declared at its own position"), std::string::npos);
+  // 成员 tensor 的 actual_size 不在 fused 前 200 字符内（早位分支未发射）
+  std::string member_tensor;
+  for (const auto &candidates : scheduled_result.node_idx_to_scheduled_results) {
+    for (const auto &candidate : candidates) {
+      for (const auto &group : candidate.schedule_groups) {
+        for (const auto &impl_graph : group.impl_graphs) {
+          const auto member = impl_graph.FindNode("indirect_load0");
+          if (member != nullptr && ascgen_utils::indirect_load::IsSimtFusedMemberEmitted(member)) {
+            member_tensor = "local_" + std::to_string(member->outputs()[0]->attr.mem.tensor_id);
+          }
+        }
+      }
+    }
+  }
+  if (!member_tensor.empty()) {
+    EXPECT_EQ(preceding.find(member_tensor + "_actual_size = "), std::string::npos)
+        << "L2 member must not get early-member declaration (gated to L3).";
+  }
+}
+
 }  // namespace
 
 // [P1-1 回归] policy TBuf（连同 InitBuffer）必须位于循环嵌套之外、每 kernel 声明一次：逐 tile
@@ -1231,6 +1482,47 @@ std::shared_ptr<af::AscGraph> BuildRankFiveDistinctGeometryGraph(const size_t me
 // TPipe::InitBuffer 从单调游标切分 UB、逐迭代重复消耗预算，tiling 只预留一份——多 tile 时自第二个
 // 迭代起即可能 InitBuffer 失败、policy 写到错误位置。判定用块深度扫描，不依赖循环变量名。
 // 走 torch（inductor）入口生成：水平融合只属于 torch 后端，设备代码生成各后端共用。
+TEST(IndirectLoadCodegenFusedGroupTest, UbMergeNoReduceFusedSimtGroupCoversMultiRowTile) {
+  // [L3 UB 归并无共享 Reduce·多行 tile] fused 调用逐 tile 发射，actual_size 必须是 tile 元素计数
+  // （k × R，含调度期求解的 TileInner），不能退化为仅尾轴宽 R 的常量——否则单行 tile 下每核按行
+  // 循环（baize rand_fuzz_0017：每核 1299 次 3 元素的 SIMT VF_CALL，ratio 0.2）。行数取 4096 使
+  // tile 行数 k > 1 不可回避
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+
+  const auto graph = BuildUbMergeNoReduceDualGatherGraph(4096L);
+  ASSERT_NE(graph, nullptr);
+  codegen::CodegenResult result;
+  ASSERT_TRUE(GenerateFusedKernel("fused_group_l3_multi_row_ut_host", {ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_INT64},
+                                  graph, result));
+  ASSERT_NE(result.kernel.find("// IndirectLoad SIMT Fused"), std::string::npos) << result.kernel;
+  EXPECT_NE(result.kernel.find("UB merge"), std::string::npos) << result.kernel;
+  const auto call_pos = result.kernel.find("AscendC::IndirectLoadSimtFused<FusedBody>(ftgt, fctx");
+  ASSERT_NE(call_pos, std::string::npos) << result.kernel;
+  const auto call_end = result.kernel.find(");", call_pos);
+  ASSERT_NE(call_end, std::string::npos) << result.kernel;
+  const std::string call_text = result.kernel.substr(call_pos, call_end - call_pos);
+  EXPECT_EQ(call_text.find("_loop_size"), std::string::npos)
+      << "L3 UB merge must use per-tile element count, not whole-core loop size.";
+  EXPECT_FALSE(EnclosingForHeader(result.kernel, call_pos).empty())
+      << "L3 UB merge fused call must stay inside the tile loop.\n"
+      << result.kernel;
+  // 第 3 实参 actual_size = k × R：尾轴宽 R=16，单行 tile 的产物是该裸常量
+  const std::string size_prefix = "fctx, static_cast<uint32_t>(";
+  const auto size_begin = call_text.find(size_prefix);
+  ASSERT_NE(size_begin, std::string::npos) << call_text;
+  const auto size_end = call_text.find("), (static_cast<", size_begin);
+  ASSERT_NE(size_end, std::string::npos) << call_text;
+  const std::string actual_size =
+      call_text.substr(size_begin + size_prefix.size(), size_end - size_begin - size_prefix.size());
+  EXPECT_NE(actual_size, "16") << "actual_size must cover the solved tile rows (k × R), got [" << actual_size << "]";
+}
+
 TEST(IndirectLoadCodegenFusedGroupTest, PolicyTbufStaysOutsideTileLoopForPerTileInvocation) {
   PlatformContextReset platform_reset;
   ge::PlatformContext::GetInstance().Reset();
