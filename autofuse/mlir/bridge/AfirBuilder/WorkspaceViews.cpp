@@ -18,29 +18,50 @@
 
 namespace mlir::afir::bridge {
 namespace {
-// Scheduled repeats cover the full GM domain. Collapse only proven dense GM
-// strides, not UB vectorized_strides. Cancel stage-local tile symbols before
-// using the view in another stage.
-FailureOr<std::string> denseExtent(const TensorDescDTO &view, const TemplateInfo &tmpl) {
-  if (view.repeats.empty() || view.repeats.size() != view.strides.size()) {
-    return failure();
+// A GM view proven to have no holes in storage.
+struct DenseExtent {
+  std::string elements;
+  // Original axes in physical order, innermost first.
+  std::vector<std::string> axisOrder;
+};
+
+// The next axis of a dense view: its stride must equal the extent multiplied out
+// so far. The axis list is the logical order from the scheduler and the
+// physically innermost axis need not come last: after a reduction or transpose
+// (the mean output of var_mean) it comes first. Density is therefore decided by
+// pairing strides, not by walking the list. Two axes with the same stride
+// overlap: the extent only grows, so the one skipped here never matches again
+// and the axes still pending reject the view.
+FailureOr<size_t> matchNextDenseAxis(const TensorDescDTO &view, llvm::ArrayRef<size_t> pending, StringRef extent) {
+  for (size_t axis : pending) {
+    if (ProveExpressionsEqual(view.strides[axis], extent)) {
+      return axis;
+    }
   }
-  std::string extent = "1";
-  for (size_t i = view.repeats.size(); i-- > 0;) {
-    if (ProveExpressionsEqual(view.repeats[i], "1")) {
+  return failure();
+}
+
+// Axes that take part in the density check. A repeat of 1 never advances the
+// element offset. A stride of 0 with a larger repeat is a broadcast view, which
+// a flat workspace cannot hold.
+FailureOr<std::vector<size_t>> collectDenseAxes(const TensorDescDTO &view) {
+  std::vector<size_t> axes;
+  for (auto [index, repeat] : llvm::enumerate(view.repeats)) {
+    if (ProveExpressionsEqual(repeat, "1")) {
       continue;
     }
-    if (!ProveExpressionsEqual(view.strides[i], extent)) {
+    if (ProveExpressionsEqual(view.strides[index], "0")) {
       return failure();
     }
-    auto product = MultiplyExpressions(extent, view.repeats[i]);
-    if (!product) {
-      return failure();
-    }
-    extent = product.value();
+    axes.push_back(index);
   }
+  return axes;
+}
+
+// Free symbols of the sizes of the original axes among `axes`.
+FailureOr<llvm::StringSet<>> collectOriginalAxisSymbols(llvm::ArrayRef<AxisInfo> axes) {
   llvm::StringSet<> originalSymbols;
-  for (const auto &axis : tmpl.axes) {
+  for (const auto &axis : axes) {
     if (axis.type != "original") {
       continue;
     }
@@ -52,24 +73,139 @@ FailureOr<std::string> denseExtent(const TensorDescDTO &view, const TemplateInfo
     if (!symbols) {
       return failure();
     }
-    for (const auto &symbol : symbols.value()) {
-      originalSymbols.insert(symbol);
-    }
+    const auto &free = symbols.value();
+    originalSymbols.insert(free.begin(), free.end());
   }
-  auto expression = Expression::Parse(extent);
-  if (!expression) {
+  return std::move(originalSymbols);
+}
+
+// The expression may only be built from symbols in `allowed`.
+LogicalResult requireSymbolsWithin(StringRef expression, const llvm::StringSet<> &allowed) {
+  auto parsed = Expression::Parse(expression.str());
+  if (!parsed) {
     return failure();
   }
-  auto symbols = detail::ExpressionAccess::GetFreeSymbols(expression.value());
+  auto symbols = detail::ExpressionAccess::GetFreeSymbols(parsed.value());
   if (!symbols) {
     return failure();
   }
-  for (const auto &symbol : symbols.value()) {
-    if (!originalSymbols.contains(symbol)) {
+  const auto &free = symbols.value();
+  return LogicalResult::success(
+      llvm::all_of(free, [&](const std::string &symbol) { return allowed.contains(symbol); }));
+}
+
+// The extent may only be built from sizes of original axes of the template. A
+// stage-local tile variable would not survive into the reader stage.
+LogicalResult requireOriginalAxisSymbols(StringRef extent, const TemplateInfo &tmpl) {
+  auto originalSymbols = collectOriginalAxisSymbols(tmpl.axes);
+  if (failed(originalSymbols)) {
+    return failure();
+  }
+  return requireSymbolsWithin(extent, *originalSymbols);
+}
+
+// Expand merged sources from inner to outer. Tile and block parts of the
+// same original axis collapse only when they are consecutive.
+LogicalResult appendOriginalAxes(const TemplateInfo &tmpl, int64_t id, size_t remaining,
+                                 std::vector<std::string> &order) {
+  if (remaining == 0) {
+    return failure();
+  }
+  const auto axis = llvm::find_if(tmpl.axes, [&](const AxisInfo &candidate) { return candidate.id == id; });
+  if (axis == tmpl.axes.end()) {
+    return failure();
+  }
+  if (axis->type == "original") {
+    if (order.empty() || order.back() != axis->name) {
+      order.push_back(axis->name);
+    }
+    return success();
+  }
+  if (axis->from.empty() || (axis->type != "merged" && axis->from.size() != 1)) {
+    return failure();
+  }
+  for (int64_t source : llvm::reverse(axis->from)) {
+    if (failed(appendOriginalAxes(tmpl, source, remaining - 1, order))) {
       return failure();
     }
   }
-  return extent;
+  return success();
+}
+
+FailureOr<std::vector<std::string>> consumedAxisOrder(const TensorDescDTO &view, const TemplateInfo &tmpl,
+                                                      llvm::ArrayRef<size_t> consumed) {
+  std::vector<std::string> order;
+  for (size_t dim : consumed) {
+    if (dim >= view.axis.size() || failed(appendOriginalAxes(tmpl, view.axis[dim], tmpl.axes.size(), order))) {
+      return failure();
+    }
+  }
+  return order;
+}
+
+// Scheduled repeats cover the full GM domain. Collapse only proven dense GM
+// strides, not UB vectorized_strides. Cancel stage-local tile symbols before
+// using the view in another stage.
+FailureOr<DenseExtent> denseExtent(const TensorDescDTO &view, const TemplateInfo &tmpl) {
+  if (view.repeats.empty() || view.repeats.size() != view.strides.size()) {
+    return failure();
+  }
+  auto pending = collectDenseAxes(view);
+  if (failed(pending)) {
+    return failure();
+  }
+  std::string extent = "1";
+  std::vector<size_t> consumed;
+  while (!pending->empty()) {
+    FailureOr<size_t> next = matchNextDenseAxis(view, *pending, extent);
+    if (failed(next)) {
+      return failure();
+    }
+    auto product = MultiplyExpressions(extent, view.repeats[*next]);
+    if (!product) {
+      return failure();
+    }
+    extent = product.value();
+    consumed.push_back(*next);
+    pending->erase(llvm::find(*pending, *next));
+  }
+  if (failed(requireOriginalAxisSymbols(extent, tmpl))) {
+    return failure();
+  }
+  auto order = consumedAxisOrder(view, tmpl, consumed);
+  if (failed(order)) {
+    return failure();
+  }
+  return DenseExtent{extent, std::move(*order)};
+}
+
+// Both views list the very same original axes, but multiply them out in a
+// different order.
+bool axisOrdersDisagree(const std::vector<std::string> &left, const std::vector<std::string> &right) {
+  // Stages can name their original shape axes differently. Compare order
+  // when both views use the same original names.
+  const bool sameAxes = llvm::all_of(left, [&](StringRef axis) { return llvm::is_contained(right, axis); }) &&
+                        llvm::all_of(right, [&](StringRef axis) { return llvm::is_contained(left, axis); });
+  return sameAxes && left != right;
+}
+
+// Every Load in `reader` that reads the workspace has to multiply its elements
+// out over the original axes in the writer's order, as long as both name the
+// same axes. Equal element counts alone would let a transposed read through.
+LogicalResult readersFollowWriterOrder(const TemplateInfo &reader, const NodeInfo &source,
+                                       const std::vector<std::string> &writerOrder) {
+  for (const auto &consumer : reader.nodes) {
+    const bool readsSource = llvm::any_of(
+        consumer.input_names, [&](StringRef input) { return llvm::is_contained(source.output_names, input); });
+    if (consumer.type != "Load" || !readsSource) {
+      continue;
+    }
+    auto read = denseExtent(consumer.output.tensor, reader);
+    if (failed(read) || axisOrdersDisagree(writerOrder, read->axisOrder)) {
+      return failure();
+    }
+  }
+  return success();
 }
 
 // Resolve only original shape symbols, in their owning stage. Relation edges
@@ -83,22 +219,11 @@ FailureOr<llvm::StringSet<>> collectOriginalStageSymbols(const PlanInfo &plan, i
       continue;
     }
     foundStage = true;
-    for (const auto &axis : tmpl.axes) {
-      if (axis.type != "original") {
-        continue;
-      }
-      auto size = Expression::Parse(axis.size);
-      if (!size) {
-        return failure();
-      }
-      auto symbols = detail::ExpressionAccess::GetFreeSymbols(size.value());
-      if (!symbols) {
-        return failure();
-      }
-      for (const auto &symbol : symbols.value()) {
-        originalSymbols.insert(symbol);
-      }
+    auto symbols = collectOriginalAxisSymbols(tmpl.axes);
+    if (failed(symbols)) {
+      return failure();
     }
+    originalSymbols.insert(symbols->begin(), symbols->end());
   }
   if (!foundStage) {
     return failure();
@@ -186,14 +311,19 @@ static LogicalResult mergeWorkspaceWriterExtent(const PlanInfo &plan, const Temp
   if (failed(current)) {
     return reject("writer GM layout is not provably dense and stage independent");
   }
-  current = normalizeWorkspaceExtent(plan, candidate.stage_id, *current);
-  if (failed(current)) {
+  // Each writer template is held to the reader's axis order, which also keeps
+  // the writer templates in agreement.
+  if (failed(readersFollowWriterOrder(reader, source, current->axisOrder))) {
+    return reject("read/write GM views disagree");
+  }
+  auto normalized = normalizeWorkspaceExtent(plan, candidate.stage_id, current->elements);
+  if (failed(normalized)) {
     return reject("writer extent has invalid cross-stage shape bindings");
   }
-  if (extent && !ProveExpressionsEqual(*extent, *current)) {
+  if (extent && !ProveExpressionsEqual(*extent, *normalized)) {
     return reject("writer templates disagree");
   }
-  extent = *current;
+  extent = *normalized;
   return success();
 }
 
@@ -259,19 +389,58 @@ static FailureOr<std::string> resolveWorkspaceReaderExtent(const PlanInfo &plan,
         return reject("source consumer is not a Load");
       }
       auto readExtent = denseExtent(consumer.output.tensor, reader);
-      auto normalizedReadExtent = succeeded(readExtent) ? normalizeWorkspaceExtent(plan, reader.stage_id, *readExtent)
-                                                        : FailureOr<std::string>(failure());
+      auto normalizedReadExtent = succeeded(readExtent)
+                                      ? normalizeWorkspaceExtent(plan, reader.stage_id, readExtent->elements)
+                                      : FailureOr<std::string>(failure());
       if (failed(normalizedReadExtent) || !ProveExpressionsEqual(extent.str(), *normalizedReadExtent) ||
           consumer.output.tensor.dtype != source.output.tensor.dtype) {
         return reject("read/write GM views disagree");
       }
-      readerExtent = *readExtent;
+      readerExtent = readExtent->elements;
     }
   }
   if (!hasConsumer) {
     return reject("no Load consumer");
   }
   return readerExtent;
+}
+
+static FailureOr<TensorValueDTO> buildWorkspaceSourceView(const TemplateInfo &reader, const NodeInfo &source,
+                                                          const std::string &readerExtent, Location loc) {
+  constexpr unsigned kDecimalRadix = 10;
+  constexpr unsigned kBitsPerByte = 8;
+  auto reject = [&](StringRef reason) -> FailureOr<TensorValueDTO> {
+    emitError(loc) << "InvalidWorkspace: workspace " << source.output.buffer.bufferId << " in stage " << reader.stage_id
+                   << " cannot recover its source view: " << reason;
+    return failure();
+  };
+  // The shared object is a flat GM storage view. Each Load/Store keeps its
+  // own scheduled descriptor and offset calculation. No writer-local axis
+  // or tiling variable is imported into the reader stage.
+  TensorValueDTO resolved = source.output;
+  resolved.tensor = TensorDescDTO{};
+  resolved.tensor.dtype = source.output.tensor.dtype;
+  int64_t staticExtent = ShapedType::kDynamic;
+  int64_t parsedExtent;
+  if (!StringRef(readerExtent).getAsInteger(kDecimalRadix, parsedExtent)) {
+    if (parsedExtent < 0) {
+      return reject("negative extent");
+    }
+    staticExtent = parsedExtent;
+  }
+  resolved.tensor.shape = {staticExtent};
+  resolved.tensor.shape_exprs = {readerExtent};
+  Type elementType = parseDtype(loc.getContext(), resolved.tensor.dtype);
+  if (!elementType) {
+    return reject("unsupported element type");
+  }
+  auto bytes = MultiplyExpressions(readerExtent, std::to_string(elementType.getIntOrFloatBitWidth() / kBitsPerByte));
+  if (!bytes) {
+    return reject("cannot compute reader view byte size");
+  }
+  // This is the GM view size. The actual allocation remains in workspace_plan.
+  resolved.buffer.sizeBytesExpr = bytes.value();
+  return resolved;
 }
 
 LogicalResult resolveWorkspaceSourceViews(PlanInfo &plan, Location loc) {
@@ -299,42 +468,19 @@ LogicalResult resolveWorkspaceSourceViews(PlanInfo &plan, Location loc) {
       if (failed(readExtent)) {
         return failure();
       }
-      const std::string &readerExtent = *readExtent;
-      // The shared object is a flat GM storage view. Each Load/Store keeps its
-      // own scheduled descriptor and offset calculation. No writer-local axis
-      // or tiling variable is imported into the reader stage.
-      TensorValueDTO resolved = source.output;
-      resolved.tensor = TensorDescDTO{};
-      resolved.tensor.dtype = source.output.tensor.dtype;
-      int64_t staticExtent = ShapedType::kDynamic;
-      int64_t parsedExtent;
-      if (!StringRef(readerExtent).getAsInteger(10, parsedExtent)) {
-        if (parsedExtent < 0) {
-          return reject("negative extent");
-        }
-        staticExtent = parsedExtent;
+      auto resolved = buildWorkspaceSourceView(reader, source, *readExtent, loc);
+      if (failed(resolved)) {
+        return failure();
       }
-      resolved.tensor.shape = {staticExtent};
-      resolved.tensor.shape_exprs = {readerExtent};
-      Type elementType = parseDtype(loc.getContext(), resolved.tensor.dtype);
-      if (!elementType) {
-        return reject("unsupported element type");
-      }
-      auto bytes = MultiplyExpressions(readerExtent, std::to_string(elementType.getIntOrFloatBitWidth() / 8));
-      if (!bytes) {
-        return reject("cannot compute reader view byte size");
-      }
-      // This is the GM view size. The actual allocation remains in workspace_plan.
-      resolved.buffer.sizeBytesExpr = bytes.value();
-      source.output = resolved;
-      source.outputs = {resolved};
+      source.output = *resolved;
+      source.outputs = {*resolved};
       for (auto &consumer : reader.nodes) {
         for (size_t i = 0; i < consumer.input_names.size(); ++i) {
           if (llvm::is_contained(source.output_names, consumer.input_names[i])) {
             if (i >= consumer.inputs.size()) {
               return reject("missing consumer descriptor");
             }
-            consumer.inputs[i] = resolved;
+            consumer.inputs[i] = *resolved;
           }
         }
       }
