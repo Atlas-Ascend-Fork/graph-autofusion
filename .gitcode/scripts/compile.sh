@@ -66,6 +66,8 @@ set +e
 pip3 install -r super_kernel/requirements-dev.txt
 
 echo "exec cmd: [bash build.sh -j12 --pkg --cann_3rd_lib_path="/home/jenkins/opensource"]"
-bash build.sh -j12 --pkg --cann_3rd_lib_path="/home/jenkins/opensource"
-ret=$?
+# 第三方库 Boost 安装时 b2 会逐文件打印 "common.copy <file>"（实测约 3.2 万行，占编译日志 2/3），
+# 对门禁排障没有价值，这里从步骤日志中剔除。grep 无输出时返回 1，用 || true 避免改变构建退出码
+bash build.sh -j12 --pkg --cann_3rd_lib_path="/home/jenkins/opensource" 2>&1 | { LC_ALL=C grep -a --line-buffered -v -E '^common\.copy ' || true; }
+ret=${PIPESTATUS[0]}
 exit $ret
