@@ -2426,8 +2426,9 @@ bool AxesReorderSolver::Run(const bool is_trade_off, const bool is_block_loop_au
             input_.DebugString().c_str());
     return true;
   }
-  // Trade-off keeps the initial solution and skips AutoTuning, including formula-based core search.
-  if (is_trade_off || !enable_core_search) {
+  // Core probes must not undo an effective Reduce Store penalty; a ratio of one is unrestricted.
+  if (!enable_core_search ||
+      (has_threshold_seed && input_.preserve_reduce_store_penalty_seed && input_.corenum_threshold < 1.0)) {
     return enable_equal_order || WorkloadBalance();
   }
   if (!AutoTuning(has_threshold_seed, enable_equal_order)) {

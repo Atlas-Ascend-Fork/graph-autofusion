@@ -81,7 +81,7 @@ TEST_F(TestSolverPassManager, AxesReorderInputKeepsOriginalShape) {
   EXPECT_EQ(impl_code.find("m_size.value = (tiling_data.get_m_size()"), std::string::npos);
 }
 
-TEST_F(TestSolverPassManager, PgoTradeoffSkipsCoreSearchAndPreservesAutoTune) {
+TEST_F(TestSolverPassManager, DynamicDefaultKeepsBalanceAndPgoRefinement) {
   for (const auto shape_type : {ge::ExprType::kExprVariable, ge::ExprType::kExprConstantInteger}) {
     const bool is_static = shape_type == ge::ExprType::kExprConstantInteger;
     for (const bool high_precision : {false, true}) {
@@ -96,14 +96,11 @@ TEST_F(TestSolverPassManager, PgoTradeoffSkipsCoreSearchAndPreservesAutoTune) {
       manager.SetEnableEqualOrder(false);
       const auto code = manager.GenAxesReorderFunc("", true).first;
       const std::string enabled = high_precision ? "true" : "false";
-      EXPECT_NE(code.find("solver.Run(true, false, " + enabled + ", false, false)"), std::string::npos);
-      const std::string core_search = is_static ? "!runtime_enable_multicore_ub_tradeoff && "
-                                                  "!PgoConfig::Instance().need_change_solver_run;"
-                                                : "false;";
-      EXPECT_NE(code.find("const bool enable_formula_core_search = " + core_search), std::string::npos);
+      const std::string core_search_arg = is_static ? "" : ", false";
+      EXPECT_NE(code.find("solver.Run(true, false, " + enabled + ", false)"), std::string::npos);
       EXPECT_NE(code.find("solver.Run(runtime_enable_multicore_ub_tradeoff, "
                           "runtime_enable_block_loop_trade_off_by_perf, " +
-                          enabled + ", false, enable_formula_core_search)"),
+                          enabled + ", false" + core_search_arg + ")"),
                 std::string::npos);
     }
   }

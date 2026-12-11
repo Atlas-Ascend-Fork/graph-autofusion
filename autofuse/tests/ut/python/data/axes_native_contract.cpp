@@ -596,10 +596,10 @@ int CheckThresholdSearchVariants() {
       !CheckBalancedThresholdSeed(true, 15, false, true) || !CheckBalancedThresholdSeed(true, 8, true, false, true)) {
     return 5;
   }
-  if (!CheckThresholdObjectiveRefinement(false, 8.0, 16) || !CheckThresholdObjectiveRefinement(true, 8.0, 16) ||
+  if (!CheckThresholdObjectiveRefinement(false, 8.0, 16) || !CheckThresholdObjectiveRefinement(true, 8.0, 3) ||
       !CheckThresholdObjectiveRefinement(true, 0.0, 16) || !CheckThresholdObjectiveRefinement(false, 8.0, 16, true) ||
-      !CheckThresholdObjectiveRefinement(true, 8.0, 16, false, true) ||
-      !CheckThresholdObjectiveRefinement(true, 8.0, 16, true) ||
+      !CheckThresholdObjectiveRefinement(true, 8.0, 3, false, true) ||
+      !CheckThresholdObjectiveRefinement(true, 8.0, 1, true) ||
       !CheckThresholdObjectiveRefinement(true, 8.0, 16, true, true)) {
     return 4;
   }
@@ -634,14 +634,15 @@ int main() {
   if (!CheckInfeasibleMidpointSkipped()) {
     return 7;
   }
-  // Trade-off retains the initial 16-block solution even when core refinement is enabled.
+  // A coarse 16 -> 12 budget step jumps over the legal 13-block minimum.
+  // Ordinary and non-opted-in equal-order search keep their existing budgets.
   if (!CheckThresholdObjectiveRefinement(false, 8.0, 16, false, false, true) ||
       !CheckThresholdObjectiveRefinement(true, 8.0, 16, false, false, true)) {
     return 6;
   }
 #if AF_AXES_EQUAL_ORDER
   if (!CheckThresholdObjectiveRefinement(true, 8.0, 16, false, false, true, true) ||
-      !CheckThresholdObjectiveRefinement(true, 8.0, 16, false, false, true, true, true)) {
+      !CheckThresholdObjectiveRefinement(true, 8.0, 13, false, false, true, true, true)) {
     return 6;
   }
 #endif

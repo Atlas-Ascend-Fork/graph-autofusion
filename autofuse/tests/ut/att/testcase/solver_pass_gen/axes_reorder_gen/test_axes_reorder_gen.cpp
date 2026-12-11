@@ -334,15 +334,6 @@ TEST_F(TestAxesReorderSolverGen, PackedStoreProbeRequiresFullWidthAndEnabledSear
   ASSERT_NE(probe, std::string::npos);
   EXPECT_GT(probe, code.find("solver.IsEmptyTensor()"));
   EXPECT_LT(probe, code.find("tiling_data.set_rows"));
-  EXPECT_EQ(code.find("enable_formula_core_search"), std::string::npos);
-  solver.SetEnableAutofusePGO(true);
-  const auto pgo_code = solver.GenSolverFuncImpl();
-  const auto core_search_decl = pgo_code.find("const bool enable_formula_core_search =");
-  const auto guarded_probe = pgo_code.find(
-      "if (enable_formula_core_search) {\n"
-      "    if (cols.value == 9 && !solver.ProbeAlignedOuterTile(rows, 32))");
-  ASSERT_NE(guarded_probe, std::string::npos);
-  EXPECT_LT(core_search_decl, guarded_probe);
   solver.SetEnableCoreSearch(false);
   EXPECT_EQ(solver.GenSolverFuncImpl().find("ProbeAlignedOuterTile"), std::string::npos);
 }

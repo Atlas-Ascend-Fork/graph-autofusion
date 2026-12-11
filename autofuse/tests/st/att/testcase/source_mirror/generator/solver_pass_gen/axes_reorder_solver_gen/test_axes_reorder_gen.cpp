@@ -858,32 +858,6 @@ TEST_F(TestAxesReorderSolverGen, GenSolverFuncImpl_WithUBAndVariables) {
   std::string actual = solver.GenSolverFuncImpl();
   EXPECT_TRUE(actual.find("solver.Run(true, ") != std::string::npos);
 }
-
-TEST_F(TestAxesReorderSolverGen, PgoSolverFuncGuardsPackedStoreProbeWithFormulaCoreSearch) {
-  const Expr rows = CreateExpr("rows");
-  const Expr cols = CreateExpr("cols");
-  CacheLineConfig config{"store", CreateExpr(36), 128, CacheLineDirection::kUbToGm};
-  config.packed_store_rows = rows;
-  config.packed_store_cols = cols;
-  config.packed_store_row_alignment = 32U;
-  config.packed_store_full_width = 9U;
-  const std::vector<CacheLineConfig> configs{config};
-  AxesReorderSolverGen solver("case_test", "TilingData");
-  solver.local_buffer_tiling_vars_ = {rows, cols};
-  solver.hardware_use_map_[HardwareDef::UB] = rows * cols;
-  solver.SetCacheLineConfig(&configs);
-  solver.enable_high_perf_ = true;
-  solver.SetEnableAutofusePGO(true);
-
-  const auto code = solver.GenSolverFuncImpl();
-  const auto core_search_decl = code.find("const bool enable_formula_core_search =");
-  const auto guarded_probe = code.find(
-      "if (enable_formula_core_search) {\n"
-      "    if (cols.value == 9 && !solver.ProbeAlignedOuterTile(rows, 32))");
-  ASSERT_NE(guarded_probe, std::string::npos);
-  EXPECT_LT(core_search_decl, guarded_probe);
-}
-
 TEST_F(TestAxesReorderSolverGen, test_contain_heavy_op) {
   // Case 3: Normal case with UB and variables
   AxesReorderSolverGen solver("case_test", "TilingData");
