@@ -826,6 +826,100 @@ TEST(CodegenKernel, ReduceTensorForceNonUbScalar) {
   EXPECT_EQ(t_s.is_ub_scalar, false);
 }
 
+namespace {
+// 构造 Load -> Sum -> Sub(Load, Sum) 的行内归约结构，返回各节点
+void BuildRowReduceGraph(af::AscGraph &graph, af::AscNodePtr &load_node, af::AscNodePtr &sum_node,
+                         af::AscNodePtr &sub_node) {
+  Load load("load");
+  graph.AddNode(load);
+  Sum sum("sum");
+  graph.AddNode(sum);
+  Sub sub("sub");
+  graph.AddNode(sub);
+  load_node = graph.FindNode("load");
+  sum_node = graph.FindNode("sum");
+  sub_node = graph.FindNode("sub");
+  ASSERT_EQ(af::GraphUtils::AddEdge(load_node->GetOutDataAnchor(0), sum_node->GetInDataAnchor(0)), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(load_node->GetOutDataAnchor(0), sub_node->GetInDataAnchor(0)), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(sum_node->GetOutDataAnchor(0), sub_node->GetInDataAnchor(1)), af::GRAPH_SUCCESS);
+}
+
+void InitSumTensorAttr(const af::AscNodePtr &sum_node, const af::AscNodePtr &sub_node,
+                       const std::vector<af::Expression> &repeats) {
+  sum_node->outputs[0].attr.repeats = repeats;
+  sub_node->inputs[1].attr.repeats = repeats;
+}
+}  // namespace
+
+TEST(CodegenKernel, RowReduceScalarUsedAsScalarOperandKeepsUbScalar) {
+  af::AscGraph graph("row_reduce_sub");
+  af::AscNodePtr load_node;
+  af::AscNodePtr sum_node;
+  af::AscNodePtr sub_node;
+  BuildRowReduceGraph(graph, load_node, sum_node, sub_node);
+  // 整行归约：归约输出及其在消费者处的操作数视图 repeats 全为 1
+  InitSumTensorAttr(sum_node, sub_node, {One, One, One});
+  EXPECT_TRUE(Kernel::IsReduceOutputUsedAsScalarOperand(sum_node));
+
+  af::Axis z0{.id = 0, .name = "z0", .type = af::Axis::Type::kAxisTypeTileOuter, .size = One};
+  af::Axis z1{.id = 1, .name = "z1", .type = af::Axis::Type::kAxisTypeTileInner, .size = One};
+  af::Axis z2{.id = 2, .name = "z2", .type = af::Axis::Type::kAxisTypeOriginal, .size = One};
+  auto tensor = sum_node->outputs[0];
+  tensor.attr.axis = {z0.id, z1.id, z2.id};
+  tensor.attr.strides = {One, One, One};
+  tensor.attr.vectorized_axis = {z1.id, z2.id};
+  tensor.attr.vectorized_strides = {One, One};
+  tensor.attr.mem.tensor_id = 1;
+  std::string dtype_name;
+  codegen::Tensor::DtypeName(tensor.attr.dtype, dtype_name);
+  codegen::Tensor t(tensor, dtype_name, "t");
+  ASSERT_EQ(t.Init(), 0);
+  codegen::Kernel kernel("test");
+  ASSERT_EQ(kernel.tpipe.AddTensor(t), 0);
+  ASSERT_EQ(kernel.ParseOptimizeInfo(sum_node, tensor), 0);
+  EXPECT_EQ(kernel.tpipe.GetTensor(1)->is_ub_scalar, true);
+  EXPECT_EQ(kernel.tpipe.GetTensor(1)->need_gen_get_value_of_ub_scalar, true);
+}
+
+TEST(CodegenKernel, PerRowReduceOutputIsNotScalarOperand) {
+  af::AscGraph graph("per_row_reduce_sub");
+  af::AscNodePtr load_node;
+  af::AscNodePtr sum_node;
+  af::AscNodePtr sub_node;
+  BuildRowReduceGraph(graph, load_node, sum_node, sub_node);
+  // 逐行归约：归约输出沿行轴的 repeats 不为 1，不能按标量处理
+  auto rows = graph.CreateSizeVar("rows");
+  InitSumTensorAttr(sum_node, sub_node, {rows, One, One});
+  EXPECT_FALSE(Kernel::IsReduceOutputUsedAsScalarOperand(sum_node));
+
+  // 消费者不是直接把归约结果当标量操作数（中间隔了广播节点）时同样不处理
+  Broadcast brc("brc");
+  graph.AddNode(brc);
+  auto brc_node = graph.FindNode("brc");
+  ASSERT_EQ(af::GraphUtils::AddEdge(sum_node->GetOutDataAnchor(0), brc_node->GetInDataAnchor(0)), af::GRAPH_SUCCESS);
+  InitSumTensorAttr(sum_node, sub_node, {One, One, One});
+  EXPECT_FALSE(Kernel::IsReduceOutputUsedAsScalarOperand(sum_node));
+}
+
+TEST(CodegenKernel, RowReduceScalarStoredAsTensorIsNotScalarOperand) {
+  // 归约结果经 Store 落盘（按张量物化）时不按标量处理
+  af::AscGraph graph("row_reduce_store");
+  Load load("load");
+  graph.AddNode(load);
+  Sum sum("sum");
+  graph.AddNode(sum);
+  Store store("store");
+  graph.AddNode(store);
+  auto load_node = graph.FindNode("load");
+  auto sum_node = graph.FindNode("sum");
+  auto store_node = graph.FindNode("store");
+  ASSERT_EQ(af::GraphUtils::AddEdge(load_node->GetOutDataAnchor(0), sum_node->GetInDataAnchor(0)), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(sum_node->GetOutDataAnchor(0), store_node->GetInDataAnchor(0)), af::GRAPH_SUCCESS);
+  sum_node->outputs[0].attr.repeats = {One, One, One};
+  store_node->inputs[0].attr.repeats = {One, One, One};
+  EXPECT_FALSE(Kernel::IsReduceOutputUsedAsScalarOperand(sum_node));
+}
+
 TEST(CodegenKernel, ApiCallPreProcessTest) {
   af::SizeVar s0(af::Symbol("s0"));
   af::SizeVar s1(af::Symbol("s1"));

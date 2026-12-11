@@ -2188,8 +2188,47 @@ Status Kernel::JudgeIsLoadLinkStoreAndVec(const ascir::NodeView &node, Tensor &t
   return af::SUCCESS;
 }
 
+// 可以直接把标量操作数交给标量版接口（AscendC 的 Adds/Muls/Subs/Divs/Maxs/Mins/Ors/Ands）的二元计算节点；
+// Pow 走独立的代码生成路径，Load/Store/Broadcast/Where/比较类消费者也不在其中，
+// 归约结果经它们消费时保持原有处理
+static bool IsScalarOperandBinaryComputeNode(const ascir::NodeView &node) {
+  static const std::set<std::string> compute_nodes = {Div::Type,     TrueDiv::Type,   Mul::Type,
+                                                      Add::Type,     Sub::Type,       Minimum::Type,
+                                                      Maximum::Type, LogicalOr::Type, LogicalAnd::Type};
+  return compute_nodes.count(node->GetType()) > 0U;
+}
+
+// 归约节点的输出在原始视图上各轴 repeats 全为 1（整行归约得到的标量），且全部消费者都直接把它当作标量操作数
+// （其广播已在图优化阶段折叠）时，按 UB 标量处理：消费者取值后调用标量版接口，与原生 SoftmaxV2 等算子对行内
+// 归约结果的处理一致。逐行归约结果（原始 repeats 不全为 1，仅按行分块后 repeats 才为 1）不满足条件，避免被
+// 外提到循环外只计算一次。
+bool Kernel::IsReduceOutputUsedAsScalarOperand(const ascir::NodeView &node) {
+  const auto is_all_repeats_one = [](const std::vector<af::Expression> &repeats) {
+    return std::all_of(repeats.begin(), repeats.end(), [](const af::Expression &repeat) {
+      return af::SymbolicUtils::StaticCheckEq(repeat, af::sym::kSymbolOne) == af::TriBool::kTrue;
+    });
+  };
+  for (const auto &output : node->outputs()) {
+    if (output == nullptr) {
+      continue;
+    }
+    GE_CHK_BOOL_RET_STATUS_NOLOG(is_all_repeats_one(output->attr.repeats), false);
+    const auto &peer_inputs = output->anchor.GetPeerInDataAnchors();
+    // 没有消费者的归约输出保持原有处理
+    GE_CHK_BOOL_RET_STATUS_NOLOG(!peer_inputs.empty(), false);
+    for (const auto &peer_input : peer_inputs) {
+      const auto next_node = std::dynamic_pointer_cast<af::AscNode>(peer_input->GetOwnerNode());
+      GE_CHK_BOOL_RET_STATUS_NOLOG(next_node != nullptr && IsScalarOperandBinaryComputeNode(next_node), false);
+      const auto idx = static_cast<size_t>(peer_input->GetIdx());
+      GE_CHK_BOOL_RET_STATUS_NOLOG(idx < next_node->inputs.Size(), false);
+      GE_CHK_BOOL_RET_STATUS_NOLOG(is_all_repeats_one(next_node->inputs[idx].attr.repeats), false);
+    }
+  }
+  return true;
+}
+
 Status Kernel::ParseOptimizeInfo(const ascir::NodeView &node, const ascir::TensorView &tensor) {
-  // 如果是reduce节点，强制设置是非ub_scalar场景
+  // reduce 节点默认不按 ub_scalar 处理，除非其输出是整行归约的标量且已被消费者直接当作标量操作数
   std::set<std::string> force_non_ub_scalar = {Max::Type,
                                                Sum::Type,
                                                Min::Type,
@@ -2205,7 +2244,9 @@ Status Kernel::ParseOptimizeInfo(const ascir::NodeView &node, const ascir::Tenso
   auto tensor_ptr = this->tpipe.GetTensor(id);
   GE_CHK_BOOL_RET_STATUS(tensor_ptr != nullptr, af::FAILED, "Check[Param] tensor_ptr is nullptr");
   auto &t = *tensor_ptr;
-  t.is_ub_scalar = (force_non_ub_scalar.count(node->GetType()) > 0U) ? false : t.is_ub_scalar;
+  const bool keep_non_ub_scalar =
+      force_non_ub_scalar.count(node->GetType()) > 0U && !IsReduceOutputUsedAsScalarOperand(node);
+  t.is_ub_scalar = keep_non_ub_scalar ? false : t.is_ub_scalar;
   // 遍历下游节点不是白名单, 则返回, 下游节点是白名单
   GELOGD("node:%s, tensor_id:%d, is_ub_scalar:%d", node->GetNamePtr(), static_cast<int32_t>(id),
          static_cast<int32_t>(t.is_ub_scalar));
