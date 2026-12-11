@@ -706,6 +706,73 @@ TEST_F(CubeScheduleCaseGeneratorTest, OutputBroadcastKeepsExplicitBufferAndCommo
   }
 }
 
+void AddBroadcastSideInput(af::AscGraph &graph, int mask, bool strided) {
+  const auto load = graph.FindNode("load2");
+  const auto add = graph.FindNode("add");
+  Broadcast broadcast("side_broadcast");
+  const auto node = graph.AddNode(broadcast);
+  node->attr.sched = add->attr.sched;
+  node->outputs[0].attr = add->outputs[0].attr;
+  auto shape = load->outputs[0].attr.repeats;
+  shape[shape.size() - 2UL] = (mask & 2) != 0 ? af::ops::One : shape[shape.size() - 2UL];
+  shape.back() = (mask & 1) != 0 ? af::ops::One : shape.back();
+  std::vector<af::Expression> strides(shape.size());
+  auto stride = strided ? af::Symbol(2) : af::ops::One;
+  for (size_t i = shape.size(); i > 0UL; --i) {
+    strides[i - 1UL] = shape[i - 1UL] == af::ops::One ? af::ops::Zero : stride;
+    stride = stride * shape[i - 1UL];
+  }
+  for (const auto &source : {load, graph.FindNode("data2")}) {
+    source->outputs[0].attr.repeats = shape;
+    source->outputs[0].attr.strides = strides;
+  }
+  ASSERT_EQ(af::GraphUtils::RemoveEdge(load->GetOutDataAnchor(0), add->GetInDataAnchor(1)), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(load->GetOutDataAnchor(0), node->GetInDataAnchor(0)), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(node->GetOutDataAnchor(0), add->GetInDataAnchor(1)), af::GRAPH_SUCCESS);
+  ASSERT_EQ(optimize::AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+}
+
+TEST_F(CubeScheduleCaseGeneratorTest, OutputBroadcastAcceptsDenseNddmaAndRejectsInvalidLayouts) {
+  enum class Layout { kDense, kStridedSource, kStridedOutput, kMismatchedAxes, kBatchBroadcastSource };
+  for (const int mask : {1, 2, 3}) {
+    for (const auto layout : {Layout::kDense, Layout::kStridedSource, Layout::kStridedOutput, Layout::kMismatchedAxes,
+                              Layout::kBatchBroadcastSource}) {
+      af::AscGraph graph("cube_broadcast_nddma");
+      ASSERT_NO_FATAL_FAILURE(BuildOutputBroadcastGraph(graph, 1, {2, 3}));
+      ASSERT_NO_FATAL_FAILURE(AddBroadcastSideInput(graph, mask, layout == Layout::kStridedSource));
+      if (layout == Layout::kStridedOutput) {
+        graph.FindNode("side_broadcast")->outputs[0].attr.strides.back() = af::Symbol(2);
+      }
+      if (layout == Layout::kMismatchedAxes) {
+        graph.FindNode("data2")->outputs[0].attr.axis.pop_back();
+      }
+      if (layout == Layout::kBatchBroadcastSource) {
+        for (const auto &source : {graph.FindNode("data2"), graph.FindNode("load2")}) {
+          source->outputs[0].attr.repeats.front() = af::ops::One;
+          source->outputs[0].attr.strides.front() = af::ops::Zero;
+        }
+      }
+      std::vector<ScheduleTask> tasks;
+      optimize::CubeFusionCaseGenerator generator;
+      ASSERT_EQ(generator.GeneratorTask(graph, tasks, OptimizerOptions{}), af::SUCCESS);
+      bool has_ub = false;
+      for (const auto &task : tasks) {
+        if (task.cube_type != ascir::CubeTemplateType::kUBFuse) {
+          continue;
+        }
+        has_ub = true;
+        for (const auto &subgraph : task.grouped_graphs) {
+          const auto load = subgraph.FindNode("load2");
+          if (load != nullptr) {
+            EXPECT_TRUE(af::ops::IsOps<Nddma>(load));
+          }
+        }
+      }
+      EXPECT_EQ(has_ub, layout == Layout::kDense);
+    }
+  }
+}
+
 TEST_F(CubeScheduleCaseGeneratorTest, ConsumerInsertedAxisDoesNotBecomeBmmBatchAxis) {
   constexpr int64_t kFirstBatchExtent = 2;
   constexpr int64_t kSecondBatchExtent = 3;

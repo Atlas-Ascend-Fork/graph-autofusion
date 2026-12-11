@@ -16,6 +16,7 @@ add_executable(codegen_st
         test_codegen_extend_conv2d.cpp
         test_codegen_tbuf_merge.cpp
         test_codegen_reduce_epilogue_st.cpp
+        ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_cv_broadcast_tmp.cpp
         # Run the queue reuse/guard regressions in both UT and ST coverage gates.
         ${CODE_ROOT_DIR}/tests/ut/codegen/test_codegen_reused_queue_cache.cpp
         # SIMT 融合组（hoist 点 primary 选择 / fused 调用形态）codegen 用例由 UT 维护，
