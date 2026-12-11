@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <memory>
 #include "share_graph.h"
 #include <functional>
 #include <type_traits>
@@ -12591,6 +12592,137 @@ static void CreateCompareScalarWhereGraph(af::AscGraph &graph) {
   output_op.x = store_op.y;
   output_op.y.dtype = af::DT_FLOAT16;
   output_op.ir_attr.SetIndex(0);
+}
+
+struct CompareScalarWhereFloatAxes {
+  std::vector<int64_t> ids;
+  std::vector<af::Expression> repeats;
+  std::vector<af::Expression> strides;
+};
+
+// is_static为true时使用常量尺寸，图里没有符号尺寸
+static CompareScalarWhereFloatAxes CreateCompareScalarWhereFloatAxes(af::AscGraph &graph, const bool is_static) {
+  auto s0 = is_static ? Symbol(16) : Symbol("s0");
+  auto s1 = is_static ? Symbol(10) : Symbol("s1");
+  const af::Axis &z0 = graph.CreateAxis("z0", s0);
+  const af::Axis &z1 = graph.CreateAxis("z1", s1);
+  return {{z0.id, z1.id}, {s0, s1}, {s1, af::ops::One}};
+}
+
+template <typename Op>
+static void SetCompareScalarWhereFloatNodeView(Op &op, const CompareScalarWhereFloatAxes &axes,
+                                               const af::DataType dtype) {
+  op.attr.sched.axis = axes.ids;
+  op.y.dtype = dtype;
+  *op.y.axis = axes.ids;
+  *op.y.repeats = axes.repeats;
+  *op.y.strides = axes.strides;
+}
+
+struct CompareScalarWhereFloatInput {
+  std::unique_ptr<af::ascir_op::Data> data;
+  std::unique_ptr<af::ascir_op::Load> load;
+};
+
+static CompareScalarWhereFloatInput AddCompareScalarWhereFloatInput(af::AscGraph &graph, const char *data_name,
+                                                                    const char *load_name, const int64_t index,
+                                                                    const CompareScalarWhereFloatAxes &axes) {
+  CompareScalarWhereFloatInput input;
+  input.data = std::make_unique<af::ascir_op::Data>(data_name, graph);
+  input.data->attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  input.data->ir_attr.SetIndex(index);
+  SetCompareScalarWhereFloatNodeView(*input.data, axes, af::DT_FLOAT);
+
+  input.load = std::make_unique<af::ascir_op::Load>(load_name);
+  input.load->x = input.data->y;
+  SetCompareScalarWhereFloatNodeView(*input.load, axes, af::DT_FLOAT);
+  return input;
+}
+
+/**
+ *              where0
+ *            /   |    \
+ *          gt0   |     \
+ *        /    \  |      \
+ *    load0  scalar0 |   \
+ *      |          load1  load2
+ *    data0          |      |
+ *                 data1  data2
+ */
+static void CreateCompareScalarWhereFloatGraph(af::AscGraph &graph, const bool is_static, const bool use_ne) {
+  const CompareScalarWhereFloatAxes axes = CreateCompareScalarWhereFloatAxes(graph, is_static);
+  const CompareScalarWhereFloatInput input0 = AddCompareScalarWhereFloatInput(graph, "data0", "load0", 0, axes);
+  const CompareScalarWhereFloatInput input1 = AddCompareScalarWhereFloatInput(graph, "data1", "load1", 1, axes);
+  const CompareScalarWhereFloatInput input2 = AddCompareScalarWhereFloatInput(graph, "data2", "load2", 2, axes);
+
+  af::ascir_op::Scalar scalar0("scalar0", graph);
+  scalar0.ir_attr.SetValue("0.5");
+  scalar0.y.dtype = af::DT_FLOAT;
+
+  // 比较节点只构造用到的那个：构造即入图，多构造的节点会成为无输入的孤立节点
+  std::unique_ptr<af::ascir_op::Gt> gt0;
+  std::unique_ptr<af::ascir_op::Ne> ne0;
+  if (use_ne) {
+    ne0 = std::make_unique<af::ascir_op::Ne>("ne0");
+    ne0->x1 = input0.load->y;
+    ne0->x2 = scalar0.y;
+    SetCompareScalarWhereFloatNodeView(*ne0, axes, af::DT_UINT8);
+  } else {
+    gt0 = std::make_unique<af::ascir_op::Gt>("gt0");
+    gt0->x1 = input0.load->y;
+    gt0->x2 = scalar0.y;
+    SetCompareScalarWhereFloatNodeView(*gt0, axes, af::DT_UINT8);
+  }
+
+  af::ascir_op::Where where0("where0");
+  if (use_ne) {
+    where0.x1 = ne0->y;
+  } else {
+    where0.x1 = gt0->y;
+  }
+  where0.x2 = input1.load->y;
+  where0.x3 = input2.load->y;
+  SetCompareScalarWhereFloatNodeView(where0, axes, af::DT_FLOAT);
+
+  af::ascir_op::Store store_op("store");
+  store_op.x = where0.y;
+  SetCompareScalarWhereFloatNodeView(store_op, axes, af::DT_FLOAT);
+
+  af::ascir_op::Output output_op("output");
+  output_op.x = store_op.y;
+  output_op.y.dtype = af::DT_FLOAT;
+  output_op.ir_attr.SetIndex(0);
+}
+
+af::ComputeGraphPtr ShareGraph::LoadCompareScalarWhereFloatFusedGraph(const bool is_static, const bool use_ne) {
+  auto builder =
+      GraphBuilder(use_ne ? "ne_scalar_where_float_padded_test" : "load_compare_scalar_where_float_store_test");
+  auto data0 = builder.AddNode("data0", "Data", 0, 1);
+  af::AttrUtils::SetInt(data0->GetOpDescBarePtr(), "_parent_node_index", 0);
+  auto data1 = builder.AddNode("data1", "Data", 0, 1);
+  af::AttrUtils::SetInt(data1->GetOpDescBarePtr(), "_parent_node_index", 1);
+  auto data2 = builder.AddNode("data2", "Data", 0, 1);
+  af::AttrUtils::SetInt(data2->GetOpDescBarePtr(), "_parent_node_index", 2);
+
+  auto ascbc = builder.AddNode("ascbc", "AscGraph", 3, 1);
+  auto netoutput = builder.AddNode("netoutput1", af::NETOUTPUT, 1, 0);
+
+  builder.AddDataEdge(data0, 0, ascbc, 0);
+  builder.AddDataEdge(data1, 0, ascbc, 1);
+  builder.AddDataEdge(data2, 0, ascbc, 2);
+  builder.AddDataEdge(ascbc, 0, netoutput, 0);
+  ComputeGraphPtr compute_graph = builder.GetGraph();
+  if (compute_graph == nullptr) {
+    return nullptr;
+  }
+  auto ascbc_node = compute_graph->FindNode("ascbc");
+  af::AscGraph sub_graph("compare_scalar_where_float");
+  CreateCompareScalarWhereFloatGraph(sub_graph, is_static, use_ne);
+
+  std::string sub_graph_str;
+  af::AscGraphUtils::SerializeToReadable(sub_graph, sub_graph_str);
+  af::AttrUtils::SetStr(ascbc_node->GetOpDescBarePtr(), "ascgraph", sub_graph_str);
+  return compute_graph;
 }
 
 af::ComputeGraphPtr ShareGraph::LoadCompareScalarWhereFusedGraph() {

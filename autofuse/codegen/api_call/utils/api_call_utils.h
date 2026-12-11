@@ -121,6 +121,26 @@ bool GenerateVectorizedAxisMergeStatus(const std::vector<Tensor> &inputs, const 
 bool CheckAxisContinuous(const std::vector<Tensor> &inputs, const std::vector<Tensor> &outputs,
                          VectorizedAixsLoopStatus &axis_info, int64_t index);
 void SaveApiLoopAxisParams(VectorizedAxisLoopMergeStatus &merge_info, ApiLoopParams &param);
+
+// bit掩码条件不按字节掩码的行步长访问：数据连续时掩码同样按连续布局存放，每个向量repeat占RptSize<T> / 8字节，
+// 因此做轴合并判断时把掩码的向量化步长替换为连续步长。返回的视图仅用于合并判断，不用于寻址。
+Tensor MakeBitMaskContiguousView(Tensor tensor);
+
+// bit掩码的布局。Compare与Select两侧在同一次codegen中必须得出相同结论，因此两侧用相同的tensor调用同一个判定。
+enum class BitMaskLayout : uint8_t {
+  kNone,     // 两侧无法按同一布局配套，都走字节掩码路径
+  kFlat,     // 两侧都能把向量轴整体合并，掩码连续排布
+  kTwoAxis,  // 两侧按相同的行结构分块排布
+};
+
+// 比较侧的判定：Select的数据分支与输出tensor取自比较节点输出掩码的唯一消费者，
+// 该消费者不存在或其任一tensor在tpipe中不可用时返回kNone
+BitMaskLayout GetBitMaskLayoutForCompare(const TPipe &tpipe, const af::AscNodePtr &compare_node, const Tensor &x1,
+                                         const Tensor &bit_mask);
+
+// Select侧的判定：条件输入必须直接来自带bit掩码标记的比较节点，data_inputs依次为Select的两个数据分支
+BitMaskLayout GetBitMaskLayoutForSelect(const TPipe &tpipe, const af::AscNodePtr &select_node, const Tensor &bit_mask,
+                                        const std::vector<Tensor> &data_inputs, const Tensor &output);
 bool GetMaxDtypeSize(const ge::DataType input_data_type, const ge::DataType out_put_data_type, std::string &dtype_size);
 bool IsCVFusionStage(const ApiCallContext &context);
 Status GetTensorDtypeSize(const Tensor &tensor, int64_t &dtype_size);

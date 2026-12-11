@@ -451,6 +451,135 @@ inline __aicore__ void CompareScalarExtend(const LocalTensor<T> &dst, const Loca
   }
 }
 
+// ==================== 以下是输出bit掩码的scalar compare api实现 ====================
+// 比较结果以bit掩码写入dst，供WhereBitMask直接作为Select条件使用，省去bit掩码与字节掩码之间的往返转换。
+// 布局约束：掩码按bit连续排布，每个向量repeat占RptSize<InT> / 8字节（float为8字节），repeat内第i个bit对应第i个元素；
+// 不足一个repeat的尾部同样占RptSize<InT> / 8字节。dst需按32B对齐。
+// 每次调用的掩码起始地址需32B对齐，因此调用边界只能落在4个repeat的整数倍处：尾部掩码放在首个对齐的空槽上，
+// 单次调用的repeat数上限也向下取整为4的倍数。
+// NE模式下NaN与任意值比较结果为真，与CompareScalarExtend的字节掩码语义一致。
+// NE的NaN修正位与比较结果不能共用一块buffer，用tmp_buf暂存比较结果，按tmp_buf容量切分repeat。
+template <typename InT>
+inline __aicore__ void CompareScalarBitMaskRepeat(const AscendC::LocalTensor<uint8_t> &dst,
+                                                  const AscendC::LocalTensor<InT> &src, const InT constant_y,
+                                                  const CMPMODE mode, const uint32_t mask, const uint32_t rpt,
+                                                  const uint32_t src_rep_stride,
+                                                  AscendC::LocalTensor<uint8_t> &tmp_buf) {
+  constexpr uint32_t WORDS_PER_RPT = KernelUtils::RptSize<InT>() / 16U;  // 每个repeat的掩码按int16计的字数
+  const bool is_float_type = AscendC::IsSameType<InT, float>::value || AscendC::IsSameType<InT, half>::value;
+  if (is_float_type && mode == CMPMODE::NE) {
+    // result = NE(src, constant_y) | isnan(src) | isnan(constant_y)，其中isnan(src) = ~EQ(src, src)
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::CompareScalar(tmp_buf[0], src[0], constant_y, mode, mask, rpt,
+                           {1, 1, 1, static_cast<uint8_t>(src_rep_stride)});
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Compare(dst[0], src[0], src[0], CMPMODE::EQ, mask, rpt,
+                     {1, 1, 1, 1, static_cast<uint8_t>(src_rep_stride), static_cast<uint8_t>(src_rep_stride)});
+    AscendC::PipeBarrier<PIPE_V>();
+    const LocalTensor<int16_t> dst_int16 = dst.template ReinterpretCast<int16_t>();
+    const LocalTensor<int16_t> ne_int16 = tmp_buf.template ReinterpretCast<int16_t>();
+    AscendC::Not(dst_int16[0], dst_int16[0], rpt * WORDS_PER_RPT);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Or(dst_int16[0], dst_int16[0], ne_int16, rpt * WORDS_PER_RPT);
+    const float constant_float = static_cast<float>(constant_y);
+    if (constant_float != constant_float) {
+      AscendC::PipeBarrier<PIPE_V>();
+      AscendC::Duplicate(dst_int16[0], static_cast<int16_t>(-1), rpt * WORDS_PER_RPT);
+    }
+  } else {
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::CompareScalar(dst[0], src[0], constant_y, mode, mask, rpt,
+                           {1, 1, 1, static_cast<uint8_t>(src_rep_stride)});
+  }
+  AscendC::PipeBarrier<PIPE_V>();
+}
+
+// 返回CompareScalarBitMask一次最多可处理的repeat数：NE的NaN修正需要每个repeat占用tmp_buf RptSize<InT> / 8字节
+template <typename InT>
+inline __aicore__ uint32_t GetBitMaskMaxRepeatNum(const CMPMODE mode, const AscendC::LocalTensor<uint8_t> &tmp_buf) {
+  const bool is_float_type = AscendC::IsSameType<InT, float>::value || AscendC::IsSameType<InT, half>::value;
+  if (!(is_float_type && mode == CMPMODE::NE)) {
+    return KernelUtils::BitMaskMaxRepeatNum(static_cast<uint32_t>(MAX_REPEAT_TIME));
+  }
+  return KernelUtils::BitMaskMaxRepeatNum(tmp_buf.GetSize() / (KernelUtils::RptSize<InT>() / 8U));
+}
+
+// 连续场景：cal_cnt个元素连续处理，不足一个repeat的尾部按32B对齐，不会越过输出tensor所在UB分块的边界。
+// dst容量需不小于DivCeil(cal_cnt, RptSize<InT>) * (RptSize<InT> / 8)字节。
+template <typename InT>
+inline __aicore__ void CompareScalarBitMask(const AscendC::LocalTensor<uint8_t> &dst,
+                                            const AscendC::LocalTensor<InT> &src, const InT constant_y,
+                                            const CMPMODE mode, const uint32_t cal_cnt,
+                                            AscendC::LocalTensor<uint8_t> &tmp_buf) {
+  constexpr uint32_t ONE_RPT_SIZE = KernelUtils::RptSize<InT>();
+  constexpr uint32_t MASK_BYTES_PER_RPT = ONE_RPT_SIZE / 8U;
+  constexpr uint32_t src_rep_stride = ONE_REPEAT_BYTE_SIZE / ONE_BLK_SIZE;
+  const uint32_t max_rpt_num = GetBitMaskMaxRepeatNum<InT>(mode, tmp_buf);
+  if (max_rpt_num == 0U) {
+    KERNEL_LOG(KERNEL_ERROR, "CompareScalarBitMask tmp buf is too small: buf=%u, one repeat needs %u.",
+               tmp_buf.GetSize(), MASK_BYTES_PER_RPT);
+    ASSERT(false);
+    return;
+  }
+  const uint32_t full_rpt_num = cal_cnt / ONE_RPT_SIZE;
+  for (uint32_t done_rpt_num = 0U; done_rpt_num < full_rpt_num;) {
+    const uint32_t rpt = KernelUtils::Min(full_rpt_num - done_rpt_num, max_rpt_num);
+    CompareScalarBitMaskRepeat(dst[done_rpt_num * MASK_BYTES_PER_RPT], src[done_rpt_num * ONE_RPT_SIZE], constant_y,
+                               mode, ONE_RPT_SIZE, rpt, src_rep_stride, tmp_buf);
+    done_rpt_num += rpt;
+  }
+  const uint32_t tail_size = cal_cnt - full_rpt_num * ONE_RPT_SIZE;
+  if (tail_size > 0U) {
+    const uint32_t tail_mask =
+        KernelUtils::BlkNum<InT>(tail_size + KernelUtils::BlkSize<InT>() - 1U) * KernelUtils::BlkSize<InT>();
+    CompareScalarBitMaskRepeat(dst[KernelUtils::BitMaskAlignedSlot(full_rpt_num) * MASK_BYTES_PER_RPT],
+                               src[full_rpt_num * ONE_RPT_SIZE], constant_y, mode, tail_mask, 1U, src_rep_stride,
+                               tmp_buf);
+  }
+}
+
+// 两根向量轴场景：repeat_times为行数，last_axis为每行元素数，尾轴按一个向量repeat切分。
+// 掩码按分片优先排布：第chunk个分片第row行的掩码位于dst中第(chunk * slot_num + row)个RptSize<InT> / 8字节处，
+// 其中slot_num为repeat_times向上对齐到4的倍数，dst容量需不小于分片数 * slot_num * (RptSize<InT> / 8)字节。
+template <typename InT>
+inline __aicore__ void CompareScalarBitMask(const AscendC::LocalTensor<uint8_t> &dst,
+                                            const AscendC::LocalTensor<InT> &src, const InT constant_y,
+                                            const CMPMODE mode, const uint32_t repeat_times, const uint32_t last_axis,
+                                            const uint32_t src_last_axis_stride,
+                                            AscendC::LocalTensor<uint8_t> &tmp_buf) {
+  constexpr uint32_t ONE_RPT_SIZE = KernelUtils::RptSize<InT>();
+  constexpr uint32_t MASK_BYTES_PER_RPT = ONE_RPT_SIZE / 8U;
+  const uint32_t max_rpt_num = GetBitMaskMaxRepeatNum<InT>(mode, tmp_buf);
+  if (max_rpt_num == 0U) {
+    KERNEL_LOG(KERNEL_ERROR, "CompareScalarBitMask tmp buf is too small: buf=%u, one repeat needs %u.",
+               tmp_buf.GetSize(), MASK_BYTES_PER_RPT);
+    ASSERT(false);
+    return;
+  }
+  const uint32_t extent = last_axis / ONE_RPT_SIZE;
+  const uint32_t reminder = last_axis - extent * ONE_RPT_SIZE;
+  const uint32_t chunk_num = extent + (reminder > 0U ? 1U : 0U);
+  const uint32_t src_rep_stride = src_last_axis_stride * sizeof(InT) / ONE_BLK_SIZE;
+  if (src_rep_stride > KernelUtils::kMaxRepStrideBlocks) {
+    KERNEL_LOG(KERNEL_ERROR, "CompareScalarBitMask src repeat stride %u exceeds %u blocks.", src_rep_stride,
+               KernelUtils::kMaxRepStrideBlocks);
+    ASSERT(false);
+    return;
+  }
+  // 每个分片的掩码槽位数向上对齐到4的倍数，保证各分片的起始地址32B对齐
+  const uint32_t chunk_slots = KernelUtils::BitMaskAlignedSlot(repeat_times);
+  for (uint32_t done_rpt_num = 0U; done_rpt_num < repeat_times;) {
+    const uint32_t rpt = KernelUtils::Min(repeat_times - done_rpt_num, max_rpt_num);
+    for (uint32_t chunk = 0U; chunk < chunk_num; chunk++) {
+      const uint32_t mask = chunk < extent ? ONE_RPT_SIZE : reminder;
+      CompareScalarBitMaskRepeat(dst[(chunk * chunk_slots + done_rpt_num) * MASK_BYTES_PER_RPT],
+                                 src[done_rpt_num * src_last_axis_stride + chunk * ONE_RPT_SIZE], constant_y, mode,
+                                 mask, rpt, src_rep_stride, tmp_buf);
+    }
+    done_rpt_num += rpt;
+  }
+}
+
 // ================================ 以下是两个tensor compare的api实现 =================================================
 // int64_t类型的两个tensor比较，输出dtype是uint8_t类型的, 支持的mode：NE，EQ
 template <typename T>
