@@ -297,6 +297,32 @@ inline __aicore__ void CastExtend(const AscendC::LocalTensor<OutT> &dst, const A
                                   LocalTensor<uint8_t> &tmp_buf, const uint32_t first_dim, const uint32_t last_dim,
                                   const uint32_t input_last_dim_stride, const uint32_t output_last_dim_stride,
                                   const uint32_t dtype_size) {
+  // 同宽整型互转是位等价（补码回绕），与 Cast 的饱和语义不同，必须走 CastWithOr 位拷贝，
+  // 否则如 uint8->int8 会把 >=128 的字节饱和成 127，导致后续 ReduceMax 等结果错误。
+  if constexpr ((AscendC::SupportType<InT, uint32_t, int32_t>() && AscendC::SupportType<OutT, uint32_t, int32_t>()) ||
+                (AscendC::SupportType<InT, uint16_t, int16_t>() && AscendC::SupportType<OutT, uint16_t, int16_t>()) ||
+                (AscendC::SupportType<InT, uint8_t, int8_t>() && AscendC::SupportType<OutT, uint8_t, int8_t>()) ||
+                (AscendC::SupportType<InT, uint64_t, int64_t>() && AscendC::SupportType<OutT, uint64_t, int64_t>())) {
+    if (input_last_dim_stride == output_last_dim_stride) {
+      CastWithOr(dst, src, first_dim * output_last_dim_stride, tmp_buf);
+    } else {
+      for (uint32_t row = 0; row < first_dim; ++row) {
+        CastWithOr(dst[row * output_last_dim_stride], src[row * input_last_dim_stride], last_dim, tmp_buf);
+      }
+    }
+    return;
+  }
+  // bf16->int32 是加宽的 float->int 数值转换：单步 mask-mode Cast 在加宽时掩码/计数解码错误，
+  // 会产生未初始化/位模式垃圾；改为 bf16->float->int32 两步数值转换。
+  if constexpr (AscendC::IsSameType<InT, bfloat16_t>::value && AscendC::IsSameType<OutT, int32_t>::value) {
+    LocalTensor<float> mid_f = dst.template ReinterpretCast<float>();
+    CastExtendWithMaskMode<InT, float>(mid_f, src, first_dim, last_dim, input_last_dim_stride, output_last_dim_stride,
+                                       dtype_size, tmp_buf);
+    AscendC::PipeBarrier<PIPE_V>();
+    CastExtendWithMaskMode<float, OutT>(dst, mid_f, first_dim, last_dim, output_last_dim_stride, output_last_dim_stride,
+                                        dtype_size, tmp_buf);
+    return;
+  }
   if constexpr (((AscendC::IsSameType<InT, uint8_t>::value) && (AscendC::SupportType<OutT, half>())) ||
                 ((AscendC::IsSameType<InT, int64_t>::value) && (AscendC::SupportType<OutT, float, int32_t>())) ||
                 ((AscendC::IsSameType<InT, half>::value) &&
