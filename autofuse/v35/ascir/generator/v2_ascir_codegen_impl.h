@@ -2506,6 +2506,31 @@ class ReluAscIrCodegenImplV2 : public AscIrCodegenV2 {
   }
 };
 
+// [fmaxf 平台分流] 950 系列（3510）专属：SIMT 标量表达式调用 C 数学库接口 fmaxf
+// （simt_api/math_functions.h，精度提升版）。torch.relu 语义要求 NaN 传播，而 fmaxf 遇 NaN
+// 返回另一操作数，故表达式层前置 NaN 守卫（NaN 直通返回，同 SimtFloatUnary 基类模式）；
+// 整型无 NaN，保持父类表达式。按 SoC 注册分流（ascir_builtin_ops_v2.cpp：{"3510"} 注册本类，
+// v2_soc_non_cmath_versions 注册原版）——类内 override 自含 vtable，无跨 so 符号依赖（同
+// ErfCFunc 模式，见其注释）。
+class ReluCFuncAscIrCodegenImplV2 : public ReluAscIrCodegenImplV2 {
+ public:
+  [[nodiscard]] ge::graphStatus GenerateSimtScalarExpr(const AscNode &node, const std::vector<std::string> &inputs,
+                                                       std::string &expr) const override {
+    if (!IsSimtFloatDtype(GetSimtOutputDtype(node))) {
+      return ReluAscIrCodegenImplV2::GenerateSimtScalarExpr(node, inputs, expr);
+    }
+    expr = "(" + inputs[0] + " != " + inputs[0] + ") ? " + inputs[0] + " : static_cast<decltype(" + inputs[0] +
+           ")>(fmaxf(static_cast<float>(" + inputs[0] + "), 0.0f))";
+    return ge::GRAPH_SUCCESS;
+  }
+  // [include 下沉] simt_api/math_functions.h（fmaxf 声明）只随 C 接口变体引入。
+  [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
+    auto headers = ReluAscIrCodegenImplV2::IncludeApiHeaderFiles();
+    headers.emplace_back("simt_api/math_functions.h");
+    return headers;
+  }
+};
+
 class ReciprocalAscIrCodegenImplV2 : public AscIrCodegenV2 {
  public:
   [[nodiscard]] std::vector<std::unique_ptr<TmpBufDesc>> CalcTmpBufSize(const AscNode &node) override {

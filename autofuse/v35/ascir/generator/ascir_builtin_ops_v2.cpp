@@ -793,9 +793,15 @@ REG_ASC_IR(IsInf).Impl(v2_soc_versions,
                         af::ascir::AscIrImplCreator<af::ascir::IsInfAscIrCodegenImplV2>(),
                         {{"T1", TensorType{DT_FLOAT16, DT_FLOAT, DT_BF16}}, {"T2", TensorType{DT_UINT8, DT_BOOL}}}});
 
-REG_ASC_IR(Relu).Impl(v2_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::ReluAscIrAttImplV2>(),
-                                        af::ascir::AscIrImplCreator<af::ascir::ReluAscIrCodegenImplV2>(),
-                                        {{"T", TensorType{DT_INT32, DT_FLOAT16, DT_FLOAT, DT_UINT8, DT_INT64}}}});
+// [fmaxf 平台分流] 950 系列（3510）用 C 数学库接口版（fmaxf + NaN 守卫，torch.relu 语义 NaN
+// 传播），其余平台用 AscendC::Simt C++ 接口版（保持原行为）。
+REG_ASC_IR(Relu)
+    .Impl({"3510"}, {af::ascir::AscIrImplCreator<af::ascir::ReluAscIrAttImplV2>(),
+                     af::ascir::AscIrImplCreator<af::ascir::ReluCFuncAscIrCodegenImplV2>(),
+                     {{"T", TensorType{DT_INT32, DT_FLOAT16, DT_FLOAT, DT_UINT8, DT_INT64}}}})
+    .Impl(v2_soc_non_cmath_versions, {af::ascir::AscIrImplCreator<af::ascir::ReluAscIrAttImplV2>(),
+                                      af::ascir::AscIrImplCreator<af::ascir::ReluAscIrCodegenImplV2>(),
+                                      {{"T", TensorType{DT_INT32, DT_FLOAT16, DT_FLOAT, DT_UINT8, DT_INT64}}}});
 
 REG_ASC_IR(Neg).Impl(v2_soc_versions,
                      {af::ascir::AscIrImplCreator<af::ascir::NegAscIrAttImplV2>(),
