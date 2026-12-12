@@ -102,6 +102,104 @@ static ascir::FusedScheduledResult MakeFusedScheduledResultWithGraphs(std::vecto
   return fused_result;
 }
 
+// Broadcast 输入标记不可复用的单链图：Data → Load → Broadcast → Store → Output
+static af::AscGraph MakeBroadcastInputGraph(const std::string &name) {
+  af::AscGraph graph(name.c_str());
+  const af::Expression s0 = graph.CreateSizeVar(8);
+  auto z0 = graph.CreateAxis("z0", s0);
+
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  data.y.dtype = ge::DT_UINT8;
+
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  load.attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load.attr.api.type = af::ApiType::kAPITypeCompute;
+  load.attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load.attr.sched.axis = {z0.id};
+  load.y.dtype = ge::DT_UINT8;
+  *load.y.axis = {z0.id};
+  *load.y.repeats = {s0};
+  *load.y.strides = {af::ops::One};
+
+  af::ascir_op::Broadcast brc("brc");
+  brc.x = load.y;
+  brc.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  brc.attr.api.type = af::ApiType::kAPITypeCompute;
+  brc.attr.api.unit = af::ComputeUnit::kUnitVector;
+  brc.attr.sched.axis = {z0.id};
+  brc.y.dtype = ge::DT_UINT8;
+  *brc.y.axis = {z0.id};
+  *brc.y.repeats = {s0};
+  *brc.y.strides = {af::ops::Zero};
+
+  af::ascir_op::Store store("store");
+  store.x = brc.y;
+  store.attr.api.compute_type = af::ComputeType::kComputeStore;
+  store.attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  store.y.dtype = ge::DT_UINT8;
+  *store.y.axis = {z0.id};
+  *store.y.repeats = {s0};
+  *store.y.strides = {af::ops::One};
+
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.y.dtype = ge::DT_UINT8;
+  output.ir_attr.SetIndex(0);
+  return graph;
+}
+
+static std::vector<int64_t> GetNoReuseOutputIndices(const af::AscNodePtr &node) {
+  std::vector<int64_t> indices;
+  (void)af::AttrUtils::GetListInt(node->GetOpDesc(), optimize::kAttrNameNoReuseOutputIndices, indices);
+  return indices;
+}
+
+// Broadcast 节点输入张量一律标记为不可复用：load 输出（索引 0）应被写 _no_reuse_output_indices
+TEST_F(BufQueAllocatorUT, MarkUnreusableTensorsMarksBroadcastInputs) {
+  af::AscGraph graph = MakeBroadcastInputGraph("broadcast_input_unreusable");
+  ASSERT_EQ(optimize::BufQueAllocator::MarkUnreusableTensors(graph), af::SUCCESS);
+
+  const auto load = graph.FindNode("load");
+  ASSERT_NE(load, nullptr);
+  EXPECT_EQ(GetNoReuseOutputIndices(load), (std::vector<int64_t>{0}));
+
+  // 未被 Broadcast 消费的节点不携带标记
+  const auto data = graph.FindNode("data");
+  ASSERT_NE(data, nullptr);
+  EXPECT_TRUE(GetNoReuseOutputIndices(data).empty());
+}
+
+// 非 Broadcast 且未显式携带 no_reuse_inputs 属性的节点，其输入不标记（既有行为）
+TEST_F(BufQueAllocatorUT, MarkUnreusableTensorsKeepsPlainNodeInputsReusable) {
+  af::AscGraph graph = MakeBroadcastInputGraph("plain_node_reusable");
+  auto brc = graph.FindNode("brc");
+  ASSERT_NE(brc, nullptr);
+  brc->GetOpDesc()->SetType("Add");
+
+  ASSERT_EQ(optimize::BufQueAllocator::MarkUnreusableTensors(graph), af::SUCCESS);
+  const auto load = graph.FindNode("load");
+  ASSERT_NE(load, nullptr);
+  EXPECT_TRUE(GetNoReuseOutputIndices(load).empty());
+}
+
+// 显式 no_reuse_inputs 属性的节点保持既有标记路径；与 Broadcast 双路径同时生效时标记正确
+TEST_F(BufQueAllocatorUT, MarkUnreusableTensorsKeepsExplicitAttrPath) {
+  af::AscGraph graph = MakeBroadcastInputGraph("explicit_attr_unreusable");
+  auto store = graph.FindNode("store");
+  ASSERT_NE(store, nullptr);
+  ASSERT_TRUE(af::AttrUtils::SetBool(store->GetOpDesc(), optimize::kAttrNameNoReuseInputs, true));
+
+  ASSERT_EQ(optimize::BufQueAllocator::MarkUnreusableTensors(graph), af::SUCCESS);
+  const auto brc = graph.FindNode("brc");
+  ASSERT_NE(brc, nullptr);
+  EXPECT_EQ(GetNoReuseOutputIndices(brc), (std::vector<int64_t>{0}));
+  const auto load = graph.FindNode("load");
+  ASSERT_NE(load, nullptr);
+  EXPECT_EQ(GetNoReuseOutputIndices(load), (std::vector<int64_t>{0}));
+}
+
 TEST_F(BufQueAllocatorUT, CachedIntermediateSurvivesCachedConsumer) {
   for (const auto condition : {af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis,
                                af::ExecuteCondition::kCacheBlockSplitOriginBroadcastAxis}) {
@@ -1849,10 +1947,12 @@ TEST_F(BufQueAllocatorUT, test_broadcast_id_mem_unique) {
   EXPECT_EQ(load1_result->outputs[0].attr.que.id, 1);
   EXPECT_EQ(load1_result->outputs[0].attr.mem.reuse_id, 1);
   auto load2_result = graph.FindNode(load2.GetName().c_str());
-  EXPECT_EQ(load2_result->outputs[0].attr.que.id, 0);
+  // Broadcast 输入标记不可复用后，load1 不再参与队列共享，分配序整体后移
+  EXPECT_EQ(load2_result->outputs[0].attr.que.id, 2);
   EXPECT_EQ(load2_result->outputs[0].attr.mem.reuse_id, 5);
   auto load3_result = graph.FindNode(load3.GetName().c_str());
-  EXPECT_EQ(load3_result->outputs[0].attr.que.id, 1);
+  // load3 改为共享 load0 的队列（load0 生命周期已结束），而非 load1（其输出已标记不可复用）
+  EXPECT_EQ(load3_result->outputs[0].attr.que.id, 0);
   EXPECT_EQ(load3_result->outputs[0].attr.mem.reuse_id, 7);
 }
 

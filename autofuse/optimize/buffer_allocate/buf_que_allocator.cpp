@@ -1265,6 +1265,14 @@ Status BufQueAllocator::MarkUnreusableTensors(const ge::AscGraph &graph) {
     GE_ASSERT_NOTNULL(node);
     bool input_is_unreusable = false;
     (void)af::AttrUtils::GetBool(node->GetOpDesc(), kAttrNameNoReuseInputs, input_is_unreusable);
+    // Broadcast 会在整个循环体（含外层 batch/tile 循环）内反复读取源张量，而源张量的生命周期只被
+    // 计算到该 Broadcast 节点本身。若源张量所在 buffer 被同一循环内后续节点复用（例如把
+    // 1/sqrt(var+eps) 的广播源 buffer 复用给随后的 mean 广播），两者在硬件上重叠执行时会产生
+    // “读后写”，使后半部分 batch 读到已被覆盖的数据（BN 反传场景表现为 N>=3 的缩放被写成组内均值）。
+    // 因此广播节点的源张量不参与 buffer 复用，保证其独占 buffer，避免广播执行期间被覆盖。
+    if (!input_is_unreusable && IsOps<Broadcast>(node)) {
+      input_is_unreusable = true;
+    }
     if (!input_is_unreusable) {
       continue;
     }
