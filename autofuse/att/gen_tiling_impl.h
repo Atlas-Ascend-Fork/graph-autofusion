@@ -17,6 +17,7 @@
 
 namespace att {
 inline constexpr char kInternalEnableAutofusePgo[] = "_internal_enable_autofuse_pgo";
+inline constexpr char kInternalTilingArtifactError[] = "_internal_tiling_artifact_error";
 
 extern "C" {
 /**

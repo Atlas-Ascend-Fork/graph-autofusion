@@ -601,9 +601,14 @@ void TilingCodeGenImpl::AddApiTilingPreambles() {
 
 af::Status TilingCodeGenImpl::FinishTranslationUnit(const std::string &key,
                                                     std::map<std::string, std::string> &tiling_res) {
+  if (!tiling_func_.Good() || !tiling_head_.Good() || !tiling_data_.Good()) {
+    throw TilingArtifactError{"Tiling source or header stream failed"};
+  }
   translation_unit_.body = tiling_func_.GetOutputStr();
   std::string output;
-  GE_ASSERT_SUCCESS(autofuse::RenderTranslationUnit(translation_unit_, output));
+  if (autofuse::RenderTranslationUnit(translation_unit_, output) != af::SUCCESS) {
+    throw TilingArtifactError{"Tiling translation unit could not be rendered"};
+  }
   tiling_res[key] += output;
   return af::SUCCESS;
 }
@@ -627,7 +632,9 @@ af::Status TilingCodeGenImpl::FinishGeneratedHeaders(
     autofuse::GeneratedCode header = iter->second;
     header.body = WrapAtomicHeaderBody(header_id, header.body, tiling_data_type_name, is_autofuse);
     std::string output;
-    GE_ASSERT_SUCCESS(autofuse::RenderGeneratedHeader(header, GetAtomicHeaderGuard(header_id), output));
+    if (autofuse::RenderGeneratedHeader(header, GetAtomicHeaderGuard(header_id), output) != af::SUCCESS) {
+      throw TilingArtifactError{"Tiling header could not be rendered"};
+    }
     tiling_res[GetAtomicHeaderKey(header_id)] = std::move(output);
   }
   return af::SUCCESS;

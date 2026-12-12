@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <cstdlib>
 #include <set>
@@ -360,7 +361,9 @@ std::string RenderEntryTranslationUnit(const std::string &body, const EntryTrans
     autofuse::RequireExternalHeader(code.dependencies, "cube_kernel_tiling_wrapper.h");
   }
   std::string output;
-  GE_ASSERT_SUCCESS(autofuse::RenderTranslationUnit(code, output));
+  if (autofuse::RenderTranslationUnit(code, output) != af::SUCCESS) {
+    throw TilingArtifactError("Tiling entry source generation failed");
+  }
   return output;
 }
 
@@ -368,8 +371,7 @@ void AddFallbackHeader(std::map<std::string, std::string> &headers, const std::s
                        autofuse::GeneratedCode code) {
   std::string output;
   if (autofuse::RenderGeneratedHeader(code, guard, output) != af::SUCCESS) {
-    GELOGE(af::FAILED, "Render generated header failed, key:%s, guard:%s", key.c_str(), guard.c_str());
-    return;
+    throw TilingArtifactError("Tiling header generation failed: " + key);
   }
   headers.emplace(key, std::move(output));
 }
@@ -772,6 +774,9 @@ std::map<std::string, std::string> TilingLib::GenerateForInductor(
     tiling_file_name_to_content[kCubeKernelTilingWrapperCpp] = kCubeKernelTilingWrapperInclude;
     tiling_file_name_to_content[kCubeKernelTilingWrapperCpp] += kCubeKernelTilingWrapperCppValue;
   }
+  if (!ss.good()) {
+    throw TilingArtifactError("Inductor tiling source stream failed");
+  }
   const std::string entry_body = tiling_file_name_to_content[kTilingDefAndConstIdentify] + ss.str();
   const auto entry_options =
       GetInductorEntryTranslationUnitOptions(elemwise_schedule_result, is_cube_fused_scheduled, enable_autofuse_pgo_);
@@ -1078,16 +1083,40 @@ void TilingLib::PopulateFallbackAtomicHeaders(std::map<std::string, std::string>
   EnsureFallbackAtomicHeaders(tiling_file_name_to_content, fallback_pgo_body, fallback_api_body);
 }
 
+namespace {
+constexpr char kAutofuseTilingDataName[] = "AutofuseTilingData";
+
+bool GenerateAttTilingHeaders(TilingLibCodegenFunc generate, const ascir::FusedScheduledResult &fused_schedule_result,
+                              std::map<std::string, std::string> &tiling_file_name_to_content, bool is_inductor_scene,
+                              bool enable_pgo) {
+  std::map<std::string, std::string> options;
+  options.emplace("tiling_data_type_name", kAutofuseTilingDataName);
+  options.emplace("solver_type", "AxesReorder");
+  if (is_inductor_scene) {
+    options.emplace(att::kInternalEnableAutofusePgo, enable_pgo ? "true" : "false");
+  }
+  if (!generate(fused_schedule_result.fused_graph_name.GetString(), fused_schedule_result, options,
+                tiling_file_name_to_content, is_inductor_scene)) {
+    const auto artifact_error = options.find(att::kInternalTilingArtifactError);
+    if (artifact_error != options.end()) {
+      throw TilingArtifactError(artifact_error->second);
+    }
+    GELOGE(af::FAILED, "Codegen Gen tiling func failed, graph:%s",
+           GenValidName(fused_schedule_result.fused_graph_name.GetString()).c_str());
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
 std::map<std::string, std::string> TilingLib::GetTilingHeaders(const ascir::FusedScheduledResult &fused_schedule_result,
                                                                bool is_inductor_scene, bool is_cv) const {
   std::stringstream ss;
-  std::string graph_name = GenValidName(fused_schedule_result.fused_graph_name.GetString());
   ss << GetTilingIncludeHead(is_cv);
   ss << "#endif" << std::endl;
   ss << std::endl;
 
   std::map<std::string, std::string> tiling_file_name_to_content;
-  std::string tiling_name = "AutofuseTilingData";
 
   // just cube kernel skip GetTiling
   if (ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
@@ -1102,22 +1131,14 @@ std::map<std::string, std::string> TilingLib::GetTilingHeaders(const ascir::Fuse
 
   const bool use_att_codegen = UseAttCodegen(fused_schedule_result);
   if ((enable_autofuse_pgo_ || is_inductor_scene) && !use_att_codegen) {
-    ss << PGOProfilingCallbackDef(fused_schedule_result, tiling_name);
+    ss << PGOProfilingCallbackDef(fused_schedule_result, kAutofuseTilingDataName);
   }
   if (use_att_codegen) {
-    std::map<std::string, std::string> options;
     tiling_file_name_to_content[kTilingHeadIdentify] += ss.str();
-    options.emplace("tiling_data_type_name", tiling_name);
-    options.emplace("solver_type", "AxesReorder");
-    if (is_inductor_scene) {
-      options.emplace(att::kInternalEnableAutofusePgo, enable_autofuse_pgo_ ? "true" : "false");
+    if (!GenerateAttTilingHeaders(codegen_func_, fused_schedule_result, tiling_file_name_to_content, is_inductor_scene,
+                                  enable_autofuse_pgo_)) {
+      return {{kTilingDefAndConstIdentify, INVALID_TILING}};
     }
-    GE_CHK_BOOL_EXEC(
-        this->codegen_func_(fused_schedule_result.fused_graph_name.GetString(), fused_schedule_result, options,
-                            tiling_file_name_to_content, is_inductor_scene),
-        GELOGE(af::FAILED, "Codegen Gen tiling func failed, graph:%s", graph_name.c_str());
-        tiling_file_name_to_content[kTilingHeadIdentify] += "#endif // __AUTOFUSE_TILING_FUNC_COMMON_H__\n";
-        tiling_file_name_to_content[kTilingDefAndConstIdentify] = INVALID_TILING; return tiling_file_name_to_content);
   } else {
     GELOGI("TilingLib generate stub GetTiling func start");
     ss << GetStubTilingHeaders(fused_schedule_result);
@@ -1923,8 +1944,12 @@ std::string TilingLib::GenTilingFuncForInductor(const ascir::FusedScheduledResul
   ss << pgo_shape_dim.tiling_set_shape_dim.str();
 
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
-    return ss.str() + GenCubeFusionTilingBodyInductor(fused_schedule_result, elemwise_schedule_result,
-                                                      pgo_shape_dim.shape_dim_use.str(), launch_decouple);
+    const auto cube_body = GenCubeFusionTilingBodyInductor(fused_schedule_result, elemwise_schedule_result,
+                                                           pgo_shape_dim.shape_dim_use.str(), launch_decouple);
+    if (cube_body.empty()) {
+      throw TilingArtifactError("Cube tiling body generation failed");
+    }
+    return ss.str() + cube_body;
   }
   ss << GenPlainInductorTilingTail(elemwise_schedule_result, pgo_shape_dim, tiling);
   ss << GenInductorTilingV2(dynamic_shape_vars, func, tiling);

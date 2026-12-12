@@ -22,6 +22,9 @@ class CodePrinter {
    * 将拼接好的字符串输出
    */
   std::string GetOutputStr() const;
+  bool Good() const {
+    return output_.good();
+  }
   /**
    * 清空之前的内容
    */

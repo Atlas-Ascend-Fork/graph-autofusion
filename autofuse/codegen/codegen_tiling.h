@@ -11,11 +11,17 @@
 #ifndef __CODEGEN_TILING_H__
 #define __CODEGEN_TILING_H__
 #include <sstream>
+#include <stdexcept>
 #include "ascir.h"
 #include "schedule_result.h"
 #include "ascgen_log.h"
 
 namespace codegen {
+class TilingArtifactError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 void AppendPgoDsoCallGuard(std::stringstream &ss, const char *handle_name, const char *initialized_name,
                            const char *closing_name, const char *active_calls_name, const char *mutex_name,
                            const char *condition_name);

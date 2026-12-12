@@ -74,6 +74,7 @@
 #include <fstream>
 #include <filesystem>
 #include <set>
+#include <stdexcept>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1684,6 +1685,63 @@ TEST_F(TestCodegenTiling, GenerateTilingAcceptsV2ArchitecturesUnknownSocAndLegac
       EXPECT_TRUE(g_soc_codegen_func_called);
     }
   }
+}
+
+TEST_F(TestCodegenTiling, TilingSourceExceptionDiscardsPartialArtifactAndSkipsPgoRetry) {
+  const ScopedAutofusePgoFlag pgo_flag(true);
+  const auto schedule_result = this->GenBasicFusedScheduleResult({}, af::Symbol(64));
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  static unsigned emission_attempts;
+  static bool report_status;
+  codegen.tiling_lib_.codegen_func_ = [](const std::string &, const ascir::FusedScheduledResult &,
+                                         std::map<std::string, std::string> &options,
+                                         std::map<std::string, std::string> &files, bool) -> bool {
+    ++emission_attempts;
+    files.emplace(codegen::kTilingHeadIdentify, "partial header");
+    if (report_status) {
+      options[att::kInternalTilingArtifactError] = "injected tiling source failure";
+      return false;
+    }
+    throw codegen::TilingArtifactError("injected tiling source failure");
+  };
+
+  for (bool use_status : {false, true}) {
+    report_status = use_status;
+    emission_attempts = 0U;
+    codegen::CodegenResult result;
+    result.kernel = "previous kernel";
+    result.tiling = "previous tiling";
+    result.tiling_data = "previous tiling data";
+    EXPECT_EQ(codegen.GenerateForInductor(schedule_result, result), af::FAILED);
+    EXPECT_EQ(emission_attempts, 1U);
+    EXPECT_EQ(result.kernel, "previous kernel");
+    EXPECT_EQ(result.tiling, "previous tiling");
+    EXPECT_EQ(result.tiling_data, "previous tiling data");
+
+    const auto files = codegen.GenerateTilingForInductor(schedule_result);
+    ASSERT_EQ(files.size(), 1U);
+    EXPECT_EQ(files.at(codegen::kTilingDefAndConstIdentify), ascgen_utils::INVALID_TILING);
+    EXPECT_EQ(emission_attempts, 2U);
+  }
+}
+
+TEST_F(TestCodegenTiling, OrdinaryInductorPgoFailureStillRetriesWithoutPgo) {
+  const ScopedAutofusePgoFlag pgo_flag(true);
+  const auto schedule_result = this->GenBasicFusedScheduleResult({}, af::Symbol(64));
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  static std::vector<std::string> pgo_options;
+  pgo_options.clear();
+  codegen.tiling_lib_.codegen_func_ = [](const std::string &, const ascir::FusedScheduledResult &,
+                                         std::map<std::string, std::string> &options,
+                                         std::map<std::string, std::string> &, bool) -> bool {
+    pgo_options.push_back(options.at(att::kInternalEnableAutofusePgo));
+    return pgo_options.size() > 1U;
+  };
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.GenerateForInductor(schedule_result, result), af::SUCCESS);
+  EXPECT_EQ(pgo_options, (std::vector<std::string>{"true", "false"}));
+  EXPECT_FALSE(result.kernel.empty());
+  EXPECT_FALSE(result.tiling.empty());
 }
 
 TEST_F(TestCodegenTiling, FrontendDynamicShapeMissingInfoIsRejected) {

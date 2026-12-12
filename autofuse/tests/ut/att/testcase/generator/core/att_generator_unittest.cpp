@@ -104,6 +104,21 @@ class MockTilingCodeGenerator : public TilingCodeGenerator {
 
 class GeneratorUT : public testing::Test {};
 
+TEST(GeneratorUT, RejectsFailedSourceAndHeaderStreams) {
+  TilingModelInfo models(1);
+  TilingCodeGenConfig config;
+  for (int stream = 0; stream < 3; ++stream) {
+    HighPerfTilingCodeGenImpl generator("test", config, models, {}, true);
+    ge::CodePrinter *printer =
+        stream == 0 ? &generator.tiling_func_ : (stream == 1 ? &generator.tiling_head_ : &generator.tiling_data_);
+    printer->output_.setstate(std::ios::badbit);
+    std::map<std::string, std::string> sources{{"existing", "previous contents"}};
+    EXPECT_THROW(generator.FinishTranslationUnit("new_source", sources), TilingArtifactError);
+    EXPECT_EQ(sources.size(), 1U);
+    EXPECT_EQ(sources.at("existing"), "previous contents");
+  }
+}
+
 TEST(GeneratorUT, SerializedEdgeDiscoveryIsDeterministicAndDeduplicated) {
   TilingCodeGenConfig config;
   TilingModelInfo model_infos{CreateModelInfo()};
