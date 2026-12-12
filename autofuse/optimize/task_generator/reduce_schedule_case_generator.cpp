@@ -588,7 +588,7 @@ Status ReducePartitionCaseGenerator::GeneratorNormRecomputeTask(ascir::HintGraph
   if (!HasReduce(optimize_graph)) {
     return ge::GRAPH_SUCCESS;
   }
-  ascir::ImplGraph recompute_graph((optimize_graph.GetName() + "_norm_recompute").c_str());
+  ascir::ImplGraph recompute_graph((optimize_graph.GetName() + kNormRecomputeNameSuffix).c_str());
   recompute_graph.CopyFrom(optimize_graph);
 
   node_order_.clear();
