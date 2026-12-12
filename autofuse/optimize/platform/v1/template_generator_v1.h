@@ -20,8 +20,8 @@ class TemplateGeneratorV1 : public BaseTemplateGenerator {
  public:
   ~TemplateGeneratorV1() override = default;
   explicit TemplateGeneratorV1() {
-    strategies_.push_back(af::ComGraphMakeUnique<UnalignedTemplate>());
-    strategies_.push_back(af::ComGraphMakeUnique<BrcInlineTemplate>());
+    RegisterStrategy<UnalignedTemplate>(ascgen_utils::template_semantic::Source::kInherit);
+    RegisterStrategy<BrcInlineTemplate>(ascgen_utils::template_semantic::Source::kAtSelection);
   };
 
   TemplateGeneratorV1(const TemplateGeneratorV1 &) = delete;

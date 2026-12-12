@@ -493,6 +493,19 @@ ATT diagnostics target problem triage within one hour and root-cause localizatio
 5. Forced reproduction: Use `force_tiling_case`, `force_schedule_result`, and `force_template_op_name` to fix a template and compare the unfused Kernel, different Cases, and PGO results. These options exist in release packages but are not guaranteed stable.
 6. For GE PGO diagnostics, check the profiling stage, `first_valid`, `static_valid`, the search archive, and the published configuration as described in Section 5.5. For performance evaluation, compare fusion-fragment duration, BlockDim, and end-to-end step time between AF and replay under outer profiling. For Inductor, inspect the Top-N protocol, candidate repr, DSO loading, and warnings. Escalate inconsistent keys or TilingData across repeated static-Shape calls as a functional risk.
 
+#### Template Semantic Protection
+
+V1 and V2 declare each top-level strategy's semantic source through `BaseTemplateGenerator::RegisterStrategy<T>(Source)`. `kInherit` preserves the existing semantic name, while `kAtSelection` establishes it when the strategy is selected. Schedule propagation and API feature collection follow the [Schedule propagation rules](schedule.md#template-semantic-propagation) and the [Codegen naming requirements](codegen.md#template-semantic-naming).
+
+ATT reports `semantic_name` and `name_status` using the candidate identity and tiling key. OutputReuse uses the target semantic name when the target key has a mapping. Otherwise, it clears the inherited semantic name and name list and sets `name_status` to `unavailable`.
+
+Failures to write a role, transform, or API feature log a WARNING and allow generation to continue. Graph-level template name writes keep their existing error handling. Two execution decisions still use semantic names.
+
+- **RCore group synchronization.** Schedule writes the graph-level names `Reduce/RCore/Phase1` and `Reduce/RCore/Phase2` explicitly. `CanSkipReduceGroupSync` checks all implementation graphs in the current Phase2 and next Phase1 groups. It accepts the exact phase name or that name followed by `/` or `+`. The phase still matches when only appended refinements are missing. The synchronization decision also checks control edges, Output nodes, and workspace independence.
+- **Concat group parallelism.** `CopyGroupsExceedParallelBudget` compares `ScheduledResult.semantic_name` with `Concat/GM/OffsetStore` by exact equality. The current OffsetStore rewrite writes the graph-level name. If the task name is empty, result initialization reads the name from the scheduling graph before Codegen writes API features.
+
+Registry checks and mainline regression tests provide the current coverage. Automated checks for semantic omissions across all template branches remain pending.
+
 #### Torch/GE Paths and Boundaries
 
 GE diagnostics primarily use symbolic caching, Runtime/TBE logs, and `att_analyze`. TorchAir/Inductor additionally uses Python compilation logs, Top-N reprs, candidate measurements, and DSO lifecycle information. Both paths share parser/model logs, but GE PGO files cannot directly diagnose Inductor. Performance-data provenance is not supported in model metadata, so collection versions and external records must be used.
@@ -845,6 +858,7 @@ Test entries include `autofuse/tests/ut/att`, `autofuse/tests/ut/common`, `autof
 | Category | Key item | Method | Type |
 |----------|----------|--------|------|
 | Function | VV single/multi-Group, static/dynamic Shape, TilingData generation, and CV/UBFuse integration | Assert generated code, compile, and execute the Kernel. Do not accept basic Cube-block solving as an Auto Tiling result. | UT/ST/E2E |
+| Template semantics | Top-level strategy declarations, Reduce/Ordered64 and fallback, trailing-axis Broadcast and V1 inline, Concat UB/GM, IndirectLoad RegisterGather/GatherAPI/SK, Transpose, Split UB/GM, NDDMA/LoadToNddma, native Cube, and OutputReuse with mapped and unmapped keys | Check registry declarations and the warning path. Use the existing Optimize, Codegen, and ATT entries to assert the actual implementation together with `semantic_name` and `name_status` for the same candidate. Native Cube uses its dedicated tiling entry. | UT |
 | Error | Empty graph, invalid option, no solution, missing symbol, and oversized TilingData after S4 is implemented | Check return value, error message, and absence of invalid stub artifacts. | UT/ST |
 | Performance | Model solving, cache hits, PGO, and VV fusion | Measure Tiling/Kernel time and degradation ratio. | Benchmark |
 | Compatibility | GE/TorchAir formal ABI, C++ standard-library ABI, version compatibility, and static-key stability | Cross-repository compilation, dynamic loading, and repeated Tiling comparison. | ST/E2E |

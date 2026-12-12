@@ -7066,6 +7066,7 @@ af::Status TilingCodeGenImpl::GenReuseGroupTilingWrapperSelectionIdentity() {
 void TilingCodeGenImpl::GenReuseGroupSelectedTemplateIdentity(const std::string &object_name) {
   const auto &ident = tiling_model_info_[0].schedule_group_ident;
   tiling_func_.AddLine("    " + object_name + ".template_name.clear();");
+  tiling_func_.AddLine("    " + object_name + ".semantic_name.clear();");
   std::map<uint32_t, std::set<SemanticIdentity>> identities_by_key;
   for (const auto &model : tiling_model_info_) {
     identities_by_key[model.tiling_case_id].emplace(model.sub_case_tag, model.semantic_name);
@@ -7095,10 +7096,16 @@ af::Status TilingCodeGenImpl::GenReuseGroupTilingWrapperTemplateIdentity(const s
     current_keys.insert(model_info.tiling_case_id);
   }
   tiling_func_.AddLine("    " + object_name + ".template_name.clear();");
+  if (emit_status) {
+    tiling_func_.AddLine("    bool semantic_target_matched = false;");
+  }
   for (const auto tiling_key : current_keys) {
     const auto semantic_identities = GetSemanticIdentitiesByTilingKey(tiling_model_info_, tiling_key);
     const bool ambiguous = semantic_identities.size() > 1UL;
     tiling_func_.AddLine("    if (tiling_data.get_tiling_key() == " + std::to_string(tiling_key) + "U) {");
+    if (emit_status) {
+      tiling_func_.AddLine("      semantic_target_matched = true;");
+    }
     if (!ambiguous) {
       tiling_func_.AddLine("      " + object_name + ".template_name = \"" + semantic_identities.front().second + "\";");
     }
@@ -7108,6 +7115,13 @@ af::Status TilingCodeGenImpl::GenReuseGroupTilingWrapperTemplateIdentity(const s
       tiling_func_.AddLine("      " + object_name + ".semantic_names = {\"" + name + "\"};");
       tiling_func_.AddLine("      " + object_name + ".name_status = \"" + (ambiguous ? "ambiguous" : "") + "\";");
     }
+    tiling_func_.AddLine("    }");
+  }
+  if (emit_status) {
+    tiling_func_.AddLine("    if (!semantic_target_matched) {");
+    tiling_func_.AddLine("      " + object_name + ".semantic_name.clear();");
+    tiling_func_.AddLine("      " + object_name + ".semantic_names.clear();");
+    tiling_func_.AddLine("      " + object_name + ".name_status = \"unavailable\";");
     tiling_func_.AddLine("    }");
   }
   return af::SUCCESS;

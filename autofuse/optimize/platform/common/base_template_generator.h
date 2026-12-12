@@ -13,6 +13,7 @@
 
 #include "ascendc_ir.h"
 #include "base_template.h"
+#include "common_utils.h"
 #include "optimize/autoschedule/autoschedule_defs.h"
 
 namespace optimize {
@@ -40,7 +41,17 @@ class BaseTemplateGenerator {
   BaseTemplateGenerator &operator=(BaseTemplateGenerator &&) = delete;
 
  protected:
-  std::vector<std::unique_ptr<BaseTemplate>> strategies_;
+  template <typename T>
+  void RegisterStrategy(ascgen_utils::template_semantic::Source source) {
+    strategies_.emplace_back(af::ComGraphMakeUnique<T>(), source);
+  }
+
+  const auto &GetRegisteredStrategies() const {
+    return strategies_;
+  }
+
+ private:
+  std::vector<std::pair<std::unique_ptr<BaseTemplate>, ascgen_utils::template_semantic::Source>> strategies_;
 };
 }  // namespace optimize
 

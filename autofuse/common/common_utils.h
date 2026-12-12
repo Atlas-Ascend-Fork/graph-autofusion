@@ -54,6 +54,7 @@ inline void SubstituteGroupTilingDataPlaceholder(std::string &score_func, const 
 
 // Semantic vocabulary is defined here; selection sites record these tokens, not display formats.
 namespace template_semantic {
+enum class Source : uint8_t { kInherit, kAtSelection };
 inline constexpr char kPointwise[] = "Pointwise";
 inline constexpr char kReduce[] = "Reduce";
 inline constexpr char kConcat[] = "Concat";

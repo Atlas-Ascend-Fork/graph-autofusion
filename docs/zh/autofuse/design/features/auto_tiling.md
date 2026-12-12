@@ -493,6 +493,19 @@ ATT 维测面向“1 小时定界、2 小时定位”：先区分功能、Tiling
 5. 强制复现：使用 `force_tiling_case`、`force_schedule_result`、`force_template_op_name` 固定模板，对比未融合 Kernel、不同 Case 和 PGO 结果；这些配置在正式包中存在但不承诺稳定兼容。
 6. PGO：GE 按 5.5 核对采集阶段、`first_valid`、`static_valid`、归档和正式配置。评估性能时对照 AF 与外层回放中的片段耗时、BlockDim 和整步耗时。Inductor 检查 Top-N 协议、候选 repr、DSO 加载和 warning。静态 Shape 重复 Tiling 若 key/TilingData 不一致，应按功能风险升级处理。
 
+#### 模板语义保护
+
+V1/V2 顶层策略注册通过 `BaseTemplateGenerator::RegisterStrategy<T>(Source)` 显式声明语义来源。`kInherit` 沿用已有语义，`kAtSelection` 在实际选中策略时确定语义。调度传递和 API 特征采集分别遵循 [Schedule 语义传递规则](schedule.md#template-semantic-propagation)和 [Codegen 语义命名规范](codegen.md#template-semantic-naming)。
+
+ATT 按候选身份和 tiling key 输出 `semantic_name` 与 `name_status`。OutputReuse 命中目标 key 时使用目标语义，未命中时清除继承的语义名称和名称列表，并将 `name_status` 设为 `unavailable`。
+
+role、transform 和 API feature 写入失败时记录 WARNING 并继续。图级模板名称写入沿用原有错误处理。两处仍使用语义名称的执行判定如下。
+
+- **RCore 组间同步**。调度显式写入 `Reduce/RCore/Phase1` 和 `Reduce/RCore/Phase2` 图级名称。`CanSkipReduceGroupSync` 对当前 Phase2、下一组 Phase1 的所有实现图匹配完整阶段名，或匹配其后接 `/`、`+` 的前缀。只缺失追加的细化字段时，阶段名仍能匹配。是否跳过同步还取决于控制边、Output 节点及 workspace 独立性。
+- **Concat 组并行**。`CopyGroupsExceedParallelBudget` 精确匹配 `ScheduledResult.semantic_name` 的 `Concat/GM/OffsetStore`。当前 OffsetStore 改写写入图级名称。任务语义为空时，结果初始化从调度图取名，发生在 Codegen 写入 API 特征之前。
+
+当前保护由顶层注册声明自检和主线语义回归提供。全量模板分支的语义遗漏自动检查仍待实施。
+
 #### Torch/GE 路径与边界
 
 GE 维测以符号 Cache、Runtime/TBE 日志和 `att_analyze` 为主；TorchAir/Inductor 维测增加 Python 编译日志、Top-N repr、候选实测记录和 DSO 生命周期。两条路径共用解析/模型日志，但不能用 GE 的 PGO 文件直接诊断 Inductor。当前不支持在模型元数据中标识性能数据来源；维测需通过采集版本和外部记录确认数据来源。
@@ -845,6 +858,7 @@ TorchAir Inductor 的 Top-N/PGO 路径通过 `GenerateTopnSolutions` 枚举候�
 | 测试类别 | 关键测试项 | 测试方法 | 用例类型 |
 |----------|------------|----------|----------|
 | 功能 | VV 单/多 Group、静态/动态 Shape、TilingData 生成；CV/UBFuse 组合集成 | 断言生成代码、编译并执行 Kernel；CV 不验收 Cube 基本块求解 | UT/ST/E2E |
+| 模板语义 | 顶层策略声明，Reduce/Ordered64 及回退、Broadcast 尾轴与 V1 inline、Concat UB/GM、IndirectLoad RegisterGather/GatherAPI/SK、Transpose、Split UB/GM、NDDMA/LoadToNddma、原生 Cube、OutputReuse 命中与无映射 | 检查注册声明与告警入口。复用 Optimize、Codegen 与 ATT 入口，联合断言真实实现和同一候选的 `semantic_name`、`name_status`。原生 Cube 复用独立 tiling 入口 | UT |
 | 异常 | 空图、非法 option、无解、符号缺失；S4 补齐后的 TilingData 超限 | 检查返回值、error message 和无 stub 产物 | UT/ST |
 | 性能 | 模型求解、缓存命中、PGO、VV 融合 | 采集 Tiling/Kernel 时间和劣化比例 | Benchmark |
 | 兼容性 | GE/TorchAir 正式 ABI、C++ 标准库 ABI、版本配套、静态 key 稳定性 | 跨仓编译、动态加载和重复 Tiling 对比 | ST/E2E |

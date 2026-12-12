@@ -21,9 +21,9 @@ class TemplateGeneratorV2 : public BaseTemplateGenerator {
  public:
   ~TemplateGeneratorV2() override = default;
   explicit TemplateGeneratorV2() {
-    strategies_.push_back(af::ComGraphMakeUnique<NddmaTemplate>());
-    strategies_.push_back(af::ComGraphMakeUnique<LoadToNddmaTemplate>());
-    // 临时关闭 V2 的 brc inline 模板  // strategies_.push_back(af::ComGraphMakeUnique<BrcInlineTemplateV2>());
+    RegisterStrategy<NddmaTemplate>(ascgen_utils::template_semantic::Source::kAtSelection);
+    RegisterStrategy<LoadToNddmaTemplate>(ascgen_utils::template_semantic::Source::kAtSelection);
+    // 临时关闭 V2 的 brc inline 模板
   };
 
   TemplateGeneratorV2(const TemplateGeneratorV2 &) = delete;
