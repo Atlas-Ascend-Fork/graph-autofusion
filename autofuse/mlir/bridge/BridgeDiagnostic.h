@@ -23,7 +23,7 @@ inline void SetDiagnostic(std::string *diagnostic, std::string_view message) {
 }
 
 // 只设置能力不足标记，不清除下游已设置的值。调用方负责初始化为 false。
-// unsupported 的语义见 PlanSelection.h。
+// unsupported 的语义见 AttSchemaAdapter.h 中 RunAttForCandidates 的声明处。
 inline void SetUnsupported(bool *unsupported) {
   if (unsupported != nullptr) {
     *unsupported = true;

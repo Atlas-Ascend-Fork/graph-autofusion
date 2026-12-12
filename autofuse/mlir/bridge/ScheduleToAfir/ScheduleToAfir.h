@@ -17,8 +17,10 @@
 // supplies the shared graph name, origin shape variables and ShapeEnv guards
 // only.
 //
-// Hooked at codegen.cpp's Codegen::GenerateForInductor, gated by
-// ENABLE_AUTOFUSE_MLIR. Default off (no legacy behavior change);
+// Production callers reach PlanToAfir from codegen.cpp's
+// Codegen::GenerateForInductor and Codegen::Generate, through
+// mlir::bridge::RunMlirCodegen. It is gated by ENABLE_AUTOFUSE_MLIR and
+// by --mlir_codegen_config, which defaults to off (no legacy behavior change);
 // dumping is driven by the shared AUTOFUSE_DFX_FLAGS configuration.
 //
 //===----------------------------------------------------------------------===//
@@ -85,8 +87,9 @@ mlir::OwningOpRef<mlir::ModuleOp> PlanToAfir(mlir::MLIRContext &context,
 
 // If the shared DFX dump configuration is enabled, serialize an already-built AFIR module
 // (as returned by PlanToAfir) to a file under that directory. The file name is
-// derived from the module's own symbol name, which PlanToAfir already set from
-// the subgraph/plan identity. Call once per successfully-built module; avoids
+// `afir_<counter>_<stage>_<module symbol name>.mlir`. The symbol name was set
+// by PlanToAfir from the subgraph/plan identity and the counter is per process.
+// Call once per successfully-built module; avoids
 // re-running PlanToAfir just to dump. No-op when dump_root is empty. Never
 // throws into the codegen path.
 void MaybeDumpAfirModule(const std::string &stage, mlir::ModuleOp module, const std::string &dump_root);

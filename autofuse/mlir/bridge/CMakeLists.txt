@@ -6,10 +6,13 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-# ScheduledResult 到 AFIR 的 bridge，分为两层：
+# ScheduledResult 到 AFIR 的 bridge。各部分的构建归属不同：
 # - AfirBuilder：将后端中立的结构体转换为 AFIR，本目录构建对应库。
-# - ScheduleToAfir：将真实 ScheduledResult 适配为这些结构体。它依赖全量 Autofuse
-#   后端头，由 codegen/CMakeLists.txt 直接编入 codegen 库，不在此单独构建。
+# - ScheduleToAfir：将真实 ScheduledResult 适配为这些结构体；CodegenOrchestration：
+#   MLIR codegen 的入口编排。两者依赖全量 Autofuse 后端头，由 autofuse/CMakeLists.txt 的
+#   autofuse_enable_mlir_bridge 直接编入 aihac_codegen，不在此单独构建。
+# - PlanSelector / AttSchemaAdapter：由本目录的 legacy/CMakeLists.txt 编入
+#   AutofuseMlirScheduleBridge。
 # Host tiling 文本装配属于 artifact 层；bridge 只负责与外部表示交换数据。
 
 # --- AfirBuilder core: neutral schedule info -> AFIR module ----------------
