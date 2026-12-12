@@ -78,6 +78,15 @@ float GoldenRandn(int64_t seed, uint32_t offset) {
   return std::sqrt(-2.0F * std::log(uniform_x)) * std::cos(kTwoPi * uniform_y);
 }
 
+float GoldenDenseRandn(int64_t seed, uint32_t offset, uint32_t index) {
+  const uint32_t uniform_word = (index % 2U) * 2U;
+  const float uniform_x = std::max(
+      GoldenUniform(static_cast<int32_t>(GoldenPhiloxWord(seed, offset + index / 2U, uniform_word))), kMinUniform);
+  const float uniform_y =
+      GoldenUniform(static_cast<int32_t>(GoldenPhiloxWord(seed, offset + index / 2U, uniform_word + 1U)));
+  return std::sqrt(-2.0F * std::log(uniform_x)) * std::cos(kTwoPi * uniform_y);
+}
+
 template <typename T>
 float ConvertFloatToDtype(const float value) {
   if constexpr (std::is_same_v<T, bfloat16_t>) {
@@ -118,12 +127,13 @@ TEST_P(E2EBackendRandnSeedStoreCode, CalculateCorrect) {
 
   uint32_t mismatch_count = 0;
   for (int i = 0; i < test_size; ++i) {
-    const uint32_t word = GoldenPhiloxWord(seed, static_cast<uint32_t>(i), 0U);
     if constexpr (std::is_same_v<OutputDtype, uint32_t> || std::is_same_v<OutputDtype, int32_t>) {
+      const uint32_t word = GoldenPhiloxWord(seed, static_cast<uint32_t>(i) / 2U, (i % 2U) * 2U);
       mismatch_count += (static_cast<uint32_t>(y[i]) != word) ? 1U : 0U;
     } else {
       const float actual = static_cast<float>(y[i]);
-      const float expected = ConvertFloatToDtype<OutputDtype>(GoldenRandn(seed, static_cast<uint32_t>(i)));
+      const float value = GoldenDenseRandn(seed, 0U, static_cast<uint32_t>(i));
+      const float expected = ConvertFloatToDtype<OutputDtype>(value);
       const float tolerance = kRelativeTolerance * std::max(1.0F, std::fabs(expected));
       mismatch_count += (std::fabs(actual - expected) > tolerance) ? 1U : 0U;
     }
@@ -135,4 +145,4 @@ TEST_P(E2EBackendRandnSeedStoreCode, CalculateCorrect) {
 }
 
 INSTANTIATE_TEST_SUITE_P(CalculateWithBoundarySize, E2EBackendRandnSeedStoreCode,
-                         ::testing::Values(1, 3, 15, 17, 33, 65, 32, 64, 128, 256));
+                         ::testing::Values(1, 3, 15, 17, 33, 65, 32, 64, 128, 256, 257, 1024));

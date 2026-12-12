@@ -100,6 +100,8 @@ function(do_backend_e2e_st_test)
     add_dependencies(${E2E_ST2_EXE_KERNEL_EXE_NAME} ${TEST_NAME}_generated_sources_v2)
     target_include_directories(${E2E_ST2_EXE_KERNEL_EXE_NAME} PRIVATE ${ARG_WORKDIR})
     target_link_libraries(${E2E_ST2_EXE_KERNEL_EXE_NAME} tikicpulib_ascend950pr_9599 GTest::gtest GTest::gtest_main)
+    target_include_directories(${E2E_ST2_EXE_KERNEL_EXE_NAME} PRIVATE
+        ${ASCEND_INSTALL_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include)
     target_link_libraries(${E2E_ST2_EXE_KERNEL_EXE_NAME} unified_dlog)
     target_compile_options(${E2E_ST2_EXE_KERNEL_EXE_NAME} PRIVATE -DAUTO_FUSE_DEVICE=1  -DTILING_KEY_VAR=${ARG_TILING_KEY})
     #gtest_discover_tests(${E2E_ST2_EXE_KERNEL_EXE_NAME})

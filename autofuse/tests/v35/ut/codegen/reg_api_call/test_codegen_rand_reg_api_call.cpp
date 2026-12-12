@@ -10,6 +10,8 @@
 
 #include "gtest/gtest.h"
 
+#include <memory>
+
 #include "ascendc_ir.h"
 #include "ascir_ops.h"
 #include "ascir_ops_utils.h"
@@ -23,6 +25,7 @@
 #include "utils/api_call_factory.h"
 #include "unary_output_api_call.h"
 #include "rand_seed_offset_api_call.h"
+#include "share_graph.h"
 
 using namespace ge;
 using namespace af::ops;
@@ -172,14 +175,22 @@ TEST(CodegenKernel, TestRandCodegenBasicInfo) {
 
   // 测试 LoadApiHeaderFiles
   auto headers = codegen.LoadApiHeaderFiles(false);
-  EXPECT_EQ(headers.size(), 1);
-  EXPECT_EQ(headers[0], "random_reg_base.h");
+  EXPECT_EQ(headers.size(), 3);
+  EXPECT_EQ(headers[0], "trigonometric_function_utils_reg_base.h");
+  EXPECT_EQ(headers[1], "random_utils_reg_base.h");
+  EXPECT_EQ(headers[2], "random_reg_base.h");
 
   // 测试 IncludeApiHeaderFiles（legacy 路径依赖 Philox 头文件）
   auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 2);
-  EXPECT_EQ(include_headers[0], "simt_api/cpp/kernel_simt_intf.h");
-  EXPECT_EQ(include_headers[1], "adv_api/math/philox.h");
+  EXPECT_EQ(include_headers.size(), 5);
+  EXPECT_EQ(include_headers[0], "basic_api/reg_compute/kernel_reg_compute_vec_binary_intf.h");
+  EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_vec_data_reorder_intf.h");
+  EXPECT_EQ(include_headers[2], "simt_api/cpp/kernel_simt_intf.h");
+  EXPECT_EQ(include_headers[3], "utils/base/helpers.h");
+  EXPECT_EQ(include_headers[4], "adv_api/math/philox.h");
+  EXPECT_TRUE(codegen.IsScalarInputSupported({true, false}));
+  EXPECT_FALSE(codegen.IsScalarInputSupported({false, false}));
+  EXPECT_FALSE(codegen.IsScalarInputSupported({true, true}));
 }
 
 // 测试 Randn Codegen 基本信息
@@ -205,14 +216,19 @@ TEST(CodegenKernel, TestRandnCodegenBasicInfo) {
 
   // 测试 LoadApiHeaderFiles
   auto headers = codegen.LoadApiHeaderFiles(false);
-  EXPECT_EQ(headers.size(), 1);
-  EXPECT_EQ(headers[0], "random_reg_base.h");
+  EXPECT_EQ(headers.size(), 3);
+  EXPECT_EQ(headers[0], "trigonometric_function_utils_reg_base.h");
+  EXPECT_EQ(headers[1], "random_utils_reg_base.h");
+  EXPECT_EQ(headers[2], "random_reg_base.h");
 
   // 测试 IncludeApiHeaderFiles（legacy 路径依赖 Philox 头文件）
   auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 2);
-  EXPECT_EQ(include_headers[0], "simt_api/cpp/kernel_simt_intf.h");
-  EXPECT_EQ(include_headers[1], "adv_api/math/philox.h");
+  EXPECT_EQ(include_headers.size(), 5);
+  EXPECT_EQ(include_headers[0], "basic_api/reg_compute/kernel_reg_compute_vec_binary_intf.h");
+  EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_vec_data_reorder_intf.h");
+  EXPECT_EQ(include_headers[2], "simt_api/cpp/kernel_simt_intf.h");
+  EXPECT_EQ(include_headers[3], "utils/base/helpers.h");
+  EXPECT_EQ(include_headers[4], "adv_api/math/philox.h");
 }
 
 // 测试 Rand 不同 dtype 支持
@@ -329,6 +345,240 @@ TEST(CodegenKernel, TestRandnSeedOffsetRejectsUnsupportedDtypesAndInputs) {
   }
 }
 
+TEST(CodegenKernel, TestRandSeedOffsetDcacheFollowsScalarSeedThroughBroadcast) {
+  af::AscGraph graph("test_rand_scalar_broadcast_dcache_graph");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  af::ascir_op::Data offset("offset", graph);
+  offset.y.dtype = DT_INT32;
+  *offset.y.axis = {z0.id};
+  *offset.y.repeats = {s0};
+  *offset.y.strides = {One};
+  af::ascir_op::Scalar seed("seed", graph);
+  seed.ir_attr.SetValue("12345");
+  seed.y.dtype = DT_INT64;
+  af::ascir_op::Broadcast broadcast_seed("broadcast_seed");
+  graph.AddNode(broadcast_seed);
+  af::ascir_op::Rand rand_op("Rand", graph);
+  broadcast_seed.x = seed.y;
+  rand_op.seed = broadcast_seed.y;
+  rand_op.offset = offset.y;
+  rand_op.y.dtype = DT_FLOAT;
+  *rand_op.y.axis = {z0.id};
+  *rand_op.y.repeats = {s0};
+  *rand_op.y.strides = {One};
+
+  auto rand = graph.FindNode("Rand");
+  *broadcast_seed.y.axis = {z0.id};
+  *broadcast_seed.y.repeats = {s0};
+  *broadcast_seed.y.strides = {One};
+  broadcast_seed.y.dtype = DT_INT64;
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  EXPECT_EQ(codegen.GetSimtDcacheSize(*rand), 40 * 1024);
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetScalarSeedKeepsVoidTmp) {
+  af::AscGraph graph("test_rand_scalar_vector_tmp_graph");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  af::ascir_op::Data offset("offset", graph);
+  offset.y.dtype = DT_INT32;
+  *offset.y.axis = {z0.id};
+  *offset.y.repeats = {s0};
+  *offset.y.strides = {One};
+  af::ascir_op::Scalar seed("seed", graph);
+  seed.ir_attr.SetValue("12345");
+  seed.y.dtype = DT_INT64;
+  af::ascir_op::Broadcast broadcastSeed("broadcast_seed");
+  graph.AddNode(broadcastSeed);
+  af::ascir_op::Rand randOp("Rand", graph);
+  broadcastSeed.x = seed.y;
+  randOp.seed = broadcastSeed.y;
+  randOp.offset = offset.y;
+  randOp.y.dtype = DT_FLOAT;
+  *randOp.y.axis = {z0.id};
+  *randOp.y.repeats = {s0};
+  *randOp.y.strides = {One};
+  *broadcastSeed.y.axis = {z0.id};
+  *broadcastSeed.y.repeats = {s0};
+  *broadcastSeed.y.strides = {One};
+  broadcastSeed.y.dtype = DT_INT64;
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  const auto tmpBuffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmpBuffers.size(), 1U);
+  EXPECT_EQ(tmpBuffers[0]->size, af::Symbol(0));
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDenseFloatKeepsVoidTmp) {
+  af::AscGraph graph("test_rand_dense_float_void_tmp_graph");
+  const auto s0 = graph.CreateSizeVar(257);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  auto &offset_attr = graph.FindNode("offset")->outputs[0].attr;
+  offset_attr.vectorized_axis = {z0.id};
+  offset_attr.vectorized_strides = {One};
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  const auto tmp_buffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmp_buffers.size(), 1U);
+  EXPECT_EQ(tmp_buffers[0]->size, af::Symbol(0));
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDenseFloat16UsesFloatTmp) {
+  af::AscGraph graph("test_rand_dense_float16_tmp_graph");
+  const auto s0 = graph.CreateSizeVar(257);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT16, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT16, z0);
+  auto &offset_attr = graph.FindNode("offset")->outputs[0].attr;
+  offset_attr.vectorized_axis = {z0.id};
+  offset_attr.vectorized_strides = {One};
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  const auto tmp_buffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmp_buffers.size(), 1U);
+  EXPECT_EQ(tmp_buffers[0]->size, af::sym::Align(s0 * af::Symbol(static_cast<int64_t>(sizeof(float))), 32U));
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDenseBfloat16UsesFloatTmp) {
+  af::AscGraph graph("test_rand_dense_bfloat16_tmp_graph");
+  const auto s0 = graph.CreateSizeVar(257);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_BF16, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_BF16, z0);
+  auto &offset_attr = graph.FindNode("offset")->outputs[0].attr;
+  offset_attr.vectorized_axis = {z0.id};
+  offset_attr.vectorized_strides = {One};
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  const auto tmp_buffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmp_buffers.size(), 1U);
+  EXPECT_EQ(tmp_buffers[0]->size, af::sym::Align(s0 * af::Symbol(static_cast<int64_t>(sizeof(float))), 32U));
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDenseAcceptsTilingSymbolRepeat) {
+  af::AscGraph graph("test_rand_dense_tiling_symbol_repeat_graph");
+  const auto s0 = graph.CreateSizeVar(81943552L);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  auto &offset_attr = graph.FindNode("offset")->outputs[0].attr;
+  offset_attr.vectorized_axis = {z0.id};
+  offset_attr.vectorized_strides = {One};
+  rand->outputs[0].attr.repeats = {af::Symbol(81943552L) / (af::Symbol(134L) * af::Symbol(8496L))};
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  const auto tmp_buffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmp_buffers.size(), 1U);
+  EXPECT_EQ(tmp_buffers[0]->size, af::Symbol(0));
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDenseOffsetRejectsStridedArange) {
+  af::AscGraph graph("test_rand_dense_strided_offset_graph");
+  const auto s0 = graph.CreateSizeVar(257);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(2L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  auto &offset_attr = graph.FindNode("offset")->outputs[0].attr;
+  offset_attr.vectorized_axis = {z0.id};
+  offset_attr.vectorized_strides = {One};
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  const auto tmp_buffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmp_buffers.size(), 1U);
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDenseOffsetRejectsNonUnitVectorizedStride) {
+  af::AscGraph graph("test_rand_dense_non_unit_stride_graph");
+  const auto s0 = graph.CreateSizeVar(257);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  auto &offset_attr = graph.FindNode("offset")->outputs[0].attr;
+  offset_attr.vectorized_axis = {z0.id};
+  offset_attr.vectorized_strides = {af::Symbol(2L)};
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  const auto tmp_buffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmp_buffers.size(), 1U);
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDcacheKeepsTensorSeed) {
+  af::AscGraph graph("test_rand_tensor_dcache_graph");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  BuildSeededRandGraph(graph, s0, z0, {DT_INT64, DT_INT32}, DT_FLOAT, "Rand");
+
+  auto rand = graph.FindNode("Rand");
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  EXPECT_EQ(codegen.GetSimtDcacheSize(*rand), 40 * 1024);
+  const auto tmpBuffers = codegen.CalcTmpBufSize(*rand);
+  ASSERT_EQ(tmpBuffers.size(), 1U);
+  EXPECT_EQ(tmpBuffers[0]->size, af::Symbol(0));
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetDcacheKeepsTensorSeedWithScalarOffset) {
+  af::AscGraph graph("test_rand_tensor_seed_scalar_offset_dcache_graph");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  BuildSeededRandGraph(graph, s0, z0, {DT_INT64, DT_INT32}, DT_FLOAT, "Rand");
+
+  auto rand = graph.FindNode("Rand");
+  auto &offset_attr = graph.FindNode("offset")->outputs[0].attr;
+  offset_attr.repeats = {One};
+  InitRandAttrs(graph, DT_FLOAT, z0);
+
+  af::ascir::RandSeedOffsetAscIrCodegenImplV2 codegen;
+  EXPECT_EQ(codegen.GetSimtDcacheSize(*rand), 40 * 1024);
+}
+
 // 测试 Rand 生成的 API 调用字符串（简化版）
 TEST(CodegenKernel, TestRandApiCallStringGeneration) {
   af::AscGraph graph("test_rand_api_call_graph");
@@ -418,7 +668,7 @@ TEST(CodegenKernel, TestRandSeedOffsetApiCallGeneratesSeededCall) {
   af::AscGraph graph("test_rand_seed_call_graph");
   auto s0 = graph.CreateSizeVar("s0");
   auto z0 = graph.CreateAxis("z0", s0);
-  BuildRandGraph(graph, s0, z0, DT_FLOAT);
+  BuildSeededRandGraph(graph, s0, z0, {DT_INT64, DT_INT32}, DT_FLOAT, "Rand");
   InitRandAttrs(graph, DT_FLOAT, z0);
 
   auto rand = graph.FindNode("Rand");
@@ -426,7 +676,7 @@ TEST(CodegenKernel, TestRandSeedOffsetApiCallGeneratesSeededCall) {
   codegen::TPipe tpipe("tpipe", tiler);
   tpipe.CollectQues(graph);
   std::string dtype_name;
-  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, af::Symbol(12345L));
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
   auto offset_output = af::ascir::cg::IndexExpr("offset", graph, af::Symbol(0L));
   seed_output.mem->tensor_id = 1;
   offset_output.mem->tensor_id = 2;
@@ -435,6 +685,8 @@ TEST(CodegenKernel, TestRandSeedOffsetApiCallGeneratesSeededCall) {
   af::AscTensor output_tensor_attr = rand->outputs[0];
   EXPECT_EQ(Tensor::DtypeName(seed_tensor_attr.attr.dtype, dtype_name), 0);
   Tensor seed_tensor(seed_tensor_attr, dtype_name, af::Symbol(12345L));
+  seed_tensor.is_ub_scalar = true;
+  seed_tensor.need_gen_get_value_of_ub_scalar = true;
   EXPECT_EQ(Tensor::DtypeName(offset_tensor_attr.attr.dtype, dtype_name), 0);
   Tensor offset_tensor(offset_tensor_attr, dtype_name);
   EXPECT_EQ(Tensor::DtypeName(output_tensor_attr.attr.dtype, dtype_name), 0);
@@ -453,6 +705,7 @@ TEST(CodegenKernel, TestRandSeedOffsetApiCallGeneratesSeededCall) {
   EXPECT_EQ(call.Generate(tpipe, {z0.id}, {seed_tensor, offset_tensor}, {output_tensor}, result), 0);
   EXPECT_EQ(codegen::CodegenApiParam::GetNodeApiParam(rand)->semantic_feature, ascgen_utils::template_semantic::kSimt);
   EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_NE(result.find("(int64_t)" + seed_tensor.ub_scalar_name), std::string::npos);
   EXPECT_NE(result.find(offset_tensor.Str() + "["), std::string::npos);
   EXPECT_NE(result.find("tmp_buf_0"), std::string::npos);
 }
@@ -474,7 +727,7 @@ TEST(CodegenKernel, TestRandSeedOffsetApiCallUsesTensorOffset) {
   offset_attr.que.id = 2;
   offset_attr.vectorized_axis = {z0.id};
   offset_attr.vectorized_strides = {One};
-  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {s0}, {One}, af::Symbol(12345L));
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
   seed_output.mem->tensor_id = 1;
   (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_op.y);
 
@@ -506,6 +759,589 @@ TEST(CodegenKernel, TestRandSeedOffsetApiCallUsesTensorOffset) {
   EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
   EXPECT_NE(result.find(offset_tensor.Str() + "["), std::string::npos);
   EXPECT_NE(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetApiCallUsesDenseOffsetApi) {
+  af::AscGraph graph("test_rand_seed_dense_offset_graph");
+  auto s0 = graph.CreateSizeVar(257);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {s0}, {One}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(graph);
+  std::string dtype_name;
+
+  af::AscTensor seed_tensor_attr = graph.FindNode("seed")->outputs[0];
+  af::AscTensor offset_tensor_attr = graph.FindNode("offset")->outputs[0];
+  af::AscTensor output_tensor_attr = rand->outputs[0];
+  offset_tensor_attr.attr.vectorized_axis = {z0.id};
+  offset_tensor_attr.attr.vectorized_strides = {One};
+  offset_tensor_attr.attr.repeats = {s0};
+  offset_tensor_attr.attr.strides = {One};
+  output_tensor_attr.attr.repeats = {s0};
+  output_tensor_attr.attr.strides = {One};
+
+  EXPECT_EQ(Tensor::DtypeName(seed_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor seed_tensor(seed_tensor_attr, dtype_name, af::Symbol(12345L));
+  seed_tensor.is_ub_scalar = true;
+  seed_tensor.need_gen_get_value_of_ub_scalar = true;
+  EXPECT_EQ(Tensor::DtypeName(offset_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor offset_tensor(offset_tensor_attr, dtype_name);
+  EXPECT_EQ(Tensor::DtypeName(output_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor output_tensor(output_tensor_attr, dtype_name);
+  tpipe.AddTensor(seed_tensor);
+  tpipe.AddTensor(offset_tensor);
+  tpipe.AddTensor(output_tensor);
+  tiler.AddAxis(z0);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.axis_map.at(z0.id).type = af::Axis::Type::kAxisTypeTileInner;
+
+  codegen::RandSeedOffsetApiCall call("RandSeedOffset");
+  EXPECT_EQ(call.Init(rand), 0);
+  call.tmp_buf_id[-1] = 0;
+  std::string result;
+  EXPECT_EQ(call.Generate(tpipe, {z0.id}, {seed_tensor, offset_tensor}, {output_tensor}, result), 0);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_NE(result.find(offset_tensor.Str() + "["), std::string::npos);
+  EXPECT_EQ(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetApiCallUsesDenseOffsetApiWithRuntimeScalarSeed) {
+  af::AscGraph graph("test_rand_seed_dense_runtime_scalar_graph");
+  auto s0 = graph.CreateSizeVar(257);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(graph);
+  std::string dtype_name;
+
+  af::AscTensor seed_tensor_attr = graph.FindNode("seed")->outputs[0];
+  af::AscTensor offset_tensor_attr = graph.FindNode("offset")->outputs[0];
+  af::AscTensor output_tensor_attr = rand->outputs[0];
+  offset_tensor_attr.attr.vectorized_axis = {z0.id};
+  offset_tensor_attr.attr.vectorized_strides = {One};
+  offset_tensor_attr.attr.repeats = {s0};
+  offset_tensor_attr.attr.strides = {One};
+  output_tensor_attr.attr.repeats = {s0};
+  output_tensor_attr.attr.strides = {One};
+
+  EXPECT_EQ(Tensor::DtypeName(seed_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor seed_tensor(seed_tensor_attr, dtype_name, af::Symbol(12345L));
+  seed_tensor.is_constant = true;
+  EXPECT_EQ(Tensor::DtypeName(offset_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor offset_tensor(offset_tensor_attr, dtype_name);
+  EXPECT_EQ(Tensor::DtypeName(output_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor output_tensor(output_tensor_attr, dtype_name);
+  tpipe.AddTensor(seed_tensor);
+  tpipe.AddTensor(offset_tensor);
+  tpipe.AddTensor(output_tensor);
+  tiler.AddAxis(z0);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.axis_map.at(z0.id).type = af::Axis::Type::kAxisTypeTileInner;
+
+  codegen::RandSeedOffsetApiCall call("RandSeedOffset");
+  EXPECT_EQ(call.Init(rand), 0);
+  call.tmp_buf_id[-1] = 0;
+  std::string result;
+  EXPECT_EQ(call.Generate(tpipe, {z0.id}, {seed_tensor, offset_tensor}, {output_tensor}, result), 0);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_EQ(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetApiCallAcceptsDenseTensorOverPhiloxLimit) {
+  af::AscGraph graph("test_rand_seed_dense_tile_over_limit_graph");
+  const auto s0 = graph.CreateSizeVar(65536L);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(graph);
+  std::string dtype_name;
+  af::AscTensor seed_tensor_attr = graph.FindNode("seed")->outputs[0];
+  af::AscTensor offset_tensor_attr = graph.FindNode("offset")->outputs[0];
+  af::AscTensor output_tensor_attr = rand->outputs[0];
+  offset_tensor_attr.attr.vectorized_axis = {z0.id};
+  offset_tensor_attr.attr.vectorized_strides = {One};
+  offset_tensor_attr.attr.repeats = {s0};
+  offset_tensor_attr.attr.strides = {One};
+  output_tensor_attr.attr.repeats = {s0};
+  output_tensor_attr.attr.strides = {One};
+  EXPECT_EQ(Tensor::DtypeName(seed_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor seed_tensor(seed_tensor_attr, dtype_name, af::Symbol(12345L));
+  seed_tensor.is_constant = true;
+  EXPECT_EQ(Tensor::DtypeName(offset_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor offset_tensor(offset_tensor_attr, dtype_name);
+  EXPECT_EQ(Tensor::DtypeName(output_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor output_tensor(output_tensor_attr, dtype_name);
+  tpipe.AddTensor(seed_tensor);
+  tpipe.AddTensor(offset_tensor);
+  tpipe.AddTensor(output_tensor);
+  tiler.AddAxis(z0);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.axis_map.at(z0.id).type = af::Axis::Type::kAxisTypeTileInner;
+
+  ge::PlatformInfo platform_info;
+  platform_info.ub_size = 262144;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  codegen::RandSeedOffsetApiCall call("RandSeedOffset");
+  EXPECT_EQ(call.Init(rand), 0);
+  call.tmp_buf_id[-1] = 0;
+  std::string result;
+  EXPECT_EQ(call.Generate(tpipe, {z0.id}, {seed_tensor, offset_tensor}, {output_tensor}, result), 0);
+  // 65536 fp32 elements fit this UB, and the device dense path segments tiles longer than one Philox call.
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_EQ(result.find("tmp_buf_0"), std::string::npos);
+}
+
+struct DenseRandApiCallResult {
+  std::unique_ptr<af::AscGraph> graph;
+  af::AscNodePtr rand;
+  std::unique_ptr<codegen::Tiler> tiler;
+  std::unique_ptr<codegen::TPipe> tpipe;
+  std::unique_ptr<Tensor> seed_tensor;
+  std::unique_ptr<Tensor> offset_tensor;
+  std::unique_ptr<Tensor> output_tensor;
+  std::vector<ascir::AxisId> current_axis;
+};
+
+class DenseRandApiCallTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ge::RuntimeStub::SetInstance(std::make_shared<ge::RuntimeStubV2Common>());
+    ge::PlatformContext::GetInstance().Reset();
+  }
+
+  void TearDown() override {
+    ge::RuntimeStub::Reset();
+    ge::PlatformContext::GetInstance().Reset();
+  }
+};
+
+void InitDenseRandTestPlatform() {
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.aiv_num = 48;
+  platform_info.ub_size = 245760;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+}
+
+DenseRandApiCallResult MakeDenseRandContext(af::AscGraph &&graph, af::AscNodePtr rand, const af::Axis &z0,
+                                            const af::Expression &offset_stride, const af::Expression &offset_repeats,
+                                            const af::Expression &output_repeats, const af::Expression &size_var) {
+  auto tiler = std::make_unique<codegen::Tiler>();
+  auto tpipe = std::make_unique<codegen::TPipe>("tpipe", *tiler);
+  tpipe->CollectQues(graph);
+  std::string dtype_name;
+  af::AscTensor seed_tensor_attr = graph.FindNode("seed")->outputs[0];
+  af::AscTensor offset_tensor_attr = graph.FindNode("offset")->outputs[0];
+  af::AscTensor output_tensor_attr = rand->outputs[0];
+  offset_tensor_attr.attr.vectorized_axis = {z0.id};
+  offset_tensor_attr.attr.vectorized_strides = {offset_stride};
+  offset_tensor_attr.attr.repeats = {offset_repeats};
+  offset_tensor_attr.attr.strides = {One};
+  output_tensor_attr.attr.repeats = {output_repeats};
+  output_tensor_attr.attr.strides = {One};
+  output_tensor_attr.attr.vectorized_axis = {z0.id};
+  output_tensor_attr.attr.vectorized_strides = {One};
+  EXPECT_EQ(Tensor::DtypeName(seed_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor seed_tensor(seed_tensor_attr, dtype_name, af::Symbol(12345L));
+  seed_tensor.is_constant = true;
+  EXPECT_EQ(Tensor::DtypeName(offset_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor offset_tensor(offset_tensor_attr, dtype_name);
+  EXPECT_EQ(Tensor::DtypeName(output_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor output_tensor(output_tensor_attr, dtype_name);
+  tpipe->AddTensor(seed_tensor);
+  tpipe->AddTensor(offset_tensor);
+  tpipe->AddTensor(output_tensor);
+  tiler->AddAxis(z0);
+  tiler->AddSizeVar(af::SizeVar(size_var));
+  tiler->axis_map.at(z0.id).type = af::Axis::Type::kAxisTypeTileInner;
+  DenseRandApiCallResult context;
+  context.graph = std::make_unique<af::AscGraph>(std::move(graph));
+  context.rand = std::move(rand);
+  context.tiler = std::move(tiler);
+  context.tpipe = std::move(tpipe);
+  context.seed_tensor = std::make_unique<Tensor>(std::move(seed_tensor));
+  context.offset_tensor = std::make_unique<Tensor>(std::move(offset_tensor));
+  context.output_tensor = std::make_unique<Tensor>(std::move(output_tensor));
+  context.current_axis = {z0.id};
+  return context;
+}
+
+DenseRandApiCallResult BuildDenseRandApiCallResult(int64_t graph_size, const af::Expression &output_size) {
+  af::AscGraph graph("test_rand_seed_dense_tile_size_graph");
+  const auto s0 = graph.CreateSizeVar(graph_size);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  auto offset_output =
+      af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+  af::AscNodePtr rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  return MakeDenseRandContext(std::move(graph), std::move(rand), z0, One, s0, output_size, output_size);
+}
+
+DenseRandApiCallResult BuildDenseRandApiCallContext(int64_t graph_size) {
+  InitDenseRandTestPlatform();
+  return BuildDenseRandApiCallResult(graph_size, af::Symbol(graph_size));
+}
+
+DenseRandApiCallResult BuildDenseRandApiCallContext(int64_t graph_size, const af::Expression &output_size) {
+  InitDenseRandTestPlatform();
+  return BuildDenseRandApiCallResult(graph_size, output_size);
+}
+
+DenseRandApiCallResult BuildDenseRandApiCallRejectContext(int64_t graph_size, ge::DataType output_dtype,
+                                                          const af::Expression &arange_step,
+                                                          const af::Expression &offset_stride,
+                                                          const bool set_arange_step = true) {
+  af::AscGraph graph("test_rand_seed_dense_reject_graph");
+  const auto s0 = graph.CreateSizeVar(graph_size);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+  // 不传 step 的重载用于复现 Arange step 属性缺失的场景。
+  af::AscOpOutput offset_output =
+      set_arange_step
+          ? af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One}, af::Symbol(0L), arange_step)
+          : af::ascir::cg::Arange("offset", graph, DT_INT32, {z0.id}, {s0}, {One});
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, output_dtype, {z0.id}, {s0}, {One}, seed_output, offset_output);
+  af::AscNodePtr rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, output_dtype, z0);
+  const af::Expression graph_size_expr = af::Symbol(graph_size);
+  return MakeDenseRandContext(std::move(graph), std::move(rand), z0, offset_stride, s0, graph_size_expr,
+                              graph_size_expr);
+}
+
+std::string GenerateDenseRandApiCall(DenseRandApiCallResult &context) {
+  codegen::RandSeedOffsetApiCall call("RandSeedOffset");
+  EXPECT_EQ(call.Init(context.rand), 0);
+  call.tmp_buf_id[-1] = 0;
+  std::string result;
+  EXPECT_EQ(call.Generate(*context.tpipe, context.current_axis, {*context.seed_tensor, *context.offset_tensor},
+                          {*context.output_tensor}, result),
+            0);
+  return result;
+}
+
+// 2D 视图: z1 为循环轴, z0 为 tile inner, 输出与 offset 共享 {s0, One} 的向量化 stride.
+DenseRandApiCallResult MakeDenseRandMultiAxisContext(af::AscGraph &&graph, af::AscNodePtr rand, const af::Axis &z1,
+                                                     const af::Axis &z0, const af::Expression &s1,
+                                                     const af::Expression &s0) {
+  auto tiler = std::make_unique<codegen::Tiler>();
+  auto tpipe = std::make_unique<codegen::TPipe>("tpipe", *tiler);
+  tpipe->CollectQues(graph);
+  std::string dtype_name;
+  af::AscTensor seed_tensor_attr = graph.FindNode("seed")->outputs[0];
+  af::AscTensor offset_tensor_attr = graph.FindNode("offset")->outputs[0];
+  af::AscTensor output_tensor_attr = rand->outputs[0];
+  for (af::AscTensor *tensor : {&offset_tensor_attr, &output_tensor_attr}) {
+    tensor->attr.vectorized_axis = {z1.id, z0.id};
+    tensor->attr.vectorized_strides = {s0, One};
+    tensor->attr.repeats = {s1, s0};
+    tensor->attr.strides = {s0, One};
+  }
+  EXPECT_EQ(Tensor::DtypeName(seed_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor seed_tensor(seed_tensor_attr, dtype_name, af::Symbol(12345L));
+  seed_tensor.is_constant = true;
+  EXPECT_EQ(Tensor::DtypeName(offset_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor offset_tensor(offset_tensor_attr, dtype_name);
+  EXPECT_EQ(Tensor::DtypeName(output_tensor_attr.attr.dtype, dtype_name), 0);
+  Tensor output_tensor(output_tensor_attr, dtype_name);
+  tpipe->AddTensor(seed_tensor);
+  tpipe->AddTensor(offset_tensor);
+  tpipe->AddTensor(output_tensor);
+  tiler->AddAxis(z1);
+  tiler->AddAxis(z0);
+  tiler->AddSizeVar(af::SizeVar(s0));
+  tiler->AddSizeVar(af::SizeVar(s1));
+  tiler->axis_map.at(z0.id).type = af::Axis::Type::kAxisTypeTileInner;
+  DenseRandApiCallResult context;
+  context.graph = std::make_unique<af::AscGraph>(std::move(graph));
+  context.rand = std::move(rand);
+  context.tiler = std::move(tiler);
+  context.tpipe = std::move(tpipe);
+  context.seed_tensor = std::make_unique<Tensor>(std::move(seed_tensor));
+  context.offset_tensor = std::make_unique<Tensor>(std::move(offset_tensor));
+  context.output_tensor = std::make_unique<Tensor>(std::move(output_tensor));
+  context.current_axis = {z1.id};
+  return context;
+}
+
+DenseRandApiCallResult BuildDenseRandMultiAxisContext() {
+  InitDenseRandTestPlatform();
+  af::AscGraph graph("test_rand_seed_dense_output_offset_graph");
+  const auto s0 = graph.CreateSizeVar("s0");
+  const auto s1 = graph.CreateSizeVar("s1");
+  const auto z1 = graph.CreateAxis("z1", s1);
+  const auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output =
+      af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z1.id, z0.id}, {One, One}, {Zero, Zero}, af::Symbol(12345L));
+  auto offset_output = af::ascir::cg::Arange("offset", graph, DT_INT32, {z1.id, z0.id}, {s1, s0}, {s0, One},
+                                             af::Symbol(0L), af::Symbol(1L));
+  seed_output.mem->tensor_id = 1;
+  offset_output.mem->tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z1.id, z0.id}, {s1, s0}, {s0, One}, seed_output, offset_output);
+  auto rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  return MakeDenseRandMultiAxisContext(std::move(graph), std::move(rand), z1, z0, s1, s0);
+}
+
+std::string ExtractDenseRandCall(const std::string &kernel) {
+  const size_t dense_pos = kernel.find("RandSeedOffsetDense(");
+  if (dense_pos == std::string::npos) {
+    return std::string();
+  }
+  const size_t call_end = kernel.find(';', dense_pos);
+  if (call_end == std::string::npos) {
+    return std::string();
+  }
+  return kernel.substr(dense_pos, call_end - dense_pos);
+}
+
+std::string TensorSubscript(const std::string &text, const std::string &tensor_name) {
+  const size_t begin = text.find(tensor_name + "[");
+  if (begin == std::string::npos) {
+    return std::string();
+  }
+  const size_t open = begin + tensor_name.size();
+  const size_t close = text.find(']', open);
+  if (close == std::string::npos) {
+    return std::string();
+  }
+  return text.substr(open + 1U, close - open - 1U);
+}
+
+// dense 调用必须保留输出的 vectorized offset: 多轴视图下外层向量化轴作为循环轴时,
+// TensorVectorizedOffset(current_axis, y) 非 0, 输出与 offset 都需带相同切片.
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallDenseKeepsOutputVectorizedOffset) {
+  auto context = BuildDenseRandMultiAxisContext();
+  const std::string result = GenerateDenseRandApiCall(context);
+  const std::string dense_call = ExtractDenseRandCall(result);
+  ASSERT_FALSE(dense_call.empty());
+  // 输出参数必须带切片, 不能用裸 tensor 名从基址写起.
+  const std::string expected_prefix = "RandSeedOffsetDense(" + context.output_tensor->Str() + "[";
+  EXPECT_EQ(dense_call.find(expected_prefix), 0U);
+  EXPECT_NE(dense_call.find(context.offset_tensor->Str() + "["), std::string::npos);
+  // 输出与 offset 的切片表达式必须一致 (同一 tile 内同一元素位置).
+  const std::string output_subscript = TensorSubscript(dense_call, context.output_tensor->Str());
+  const std::string offset_subscript = TensorSubscript(dense_call, context.offset_tensor->Str());
+  ASSERT_FALSE(output_subscript.empty());
+  EXPECT_EQ(output_subscript, offset_subscript);
+  EXPECT_NE(output_subscript, "0");
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallAcceptsLargeTileByUbBound) {
+  constexpr int64_t kLargeGraphSize = 81943552L;
+  const auto tile_size = af::Symbol(kLargeGraphSize) / (af::Symbol(134L) * af::Symbol(8496L));
+  auto context = BuildDenseRandApiCallContext(kLargeGraphSize, tile_size);
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("tmp_buf_0"), std::string::npos);
+  const std::vector<ascir::AxisId> current_axis = {context.tpipe->tiler.axis_map.begin()->first};
+  const std::string expected_output =
+      context.output_tensor->Str() + "[" +
+      context.tpipe->tiler.TensorVectorizedOffset(current_axis, *context.output_tensor) + "]";
+  EXPECT_NE(result.find("RandSeedOffsetDense(" + expected_output + ","), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallAcceptsConstTensorOverPhiloxLimit) {
+  // The device dense path segments the scheduled tile, so a tensor extent above one Philox call (65536 fp32
+  // elements here) stays on the dense path regardless of whether it would fit a single UB buffer.
+  auto context = BuildDenseRandApiCallContext(65536L);
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_EQ(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallAcceptsLargeConstTensorBeyondUbCapacity) {
+  // 1M fp32 elements (4MB) far exceed one UB, but the scheduled tile is still a single segment-sized chunk;
+  // the static UB filter, not this gate, is responsible for dropping tiles that do not fit.
+  ge::PlatformContext::GetInstance().SetUbSizeOverride(262144L);
+  auto context = BuildDenseRandApiCallResult(1048576L, af::Symbol(1048576L));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("RandSeedOffset("), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallRejectsZeroTileSize) {
+  auto context = BuildDenseRandApiCallResult(1L, af::Symbol(0L));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_EQ(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallAcceptsSymbolTensorSize) {
+  ge::PlatformContext::GetInstance().SetUbSizeOverride(1L << 20);
+  auto context = BuildDenseRandApiCallResult(65536L, af::Symbol("tile_size"));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("RandSeedOffset("), std::string::npos);
+}
+
+class FailingSocSpecRuntimeStub : public ge::RuntimeStub {
+ public:
+  rtError_t rtGetSocSpec(const char *label, const char *key, char *val, const uint32_t maxLen) override {
+    (void)label;
+    (void)key;
+    (void)val;
+    (void)maxLen;
+    return -1;
+  }
+  const char *aclrtGetSocName() override {
+    return "Ascend910_9591";
+  }
+};
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallFallsBackWhenUbSizeUnavailable) {
+  ge::RuntimeStub::SetInstance(std::make_shared<FailingSocSpecRuntimeStub>());
+  ge::PlatformContext::GetInstance().Reset();
+  auto context = BuildDenseRandApiCallRejectContext(65536L, DT_FLOAT, af::Symbol(1L), af::Symbol(1L));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_EQ(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_NE(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallUsesDenseForHalfDtype) {
+  InitDenseRandTestPlatform();
+  auto context = BuildDenseRandApiCallRejectContext(256L, DT_FLOAT16, af::Symbol(1L), af::Symbol(1L));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_NE(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallUsesDenseForBfloat16Dtype) {
+  InitDenseRandTestPlatform();
+  auto context = BuildDenseRandApiCallRejectContext(256L, DT_BF16, af::Symbol(1L), af::Symbol(1L));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_NE(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_EQ(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_NE(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallFallsBackForNonUnitArangeStep) {
+  auto context = BuildDenseRandApiCallRejectContext(256L, DT_FLOAT, af::Symbol(2L), af::Symbol(1L));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_EQ(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallFallsBackWhenArangeStepMissing) {
+  auto context = BuildDenseRandApiCallRejectContext(256L, DT_FLOAT, af::Symbol(1L), af::Symbol(1L), false);
+  ASSERT_NE(context.graph->FindNode("offset"), nullptr);
+  // Arange 的 step 属性缺失时 GetAttrValue 返回 GRAPH_FAILED，不能把它当成有效 optional 值走 dense 路径。
+  af::Expression step;
+  ASSERT_NE(context.graph->FindNode("offset")->attr.ir_attr->GetAttrValue("step", step), af::GRAPH_SUCCESS);
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_EQ(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_NE(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallFallsBackForNonUnitVectorizedStride) {
+  auto context = BuildDenseRandApiCallRejectContext(256L, DT_FLOAT, af::Symbol(1L), af::Symbol(2L));
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_EQ(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
+}
+
+TEST_F(DenseRandApiCallTest, TestRandSeedOffsetApiCallFallsBackForVectorFuncOffset) {
+  InitDenseRandTestPlatform();
+  af::AscGraph graph("test_rand_seed_dense_vector_func_offset_graph");
+  const auto s0 = graph.CreateSizeVar(256L);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto seed_output = af::ascir::cg::IndexExpr("seed", graph, DT_INT64, {z0.id}, {One}, {Zero}, af::Symbol(12345L));
+
+  af::ascir_op::VectorFunc offset_vf("offset");
+  offset_vf.InstanceOutputy(1);
+  graph.AddNode(offset_vf);
+  offset_vf.attr.sched.axis = {z0.id};
+  offset_vf.y[0].dtype = DT_INT32;
+  *offset_vf.y[0].axis = {z0.id};
+  *offset_vf.y[0].repeats = {s0};
+  *offset_vf.y[0].strides = {One};
+  *offset_vf.y[0].vectorized_axis = {z0.id};
+  *offset_vf.y[0].vectorized_strides = {One};
+  // Copy-initialize: AscOpOutput intentionally deletes assignment.
+  const af::AscOpOutput offset_output = offset_vf.y[0];
+  seed_output.mem->tensor_id = 1;
+  graph.FindNode("offset")->outputs[0].attr.mem.tensor_id = 2;
+  (void)af::ascir::cg::Rand("Rand", graph, DT_FLOAT, {z0.id}, {s0}, {One}, seed_output, offset_output);
+  af::AscNodePtr rand = graph.FindNode("Rand");
+  InitRandAttrs(graph, DT_FLOAT, z0);
+  auto context = MakeDenseRandContext(std::move(graph), std::move(rand), z0, One, s0, s0, s0);
+  const std::string result = GenerateDenseRandApiCall(context);
+  EXPECT_EQ(result.find("RandSeedOffsetDense("), std::string::npos);
+  EXPECT_NE(result.find("RandSeedOffset("), std::string::npos);
+  EXPECT_NE(result.find("tmp_buf_0"), std::string::npos);
+}
+
+TEST(CodegenKernel, TestRandSeedOffsetApiCallLegacyHalfUsesSimtSemantic) {
+  af::AscGraph graph("test_rand_legacy_half_simt_graph");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  BuildRandGraph(graph, s0, z0, DT_FLOAT16);
+  InitRandAttrs(graph, DT_FLOAT16, z0);
+
+  auto rand = graph.FindNode("Rand");
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(rand->outputs[0]);
+  tiler.AddAxis(z0);
+  tiler.AddSizeVar(af::SizeVar(s0));
+
+  codegen::RandSeedOffsetApiCall call("RandSeedOffset");
+  EXPECT_EQ(call.Init(rand), 0);
+  std::string dtype_name;
+  ASSERT_EQ(Tensor::DtypeName(rand->outputs[0].attr.dtype, dtype_name), 0);
+  Tensor output_tensor(rand->outputs[0], dtype_name);
+  std::string result;
+  EXPECT_EQ(call.Generate(tpipe, {}, {}, {output_tensor}, result), 0);
+  EXPECT_NE(result.find("Rand("), std::string::npos);
+  EXPECT_EQ(codegen::CodegenApiParam::GetNodeApiParam(rand)->semantic_feature, ascgen_utils::template_semantic::kSimt);
+}
+
+TEST(CodegenKernel, TestShareGraphRandSeedStoreFusedGraphShapes) {
+  const auto rand_graph = ascir::ShareGraph::RandSeedStoreFusedGraph(1, af::DT_FLOAT);
+  ASSERT_NE(rand_graph, nullptr);
+  const auto randn_graph = ascir::ShareGraph::RandnSeedStoreFusedGraph(1, af::DT_FLOAT);
+  ASSERT_NE(randn_graph, nullptr);
+  EXPECT_EQ(rand_graph->GetAllNodesSize() > 0U, true);
+  EXPECT_EQ(randn_graph->GetAllNodesSize() > 0U, true);
 }
 
 TEST(CodegenKernel, TestRandnSeedOffsetApiCallUsesRandnApi) {

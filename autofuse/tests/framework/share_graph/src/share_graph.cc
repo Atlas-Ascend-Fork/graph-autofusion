@@ -69,8 +69,8 @@ class GraphBuilder {
 };
 
 static void ConstructVVAscGraphAxisInfo(af::AscGraph &graph, size_t dims_size, std::vector<int64_t> &axis_ids,
-                                        std::vector<af::Expression> &axis_strides,
-                                        std::vector<af::Expression> &repeats) {
+                                        std::vector<af::Expression> &axis_strides, std::vector<af::Expression> &repeats,
+                                        int64_t const_size = 0) {
   axis_ids.clear();
   axis_strides.clear();
   repeats.clear();
@@ -80,7 +80,7 @@ static void ConstructVVAscGraphAxisInfo(af::AscGraph &graph, size_t dims_size, s
   for (size_t i = 0; i < dims_size; i++) {
     std::string sym_str = "s" + std::to_string(i);
     std::string axis_str = "z" + std::to_string(i);
-    const auto sym_s = Symbol(sym_str.c_str());
+    const auto sym_s = const_size > 0 ? Symbol(const_size, sym_str.c_str()) : Symbol(sym_str.c_str());
     auto axis_z = graph.CreateAxis(axis_str.c_str(), sym_s);
     axis_ids.push_back(axis_z.id);
     repeats.push_back(sym_s);
@@ -15908,7 +15908,8 @@ af::ComputeGraphPtr ShareGraph::RandIntStoreFusedGraph(size_t dims_size) {
   return compute_graph;
 }
 
-static void CreateRandSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, ge::DataType dtype) {
+static void CreateRandSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, ge::DataType dtype,
+                                        bool scalar_seed = true, int64_t const_size = 0) {
   af::ascir_op::Data seed("data0", graph);
   seed.ir_attr.SetIndex(0);
   seed.y.dtype = af::DT_INT64;
@@ -15940,9 +15941,16 @@ static void CreateRandSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, g
   std::vector<int64_t> axis_ids;
   std::vector<af::Expression> axis_strides;
   std::vector<af::Expression> repeats;
-  ConstructVVAscGraphAxisInfo(graph, dims_size, axis_ids, axis_strides, repeats);
+  ConstructVVAscGraphAxisInfo(graph, dims_size, axis_ids, axis_strides, repeats, const_size);
   SetArangeVectorizedLayout(arange, axis_ids, axis_strides);
   arange.y.dtype = af::DT_INT32;
+
+  // tensor seed: 每元素一个 seed, 无法走 dense; 标量 seed: 全退化轴 (repeats 全 1)。
+  std::vector<af::Expression> seed_repeats =
+      scalar_seed ? std::vector<af::Expression>(dims_size, af::sym::kSymbolOne) : repeats;
+  std::vector<af::Expression> seed_strides(dims_size, scalar_seed ? af::sym::kSymbolZero : af::sym::kSymbolOne);
+  *load_seed.y.repeats = seed_repeats;
+  *load_seed.y.strides = seed_strides;
 }
 
 static void CreateRandnSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, ge::DataType dtype) {
@@ -15980,10 +15988,15 @@ static void CreateRandnSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, 
   ConstructVVAscGraphAxisInfo(graph, dims_size, axis_ids, axis_strides, repeats);
   SetArangeVectorizedLayout(arange, axis_ids, axis_strides);
   arange.y.dtype = af::DT_INT32;
+
+  std::vector<af::Expression> seed_repeats(dims_size, af::sym::kSymbolOne);
+  std::vector<af::Expression> seed_strides(dims_size, af::sym::kSymbolZero);
+  *load_seed.y.repeats = seed_repeats;
+  *load_seed.y.strides = seed_strides;
 }
 
 static af::ComputeGraphPtr CreateSeedStoreFusedGraph(size_t dims_size, const std::string &name, ge::DataType dtype,
-                                                     bool is_rand) {
+                                                     bool is_rand, bool scalar_seed = true, int64_t const_size = 0) {
   auto builder = GraphBuilder(name);
   auto data0 = builder.AddNode("data0", "Data", 0, 1);
   af::AttrUtils::SetInt(data0->GetOpDescBarePtr(), "_parent_node_index", 0);
@@ -15999,7 +16012,7 @@ static af::ComputeGraphPtr CreateSeedStoreFusedGraph(size_t dims_size, const std
   auto ascbc_node = compute_graph->FindNode("ascbc");
   af::AscGraph sub_graph(name.c_str());
   if (is_rand) {
-    CreateRandSeedStoreAscGraph(sub_graph, dims_size, dtype);
+    CreateRandSeedStoreAscGraph(sub_graph, dims_size, dtype, scalar_seed, const_size);
   } else {
     CreateRandnSeedStoreAscGraph(sub_graph, dims_size, dtype);
   }
@@ -16012,6 +16025,14 @@ static af::ComputeGraphPtr CreateSeedStoreFusedGraph(size_t dims_size, const std
 
 af::ComputeGraphPtr ShareGraph::RandSeedStoreFusedGraph(size_t dims_size, af::DataType dtype) {
   return CreateSeedStoreFusedGraph(dims_size, "rand_seed_store_test", dtype, true);
+}
+
+af::ComputeGraphPtr ShareGraph::RandSeedStoreConstFusedGraph(size_t dims_size, af::DataType dtype, int64_t const_size) {
+  return CreateSeedStoreFusedGraph(dims_size, "rand_seed_store_test", dtype, true, true, const_size);
+}
+
+af::ComputeGraphPtr ShareGraph::RandTensorSeedStoreFusedGraph(size_t dims_size, af::DataType dtype) {
+  return CreateSeedStoreFusedGraph(dims_size, "rand_tensor_seed_store_test", dtype, true, false);
 }
 
 af::ComputeGraphPtr ShareGraph::RandnSeedStoreFusedGraph(size_t dims_size, af::DataType dtype) {

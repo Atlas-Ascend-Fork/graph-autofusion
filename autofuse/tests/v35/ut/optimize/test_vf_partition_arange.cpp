@@ -342,6 +342,133 @@ TEST_F(VfPartition, NormalizeArangeBroadcastAcceptsUnitTailStride) {
   EXPECT_EQ(NormalizeArangeBroadcastViews(graph), af::SUCCESS);
 }
 
+// Arange 作为 Rand/Randn 的 offset(输入下标 1)时保留在根图的前提是 dense 确实可能被选中:
+// 标量 seed + dense 支持的输出 dtype + Arange(base=0, step=1)。此时 dense 判定依赖
+// Arange 节点上的属性, 融合进 VectorFunc 后属性不可达。
+TEST_F(VfPartition, ArangeConsumedAsScalarSeededRandOffsetIsNotPartitioned) {
+  af::AscGraph graph("arange_rand_offset");
+  const auto size = af::Symbol(32);
+  const auto axis = graph.CreateAxis("z0", size);
+  af::ascir_op::Data seed("seed", graph);
+  seed.y.dtype = af::DT_INT64;
+  *seed.y.repeats = {One};
+  *seed.y.strides = {Zero};
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT32;
+  af::ascir_op::Rand rand_op("rand", graph);
+  rand_op.seed = seed.y;
+  rand_op.offset = arange.y;
+  rand_op.y.dtype = af::DT_FLOAT;
+  for (const auto &node : graph.GetAllNodes()) {
+    node->attr.sched.axis = {axis.id};
+    for (auto &node_output : node->outputs()) {
+      node_output->attr.axis = {axis.id};
+      node_output->attr.repeats = {size};
+      node_output->attr.strides = {One};
+      node_output->attr.vectorized_axis = {axis.id};
+      node_output->attr.vectorized_strides = {One};
+    }
+  }
+  // 覆盖上面的统一布局设置: 标量 seed 保持全退化轴, 否则会被当成 tensor seed。
+  graph.FindNode("seed")->outputs[0].attr.repeats = {One};
+  graph.FindNode("seed")->outputs[0].attr.strides = {Zero};
+
+  VectorFuncPartitioner partitioner(graph);
+  EXPECT_TRUE(partitioner.ShouldDisableArangeVF(graph.FindNode("arange")));
+}
+
+// tensor seed 不可能走 dense, 保留 Arange 只会把整段 offset 退化成标量物化, 因此不保留。
+TEST_F(VfPartition, ArangeConsumedAsTensorSeededRandOffsetKeepsVfSupport) {
+  af::AscGraph graph("arange_tensor_seed_rand_offset");
+  const auto size = af::Symbol(32);
+  const auto axis = graph.CreateAxis("z0", size);
+  af::ascir_op::Data seed("seed", graph);
+  seed.y.dtype = af::DT_INT64;
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT32;
+  af::ascir_op::Rand rand_op("rand", graph);
+  rand_op.seed = seed.y;
+  rand_op.offset = arange.y;
+  rand_op.y.dtype = af::DT_FLOAT;
+  for (const auto &node : graph.GetAllNodes()) {
+    node->attr.sched.axis = {axis.id};
+    for (auto &node_output : node->outputs()) {
+      node_output->attr.axis = {axis.id};
+      node_output->attr.repeats = {size};
+      node_output->attr.strides = {One};
+      node_output->attr.vectorized_axis = {axis.id};
+      node_output->attr.vectorized_strides = {One};
+    }
+  }
+
+  VectorFuncPartitioner partitioner(graph);
+  EXPECT_FALSE(partitioner.ShouldDisableArangeVF(graph.FindNode("arange")));
+}
+
+// 非 (0,1) Arange 不满足 dense 的 start+i 证明, 保留它也不会命中 dense。
+TEST_F(VfPartition, ArangeWithNonUnitStepForRandOffsetKeepsVfSupport) {
+  af::AscGraph graph("arange_non_unit_step_rand_offset");
+  const auto size = af::Symbol(32);
+  const auto axis = graph.CreateAxis("z0", size);
+  af::ascir_op::Data seed("seed", graph);
+  seed.y.dtype = af::DT_INT64;
+  *seed.y.repeats = {One};
+  *seed.y.strides = {Zero};
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(2));
+  arange.y.dtype = af::DT_INT32;
+  af::ascir_op::Rand rand_op("rand", graph);
+  rand_op.seed = seed.y;
+  rand_op.offset = arange.y;
+  rand_op.y.dtype = af::DT_FLOAT;
+  for (const auto &node : graph.GetAllNodes()) {
+    node->attr.sched.axis = {axis.id};
+    for (auto &node_output : node->outputs()) {
+      node_output->attr.axis = {axis.id};
+      node_output->attr.repeats = {size};
+      node_output->attr.strides = {One};
+      node_output->attr.vectorized_axis = {axis.id};
+      node_output->attr.vectorized_strides = {One};
+    }
+  }
+
+  VectorFuncPartitioner partitioner(graph);
+  EXPECT_FALSE(partitioner.ShouldDisableArangeVF(graph.FindNode("arange")));
+}
+
+// 非 Rand/Randn 消费的 Arange 不受该规则影响, 保持既有 VF 能力。
+TEST_F(VfPartition, ArangeConsumedByNonRandKeepsVfSupport) {
+  af::AscGraph graph("arange_non_rand_consumer");
+  const auto size = af::Symbol(32);
+  const auto axis = graph.CreateAxis("z0", size);
+  af::ascir_op::Arange arange("arange", graph);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(af::Symbol(1));
+  arange.y.dtype = af::DT_INT32;
+  af::ascir_op::Abs abs("abs");
+  graph.AddNode(abs);
+  abs.x = arange.y;
+  abs.y.dtype = af::DT_INT32;
+  for (const auto &node : graph.GetAllNodes()) {
+    node->attr.sched.axis = {axis.id};
+    for (auto &node_output : node->outputs()) {
+      node_output->attr.axis = {axis.id};
+      node_output->attr.repeats = {size};
+      node_output->attr.strides = {One};
+      node_output->attr.vectorized_axis = {axis.id};
+      node_output->attr.vectorized_strides = {One};
+    }
+  }
+
+  VectorFuncPartitioner partitioner(graph);
+  EXPECT_FALSE(partitioner.ShouldDisableArangeVF(graph.FindNode("arange")));
+}
+
 namespace {
 void ConfigureArangeBroadcast(af::AscGraph &graph, const std::vector<af::AxisId> &in_axes,
                               const std::vector<af::Expression> &in_sizes,
