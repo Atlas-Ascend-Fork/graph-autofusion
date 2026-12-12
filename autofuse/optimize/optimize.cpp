@@ -506,17 +506,44 @@ Status GetDirectFatherNode(const af::AscGraph &impl_graph, std::map<int64_t, int
   return af::SUCCESS;
 }
 
-int64_t FindRoot(std::map<int64_t, int64_t> &dir_father_nodes, const int64_t node_id) {
-  if (node_id == dir_father_nodes[node_id]) {
-    return node_id;
+bool FindRoot(std::map<int64_t, int64_t> &dir_father_nodes, const int64_t node_id, int64_t &root) {
+  std::vector<int64_t> path;
+  int64_t cur = node_id;
+  bool found_root = false;
+  while (!found_root) {
+    auto it = dir_father_nodes.find(cur);
+    // 与 operator[] 语义保持一致：缺失键视为父节点 0，并补入映射
+    int64_t parent = 0;
+    if (it == dir_father_nodes.end()) {
+      dir_father_nodes.emplace(cur, parent);
+    } else {
+      parent = it->second;
+    }
+    if (parent == cur) {
+      root = cur;
+      found_root = true;
+    } else if (std::find(path.begin(), path.end(), cur) != path.end()) {
+      // 父映射成环时父子关系无定义，无法确定公共计算节点
+      return false;
+    } else {
+      path.push_back(cur);
+      cur = parent;
+    }
   }
-  return dir_father_nodes[node_id] = FindRoot(dir_father_nodes, dir_father_nodes[node_id]);
+  // 路径压缩（仅在无环时进行，根不变）
+  for (int64_t n : path) {
+    dir_father_nodes[n] = root;
+  }
+  return true;
 }
 
 bool HasSameComputeNode(std::map<int64_t, int64_t> &dir_father_nodes, int64_t node0_id, int64_t node1_id) {
-  node0_id = FindRoot(dir_father_nodes, node0_id);
-  node1_id = FindRoot(dir_father_nodes, node1_id);
-  return node0_id == node1_id;
+  int64_t root0 = 0;
+  int64_t root1 = 0;
+  if (!FindRoot(dir_father_nodes, node0_id, root0) || !FindRoot(dir_father_nodes, node1_id, root1)) {
+    return false;
+  }
+  return root0 == root1;
 }
 
 Status GetMapFromQueId2LoadId(const af::AscGraph &impl_graph,
