@@ -14,6 +14,7 @@
 #include "nddma_model.h"
 #include "base/att_const_values.h"
 #include "v35/att/api_perf_register/ascir_reduce_api_perf_v2.h"
+#include "v35/att/api_perf_register/ascir_rand_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascendc_api_perf/broadcast_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascendc_api_perf/data_move_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascendc_regbase_perf.h"
@@ -2146,10 +2147,10 @@ ApiPerfRegister<ApiPerf> airy_ai_api_perf_v2(ApiPerfRegisterV2(kAiryAi, kUnitVec
                                                                &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> erfinv_api_perf_v2(ApiPerfRegisterV2(kErfinv, kUnitVector, nullptr, &perf_param_table_v2,
                                                               &tiling_schedule_config_table_v2));
-ApiPerfRegister<ApiPerf> rand_api_perf_v2(ApiPerfRegisterV2(kRand, kUnitVector, nullptr, &perf_param_table_v2,
-                                                            &tiling_schedule_config_table_v2));
-ApiPerfRegister<ApiPerf> randn_api_perf_v2(ApiPerfRegisterV2(kRandn, kUnitVector, nullptr, &perf_param_table_v2,
-                                                             &tiling_schedule_config_table_v2));
+ApiPerfRegister<ApiPerf> rand_api_perf_v2(ApiPerfRegisterV2(kRand, ascir_rand_v2::RandApi, nullptr,
+                                                            &perf_param_table_v2, &tiling_schedule_config_table_v2));
+ApiPerfRegister<ApiPerf> randn_api_perf_v2(ApiPerfRegisterV2(kRandn, ascir_rand_v2::RandnApi, nullptr,
+                                                             &perf_param_table_v2, &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> rand_int_api_perf_v2(ApiPerfRegisterV2(kRandInt, kUnitVector, nullptr, &perf_param_table_v2,
                                                                 &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> square_api_perf_v2(ApiPerfRegisterV2(kSquare, kSquare + "V2", nullptr, &perf_param_table_v2,

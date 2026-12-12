@@ -9,6 +9,10 @@
  */
 #ifndef __AUTOFUSE_ARANGE_API_CALL_H__
 #define __AUTOFUSE_ARANGE_API_CALL_H__
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "codegen_kernel.h"
 
 namespace codegen {
@@ -26,6 +30,12 @@ class ArangeApiCall final : public ApiCall {
   Status ParseAttr(const ascir::NodeView &node) override;
 
  private:
+  // 从尾向前解析向量化布局, 得到物化用的连续后缀(slice)、物理步长(phys_stride)、
+  // 是否需要按实际大小取循环上界(has_fixed_axis)以及广播轴展开帧(broadcast_frames)。
+  Status ParseVectorizedLayout(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &output,
+                               Tensor &slice, af::Expression &stride, bool &has_fixed_axis, af::Expression &phys_stride,
+                               std::vector<std::pair<std::string, std::string>> &broadcast_frames) const;
+
   af::Expression base_;
   af::Expression step_;
 };

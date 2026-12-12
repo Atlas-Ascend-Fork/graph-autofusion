@@ -10,6 +10,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -20,6 +21,7 @@
 #include "graph/utils/graph_utils.h"
 #include "platform_context.h"
 #include "runtime_stub.h"
+#include "rand_seed_offset_api_call.h"
 #include "utils/api_call_factory.h"
 #include "v35/ascir/generator/v2_ascir_codegen_impl.h"
 
@@ -104,6 +106,184 @@ std::unique_ptr<ApiCall> MakeInitedArangeCall(const ArangeGraph &g) {
   }
   return call;
 }
+
+// 构造 scalar-seed Rand 消费 Arange(base=0, step=1) 的图, 并按 dense 命中形态注册
+// TPipe/Tiler (seed 常量标量, offset 为逐元素 [0,1,2,...])。
+struct DenseRandArangeFixture {
+  af::AscGraph graph{"arange_dense_offset_graph"};
+  af::AscNodePtr arange_node;
+  af::AscNodePtr rand_node;
+  Tiler tiler;
+  TPipe tpipe{"tpipe", tiler};
+  ascir::Axis axis;
+
+  explicit DenseRandArangeFixture(ge::DataType rand_dtype = ge::DT_FLOAT) {
+    const auto size = graph.CreateSizeVar("size");
+    axis = graph.CreateAxis("axis", size);
+    auto seed = af::ascir::cg::IndexExpr("seed", graph, ge::DT_INT64, {axis.id}, {af::ops::One}, {af::ops::Zero},
+                                         af::Symbol(12345L));
+    auto offset = af::ascir::cg::Arange("arange", graph, ge::DT_INT32, {axis.id}, {size}, {af::ops::One},
+                                        af::Symbol(0L), af::Symbol(1L));
+    seed.mem->tensor_id = 1;
+    offset.mem->tensor_id = 2;
+    auto rand_output = af::ascir::cg::Rand("rand", graph, rand_dtype, {axis.id}, {size}, {af::ops::One}, seed, offset);
+    rand_output.mem->tensor_id = 3;
+    arange_node = graph.FindNode("arange");
+    rand_node = graph.FindNode("rand");
+  }
+
+  bool InitTensors() {
+    if (arange_node == nullptr || rand_node == nullptr) {
+      return false;
+    }
+    for (auto &attr : {&arange_node->outputs[0].attr, &rand_node->outputs[0].attr}) {
+      attr->axis = {axis.id};
+      attr->repeats = {axis.size};
+      attr->strides = {af::ops::One};
+      attr->vectorized_axis = {axis.id};
+      attr->vectorized_strides = {af::ops::One};
+    }
+    rand_node->attr.api.compute_type = af::ComputeType::kComputeElewise;
+    rand_node->attr.api.type = af::ApiType::kAPITypeCompute;
+    rand_node->attr.api.unit = af::ComputeUnit::kUnitVector;
+    ge::PlatformInfo platform_info;
+    platform_info.soc_ver = "3510";
+    platform_info.aiv_num = 48;
+    platform_info.ub_size = 245760;
+    ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+    tpipe.CollectQues(graph);
+    std::string seed_dtype_name;
+    std::string offset_dtype_name;
+    std::string output_dtype_name;
+    if (Tensor::DtypeName(af::DT_INT32, seed_dtype_name) != af::SUCCESS ||
+        Tensor::DtypeName(af::DT_INT32, offset_dtype_name) != af::SUCCESS ||
+        Tensor::DtypeName(ge::DT_FLOAT, output_dtype_name) != af::SUCCESS) {
+      return false;
+    }
+    Tensor seed_tensor(graph.FindNode("seed")->outputs[0], seed_dtype_name, af::Symbol(12345L));
+    seed_tensor.is_constant = true;
+    Tensor offset_tensor(graph.FindNode("arange")->outputs[0], offset_dtype_name);
+    Tensor output_tensor(graph.FindNode("rand")->outputs[0], output_dtype_name);
+    if (seed_tensor.Init() != af::SUCCESS || offset_tensor.Init() != af::SUCCESS ||
+        output_tensor.Init() != af::SUCCESS) {
+      return false;
+    }
+    if (tpipe.AddTensor(seed_tensor) != af::SUCCESS || tpipe.AddTensor(offset_tensor) != af::SUCCESS ||
+        tpipe.AddTensor(output_tensor) != af::SUCCESS) {
+      return false;
+    }
+    tiler.AddAxis(axis);
+    tiler.AddSizeVar(af::SizeVar(axis.size));
+    return true;
+  }
+};
+
+// 同一 Arange offset 被多个 Rand 消费者共享: 只有当所有消费者都走 dense 时, Arange 才能只物化
+// 首元素。这里用 "标量 seed 消费者 + 张量 seed 消费者" 构造一致/不一致两种形态, 校验
+// IsDenseRandOffsetProducer 与消费者自身的 dense 判定同源。
+struct DenseRandMultiConsumerFixture {
+  af::AscGraph graph{"arange_dense_multi_consumer_graph"};
+  af::AscNodePtr arange_node;
+  Tiler tiler;
+  TPipe tpipe{"tpipe", tiler};
+  ascir::Axis axis;
+  ascir::TensorId offset_id{af::kIdNone};
+
+  explicit DenseRandMultiConsumerFixture(bool add_simt_consumer) {
+    const auto size = graph.CreateSizeVar("size");
+    axis = graph.CreateAxis("axis", size);
+    auto seed = af::ascir::cg::IndexExpr("seed", graph, ge::DT_INT64, {axis.id}, {af::ops::One}, {af::ops::Zero},
+                                         af::Symbol(12345L));
+    auto offset = af::ascir::cg::Arange("arange", graph, ge::DT_INT32, {axis.id}, {size}, {af::ops::One},
+                                        af::Symbol(0L), af::Symbol(1L));
+    seed.mem->tensor_id = 1;
+    offset.mem->tensor_id = 2;
+    offset_id = 2;
+    auto dense_out =
+        af::ascir::cg::Rand("rand_dense", graph, af::DT_FLOAT, {axis.id}, {size}, {af::ops::One}, seed, offset);
+    dense_out.mem->tensor_id = 3;
+    if (add_simt_consumer) {
+      // 张量 seed 无法走 dense, 迫使该消费者回退 SIMT。
+      auto vector_seed = af::ascir::cg::IndexExpr("seed_vec", graph, ge::DT_INT64, {axis.id}, {size}, {af::ops::One},
+                                                  af::Symbol(12345L));
+      vector_seed.mem->tensor_id = 4;
+      auto simt_out =
+          af::ascir::cg::Rand("rand_simt", graph, af::DT_FLOAT, {axis.id}, {size}, {af::ops::One}, vector_seed, offset);
+      simt_out.mem->tensor_id = 5;
+    }
+    arange_node = graph.FindNode("arange");
+  }
+
+  bool InitTensors() {
+    if (arange_node == nullptr) {
+      return false;
+    }
+    std::vector<af::AscNodePtr> rand_nodes = {graph.FindNode("rand_dense")};
+    const auto simt_node = graph.FindNode("rand_simt");
+    if (simt_node != nullptr) {
+      rand_nodes.push_back(simt_node);
+    }
+    for (const auto &rand_node : rand_nodes) {
+      if (rand_node == nullptr) {
+        return false;
+      }
+    }
+    for (auto &attr : {&arange_node->outputs[0].attr, &rand_nodes[0]->outputs[0].attr}) {
+      attr->axis = {axis.id};
+      attr->repeats = {axis.size};
+      attr->strides = {af::ops::One};
+      attr->vectorized_axis = {axis.id};
+      attr->vectorized_strides = {af::ops::One};
+    }
+    if (simt_node != nullptr) {
+      auto &attr = simt_node->outputs[0].attr;
+      attr.axis = {axis.id};
+      attr.repeats = {axis.size};
+      attr.strides = {af::ops::One};
+      attr.vectorized_axis = {axis.id};
+      attr.vectorized_strides = {af::ops::One};
+    }
+    ge::PlatformInfo platform_info;
+    platform_info.soc_ver = "3510";
+    platform_info.aiv_num = 48;
+    platform_info.ub_size = 245760;
+    ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+    tpipe.CollectQues(graph);
+    std::string seed_dtype_name;
+    std::string offset_dtype_name;
+    std::string output_dtype_name;
+    if (Tensor::DtypeName(af::DT_INT32, seed_dtype_name) != af::SUCCESS ||
+        Tensor::DtypeName(ge::DT_INT32, offset_dtype_name) != af::SUCCESS ||
+        Tensor::DtypeName(ge::DT_FLOAT, output_dtype_name) != af::SUCCESS) {
+      return false;
+    }
+    Tensor seed_tensor(graph.FindNode("seed")->outputs[0], seed_dtype_name, af::Symbol(12345L));
+    seed_tensor.is_constant = true;
+    Tensor offset_tensor(graph.FindNode("arange")->outputs[0], offset_dtype_name);
+    Tensor dense_output_tensor(graph.FindNode("rand_dense")->outputs[0], output_dtype_name);
+    if (seed_tensor.Init() != af::SUCCESS || offset_tensor.Init() != af::SUCCESS ||
+        dense_output_tensor.Init() != af::SUCCESS) {
+      return false;
+    }
+    if (tpipe.AddTensor(seed_tensor) != af::SUCCESS || tpipe.AddTensor(offset_tensor) != af::SUCCESS ||
+        tpipe.AddTensor(dense_output_tensor) != af::SUCCESS) {
+      return false;
+    }
+    if (simt_node != nullptr) {
+      Tensor vector_seed_tensor(graph.FindNode("seed_vec")->outputs[0], seed_dtype_name);
+      Tensor simt_output_tensor(graph.FindNode("rand_simt")->outputs[0], output_dtype_name);
+      if (vector_seed_tensor.Init() != af::SUCCESS || simt_output_tensor.Init() != af::SUCCESS) {
+        return false;
+      }
+      if (tpipe.AddTensor(vector_seed_tensor) != af::SUCCESS || tpipe.AddTensor(simt_output_tensor) != af::SUCCESS) {
+        return false;
+      }
+    }
+    tiler.AddAxis(axis);
+    tiler.AddSizeVar(af::SizeVar(axis.size));
+    return true;
+  }
+};
 }  // namespace
 
 TEST_F(ArangeApiCallTest, FactoryCreatesRegisteredOrdinaryApiCall) {
@@ -203,6 +383,40 @@ TEST_F(ArangeApiCallTest, GeneratesInt64LoopWithNegativeBaseAndStep) {
   EXPECT_NE(result.find(
                 ".SetValue(static_cast<uint32_t>(0 + arange_i), static_cast<int64_t>((-3) + (0 + arange_i) * (-2)));"),
             std::string::npos);
+}
+
+// Arange 作为 scalar-seeded Rand 的 offset 且 dense 命中时, 设备端只读 offset 首元素,
+// 因此只物化 1 个元素, 不生成逐元素 SetLoop。
+TEST_F(ArangeApiCallTest, DenseRandOffsetMaterializesOnlyFirstElement) {
+  DenseRandArangeFixture fixture;
+  ASSERT_TRUE(fixture.InitTensors());
+  std::unique_ptr<ApiCall> call(CreateApiCallObject(fixture.arange_node));
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->Init(fixture.arange_node), af::SUCCESS);
+  std::string result;
+  ASSERT_EQ(call->Generate(fixture.tpipe, {}, result), af::SUCCESS);
+  EXPECT_EQ(result.find("arange_i"), std::string::npos);
+  EXPECT_NE(result.find(".SetValue(static_cast<uint32_t>(0), static_cast<int32_t>((0) + (0) * (1)));"),
+            std::string::npos);
+}
+
+TEST_F(ArangeApiCallTest, DenseRandOffsetProducerRequiresEveryConsumerDense) {
+  // 单一 dense 消费者: 允许 Arange 截断为只物化首元素。
+  {
+    DenseRandMultiConsumerFixture fixture(false);
+    ASSERT_TRUE(fixture.InitTensors());
+    const auto *offset = fixture.tpipe.GetTensor(fixture.offset_id);
+    ASSERT_NE(offset, nullptr);
+    EXPECT_TRUE(IsDenseRandOffsetProducer(fixture.arange_node, fixture.tpipe, *offset));
+  }
+  // 再接入一个回退 SIMT 的消费者: 它仍会逐元素读 offset, 因此不能再截断。
+  {
+    DenseRandMultiConsumerFixture fixture(true);
+    ASSERT_TRUE(fixture.InitTensors());
+    const auto *offset = fixture.tpipe.GetTensor(fixture.offset_id);
+    ASSERT_NE(offset, nullptr);
+    EXPECT_FALSE(IsDenseRandOffsetProducer(fixture.arange_node, fixture.tpipe, *offset));
+  }
 }
 
 TEST_F(ArangeApiCallTest, GeneratesLoopWithZeroStep) {

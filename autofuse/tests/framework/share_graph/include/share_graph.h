@@ -143,6 +143,8 @@ struct ShareGraph {
   static af::ComputeGraphPtr RandnStoreFusedGraph(size_t dims_size);
   static af::ComputeGraphPtr RandIntStoreFusedGraph(size_t dims_size);
   static af::ComputeGraphPtr RandSeedStoreFusedGraph(size_t dims_size, af::DataType dtype);
+  static af::ComputeGraphPtr RandSeedStoreConstFusedGraph(size_t dims_size, af::DataType dtype, int64_t const_size);
+  static af::ComputeGraphPtr RandTensorSeedStoreFusedGraph(size_t dims_size, af::DataType dtype);
   static af::ComputeGraphPtr RandnSeedStoreFusedGraph(size_t dims_size, af::DataType dtype);
   static af::ComputeGraphPtr AddAbsScalarFusedGraph(size_t dims_size, af::DataType dtype);
   static af::ComputeGraphPtr AbsBrcAddFusedGraph(size_t dims_size);

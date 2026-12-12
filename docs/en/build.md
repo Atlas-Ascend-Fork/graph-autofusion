@@ -98,7 +98,7 @@ If your compilation environment cannot access the network, download the source c
 
 #### 4.2.1 Install Dependencies
 
-The following lists dependencies used for source code compilation. Pay attention to version requirements:
+The following lists dependencies used for source code compilation and test verification. Pay attention to version requirements:
 > [!NOTE] Note
 > If you use the mirror method for project experience, all dependencies are included in [init_env.sh](../../scripts/init_env.sh). You can skip this dependency installation step.
 
@@ -141,6 +141,13 @@ The following lists dependencies used for source code compilation. Pay attention
   > - To switch to gcc15/gcc16, explicitly set `CC/CXX` before building, for example `export CC=gcc-15 CXX=g++-15`.
   > - You can also set `GCC_VERSION=15` or `GCC_VERSION=16`; the scripts will generate the matching compiler commands. Note: `GCC_VERSION` only takes effect for test scripts (e.g. `scripts/test/run_autofuse_test.sh`) and CI builds. The `build.sh --pkg` main build does not read this variable; set `CC/CXX` explicitly to switch compilers for the main build.
   > - After switching compilers, clean `build/` before reconfiguring so CMake does not reuse the old compiler cache.
+
+- lcov (including genhtml), required by the UT verification and coverage verification in section 4.5
+
+   ```shell
+   # Ubuntu/Debian installation example. For other operating systems, install manually.
+   sudo apt-get install lcov
+   ```
 
 #### 4.2.2 Check Compilation Environment
 

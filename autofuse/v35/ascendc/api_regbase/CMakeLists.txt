@@ -33,6 +33,7 @@ set(ascendc_api_regbase_extend_src
         pow.h
         polygamma.h
         random.h
+        random_utils.h
         randn.h
         randint.h
         split.h

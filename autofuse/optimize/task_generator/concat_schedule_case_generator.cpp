@@ -95,6 +95,7 @@ bool NeedUpdate(const af::AscNodePtr &node, const size_t concat_dim) {
   GE_WARN_ASSERT(concat_dim < output_repeat.size());
   return (!ascgen_utils::ExpressEq(output_repeat[concat_dim], af::ops::One));
 }
+
 }  // namespace
 
 Status ConcatFusionCaseGenerator::AddTemplatesForFirstDimConcat(const af::AscNodePtr &concat_node,

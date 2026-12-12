@@ -129,8 +129,63 @@ std::string GetUnaryPerfExpr(const std::string &api_name, const std::string &inp
   return Str(perf_res.pipe_res[PipeType::AIV_VEC]);
 }
 
+TEST_F(UTestAscirPerfV2, RandAndRandnModelVectorPhiloxCost) {
+  RandAscIrAttImplV2 rand_ir_att_v2;
+  RandnAscIrAttImplV2 randn_ir_att_v2;
+  EXPECT_TRUE(strcmp(af::PtrToPtr<void, af::char_t>(rand_ir_att_v2.GetApiPerf()), "RandV2") == 0);
+  EXPECT_TRUE(strcmp(af::PtrToPtr<void, af::char_t>(randn_ir_att_v2.GetApiPerf()), "RandnV2") == 0);
+  const auto rand_api = ApiPerfFactory::Instance().Create(kRand + "V2");
+  const auto randn_api = ApiPerfFactory::Instance().Create(kRandn + "V2");
+  ASSERT_NE(rand_api, nullptr);
+  ASSERT_NE(randn_api, nullptr);
+
+  TensorShapeInfo output_shape;
+  output_shape.loc = HardwareDef::UB;
+  output_shape.data_type = kFloat32;
+  output_shape.data_type_size = sizeof(float);
+  output_shape.dims = {CreateExpr(129)};
+  output_shape.repeats = output_shape.dims;
+  output_shape.strides = {CreateExpr(1)};
+  output_shape.gm_strides = output_shape.strides;
+
+  NodeInfo node;
+  PerfOutputInfo rand_perf;
+  PerfOutputInfo randn_perf;
+  const Perf rand_perf_func = rand_api->GetPerfFunc();
+  const Perf randn_perf_func = randn_api->GetPerfFunc();
+  ASSERT_NE(rand_perf_func, nullptr);
+  ASSERT_NE(randn_perf_func, nullptr);
+  ASSERT_EQ(rand_perf_func({}, {output_shape}, node, rand_perf), af::SUCCESS);
+  ASSERT_EQ(randn_perf_func({}, {output_shape}, node, randn_perf), af::SUCCESS);
+
+  EXPECT_NE(rand_perf.pipe_res.find(PipeType::AIV_VEC), rand_perf.pipe_res.end());
+  EXPECT_NE(randn_perf.pipe_res.find(PipeType::AIV_VEC), randn_perf.pipe_res.end());
+  // 129 个 fp32 元素：Rand 为 1 个向量组，Randn 为 2 个向量组并额外计算 Box-Muller 变换。
+  EXPECT_EQ(Str(rand_perf.pipe_res[PipeType::AIV_VEC]), "113");
+  EXPECT_EQ(Str(randn_perf.pipe_res[PipeType::AIV_VEC]), "281");
+  EXPECT_NE(Str(randn_perf.pipe_res[PipeType::AIV_VEC]), Str(rand_perf.pipe_res[PipeType::AIV_VEC]));
+}
+
 TEST_F(UTestAscirPerfV2, IsNanPerfUsesFloat32BoolFormula) {
   EXPECT_EQ(GetUnaryPerfExpr(kIsnan, kFloat32, kBool, CreateExpr(64)), "52");
+}
+
+TEST_F(UTestAscirPerfV2, RandAndRandnPerfRejectsEmptyOutputShapes) {
+  const auto rand_api = ApiPerfFactory::Instance().Create(kRand + "V2");
+  const auto randn_api = ApiPerfFactory::Instance().Create(kRandn + "V2");
+  ASSERT_NE(rand_api, nullptr);
+  ASSERT_NE(randn_api, nullptr);
+  NodeInfo node;
+  PerfOutputInfo rand_perf;
+  PerfOutputInfo randn_perf;
+  EXPECT_EQ(rand_api->GetPerfFunc()({}, {}, node, rand_perf), af::FAILED);
+  EXPECT_EQ(randn_api->GetPerfFunc()({}, {}, node, randn_perf), af::FAILED);
+
+  TensorShapeInfo empty_dims_shape;
+  empty_dims_shape.loc = HardwareDef::UB;
+  empty_dims_shape.data_type = kFloat32;
+  EXPECT_EQ(rand_api->GetPerfFunc()({}, {empty_dims_shape}, node, rand_perf), af::FAILED);
+  EXPECT_EQ(randn_api->GetPerfFunc()({}, {empty_dims_shape}, node, randn_perf), af::FAILED);
 }
 
 TEST_F(UTestAscirPerfV2, IsNanPerfUsesFloat16BoolFormula) {

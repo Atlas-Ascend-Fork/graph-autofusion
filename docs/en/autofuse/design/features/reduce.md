@@ -851,28 +851,43 @@ SubAxis *FindAAxis(NodeInfo &node_info) {
 - `offset`: `int32`, which must be a per-element tensor representing the linear index of the output element, for example `rand(2,3)` maps to `[0,1,2,3,4,5]`;
 - both inputs must be connected together or omitted together; connecting only one is rejected by `IsNodeValid`.
 
-The output dtypes of both operators are identical. Both the legacy and new signatures support:
+The output dtype variants of both operators are identical. Both the legacy and new signatures support:
 
 | Signature | Rand path | Randn path |
 |-----------|-----------|-------------|
 | Legacy, 0 inputs | Fixed key/counter raw-word or uniform SIMT path | Fixed key/counter raw-word or normal SIMT path |
-| New, seed+offset | Per-element SIMT uniform path | Per-element SIMT normal path |
+| New, seed+offset | Official Philox uniform path for scalar seeds with dense offsets; otherwise the per-element SIMT uniform path derives the random word from the absolute element index `offset[i]` | Official Philox normal path for scalar seeds with dense offsets; otherwise the per-element SIMT normal path derives the random word from the absolute element index `offset[i]` |
 
-The supported output dtypes are `uint32`, `int32`, `fp16`, `bf16`, and `fp32`. Neither the legacy nor new signature supports `fp64`.
+The supported output dtype variants are `uint32`, `int32`, `fp16`, `bf16`, and `fp32`. Neither the legacy nor new signature supports `fp64`.
 
-### 2. Legacy Graph Compatibility and Dtype Semantics
+### 2. Dense Offset Optimization
+
+When `Rand` or the normal random operator meets all of the following conditions, codegen passes `offset` to `RandSeedOffsetDense` or `RandnSeedOffsetDense`, and the device implementation uses the official `PhiloxRandom` or vector normal path directly:
+
+- the seed is a compile-time or runtime scalar;
+- the offset producer is `Arange` with `base=0` and `step=1`, with a vector physical stride of 1;
+- the output dtype is `fp32`, `uint32`, `int32`, `fp16`, or `bf16`;
+- the output tensor is non-empty and the platform UB size is resolvable. The gate is no longer bounded by the `uint16_t` count or by a UB-derived element bound: the scheduled tile is chosen by tiling, and the static UB template filter already drops tiling cases that do not fit UB. Tiles longer than one Philox call are segmented on device.
+
+The official `PhiloxRandom` takes a `uint16_t` count, so a single call covers at most 65535 elements. The dense path splits longer tiles on `RAND_PHILOX_SEGMENT_SIZE` (65520, a multiple of 16) and rebuilds the counter per segment from `(base + seg) / 4` (or `/ 2` for normal), keeping the stream identical to an unsegmented call. The `Rand` path preserves `output[i] = uniform_word[counter((base + i) / 4), (base + i) % 4]`; the normal path preserves `output[i] = normal_word_pair[counter((base + i) / 2), (base + i) % 2]`. `base` is the first element of the offset tensor, i.e. the absolute element index of the current tile. When `base` is not aligned to 4 (Rand) or 2 (normal), the whole tile falls back to per-element SIMT computation and returns, bypassing `PhiloxRandom` and the vector normal path. The `fp16`/`bf16` dense path uses a float32 tmp buffer: `Rand` first generates 32-bit words with `PhiloxRandom` and then stores them using the 16-bit truncation of ops-math `U32Conversion`; `Randn` computes Box-Muller in float32 and rounds to the target dtype. Non-dense offsets, tensor seeds, non-positive sizes, and unavailable UB bounds use `RandSeedOffset` or `RandnSeedOffset`; these fallback paths interpret `offset[i]` as the element linear index and derive the counter/word per element. The 32-bit fallback paths retain a zero-size tmp buffer to preserve the existing API signature; the 16-bit paths allocate a float32 tmp buffer, but the fallback SIMT implementation does not use it.
+
+> Random-stream consistency: the dense path and the per-element SIMT fallback both derive the same counter/word from `offset[i]`, so they produce the same stream; changing the tile size, UB bound, or offset producer shape does not change the output for the same `seed`/`offset`. Within the dense path, a tile whose `base` is not aligned to 4/2 falls back to per-element computation without changing the stream.
+
+Materializing and reading the offset: the `Arange` used as the offset stays in the root graph instead of joining a `VectorFunc`, so `ArangeApiCall` materializes it with scalar `SetValue`, and the dense device path reads the tile start with `offset.GetValue(0)`. Both the write and the read run on the scalar (S) pipe, so there is no vector-to-scalar dependency and codegen does not need an extra `V_S` synchronization.
+
+### 3. Legacy Graph Compatibility and Dtype Semantics
 
 - A legacy graph without `seed`/`offset` keeps the legacy signature, `inputs()` remains empty, and `StartNode` semantics are unchanged;
 - A graph with `seed`/`offset` uses the new signature, with `seed` using an independent `int64` sym and `offset` using an independent `int32` sym, not shared with the output dtype sym;
 - The Python frontend `Rand`/`Randn` add `seed=None, offset=None` optional parameters; when omitted, input anchors are not connected, preserving legacy graph compatibility;
 - Dtype validation is shared by the legacy and new signatures to avoid behavior differences between Rand and Randn.
 
-### 3. Test and Verification Scope
+### 4. Test and Verification Scope
 
 E2E tests use the same dtype variant set for Rand and Randn, covering `uint32`, `int32`, `fp16`, `bf16`, and `fp32`, and verify:
 
 1. The fixed random stream is unchanged when `seed`/`offset` are omitted;
-2. The per-element random stream matches the golden result when `seed`/`offset` are connected;
+2. When `seed`/`offset` are connected, all dtype variants take the dense path and match the per-element golden result, with `fp16`/`bf16` calls passing a float32 tmp buffer;
 3. Graph validation fails when only one optional input is connected;
 4. Legacy and new graphs remain compatible in dtype inference, serialization, and the Python frontend path.
 

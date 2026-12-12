@@ -1,0 +1,9 @@
+api,dtype,elems,vector_groups,model_cycles,anchor
+Rand,float32,129,1,113,UTestAscirPerfV2.RandAndRandnModelVectorPhiloxCost
+Randn,float32,129,2,281,UTestAscirPerfV2.RandAndRandnModelVectorPhiloxCost
+Rand,float32,1024,4,368,
+Randn,float32,1024,8,1019,
+Rand,float32,4096,16,1388,
+Randn,float32,4096,32,3971,
+Rand,float16,129,1,117,
+Randn,float16,129,2,289,
