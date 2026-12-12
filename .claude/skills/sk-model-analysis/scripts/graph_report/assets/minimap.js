@@ -1,3 +1,11 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 /* Navigation overview uses world bounds, independently of camera pan/zoom. */
 let minimapTransform=null,minimapDrag=null,minimapScene=null,minimapSceneKey='';
 function paintMinimapBatch(c,entries){const groups=new Map();for(const entry of entries){const key=entry.color;let group=groups.get(key);if(!group){group={color:key,boxes:[]};groups.set(key,group);}group.boxes.push(entry);}for(const group of groups.values()){c.fillStyle=group.color;c.beginPath();for(const b of group.boxes)c.rect(b.x,b.y,b.w,b.h);c.fill();}}

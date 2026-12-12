@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # ----------------------------------------------------------------------------------------------------------------------
 # Copyright (c) 2025 Huawei Technologies Co., Ltd.
-# This program is free software, you can redistribute it and/or modify it under the terms and contiditions of
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
 # CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
@@ -15,18 +15,16 @@ gen sk entry stub
 
 import sys
 import os
-import subprocess
-import re
 
 
 def get_file_content(file):
     data = []
-    with open(file, 'rb') as fd:
+    with open(file, "rb") as fd:
         buf = fd.read()
         start = 0
         while start + 8 <= len(buf):
-            value = int.from_bytes(buf[start:start + 8], byteorder='little')
-            data.append(f'0x{value:016x}')
+            value = int.from_bytes(buf[start : start + 8], byteorder="little")
+            data.append(f"0x{value:016x}")
             start += 8
     return data
 
@@ -34,17 +32,21 @@ def get_file_content(file):
 def gen_buffer_code(bin_file, symbol):
     file_size = os.path.getsize(bin_file)
     if file_size % 8 != 0:
-        raise ValueError(f"Binary file {bin_file} (size: {file_size}) must be 8-byte aligned.")
+        raise ValueError(
+            f"Binary file {bin_file} (size: {file_size}) must be 8-byte aligned."
+        )
     data = get_file_content(bin_file)
     formatted_data = [
-        "    " + ", ".join(data[i:i + 8]) 
-        for i in range(0, len(data), 8)
+        "    " + ", ".join(data[i : i + 8]) for i in range(0, len(data), 8)
     ]
     data_lines = ",\n".join(formatted_data)
-    return f'''static const uint64_t {symbol}[{len(data)}] __attribute__ ((section (".sk.kernel"))) = {{
+    return (
+        f"""static const uint64_t {symbol}[{len(data)}] __attribute__ ((section (".sk.kernel"))) = {{
 {data_lines}
 }};
-''', len(data)
+""",
+        len(data),
+    )
 
 
 def gen_code(bin_files, src):
@@ -57,7 +59,7 @@ def gen_code(bin_files, src):
         bin_entries.append(f'    {{"{arch}", {symbol}, sizeof({symbol})}}')
     bin_entry_lines = ",\n".join(bin_entries)
     handle_init = ", ".join(["nullptr"] * len(bin_files))
-    code = f'''#include <acl/acl.h>
+    code = f"""#include <acl/acl.h>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -77,7 +79,7 @@ static aclrtBinHandle AscendLoadBinaryFromBuffer(const uint64_t *aicoreFileBuf, 
         {{ACL_RT_BINARY_LOAD_OPT_LAZY_LOAD, {{/* isLazyLoad = */1}}}}
     }};
     aclrtBinaryLoadOptions opts = {{opList, optLen}};
-    
+
     aclrtBinHandle bhdl = nullptr;
     int32_t ret = aclrtBinaryLoadFromData((const char *)aicoreFileBuf, fileSize, &opts, &bhdl);
     if (ret != 0) {{
@@ -137,16 +139,16 @@ aclrtBinHandle AscendGetEntryBinHandle()
 #ifdef __cplusplus
 }}
 #endif
-'''
+"""
 
     try:
-        with open(src, 'w+', encoding='utf-8') as fd:
+        with open(src, "w+", encoding="utf-8") as fd:
             fd.write(code)
     except Exception as err:
         raise RuntimeError(f"Could not write to {src}: {err}") from err
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     if len(sys.argv) == 3:
         bin_file = sys.argv[1]
         src_file = sys.argv[2]
@@ -155,6 +157,6 @@ if __name__ == '__main__':
         src_file = sys.argv[1]
         bin_files = []
         for arg in sys.argv[2:]:
-            arch, bin_file = arg.split('=', 1)
+            arch, bin_file = arg.split("=", 1)
             bin_files.append((arch, bin_file))
         gen_code(bin_files, src_file)
