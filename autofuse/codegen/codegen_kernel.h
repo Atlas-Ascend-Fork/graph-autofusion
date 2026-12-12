@@ -581,6 +581,8 @@ class Kernel {
                                          const std::string &kernel_task_type = "");
   void SetUseListTensor(bool use_list_tensor);
   Status ParseOptimizeInfo(const ascir::NodeView &node, const ascir::TensorView &tensor);
+  // 归约输出是否为整行归约得到的标量，且已被消费者直接当作标量操作数
+  static bool IsReduceOutputUsedAsScalarOperand(const ascir::NodeView &node);
   Status ParseScalarNeedGenBlkTensors(const ascir::NodeView &node, ascir::TensorId id);
   Status OutputTensorIsUbScalar(const ascir::NodeView &node, bool &is_ub_scalar) const;
   Status GenerateKernelByNode(const ascir::ImplGraph &graph, std::stringstream &ss,
