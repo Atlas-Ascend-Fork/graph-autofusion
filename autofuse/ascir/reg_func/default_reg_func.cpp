@@ -135,6 +135,24 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcBinaryApiTmpSize(const AscNode &nod
   return tmpBufDescs;
 }
 
+/*
+ * LogicalAnd/LogicalOr 的 tmp 需求由设备实现的缓冲布局决定：int32/int64、float16 各自使用其他布局，保留默认 tmp；
+ * 其余类型经 OtherTypeLogicalCommon 计算，tmp 分成两个 half 缓冲，按 tile 大小分配后一个 tile 只需一次转换。
+ * tmp 不得小于默认大小：设备端由 tmp 推导单次循环的处理量，tmp 过小时循环无法推进。
+ */
+std::vector<std::unique_ptr<TmpBufDesc>> CalcLogicalCommonTmpSize(const AscNode &node) {
+  auto node_inputs = node.inputs;
+  GE_ASSERT_TRUE(node_inputs.Size() > 0U, "Node %s[%s] inputs size is 0.", node.GetTypePtr(), node.GetNamePtr());
+  const auto &data_type = node_inputs[0].attr.dtype;
+  if ((data_type == ge::DT_INT32) || (data_type == ge::DT_INT64) || (data_type == ge::DT_FLOAT16)) {
+    return CalcDefaultTmpSize(node);
+  }
+  constexpr uint32_t tmp_buf_splits = 2U;
+  constexpr uint32_t half_type_size = 2U;
+  const Expression tile_size = Symbol(tmp_buf_splits * half_type_size) * GetInputSize(node_inputs);
+  return GetTmpBuffer(sym::Max(Symbol(DEFAULT_TEMP_BUFFER_SIZE), tile_size));
+}
+
 bool IsAllScalarOrUbScalar(AscNodeInputs &node_inputs) {
   for (uint32_t i = 0; i < node_inputs.Size(); i++) {
     for (uint32_t j = 0; j < node_inputs[i].attr.repeats.size(); j++) {

@@ -25,6 +25,36 @@ extern std::vector<std::unique_ptr<af::TmpBufDesc>> CalcLogicalAndTmpSize(const 
 
 using namespace testing;
 
+static std::shared_ptr<af::AscNode> BuildLogicalAndNode(af::AscGraph &graph, const ge::DataType dtype,
+                                                        const af::Expression &tile_size) {
+  auto z0 = graph.CreateAxis("z0", tile_size);
+  af::ascir_op::Data x1("x1", graph);
+  af::ascir_op::Load load1("load1");
+  af::ascir_op::LogicalAnd logical_and("logical_and");
+  x1.attr.sched.axis = {z0.id};
+  x1.y.dtype = dtype;
+  *x1.y.axis = {z0.id};
+  *x1.y.repeats = {tile_size};
+  *x1.y.strides = {af::Symbol(1)};
+  load1.x = x1.y;
+  load1.attr.sched.axis = {z0.id};
+  load1.y.dtype = dtype;
+  *load1.y.axis = {z0.id};
+  *load1.y.repeats = {tile_size};
+  *load1.y.strides = {af::Symbol(1)};
+  *load1.y.vectorized_axis = {z0.id};
+  logical_and.x1 = load1.y;
+  logical_and.x2 = load1.y;
+  logical_and.attr.sched.axis = {z0.id};
+  logical_and.y.dtype = af::DT_UINT8;
+  *logical_and.y.axis = {z0.id};
+  *logical_and.y.repeats = {tile_size};
+  *logical_and.y.strides = {af::Symbol(1)};
+  std::shared_ptr<af::AscNode> node = graph.FindNode("logical_and");
+  node->inputs[0].attr.vectorized_strides = {af::Symbol(1)};
+  return node;
+}
+
 class CalcLogicalAndTmpSizeTest : public ::testing::Test {
  protected:
   void SetUp() override {}
@@ -32,22 +62,75 @@ class CalcLogicalAndTmpSizeTest : public ::testing::Test {
 };
 
 /**
- * @tc.name:CalcLogicalAndTmpSize_ShouldReturnCorrectSize_WhenNodelsValid
- * @tc.number: CalcDivTmpSize_Test_001
- * @tc.desc: Test when node is valid then CalcLogicalAndTmpSize returns correct size
+ * @tc.name:CalcLogicalAndTmpSize_ShouldFollowTileSize_WhenInputIsUint8
+ * @tc.number: CalcLogicalAndTmpSize_Test_001
+ * @tc.desc: Test when input is Uint8 then CalcLogicalAndTmpSize returns four bytes per tile element, not less than the
+ * default size
  */
-TEST_F(CalcLogicalAndTmpSizeTest, CalcLogicalAndTmpSize_ShouldReturnCorrectSize_WhenNodelsValid) {
-  af::SizeVar s0(af::Symbol("s0"));
-  af::SizeVar s1(af::Symbol("s1"));
-  af::SizeVar s2(af::Symbol("s2"));
-
-  af::Axis z0{.id = 0, .name = "z0", .type = af::Axis::Type::kAxisTypeTileOuter, .size = s0.expr};
-  af::Axis z1{.id = 1, .name = "z1", .type = af::Axis::Type::kAxisTypeTileInner, .size = s1.expr};
-  af::Axis z2{.id = 2, .name = "z2", .type = af::Axis::Type::kAxisTypeOriginal, .size = s2.expr};
-
+TEST_F(CalcLogicalAndTmpSizeTest, CalcLogicalAndTmpSize_ShouldFollowTileSize_WhenInputIsUint8) {
   af::AscGraph graph("test");
-  af::ascir_op::Data x("x", graph);
-  std::shared_ptr<af::AscNode> node = graph.FindNode("x");
+  auto tile_size = graph.CreateSizeVar("tile");
+  std::shared_ptr<af::AscNode> node = BuildLogicalAndNode(graph, ge::DT_UINT8, tile_size);
+  std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLogicalAndTmpSize(*node);
+  ASSERT_EQ(result.size(), 1);
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(8192), af::Symbol(4) * tile_size), af::Symbol(65312)));
+  ASSERT_EQ(result[0]->life_time_axis_id, -1);
+}
+
+/**
+ * @tc.name:CalcLogicalAndTmpSize_ShouldFollowTileSize_WhenInputIsInt16
+ * @tc.number: CalcLogicalAndTmpSize_Test_002
+ * @tc.desc: Test when input is Int16 then CalcLogicalAndTmpSize returns four bytes per tile element, not less than the
+ * default size
+ */
+TEST_F(CalcLogicalAndTmpSizeTest, CalcLogicalAndTmpSize_ShouldFollowTileSize_WhenInputIsInt16) {
+  af::AscGraph graph("test");
+  auto tile_size = graph.CreateSizeVar("tile");
+  std::shared_ptr<af::AscNode> node = BuildLogicalAndNode(graph, ge::DT_INT16, tile_size);
+  std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLogicalAndTmpSize(*node);
+  ASSERT_EQ(result.size(), 1);
+  ASSERT_EQ(result[0]->size, sym::Min(sym::Max(af::Symbol(8192), af::Symbol(4) * tile_size), af::Symbol(65312)));
+  ASSERT_EQ(result[0]->life_time_axis_id, -1);
+}
+
+/**
+ * @tc.name:CalcLogicalAndTmpSize_ShouldKeepDefaultSize_WhenInputIsFloat16
+ * @tc.number: CalcLogicalAndTmpSize_Test_003
+ * @tc.desc: Test when input is Float16 then CalcLogicalAndTmpSize keeps the default size
+ */
+TEST_F(CalcLogicalAndTmpSizeTest, CalcLogicalAndTmpSize_ShouldKeepDefaultSize_WhenInputIsFloat16) {
+  af::AscGraph graph("test");
+  auto tile_size = graph.CreateSizeVar("tile");
+  std::shared_ptr<af::AscNode> node = BuildLogicalAndNode(graph, ge::DT_FLOAT16, tile_size);
+  std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLogicalAndTmpSize(*node);
+  ASSERT_EQ(result.size(), 1);
+  ASSERT_EQ(result[0]->size, af::Symbol(8192));
+  ASSERT_EQ(result[0]->life_time_axis_id, -1);
+}
+
+/**
+ * @tc.name:CalcLogicalAndTmpSize_ShouldKeepDefaultSize_WhenInputIsInt64
+ * @tc.number: CalcLogicalAndTmpSize_Test_004
+ * @tc.desc: Test when input is Int64 then CalcLogicalAndTmpSize keeps the default size
+ */
+TEST_F(CalcLogicalAndTmpSizeTest, CalcLogicalAndTmpSize_ShouldKeepDefaultSize_WhenInputIsInt64) {
+  af::AscGraph graph("test");
+  auto tile_size = graph.CreateSizeVar("tile");
+  std::shared_ptr<af::AscNode> node = BuildLogicalAndNode(graph, ge::DT_INT64, tile_size);
+  std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLogicalAndTmpSize(*node);
+  ASSERT_EQ(result.size(), 1);
+  ASSERT_EQ(result[0]->size, af::Symbol(8192));
+  ASSERT_EQ(result[0]->life_time_axis_id, -1);
+}
+
+/**
+ * @tc.name:CalcLogicalAndTmpSize_ShouldKeepDefaultSize_WhenTileIsSmall
+ * @tc.number: CalcLogicalAndTmpSize_Test_005
+ * @tc.desc: Test when tile is smaller than the default tmp can hold then CalcLogicalAndTmpSize keeps the default size
+ */
+TEST_F(CalcLogicalAndTmpSizeTest, CalcLogicalAndTmpSize_ShouldKeepDefaultSize_WhenTileIsSmall) {
+  af::AscGraph graph("test");
+  std::shared_ptr<af::AscNode> node = BuildLogicalAndNode(graph, ge::DT_UINT8, af::Symbol(64));
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcLogicalAndTmpSize(*node);
   ASSERT_EQ(result.size(), 1);
   ASSERT_EQ(result[0]->size, af::Symbol(8192));
