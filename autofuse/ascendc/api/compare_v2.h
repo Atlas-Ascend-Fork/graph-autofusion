@@ -724,15 +724,14 @@ inline __aicore__ uint32_t Int64CompareAlignedBytes(uint32_t bytes) {
   return (bytes + ONE_BLK_SIZE - 1U) / ONE_BLK_SIZE * ONE_BLK_SIZE;
 }
 
-inline __aicore__ uint32_t Int64CompareTmpBytes(uint32_t repeat_times, uint32_t last_axis, bool is_eq_ne) {
+inline __aicore__ uint32_t Int64CompareTmpBytes(uint32_t repeat_times, bool is_eq_ne) {
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
   if (is_eq_ne) {
     // all_one_buf(ONE_REPEAT_BYTE_SIZE) + sub_res_buf 与 cast_res_buf 各 ONE_REPEAT_BYTE_SIZE * rt
     return ONE_REPEAT_BYTE_SIZE + 2U * ONE_REPEAT_BYTE_SIZE * repeat_times;
   }
-  const uint32_t aligned_cnt = last_axis < elem_in_one_repeat ? elem_in_one_repeat : last_axis;
-  const uint32_t quadruple = 4U * repeat_times * aligned_cnt;
-  const uint32_t dbl = 2U * repeat_times * aligned_cnt;
+  const uint32_t quadruple = 4U * repeat_times * elem_in_one_repeat;
+  const uint32_t dbl = 2U * repeat_times * elem_in_one_repeat;
   return Int64CompareAlignedBytes(quadruple * sizeof(uint16_t)) +
          Int64CompareAlignedBytes(quadruple * sizeof(uint16_t)) + Int64CompareAlignedBytes(dbl * sizeof(int32_t)) +
          Int64CompareAlignedBytes(dbl * sizeof(half)) + Int64CompareAlignedBytes(dbl * sizeof(half)) +
@@ -740,19 +739,18 @@ inline __aicore__ uint32_t Int64CompareTmpBytes(uint32_t repeat_times, uint32_t 
 }
 
 // 返回 tmp_buf 实际可用空间下本次调用最多能处理的行数；0 表示连 1 行都放不下。
-inline __aicore__ uint32_t Int64CompareMaxRepeats(uint32_t tmp_bytes, uint32_t repeat_times, uint32_t last_axis,
-                                                  bool is_eq_ne) {
+inline __aicore__ uint32_t Int64CompareMaxRepeats(uint32_t tmp_bytes, uint32_t repeat_times, bool is_eq_ne) {
   uint32_t hi = KernelUtils::Min(repeat_times, static_cast<uint32_t>(MAX_REPEAT_TIME));
   if (hi == 0U) {
     return 0U;
   }
-  if (Int64CompareTmpBytes(hi, last_axis, is_eq_ne) <= tmp_bytes) {
+  if (Int64CompareTmpBytes(hi, is_eq_ne) <= tmp_bytes) {
     return hi;
   }
   uint32_t lo = 0U;
   while (hi - lo > 1U) {
     const uint32_t mid = lo + (hi - lo) / 2U;
-    if (Int64CompareTmpBytes(mid, last_axis, is_eq_ne) <= tmp_bytes) {
+    if (Int64CompareTmpBytes(mid, is_eq_ne) <= tmp_bytes) {
       lo = mid;
     } else {
       hi = mid;
@@ -1046,10 +1044,10 @@ inline __aicore__ void CompareExtendInt64EqNe(const AscendC::LocalTensor<uint8_t
                                      output_last_dim_stride, tmp_buf, src1_is_one_block);
     return;
   }
-  const uint32_t max_rt = Int64CompareMaxRepeats(tmp_buf.GetSize(), repeat_times, last_axis, true);
+  const uint32_t max_rt = Int64CompareMaxRepeats(tmp_buf.GetSize(), repeat_times, true);
   if (max_rt == 0U) {
     KERNEL_LOG(KERNEL_ERROR, "tmp_buf is too small for int64 compare(EQ/NE): size=%u, need=%u for one repeat.",
-               tmp_buf.GetSize(), Int64CompareTmpBytes(1U, last_axis, true));
+               tmp_buf.GetSize(), Int64CompareTmpBytes(1U, true));
     ASSERT(false);
     return;
   }
@@ -1063,7 +1061,8 @@ inline __aicore__ void CompareExtendInt64EqNe(const AscendC::LocalTensor<uint8_t
   }
 }
 
-// Ordering 计算的中间缓冲布局：按 repeat_times × max(last_axis, elem_in_one_repeat) 切分 tmp_buf
+// Ordering 计算的中间缓冲布局：按 repeat_times × elem_in_one_repeat 切分 tmp_buf。last_axis 较大时沿 last_axis
+// 逐段处理，每行只用一个 repeat 的宽度；若按 last_axis 切分，单行需求会随行宽增长，放不进截顶后的 tmp_buf。
 struct Int64OrderingCtx {
   AscendC::LocalTensor<uint16_t> src0_bits;
   AscendC::LocalTensor<uint16_t> src1_bits;
@@ -1083,12 +1082,10 @@ struct Int64OrderingRowParams {
   uint8_t dst_repeat_stride;  // 输出张量的 repeat 步长，单位 block
 };
 
-inline __aicore__ Int64OrderingCtx MakeInt64OrderingCtx(AscendC::LocalTensor<uint8_t> &tmp_buf, uint32_t repeat_times,
-                                                        uint32_t last_axis) {
+inline __aicore__ Int64OrderingCtx MakeInt64OrderingCtx(AscendC::LocalTensor<uint8_t> &tmp_buf, uint32_t repeat_times) {
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
-  const uint32_t lanes = last_axis < elem_in_one_repeat ? elem_in_one_repeat : last_axis;
-  const uint32_t quadruple_cal_cnt = 4U * repeat_times * lanes;
-  const uint32_t double_cal_cnt = 2U * repeat_times * lanes;
+  const uint32_t quadruple_cal_cnt = 4U * repeat_times * elem_in_one_repeat;
+  const uint32_t double_cal_cnt = 2U * repeat_times * elem_in_one_repeat;
   Int64OrderingCtx ctx;
   uint32_t offset = 0U;
   ctx.src0_bits = KernelUtils::NewTensor<uint16_t>(tmp_buf, offset, quadruple_cal_cnt);
@@ -1212,7 +1209,7 @@ inline __aicore__ void CompareExtendInt64OrderingOnce(const AscendC::LocalTensor
   const uint8_t dst_repeat_stride = output_last_dim_stride / ONE_BLK_SIZE;  // 输出均为 uint8_t，无需乘类型大小
   const uint8_t src_repeat_stride = input_last_dim_stride * sizeof(int64_t) / ONE_BLK_SIZE;
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
-  Int64OrderingCtx ctx = MakeInt64OrderingCtx(tmp_buf, repeat_times, last_axis);
+  Int64OrderingCtx ctx = MakeInt64OrderingCtx(tmp_buf, repeat_times);
 
   if (last_axis < elem_in_one_repeat) {
     // 整行一次处理：中间缓冲按 ceil(mask/32) block 取步长；sign_res 累加与回写按 ceil(mask/16) block 取步长，
@@ -1309,10 +1306,10 @@ inline __aicore__ void CompareExtendInt64Ordering(const AscendC::LocalTensor<uin
                                          output_last_dim_stride, tmp_buf, src1_is_one_block);
     return;
   }
-  const uint32_t max_rt = Int64CompareMaxRepeats(tmp_buf.GetSize(), repeat_times, last_axis, false);
+  const uint32_t max_rt = Int64CompareMaxRepeats(tmp_buf.GetSize(), repeat_times, false);
   if (max_rt == 0U) {
     KERNEL_LOG(KERNEL_ERROR, "tmp_buf is too small for int64 compare(LT/LE/GT/GE): size=%u, need=%u for one repeat.",
-               tmp_buf.GetSize(), Int64CompareTmpBytes(1U, last_axis, false));
+               tmp_buf.GetSize(), Int64CompareTmpBytes(1U, false));
     ASSERT(false);
     return;
   }
@@ -1453,7 +1450,7 @@ inline __aicore__ void CompareExtend(const AscendC::LocalTensor<uint8_t> &dst, c
 
 // int64 数据与标量的大小比较（LT/LE/GT/GE）。src1 是调用方把标量复制满一个块后的单块数据源。
 // 数据按 32 个元素一行交给 CompareExtend（其内部按 tmp_buf 实际大小分批），不足一行的尾巴走逐元素比较。
-// tmp_buf 放不下 Int64CompareTmpBytes(1U, ONE_REPEAT_BYTE_SIZE / sizeof(int64_t), false) 时整体退化为逐元素比较。
+// tmp_buf 放不下 Int64CompareTmpBytes(1U, false) 时整体退化为逐元素比较。
 template <CMPMODE mode>
 inline __aicore__ void CompareScalarExtendInt64OrderingImpl(const AscendC::LocalTensor<uint8_t> &dst,
                                                             const AscendC::LocalTensor<int64_t> &src0,
@@ -1461,7 +1458,7 @@ inline __aicore__ void CompareScalarExtendInt64OrderingImpl(const AscendC::Local
                                                             const uint32_t cal_cnt,
                                                             AscendC::LocalTensor<uint8_t> &tmp_buf) {
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int64_t);
-  if (tmp_buf.GetSize() < Int64CompareTmpBytes(1U, elem_in_one_repeat, false)) {
+  if (tmp_buf.GetSize() < Int64CompareTmpBytes(1U, false)) {
     // 临时空间放不下一行向量处理的中间结果时，整体退化为逐元素比较
     CompareExtendInt64OrderingTail<mode>(dst, src0, src1, 1U, cal_cnt, cal_cnt, cal_cnt, tmp_buf, true);
     return;

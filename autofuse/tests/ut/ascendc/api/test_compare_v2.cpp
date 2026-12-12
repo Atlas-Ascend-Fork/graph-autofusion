@@ -525,6 +525,70 @@ class TestApiCompareV2UT : public testing::Test {
     AscendC::GmFree(y);
     AscendC::GmFree(exp);
   }
+
+  // int64 大小比较的宽行场景：host 侧给 int64 比较的 tmp 截顶在 65312 字节，而 Ordering 每行只按 32 个 lane 使用
+  // 中间缓冲。单 block src1 的整行（1 行 × 2288）与多行分批（60 行 × 48）两种形态下，按截顶值分配 tmp
+  // 都应算出正确结果。输出预填 2，用于识别没有写入的元素。
+  template <CMPMODE mode>
+  static void TensorCompareV2Int64WideRowTest(uint32_t first_axis, uint32_t row_size, bool src1_is_one_block,
+                                              uint32_t tmp_bytes) {
+    const uint32_t total_size = first_axis * row_size;
+    const int64_t scalar = 5;
+    int64_t *src0 = static_cast<int64_t *>(AscendC::GmAlloc(sizeof(int64_t) * total_size));
+    int64_t *src1 = static_cast<int64_t *>(AscendC::GmAlloc(sizeof(int64_t) * total_size));
+    uint8_t *y = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * total_size));
+    bool *exp = static_cast<bool *>(AscendC::GmAlloc(sizeof(bool) * total_size));
+    for (uint32_t i = 0; i < total_size; i++) {
+      src0[i] = static_cast<int64_t>(i) % 21 - 10;
+      src1[i] = (src1_is_one_block || i % 13 != 0) ? scalar : src0[i];
+    }
+    src0[0] = INT64_MIN;
+    src0[1] = INT64_MAX;
+    for (uint32_t i = 0; i < total_size; i++) {
+      exp[i] = Int64CompareExpect(mode, src0[i], src1[i]);
+      y[i] = 2;
+    }
+
+    auto kernel = [src0, src1, y, first_axis, row_size, total_size, src1_is_one_block, tmp_bytes] {
+      TPipe tpipe;
+      TBuf<TPosition::VECCALC> x1buf, x2buf, ybuf, tmp;
+      const uint32_t x2_size = src1_is_one_block ? ONE_BLK_SIZE : sizeof(int64_t) * total_size;
+      const uint32_t input_stride = src1_is_one_block ? 0U : row_size;
+      const uint32_t output_stride = src1_is_one_block ? 0U : AlignUp(row_size, ONE_BLK_SIZE);
+      const uint32_t y_size = src1_is_one_block ? total_size : first_axis * output_stride;
+      tpipe.InitBuffer(x1buf, sizeof(int64_t) * total_size);
+      tpipe.InitBuffer(x2buf, x2_size);
+      tpipe.InitBuffer(ybuf, sizeof(uint8_t) * AlignUp(y_size, ONE_BLK_SIZE));
+      tpipe.InitBuffer(tmp, tmp_bytes);
+
+      LocalTensor<int64_t> l_x1 = x1buf.Get<int64_t>();
+      LocalTensor<int64_t> l_x2 = x2buf.Get<int64_t>();
+      LocalTensor<uint8_t> l_y = ybuf.Get<uint8_t>();
+      LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
+
+      GmToUb(l_x1, src0, total_size);
+      GmToUb(l_x2, src1, static_cast<int>(x2_size / sizeof(int64_t)));
+      GmToUb(l_y, y, total_size);
+      CompareExtend<int64_t, mode>(l_y, l_x1, l_x2, first_axis, row_size, input_stride, output_stride, l_tmp, x2_size);
+      for (uint32_t row = 0; row < first_axis; row++) {
+        for (uint32_t i = 0; i < row_size; i++) {
+          y[row * row_size + i] = l_y.GetValue(row * output_stride + i);
+        }
+      }
+    };
+
+    // 调用kernel
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+
+    // 验证结果
+    EXPECT_EQ(Valid(y, exp, total_size), 0)
+        << "first_axis " << first_axis << " row_size " << row_size << " tmp_bytes " << tmp_bytes;
+    AscendC::GmFree(src0);
+    AscendC::GmFree(src1);
+    AscendC::GmFree(y);
+    AscendC::GmFree(exp);
+  }
 };
 
 // 场景1：GT-int32
@@ -758,6 +822,21 @@ TEST_F(TestApiCompareV2UT, CompareV2_OneBlockTail_int64_output_uint8) {
   TensorCompareV2OneBlockTailTest<CMPMODE::GE>(3, 12);
   TensorCompareV2OneBlockTailTest<CMPMODE::LE>(3, 12);
   TensorCompareV2OneBlockTailTest<CMPMODE::LT>(3, 12);
+}
+
+// 场景9：GT/GE/LE/LT-int64 宽行，tmp 取 host 侧对 int64 比较的截顶值（255 * 256 + 32 字节）。
+// 单 block src1 的整行（1 行 × 2288）按 last_axis 切分中间缓冲时放不下 1 行；多行（60 行 × 48）覆盖分批处理，
+// 行宽含整 repeat 段与余数段。
+TEST_F(TestApiCompareV2UT, CompareV2_GtGeLeLt_input_tensor_int64_wide_row) {
+  constexpr uint32_t kHostTmpCapBytes = 255U * ONE_REPEAT_BYTE_SIZE + ONE_BLK_SIZE;
+  TensorCompareV2Int64WideRowTest<CMPMODE::GT>(1U, 2288U, true, kHostTmpCapBytes);
+  TensorCompareV2Int64WideRowTest<CMPMODE::GE>(1U, 2288U, true, kHostTmpCapBytes);
+  TensorCompareV2Int64WideRowTest<CMPMODE::LE>(1U, 2288U, true, kHostTmpCapBytes);
+  TensorCompareV2Int64WideRowTest<CMPMODE::LT>(1U, 2288U, true, kHostTmpCapBytes);
+  TensorCompareV2Int64WideRowTest<CMPMODE::GT>(60U, 48U, false, kHostTmpCapBytes);
+  TensorCompareV2Int64WideRowTest<CMPMODE::GE>(60U, 48U, false, kHostTmpCapBytes);
+  TensorCompareV2Int64WideRowTest<CMPMODE::LE>(60U, 48U, false, kHostTmpCapBytes);
+  TensorCompareV2Int64WideRowTest<CMPMODE::LT>(60U, 48U, false, kHostTmpCapBytes);
 }
 
 /* End: 输入是tensor广播单block tensor的 compare 测试-------------------------- */
