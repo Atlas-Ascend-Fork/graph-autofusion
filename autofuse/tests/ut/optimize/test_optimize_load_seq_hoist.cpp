@@ -289,4 +289,129 @@ TEST(LoadSeqHoistTest, LoadOpSeqAdjustSkipsMultiLoopAxesGraph) {
   EXPECT_EQ(GetNodeNames(impl_graph), names_before);
 }
 
+// Load 与非 Load 节点共用队列的形态（内存分配后，与 GatherV2 + Abs + Mul 类图同构）：
+//   data_gather, data_indices -> gather(que_gather) --> add -> mul -> store -> output
+//   data_load_main -> load_main(que 0) -> broadcast --/      ↑
+//   data_load_abs  -> load_abs(que_abs) -> abs -> broadcast_abs --/
+// 规划期 gather 与 load_abs 的输出可落在同一队列上（两者的存活区间不重叠），load_abs 的消费者只有一个输入。
+// load_abs → abs → broadcast_abs 消费链（与 AddLoadChain 同构的引用传参模式）
+static void MakeLoadAbsBroadcastChain(af::AscGraph &graph, const SplitAxes &axes, const af::Expression &s1,
+                                      af::ascir_op::Broadcast &broadcast_abs) {
+  af::ascir_op::Load load_abs("load_abs");
+  AddLoadChain(graph, axes, "load_abs", 3, s1, load_abs);
+  af::ascir_op::Abs abs("abs");
+  abs.x = load_abs.y;
+  SetComputeAttr(abs, axes, s1, af::ComputeType::kComputeElewise, af::ComputeUnit::kUnitVector);
+  broadcast_abs.x = abs.y;
+  SetComputeAttr(broadcast_abs, axes, s1, af::ComputeType::kComputeBroadcast, af::ComputeUnit::kUnitVector);
+}
+
+// store → output 尾段
+static void MakeStoreOutput(af::AscGraph &graph, const SplitAxes &axes, const af::Expression &s1,
+                            af::ascir_op::Mul &mul) {
+  af::ascir_op::Store store("store");
+  store.x = mul.y;
+  SetComputeAttr(store, axes, s1, af::ComputeType::kComputeStore, af::ComputeUnit::kUnitMTE3);
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.y.dtype = af::DT_FLOAT16;
+  output.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  output.attr.api.type = af::ApiType::kAPITypeBuffer;
+  output.ir_attr.SetIndex(0);
+}
+
+af::AscGraph MakeLoadSharedQueueWithGatherGraph(const std::string &name, int64_t gather_que_id,
+                                                int64_t load_abs_que_id) {
+  af::AscGraph graph(name.c_str());
+  const auto s0 = graph.CreateSizeVar(8);
+  const auto s1 = graph.CreateSizeVar(1024);
+  const auto z0 = graph.CreateAxis("z0", s0);
+  const auto z1 = graph.CreateAxis("z1", s1);
+  const auto z0_block = graph.BlockSplit(z0.id).first;
+  const auto z1_block = graph.BlockSplit(z1.id).first;
+  const auto z1_tile = graph.TileSplit(z1.id).second;
+  const SplitAxes axes{{z0_block->id, z1_block->id, z1_tile->id}, {z1_block->id, z1_tile->id}, z1_tile->id};
+
+  af::ascir_op::Data data_gather("data_gather", graph);
+  data_gather.ir_attr.SetIndex(0);
+  data_gather.y.dtype = af::DT_FLOAT16;
+  data_gather.attr.api.type = af::ApiType::kAPITypeBuffer;
+  af::ascir_op::Data data_indices("data_indices", graph);
+  data_indices.ir_attr.SetIndex(1);
+  data_indices.y.dtype = af::DT_INT32;
+  data_indices.attr.api.type = af::ApiType::kAPITypeBuffer;
+
+  af::ascir_op::Gather gather("gather");
+  graph.AddNode(gather);
+  gather.x1 = data_gather.y;
+  gather.x2 = data_indices.y;
+  gather.ir_attr.SetAxis(0);
+  SetComputeAttr(gather, axes, s1, af::ComputeType::kComputeLoad, af::ComputeUnit::kUnitMTE2);
+
+  af::ascir_op::Load load_main("load_main");
+  AddLoadChain(graph, axes, "load_main", 2, s1, load_main);
+  af::ascir_op::Broadcast broadcast("broadcast");
+  broadcast.x = load_main.y;
+  SetComputeAttr(broadcast, axes, s1, af::ComputeType::kComputeBroadcast, af::ComputeUnit::kUnitVector);
+
+  af::ascir_op::Add add("add");
+  add.x1 = gather.y;
+  add.x2 = broadcast.y;
+  SetComputeAttr(add, axes, s1, af::ComputeType::kComputeElewise, af::ComputeUnit::kUnitVector);
+
+  af::ascir_op::Broadcast broadcast_abs("broadcast_abs");
+  MakeLoadAbsBroadcastChain(graph, axes, s1, broadcast_abs);
+
+  af::ascir_op::Mul mul("mul");
+  mul.x1 = add.y;
+  mul.x2 = broadcast_abs.y;
+  SetComputeAttr(mul, axes, s1, af::ComputeType::kComputeElewise, af::ComputeUnit::kUnitVector);
+
+  MakeStoreOutput(graph, axes, s1, mul);
+
+  // 内存分配后的形态：gather 的输出是队列张量（非 Load 节点），与 Load 一样带 que.id
+  auto gather_node = graph.FindNode("gather");
+  gather_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  gather_node->outputs[0].attr.que.id = gather_que_id;
+  graph.FindNode("load_main")->outputs[0].attr.que.id = 0;
+  graph.FindNode("load_abs")->outputs[0].attr.que.id = load_abs_que_id;
+  return graph;
+}
+
+// Load 与 Gather 的输出共用队列：前移 Load 会让两者的入队区间重叠，深度为 1 的 TQue 上连续两次入队，
+// 先入队的 buffer 无法释放（设备上 AllocTensor 死循环）。共复用判定须识别非 Load 节点的队列张量，不得前移。
+TEST(LoadSeqHoistTest, LoadOpSeqAdjustSkipsLoadSharingQueueWithNonLoadTensor) {
+  const int64_t shared_que_id = 1;
+  auto graph = MakeLoadSharedQueueWithGatherGraph("load_seq_shared_with_gather", shared_que_id, shared_que_id);
+  const auto names_before = GetNodeNames(graph);
+  ASSERT_LT(GetNodeIndex(names_before, "load_main"), GetNodeIndex(names_before, "add"));
+  ASSERT_LT(GetNodeIndex(names_before, "add"), GetNodeIndex(names_before, "load_abs"));
+
+  auto fused_scheduled_result = MakeFusedScheduledResult(graph);
+  Optimizer::ExecSeqAdvancedOfLoad(fused_scheduled_result);
+
+  auto &impl_graph = fused_scheduled_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
+  // load_abs 未被前移：仍位于 gather 的消费者之后，节点序保持建图原序
+  EXPECT_EQ(GetNodeNames(impl_graph), names_before);
+  EXPECT_GT(GetNodeIndex(names_before, "load_abs"), GetNodeIndex(names_before, "add"));
+}
+
+// 对照：Load 独占队列（Gather 的输出在别的队列上）时保持原有前移行为。
+TEST(LoadSeqHoistTest, LoadOpSeqAdjustMovesLoadWhoseQueueIsNotShared) {
+  auto graph = MakeLoadSharedQueueWithGatherGraph("load_seq_queue_not_shared", 2, 1);
+  const auto names_before = GetNodeNames(graph);
+  ASSERT_LT(GetNodeIndex(names_before, "load_main"), GetNodeIndex(names_before, "load_abs"));
+
+  auto fused_scheduled_result = MakeFusedScheduledResult(graph);
+  Optimizer::ExecSeqAdvancedOfLoad(fused_scheduled_result);
+
+  auto &impl_graph = fused_scheduled_result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
+  const auto names_after = GetNodeNames(impl_graph);
+  ASSERT_EQ(names_after.size(), names_before.size());
+  EXPECT_TRUE(std::is_permutation(names_after.begin(), names_after.end(), names_before.begin()));
+  // load_abs 被前移到首个 Load 之后、gather 的消费者之前
+  EXPECT_GT(GetNodeIndex(names_after, "load_abs"), GetNodeIndex(names_after, "load_main"));
+  EXPECT_LT(GetNodeIndex(names_after, "load_abs"), GetNodeIndex(names_after, "broadcast"));
+}
+
 }  // namespace optimize
