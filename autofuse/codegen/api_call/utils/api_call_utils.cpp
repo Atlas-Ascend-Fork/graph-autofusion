@@ -201,6 +201,21 @@ void SetDmaParams(const TPipe &tpipe, const DataCopyParams &data_copy_param, Dma
         tpipe.tiler.ActualSize(data_copy_param.gm_strides[block_count_idx] - data_copy_param.repeats[total_len - 1]);
     std::string dst_stride = copy_in ? dst_ub_stride : dst_gm_stride;
 
+    // 与表达式版 SetDmaParamsExpr 保持一致：store 源行距 < 块长（常量且严格小于）时会生成负 src_stride，
+    // 运行期按 uint32 下溢成巨大步长，导致 MTE 访问非法 GM 地址。此处改为按源行宽搬运、src_stride=0、
+    // 以目标行距-源行宽作 dst_stride 跨过行间空隙。
+    const auto &src_pitch_expr = data_copy_param.ub_strides[block_count_idx];
+    const auto &block_len_expr = data_copy_param.repeats[total_len - 1];
+    if (!copy_in && src_pitch_expr.IsConstExpr() && block_len_expr.IsConstExpr() &&
+        (af::SymbolicUtils::StaticCheckLt(src_pitch_expr, block_len_expr) == af::TriBool::kTrue)) {
+      GELOGI("[Codegen] split store(string): source row narrower than dst row, rewrite DMA params.");
+      dma_param.block_count = tpipe.tiler.ActualSize(data_copy_param.repeats[block_count_idx]);
+      dma_param.block_len = tpipe.tiler.ActualSize(src_pitch_expr);
+      dma_param.src_stride = "0";
+      dma_param.dst_stride = tpipe.tiler.ActualSize(data_copy_param.gm_strides[block_count_idx] - src_pitch_expr);
+      return;
+    }
+
     dma_param.block_count = tpipe.tiler.ActualSize(data_copy_param.repeats[block_count_idx]);
     dma_param.block_len = tpipe.tiler.ActualSize(data_copy_param.repeats[total_len - 1]);
     dma_param.src_stride = src_stride;
@@ -243,7 +258,29 @@ void SetDmaParamsExpr(const TPipe &tpipe, const DataCopyParams &data_copy_param,
     CombinedExpression dst_stride = copy_in ? dst_ub_stride : dst_gm_stride;
 
     dma_param.block_count = CombinedExpression(ExprItemFactory::ActualSize(data_copy_param.repeats[block_count_idx]));
-    dma_param.block_len = CombinedExpression(ExprItemFactory::ActualSize(data_copy_param.repeats[total_len - 1]));
+    CombinedExpression block_len =
+        CombinedExpression(ExprItemFactory::ActualSize(data_copy_param.repeats[total_len - 1]));
+    // Store 的源(UB)行可能比目的(GM)行窄（例如末维 concat 的分组 store）：
+    // 此时 src_stride = Size(ub_strides) - block_len 为负，传给运行期 uint32_t src_stride 会下溢成
+    // 巨大步长，导致 MTE 访问非法地址。改为按源行宽搬运，并用目的行距-源行宽作为 dst_stride 跨过行间空隙。
+    if (!copy_in) {
+      const auto &src_pitch_expr = data_copy_param.ub_strides[block_count_idx];
+      const auto &block_len_expr = data_copy_param.repeats[total_len - 1];
+      // 仅在两侧都是常量表达式、且确实“源行距 < 块长”时才改写，避免对 tile 轴/符号维误判而引入回归。
+      const bool src_narrower_than_block =
+          src_pitch_expr.IsConstExpr() && block_len_expr.IsConstExpr() &&
+          (af::SymbolicUtils::StaticCheckLt(src_pitch_expr, block_len_expr) == af::TriBool::kTrue);
+      if (src_narrower_than_block) {
+        GELOGI(
+            "[Codegen] split store: source row narrower than dst row, rewrite DMA params "
+            "(block_len=source pitch, src_stride=0, dst gap as dst_stride).");
+        block_len = CombinedExpression(ExprItemFactory::ActualSize(data_copy_param.ub_strides[block_count_idx]));
+        src_stride = CombinedExprFactory::Constant(0);
+        dst_stride = CombinedExprFactory::ActualSizeOfDiff(data_copy_param.gm_strides[block_count_idx],
+                                                           data_copy_param.ub_strides[block_count_idx]);
+      }
+    }
+    dma_param.block_len = block_len;
     dma_param.src_stride = src_stride;
     dma_param.dst_stride = dst_stride;
   }
