@@ -1,3 +1,11 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 /* Stable selected-object actions and navigation independent of the relation source. */
 let trackingSource=null,relationCursor=-1,contextActionStamp='',temporaryView=null;
 function traceSpec(){const local=selection?.kind==='local'?scopeLocalNodes.find(n=>n.id===selection.id):null,raw=local?.raw||(selection?.kind==='node'?(model?.[stage]?.nodes||[]).find(n=>String(n.id)===String(selection.id)):null);return relationFocus?{scopeId:relationFocus.scopeId,taskIds:[...relationFocus.taskIds]}:selection?.kind==='scope'?{scopeId:String(selection.id)}:displaySK(raw)?{scopeId:String(raw.scope_id)}:{stage:local?.stage||stage,nodeId:local?.rawId||(selection?.kind==='node'?String(selection.id):undefined)};}
