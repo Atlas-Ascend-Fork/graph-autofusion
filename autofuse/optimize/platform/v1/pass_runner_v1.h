@@ -20,6 +20,7 @@
 #include "optimize/graph_pass/scalar_to_1d_tensor.h"
 #include "optimize/graph_pass/scalar_broadcast_optimization.h"
 #include "optimize/graph_pass/expand_dims_for_all_reduce.h"
+#include "optimize/graph_pass/floor_div_operand_dtype_consistency_pass.h"
 #include "optimize/graph_pass/pow_equiv_substitution_pass.h"
 #include "optimize/graph_pass/masked_fill_input_reorder_pass.h"
 #include "optimize/graph_pass/compare_select_bit_mask_pass.h"
@@ -39,6 +40,7 @@ class PassRunnerV1 final : public BasePassRunner {
     this->RegisterPass<MaskedFillInputReorderPass>();
     this->RegisterPass<ExpandDimsForAllReducePass>();
     this->RegisterPass<CompareSelectBitMaskPass>();
+    this->RegisterPass<FloorDivOperandDtypeConsistencyPass>();
   }
 };
 }  // namespace optimize
