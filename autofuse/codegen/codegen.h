@@ -79,6 +79,10 @@ class Codegen {
                            const std::string &pgo_dir) const;
 
  private:
+  Status GenerateTilingForInductorImpl(const ::ascir::FusedScheduledResult &fused_schedule_result,
+                                       std::map<std::string, std::string> &tiling_file_name_to_content,
+                                       bool launch_decouple) const;
+
   TilingLib tiling_lib_;
   bool using_att_calc_qbt_size_;
   std::string soc_version_;

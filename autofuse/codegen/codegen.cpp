@@ -397,7 +397,7 @@ Status Codegen::Generate(const ascir::FusedScheduledResult &fused_schedule_resul
 
 // inductor路径仍返回单个host_tiling字符串，通过注释marker保留拆分边界
 Status Codegen::GenerateForInductor(const ascir::FusedScheduledResult &fused_schedule_result, CodegenResult &result,
-                                    bool launch_decouple) const {
+                                    bool launch_decouple) const try {
   GE_CHK_STATUS_RET(att::ValidateSocPerfEntry(), "Validate SoC performance target failed");
 #ifdef ENABLE_AUTOFUSE_MLIR
   const auto mlir_status = mlir::bridge::RunMlirCodegen(fused_schedule_result, mlir::bridge::MlirCallerScene::kInductor,
@@ -429,12 +429,13 @@ Status Codegen::GenerateForInductor(const ascir::FusedScheduledResult &fused_sch
     fallback.tiling_lib_.DisableInductorPgo();
     return fallback.GenerateForInductor(fused_schedule_result, result, launch_decouple);
   };
-  GE_CHK_STATUS_RET(GenerateKernel(fused_schedule_result, result.kernel, true, launch_decouple),
+  CodegenResult generated;
+  GE_CHK_STATUS_RET(GenerateKernel(fused_schedule_result, generated.kernel, true, launch_decouple),
                     "Codegen generate kernel failed");
-  result.tiling_data = GenerateTilingData(fused_schedule_result, true);
+  generated.tiling_data = GenerateTilingData(fused_schedule_result, true);
   std::map<std::string, std::string> tiling_file_name_to_content;
   const auto tiling_ret =
-      GenerateTilingForInductor(fused_schedule_result, tiling_file_name_to_content, launch_decouple);
+      GenerateTilingForInductorImpl(fused_schedule_result, tiling_file_name_to_content, launch_decouple);
   if (tiling_ret != af::SUCCESS) {
     if (generate_tiling_without_pgo() == af::SUCCESS) {
       return af::SUCCESS;
@@ -443,16 +444,26 @@ Status Codegen::GenerateForInductor(const ascir::FusedScheduledResult &fused_sch
   }
   const auto pgo_runner = tiling_file_name_to_content.find(kPgoRunnerIdentify);
   if (pgo_runner != tiling_file_name_to_content.end()) {
-    GE_CHK_BOOL_RET_STATUS(!pgo_runner->second.empty() && !result.kernel.empty(), af::FAILED,
+    GE_CHK_BOOL_RET_STATUS(!pgo_runner->second.empty() && !generated.kernel.empty(), af::FAILED,
                            "Inductor PGO runner or device source is empty");
-    tiling_file_name_to_content[kPgoDeviceSourceIdentify] = result.kernel;
+    tiling_file_name_to_content[kPgoDeviceSourceIdentify] = generated.kernel;
   }
-  GE_CHK_STATUS_RET(CombineTilingsWithSplitMarkers(tiling_file_name_to_content, result.tiling));
+  generated.tiling = result.tiling;
+  GE_CHK_STATUS_RET(CombineTilingsWithSplitMarkers(tiling_file_name_to_content, generated.tiling));
+  result.kernel.swap(generated.kernel);
+  result.tiling_data.swap(generated.tiling_data);
+  result.tiling.swap(generated.tiling);
   return af::SUCCESS;
+} catch (const TilingArtifactError &error) {
+  GELOGE(af::FAILED, "Inductor codegen failed to generate source or headers: %s", error.what());
+  return af::FAILED;
+} catch (const std::ios_base::failure &error) {
+  GELOGE(af::FAILED, "Inductor codegen failed to generate source or headers: %s", error.what());
+  return af::FAILED;
 }
 
 Status Codegen::Generate(const std::map<std::string, std::string> &shape_info,
-                         const ascir::FusedScheduledResult &fused_schedule_result, CodegenResult &result) const {
+                         const ascir::FusedScheduledResult &fused_schedule_result, CodegenResult &result) const try {
   GE_CHK_STATUS_RET(att::ValidateSocPerfEntry(), "Validate SoC performance target failed");
 #ifdef ENABLE_AUTOFUSE_MLIR
   const auto mlir_status = mlir::bridge::RunMlirCodegen(
@@ -462,13 +473,23 @@ Status Codegen::Generate(const std::map<std::string, std::string> &shape_info,
     return mlir_status == mlir::bridge::MlirCodegenStatus::kSucceeded ? af::SUCCESS : af::FAILED;
   }
 #endif
-  GE_CHK_STATUS_RET(GenerateKernel(fused_schedule_result, result.kernel, false), "Codegen generate kernel failed");
-  result.tiling_data = GenerateTilingData(fused_schedule_result, false);
+  CodegenResult generated;
+  GE_CHK_STATUS_RET(GenerateKernel(fused_schedule_result, generated.kernel, false), "Codegen generate kernel failed");
+  generated.tiling_data = GenerateTilingData(fused_schedule_result, false);
   std::map<std::string, std::string> tiling_file_name_to_content;
   GE_CHK_STATUS_RET(GenerateTiling(fused_schedule_result, shape_info, "", "0", tiling_file_name_to_content));
-  GE_CHK_STATUS_RET(CombineTilings(tiling_file_name_to_content, result.tiling));
-
+  generated.tiling = result.tiling;
+  GE_CHK_STATUS_RET(CombineTilings(tiling_file_name_to_content, generated.tiling));
+  result.kernel.swap(generated.kernel);
+  result.tiling_data.swap(generated.tiling_data);
+  result.tiling.swap(generated.tiling);
   return af::SUCCESS;
+} catch (const TilingArtifactError &error) {
+  GELOGE(af::FAILED, "Codegen failed to generate source or headers: %s", error.what());
+  return af::FAILED;
+} catch (const std::ios_base::failure &error) {
+  GELOGE(af::FAILED, "Codegen failed to generate source or headers: %s", error.what());
+  return af::FAILED;
 }
 
 std::string Codegen::GenerateTilingData(const ascir::FusedScheduledResult &fused_schedule_result,
@@ -487,20 +508,35 @@ std::string Codegen::GenerateTilingData(const ascir::FusedScheduledResult &fused
 
 Status Codegen::GenerateTilingForInductor(const ascir::FusedScheduledResult &fused_schedule_result,
                                           std::map<std::string, std::string> &tiling_file_name_to_content,
-                                          bool launch_decouple) const {
+                                          bool launch_decouple) const try {
+  return GenerateTilingForInductorImpl(fused_schedule_result, tiling_file_name_to_content, launch_decouple);
+} catch (const TilingArtifactError &error) {
+  GELOGE(af::FAILED, "Inductor tiling failed to generate source or headers: %s", error.what());
+  return af::FAILED;
+} catch (const std::ios_base::failure &error) {
+  GELOGE(af::FAILED, "Inductor tiling failed to generate source or headers: %s", error.what());
+  return af::FAILED;
+}
+
+Status Codegen::GenerateTilingForInductorImpl(const ascir::FusedScheduledResult &fused_schedule_result,
+                                              std::map<std::string, std::string> &tiling_file_name_to_content,
+                                              bool launch_decouple) const {
   GE_CHK_STATUS_RET(att::ValidateSocPerfEntry(), "Validate SoC performance target failed");
-  tiling_file_name_to_content = this->tiling_lib_.GenerateForInductor(fused_schedule_result, launch_decouple);
-  for (const auto &pair : tiling_file_name_to_content) {
+  auto generated = tiling_lib_.GenerateForInductor(fused_schedule_result, launch_decouple);
+  for (const auto &pair : generated) {
     GE_CHK_BOOL_RET_STATUS(pair.second != ascgen_utils::INVALID_TILING, af::FAILED, "tilings(%s) is invalid",
                            pair.second.c_str());
   }
+  tiling_file_name_to_content.swap(generated);
   return af::SUCCESS;
 }
 
 std::map<std::string, std::string> Codegen::GenerateTilingForInductor(
     const ascir::FusedScheduledResult &fused_schedule_result, bool launch_decouple) const {
   std::map<std::string, std::string> tiling_file_name_to_content;
-  (void)GenerateTilingForInductor(fused_schedule_result, tiling_file_name_to_content, launch_decouple);
+  if (GenerateTilingForInductor(fused_schedule_result, tiling_file_name_to_content, launch_decouple) != af::SUCCESS) {
+    return {{kTilingDefAndConstIdentify, ascgen_utils::INVALID_TILING}};
+  }
   return tiling_file_name_to_content;
 }
 
@@ -515,15 +551,21 @@ Status Codegen::GenerateTiling(const ascir::FusedScheduledResult &fused_schedule
                                const std::map<std::string, std::string> &shape_info, const std::string &pgo_dir,
                                const std::string &core_num,
                                std::map<std::string, std::string> &tiling_file_name_to_content,
-                               uint32_t aicore_num) const {
+                               uint32_t aicore_num) const try {
   GE_CHK_STATUS_RET(att::ValidateSocPerfEntry(), "Validate SoC performance target failed");
-  tiling_file_name_to_content =
-      this->tiling_lib_.Generate(fused_schedule_result, shape_info, pgo_dir, core_num, aicore_num);
-  for (const auto &pair : tiling_file_name_to_content) {
+  auto generated = tiling_lib_.Generate(fused_schedule_result, shape_info, pgo_dir, core_num, aicore_num);
+  for (const auto &pair : generated) {
     GE_CHK_BOOL_RET_STATUS(pair.second != ascgen_utils::INVALID_TILING, af::FAILED, "tilings(%s) is invalid",
                            pair.second.c_str());
   }
+  tiling_file_name_to_content.swap(generated);
   return af::SUCCESS;
+} catch (const TilingArtifactError &error) {
+  GELOGE(af::FAILED, "Tiling failed to generate source or headers: %s", error.what());
+  return af::FAILED;
+} catch (const std::ios_base::failure &error) {
+  GELOGE(af::FAILED, "Tiling failed to generate source or headers: %s", error.what());
+  return af::FAILED;
 }
 
 std::map<std::string, std::string> Codegen::GenerateTiling(const ascir::FusedScheduledResult &fused_schedule_result,
@@ -531,7 +573,10 @@ std::map<std::string, std::string> Codegen::GenerateTiling(const ascir::FusedSch
                                                            const std::string &pgo_dir,
                                                            const std::string &core_num) const {
   std::map<std::string, std::string> tiling_file_name_to_content;
-  (void)GenerateTiling(fused_schedule_result, shape_info, pgo_dir, core_num, tiling_file_name_to_content);
+  if (GenerateTiling(fused_schedule_result, shape_info, pgo_dir, core_num, tiling_file_name_to_content) !=
+      af::SUCCESS) {
+    return {{kTilingDefAndConstIdentify, ascgen_utils::INVALID_TILING}};
+  }
   return tiling_file_name_to_content;
 }
 

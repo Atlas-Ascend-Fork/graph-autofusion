@@ -301,6 +301,20 @@ TEST_F(CommonUtilsTest, TemplateSemanticNameUsesSuccessTransformSource) {
   EXPECT_EQ(GetTemplateSemanticName(graph), "Pointwise/Common+NDDMA.Slice+NDDMA.Broadcast");
 }
 
+TEST_F(CommonUtilsTest, NullSemanticObservationDoesNotFailBusiness) {
+  af::AscGraph graph("semantic_write_failure");
+  Load load("load");
+  const auto node = graph.AddNode(load);
+  ASSERT_NE(node, nullptr);
+  const auto name_before = GetTemplateSemanticName(graph);
+
+  // A null node deterministically takes the warning path in each setter.
+  EXPECT_EQ(SetTemplateSemanticRole(nullptr, "Inline"), af::SUCCESS);
+  EXPECT_EQ(SetTemplateSemanticTransform(nullptr, "Broadcast"), af::SUCCESS);
+  EXPECT_EQ(graph.FindNode("load"), node);
+  EXPECT_EQ(GetTemplateSemanticName(graph), name_before);
+}
+
 TEST_F(CommonUtilsTest, TemplateSemanticNameUsesGraphSemanticTag) {
   af::AscGraph graph("semantic_tag_graph");
   af::ascir_op::Load load_op("load");

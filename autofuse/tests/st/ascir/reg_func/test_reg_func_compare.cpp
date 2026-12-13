@@ -620,7 +620,7 @@ TEST_F(CalcCompareTmpSizeTest, CalcGtTmpSizeInt32_ShouldReturnCorrectSize_WhenNo
 /**
  * @tc.name:CalcGtTmpSizeInt64_ShouldReturnCorrectSize_WhenNodelsValid
  * @tc.number: CalcGtTmpSizeInt64_Test_001
- * @tc.desc: int64 GT/GE/LE/LT 的 tmp 为 40 * rows * Align(last_axis, 32)
+ * @tc.desc: int64 GT/GE/LE/LT 的 tmp 为 1280 * rows，每行固定按 32 个 lane 切分，与 last_axis 无关
  */
 TEST_F(CalcCompareTmpSizeTest, CalcGtTmpSizeInt64_ShouldReturnCorrectSize_WhenNodelsValid) {
   af::AscGraph graph("test");
@@ -630,7 +630,7 @@ TEST_F(CalcCompareTmpSizeTest, CalcGtTmpSizeInt64_ShouldReturnCorrectSize_WhenNo
   auto node = CreateCompareTestNode<af::ascir_op::Gt>(graph, s0, s1, ge::DT_INT64, false);
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcGtTmpSize(*node);
   ASSERT_EQ(result.size(), 1);
-  ASSERT_EQ(result[0]->size, sym::Min(sym::Align(s1, 32) * s0 * af::Symbol(8) * af::Symbol(5), MAX_TMP_BUFFER_SIZE));
+  ASSERT_EQ(result[0]->size, sym::Min(af::Symbol(1280) * s0, MAX_TMP_BUFFER_SIZE));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 }  // namespace ascir

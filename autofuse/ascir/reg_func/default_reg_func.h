@@ -38,6 +38,7 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcIsnanTmpSize(const AscNode &node);
 std::vector<std::unique_ptr<TmpBufDesc>> CalcIsInfTmpSize(const AscNode &node);
 std::vector<std::unique_ptr<TmpBufDesc>> CalcLeTmpSize(const AscNode &node);
 std::vector<std::unique_ptr<TmpBufDesc>> CalcLogicalAndTmpSize(const AscNode &node);
+std::vector<std::unique_ptr<TmpBufDesc>> CalcLogicalCommonTmpSize(const AscNode &node);
 std::vector<std::unique_ptr<TmpBufDesc>> CalcLtTmpSize(const AscNode &node);
 std::vector<std::unique_ptr<TmpBufDesc>> CalcNeTmpSize(const AscNode &node);
 std::vector<std::unique_ptr<TmpBufDesc>> CalcPowTmpSize(const AscNode &node);

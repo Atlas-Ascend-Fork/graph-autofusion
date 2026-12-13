@@ -28,6 +28,9 @@ const auto kInitB = CreateExpr(1U);
 const auto kTempBufSize = CreateExpr(8192U);
 const auto kBlkSize = CreateExpr(32U);
 const auto kMaxRepeatTime = CreateExpr(255U);
+// LogicalAnd/LogicalOr 的 tmp 按 tile 大小分配时受 GetTmpBuffer 上限（255 * 256 + 32 字节）约束，
+// OtherTypeLogicalCommon 把它分成两个 half 缓冲并对齐到 repeat，单个 tile 一次最多处理 127 * 128 个元素
+const auto kLogicalMaxRepeatSize = CreateExpr(127U * 128U);
 const auto kSymOne = CreateExpr(1U);
 const auto kSymTwo = CreateExpr(2U);
 const auto kSymThree = CreateExpr(3U);

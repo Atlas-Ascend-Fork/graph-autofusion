@@ -12,7 +12,7 @@
 namespace af {
 namespace ascir {
 std::vector<std::unique_ptr<TmpBufDesc>> CalcLogicalAndTmpSize(const AscNode &node) {
-  return CalcDefaultTmpSize(node);
+  return CalcLogicalCommonTmpSize(node);
 }
 }  // namespace ascir
 }  // namespace af

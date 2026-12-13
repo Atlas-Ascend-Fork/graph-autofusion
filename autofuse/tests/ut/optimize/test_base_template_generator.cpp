@@ -8,6 +8,9 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <map>
+#include <set>
+
 #include "gtest/gtest.h"
 
 #include "ascendc_ir.h"
@@ -15,6 +18,8 @@
 #include "ascir_utils.h"
 
 #include "platform/common/base_template_generator.h"
+#include "platform/v1/template_generator_v1.h"
+#include "v35/optimize/template_generator_v2.h"
 
 namespace optimize {
 namespace {
@@ -27,7 +32,33 @@ class BaseTemplateGeneratorGenModeTest : public ::testing::Test {
   void SetUp() override {}
   void TearDown() override {}
 };
+
+template <typename Generator>
+class InspectableTemplateGenerator : public Generator {
+ public:
+  void CheckDeclarations(const std::map<std::string, ascgen_utils::template_semantic::Source> &expected) const {
+    const auto &registrations = this->GetRegisteredStrategies();
+    ASSERT_EQ(registrations.size(), expected.size());
+    std::set<std::string> seen;
+    for (const auto &registration : registrations) {
+      ASSERT_NE(registration.first, nullptr);
+      const auto name = registration.first->GenName("base");
+      const auto it = expected.find(name);
+      ASSERT_NE(it, expected.end()) << name;
+      EXPECT_TRUE(seen.insert(name).second) << name;
+      EXPECT_EQ(registration.second, it->second) << name;
+    }
+  }
+};
 }  // namespace
+
+TEST_F(BaseTemplateGeneratorGenModeTest, RegisteredStrategiesHaveExplicitSemanticPolicies) {
+  InspectableTemplateGenerator<TemplateGeneratorV1> v1;
+  InspectableTemplateGenerator<TemplateGeneratorV2> v2;
+  using Source = ascgen_utils::template_semantic::Source;
+  v1.CheckDeclarations({{"base_unaligned", Source::kInherit}, {"base_inline", Source::kAtSelection}});
+  v2.CheckDeclarations({{"base_nddma", Source::kAtSelection}, {"base_load_to_nddma", Source::kAtSelection}});
+}
 
 TEST_F(BaseTemplateGeneratorGenModeTest, GetBasedCasesByGenMode_ShouldReturnTilingCases_WhenModeIsBaseCase) {
   BaseTemplateGenerator generator;

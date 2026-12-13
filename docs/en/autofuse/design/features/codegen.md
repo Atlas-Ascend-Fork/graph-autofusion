@@ -420,7 +420,7 @@ This mechanism also supports kernel generation for the CV-UB fusion scenario.
 
 ### 6.7 Semantic Naming Requirements for New Templates
 
-New templates, implementation strategies, API selection or fallback branches, and naming-related changes to grouping, graph rewrites, or reuse mappings must adapt `semantic_name`. If only tile size, core count, dtype, or buffer count changes without changing the implementation category, explain why the existing name still applies; do not create categories for numeric combinations.
+When adding a template or strategy, changing an existing implementation branch or API feature, rebinding or removing an ASCIR binding to a regular API or MicroAPI, changing a fallback path, or changing naming-related grouping, graph rewrites, or reuse mappings, verify and update `semantic_name` and `name_status` as needed in the same PR.
 
 The format below uses brackets for optional parts, `|` between API features, and `+` between successful transformations:
 
@@ -440,11 +440,15 @@ IndirectLoad/SIMT@Strided#Offset32
 - **Uncertainty**: Use a parent name or `Adaptive` only for stated conditions such as an unresolved runtime branch or missing final API information in standalone `GenerateTiling`, with corresponding tests. Report non-unique identity matches as `ambiguous` and missing information as `unavailable`; default parent names or `Adaptive` must not hide missing integration.
 - **Behavior and performance**: Observation must not change public ABI, tiling/cache data, candidate selection, or real solver exceptions; diagnostic failures only disable or degrade observation. With INFO disabled, avoid added diagnostic string and snapshot-container construction. Do not add solving, graph scans, IO, or kernel launches. Retain existing functional, compilation, tiling, and kernel performance gates without relaxing thresholds. Measure performance with INFO disabled and report observation overhead separately with INFO enabled; explicitly list checks not run.
 
-The design and PR description for a new template or branch must state its category or inheritance rationale, actual collection points and copy/invalidation/fallback timing, complete identity and reuse handling, uncertainty states, test entry points, actual branches, expected names, and code/artifact versions. Explain items that do not apply.
+The design and PR description must state the trigger conditions, actual implementation or API, category or inheritance rationale, collection points and copy/invalidation/fallback timing, candidate identity and reuse handling, expected `semantic_name` and `name_status`, test entry points, and code/artifact versions. Explain items that do not apply.
 
-Reuse existing UT and backend/generated-code execution tests to verify the correspondence between actual APIs or branches, complete identity, names, and states; non-empty strings or file existence alone are insufficient. Cover boundaries affected by the change: copying, failure, fallback, multiple groups/reuse (including equal group IDs across graphs/results), multiple subcases for one key, cache/PGO, INFO disabled, and diagnostic failures. Record naming integration, device execution, accuracy, and performance separately; TopN candidate coverage does not establish device execution or accuracy.
+- **Added or changed implementation.** Reuse or extend existing UT/ST and generated-code execution tests with inputs that exercise the changed branch. Assert the actual API or implementation feature together with the final name and status for the same candidate.
+- **Removed branch or binding.** Use inputs that used to select the branch to check the result after removal. If an implementation is available, assert the actual replacement or fallback and its semantics. If the path is now unsupported, assert the expected failure. If the candidate still exists and the schema calls for an unavailable name, check for `unavailable`.
+- **Parameter changes.** If a change only affects tile size, core count, dtype, or buffer count and the implementation category is unchanged, explain in the PR why the existing name still applies and cite a test covering that path. Parameter combinations can retain the existing implementation category and share a regression case.
 
-These are development and review requirements. Automatic CI checks linking template registrations to naming tests remain to be implemented. Do not maintain a duplicate full template inventory or claim that current CI automatically rejects every omission.
+Cover the boundaries affected by the change: copying, failure, fallback, multiple groups/reuse (including equal group IDs across graphs/results), multiple subcases for one key, cache/PGO, INFO disabled, and diagnostic failures. Record naming integration, device execution, accuracy, and performance separately. TopN candidate coverage establishes candidate generation.
+
+Before merging, reviewers must verify that the test exercises the changed path and that the implementation and final semantic assertions refer to the same candidate. Supply missing branch evidence or final semantic assertions before merging. Existing CI runs the regression tests that are already integrated. Automated checks for semantic omissions across all template branches remain pending.
 
 ## 7. Key File Index
 

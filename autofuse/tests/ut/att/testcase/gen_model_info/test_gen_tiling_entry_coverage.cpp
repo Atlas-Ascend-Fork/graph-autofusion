@@ -107,8 +107,9 @@ TEST_F(GenTilingEntryCoverageTest, InvalidDurationFallsBackToUnprofiledGenerated
   const auto schedules = Schedule(graph);
   std::map<std::string, std::string> options{
       {kGenConfigType, "HighPerf"}, {kTilingDataTypeName, "EntryTilingData"}, {kDurationLevelName, "invalid"}};
-  std::map<std::string, std::string> generated;
+  std::map<std::string, std::string> generated{{"existing", "previous contents"}};
   ASSERT_TRUE(GenTilingImplAutoFuseV3("Entry", schedules, options, generated, false));
+  EXPECT_EQ(generated.at("existing"), "previous contents");
   ASSERT_NE(generated.find(kTilingHeadIdentify), generated.end());
   for (const auto &entry : generated) {
     EXPECT_EQ(entry.second.find("namespace duration_utils"), std::string::npos);
@@ -157,6 +158,19 @@ TEST_F(GenTilingEntryCoverageTest, HighPerfRejectsPgoBeforeGeneratingCode) {
   EXPECT_TRUE(generated.empty());
 }
 
+TEST_F(GenTilingEntryCoverageTest, TailFailureDoesNotPublishPartialSources) {
+  auto graph = MakeGraph();
+  auto schedules = Schedule(graph);
+  auto &groups = schedules.node_idx_to_scheduled_results[0][0].schedule_groups;
+  groups.push_back(groups.front());
+  setenv("AUTOFUSE_DFX_FLAGS", "--force_schedule_result=1", 1);
+  std::map<std::string, std::string> options{{kGenConfigType, "HighPerf"}, {kTilingDataTypeName, "EntryTilingData"}};
+  std::map<std::string, std::string> generated{{"existing", "previous contents"}};
+  const auto original = generated;
+  EXPECT_FALSE(GenTilingImplAutoFuseV3("Entry", schedules, options, generated, false));
+  EXPECT_EQ(generated, original);
+}
+
 TEST_F(GenTilingEntryCoverageTest, HighPerfWithoutPgoGeneratesCode) {
   auto graph = MakeGraph();
   const auto schedules = Schedule(graph);
@@ -178,6 +192,22 @@ TEST_F(GenTilingEntryCoverageTest, ConvertsMissingWorkspaceOutputExceptionToFail
   std::map<std::string, std::string> options{{kGenConfigType, "HighPerf"}};
   EXPECT_FALSE(GenTilingImpl("MissingOutput", {graph}, options));
   EXPECT_EQ(kg_duration_level, 0U);
+}
+
+TEST_F(GenTilingEntryCoverageTest, AutofuseEntryDoesNotPropagateInvalidWorkspaceException) {
+  auto graph = MakeGraph();
+  af::Operator workspace("missing_output", "Workspace");
+  const auto node = graph.AddNode(workspace);
+  ASSERT_NE(node, nullptr);
+  ASSERT_TRUE(node->outputs().empty());
+  const auto schedules = Schedule(graph);
+  std::map<std::string, std::string> options{{kGenConfigType, "HighPerf"}, {kTilingDataTypeName, "EntryTilingData"}};
+  std::map<std::string, std::string> generated{{"existing", "previous contents"}};
+  const auto original = generated;
+  bool success = true;
+  EXPECT_NO_THROW(success = GenTilingImplAutoFuseV3("MissingOutput", schedules, options, generated, false));
+  EXPECT_FALSE(success);
+  EXPECT_EQ(generated, original);
 }
 }  // namespace
 }  // namespace att

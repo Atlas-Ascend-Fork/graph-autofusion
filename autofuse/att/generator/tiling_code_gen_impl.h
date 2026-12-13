@@ -29,6 +29,9 @@
 #include "cache/group_level_cache_gen.h"
 
 namespace att {
+struct TilingArtifactError {
+  const char *reason;
+};
 struct GenTilingTailImplExtParams {
   std::unordered_map<std::string, std::string> cache_reuse_info = {};
   VarRelations var_relations = {};

@@ -124,6 +124,17 @@ bool UnalignedTemplate::HasBadNodeInStoreDomain(const af::AscGraph &graph) {
   return false;
 }
 
+// 手工注释：这种方式不能存在R轴切分，因为RA一起切会两层循环无法removepad后直接合并。
+// 考虑已经排除了ws存在的场景，所以R轴分核不会触发。
+// 普通双切分模板由于在reduce后接brc或者多输入节点时会切ws，所以也会被过滤掉，只剩下重计算模板会有R轴切分情况了，故排除。
+bool UnalignedTemplate::IsNormRecomputeTemplate(const af::AscGraph &graph) {
+  const bool is_norm_recompute = graph.GetName().find(kNormRecomputeNameSuffix) != std::string::npos;
+  if (is_norm_recompute) {
+    GELOGI("Graph[%s] belongs to NormRecompute template, skip unaligned template.", graph.GetName().c_str());
+  }
+  return is_norm_recompute;
+}
+
 Status UnalignedTemplate::UnAlignVectorizedStrides(const af::AscNodePtr &node) {
   GELOGD("Calc un-alignment vectorized strides for node: %s[%s]", node->GetTypePtr(), node->GetNamePtr());
   for (const auto &output_attr : node->outputs()) {
@@ -217,7 +228,7 @@ bool UnalignedTemplate::HasSharedUnalignConflict(const af::AscGraph &graph) {
 af::Status UnalignedTemplate::Generate(const af::AscGraph &origin_graph,
                                        [[maybe_unused]] const af::AscGraph &based_case, af::AscGraph &new_case) {
   if (!ScheduleUtils::NotNeedAlignVectorStride(origin_graph) || HasSharedUnalignConflict(origin_graph) ||
-      HasBadNodeInStoreDomain(origin_graph)) {
+      HasBadNodeInStoreDomain(origin_graph) || IsNormRecomputeTemplate(origin_graph)) {
     GELOGD("No need to generate unaligned template for TilingCase: %s", origin_graph.GetName().c_str());
     return af::FAILED;
   }

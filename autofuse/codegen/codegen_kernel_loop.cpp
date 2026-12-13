@@ -2534,13 +2534,17 @@ af::Status ApiCall::RegisterBasicDumpParam(const std::string &api_name,
   return af::SUCCESS;
 }
 
+// Semantic features refine names; their write failures remain warnings.
 af::Status ApiCall::SetSemanticFeature(const std::string &semantic_feature) const {
-  GE_ASSERT_NOTNULL(this->node);
-  auto api_param = CodegenApiParam::TryGetNodeApiParam(this->node);
-  if (api_param == nullptr) {
-    return af::SUCCESS;
+  try {
+    auto api_param = node == nullptr ? nullptr : CodegenApiParam::TryGetNodeApiParam(node);
+    if (api_param != nullptr) {
+      api_param->semantic_feature = semantic_feature;
+      return af::SUCCESS;
+    }
+  } catch (...) {
   }
-  api_param->semantic_feature = semantic_feature;
+  GELOGW("Set template semantic feature failed");
   return af::SUCCESS;
 }
 

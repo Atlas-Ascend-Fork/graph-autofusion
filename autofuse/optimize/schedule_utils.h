@@ -29,6 +29,7 @@ struct LoopGroup {
   int64_t loop_axis = af::kIdNone;  // 组内统一的循环轴ID
   std::vector<af::Node *> nodes;    // 组内节点，首个节点为该组的扩散种子
 };
+inline constexpr char kNormRecomputeNameSuffix[] = "_norm_recompute";
 
 class ScheduleUtils {
  public:

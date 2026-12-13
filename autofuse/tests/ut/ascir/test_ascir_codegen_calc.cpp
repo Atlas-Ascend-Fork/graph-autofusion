@@ -639,8 +639,8 @@ TEST_F(AscIrCodegenCalcTest, CalcTmpBufSize_Int64CompareWithDegenerateVectorized
   ASSERT_NE(bufs[0], nullptr);
   int64_t size_bytes = -1;
   ASSERT_TRUE(bufs[0]->size.Simplify().GetConstValue(size_bytes));
-  // rows = repeats[z0] * repeats[z1] * repeats[z2] = 1 * 10 * 2 = 20；末轴 Align(23, 32) = 32
-  // 需求 = 40 * rows * Align(last_axis, 32) = 40 * 20 * 32 = 25600，旧公式会得到 0
+  // rows = repeats[z0] * repeats[z1] * repeats[z2] = 1 * 10 * 2 = 20；每行固定按 32 个 lane 切分
+  // 需求 = 1280 * rows = 1280 * 20 = 25600，旧公式会得到 0
   EXPECT_EQ(size_bytes, 40 * 20 * 32);
 }
 

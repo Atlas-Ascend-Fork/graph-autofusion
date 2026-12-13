@@ -184,6 +184,66 @@ TEST(TestApiCast, Int64ToHalfWithPaddedLastDim) {
   }
 }
 
+TEST(TestApiCast, Uint8ToInt8WithPaddedLastDimWrap) {
+  constexpr int first_dim = 2;
+  constexpr int last_dim = 6;
+  constexpr int input_last_dim_stride = ONE_BLK_SIZE / sizeof(uint8_t);
+  constexpr int output_last_dim_stride = ONE_BLK_SIZE / sizeof(int8_t);
+  constexpr uint8_t kSrc[last_dim] = {0U, 1U, 127U, 128U, 254U, 255U};
+  auto *x = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * first_dim * input_last_dim_stride));
+  auto *y = static_cast<int8_t *>(AscendC::GmAlloc(sizeof(int8_t) * first_dim * output_last_dim_stride));
+
+  for (int row = 0; row < first_dim; ++row) {
+    for (int column = 0; column < last_dim; ++column) {
+      x[row * input_last_dim_stride + column] = kSrc[column];
+    }
+  }
+
+  auto kernel = [](uint8_t *input, int8_t *output) {
+    CastExtendWithMaskModeCalc<uint8_t, int8_t>(input, output, first_dim, last_dim, input_last_dim_stride,
+                                                output_last_dim_stride);
+  };
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1, x, y);
+
+  // uint8 -> int8 是位等价（补码回绕），不是饱和：254->-2、255->-1、128->-128。
+  for (int row = 0; row < first_dim; ++row) {
+    for (int column = 0; column < last_dim; ++column) {
+      EXPECT_EQ(y[row * output_last_dim_stride + column], static_cast<int8_t>(kSrc[column]));
+    }
+  }
+}
+
+TEST(TestApiCast, Bfloat16ToInt32WithPaddedLastDim) {
+  constexpr int first_dim = 2;
+  constexpr int last_dim = 6;
+  constexpr int input_last_dim_stride = ONE_BLK_SIZE / sizeof(bfloat16_t);
+  constexpr int output_last_dim_stride = ONE_BLK_SIZE / sizeof(int32_t);
+  constexpr float kSrc[last_dim] = {-2.0F, -1.0F, 0.0F, 1.0F, 1.5F, 2.0F};
+  auto *x = static_cast<bfloat16_t *>(AscendC::GmAlloc(sizeof(bfloat16_t) * first_dim * input_last_dim_stride));
+  auto *y = static_cast<int32_t *>(AscendC::GmAlloc(sizeof(int32_t) * first_dim * output_last_dim_stride));
+
+  for (int row = 0; row < first_dim; ++row) {
+    for (int column = 0; column < last_dim; ++column) {
+      x[row * input_last_dim_stride + column] = static_cast<float>(kSrc[column]);
+    }
+  }
+
+  auto kernel = [](bfloat16_t *input, int32_t *output) {
+    CastExtendWithMaskModeCalc<bfloat16_t, int32_t>(input, output, first_dim, last_dim, input_last_dim_stride,
+                                                    output_last_dim_stride);
+  };
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1, x, y);
+
+  // bf16 -> int32 是数值转换（向零截断），不是位 reinterpret。
+  for (int row = 0; row < first_dim; ++row) {
+    for (int column = 0; column < last_dim; ++column) {
+      EXPECT_EQ(y[row * output_last_dim_stride + column], static_cast<int32_t>(kSrc[column]));
+    }
+  }
+}
+
 constexpr uint8_t CastGen(const int index) {
   return index % gen_index_two;
 }

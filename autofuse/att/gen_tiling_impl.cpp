@@ -167,12 +167,17 @@ bool GenTilingImpl(const std::string &op_name, const std::vector<af::AscGraph> &
   } catch (const af::AscIRException &e) {
     GELOGE(af::FAILED, "Gen tiling failed, exception:%d", static_cast<int32_t>(e.GetInfo().error_code));
     return false;
+  } catch (const TilingArtifactError &error) {
+    GELOGE(af::FAILED, "%s", error.reason);
+    return false;
   }
 }
 
-bool GenTilingImplAutoFuseV3(const std::string &op_name, const ascir::FusedScheduledResult &fused_schedule_result,
+namespace {
+bool GenerateTilingAndCommit(const std::string &op_name, const ascir::FusedScheduledResult &fused_schedule_result,
                              std::map<std::string, std::string> &options,
                              std::map<std::string, std::string> &tiling_func, bool is_inductor_scene) {
+  options.erase(kInternalTilingArtifactError);
   TRACING_PERF_SCOPE(ge::TracingModule::kModelCompile, "GenTilingImpl", op_name);
   GE_ASSERT_TRUE(!fused_schedule_result.node_idx_to_scheduled_results.empty(), "fused schedule results of %s empty.",
                  op_name.c_str());
@@ -209,8 +214,41 @@ bool GenTilingImplAutoFuseV3(const std::string &op_name, const ascir::FusedSched
   TilingCodeGenerator generator;
   FusedParsedScheduleResult fused_parsed_schedule_result;
   GE_ASSERT_SUCCESS(GetModelInfoMap(fused_schedule_result, options, fused_parsed_schedule_result, is_inductor_scene));
-  GE_ASSERT_SUCCESS(generator.GenTilingCode(op_name, fused_parsed_schedule_result, generator_config, tiling_func));
-  GE_ASSERT_TRUE(tiling_func.find(kTilingHeadIdentify) != tiling_func.cend(), "Get tiling func failed.");
+  auto generated = tiling_func;
+  GE_ASSERT_SUCCESS(generator.GenTilingCode(op_name, fused_parsed_schedule_result, generator_config, generated));
+  if (generated.find(kTilingHeadIdentify) == generated.cend()) {
+    throw TilingArtifactError{"Generated tiling header is missing"};
+  }
+  tiling_func.swap(generated);
   return true;
+}
+}  // namespace
+
+bool GenTilingImplAutoFuseV3(const std::string &op_name, const ascir::FusedScheduledResult &fused_schedule_result,
+                             std::map<std::string, std::string> &options,
+                             std::map<std::string, std::string> &tiling_func, bool is_inductor_scene) try {
+  return GenerateTilingAndCommit(op_name, fused_schedule_result, options, tiling_func, is_inductor_scene);
+} catch (const TilingArtifactError &error) {
+  try {
+    GELOGE(af::FAILED, "%s", error.reason);
+  } catch (...) {
+  }
+  try {
+    options[kInternalTilingArtifactError] = error.reason;
+  } catch (...) {
+  }
+  return false;
+} catch (const std::exception &error) {
+  try {
+    GELOGE(af::FAILED, "Gen tiling failed, exception: %s", error.what());
+  } catch (...) {
+  }
+  return false;
+} catch (...) {
+  try {
+    GELOGE(af::FAILED, "Gen tiling failed, unknown exception");
+  } catch (...) {
+  }
+  return false;
 }
 }  // namespace att

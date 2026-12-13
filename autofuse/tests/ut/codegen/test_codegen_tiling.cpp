@@ -17,6 +17,7 @@
 #define protected public
 #include "high_perf_tiling_code_gen_impl.h"
 #include "codegen.h"
+#include "codegen_kernel.h"
 #include "codegen_tiling.h"
 #include "codegen_tiling_data.h"
 #include "codegen_tiling_utils.h"
@@ -74,6 +75,7 @@
 #include <fstream>
 #include <filesystem>
 #include <set>
+#include <stdexcept>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1684,6 +1686,63 @@ TEST_F(TestCodegenTiling, GenerateTilingAcceptsV2ArchitecturesUnknownSocAndLegac
       EXPECT_TRUE(g_soc_codegen_func_called);
     }
   }
+}
+
+TEST_F(TestCodegenTiling, TilingSourceExceptionDiscardsPartialArtifactAndSkipsPgoRetry) {
+  const ScopedAutofusePgoFlag pgo_flag(true);
+  const auto schedule_result = this->GenBasicFusedScheduleResult({}, af::Symbol(64));
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  static unsigned emission_attempts;
+  static bool report_status;
+  codegen.tiling_lib_.codegen_func_ = [](const std::string &, const ascir::FusedScheduledResult &,
+                                         std::map<std::string, std::string> &options,
+                                         std::map<std::string, std::string> &files, bool) -> bool {
+    ++emission_attempts;
+    files.emplace(codegen::kTilingHeadIdentify, "partial header");
+    if (report_status) {
+      options[att::kInternalTilingArtifactError] = "injected tiling source failure";
+      return false;
+    }
+    throw codegen::TilingArtifactError("injected tiling source failure");
+  };
+
+  for (bool use_status : {false, true}) {
+    report_status = use_status;
+    emission_attempts = 0U;
+    codegen::CodegenResult result;
+    result.kernel = "previous kernel";
+    result.tiling = "previous tiling";
+    result.tiling_data = "previous tiling data";
+    EXPECT_EQ(codegen.GenerateForInductor(schedule_result, result), af::FAILED);
+    EXPECT_EQ(emission_attempts, 1U);
+    EXPECT_EQ(result.kernel, "previous kernel");
+    EXPECT_EQ(result.tiling, "previous tiling");
+    EXPECT_EQ(result.tiling_data, "previous tiling data");
+
+    const auto files = codegen.GenerateTilingForInductor(schedule_result);
+    ASSERT_EQ(files.size(), 1U);
+    EXPECT_EQ(files.at(codegen::kTilingDefAndConstIdentify), ascgen_utils::INVALID_TILING);
+    EXPECT_EQ(emission_attempts, 2U);
+  }
+}
+
+TEST_F(TestCodegenTiling, OrdinaryInductorPgoFailureStillRetriesWithoutPgo) {
+  const ScopedAutofusePgoFlag pgo_flag(true);
+  const auto schedule_result = this->GenBasicFusedScheduleResult({}, af::Symbol(64));
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  static std::vector<std::string> pgo_options;
+  pgo_options.clear();
+  codegen.tiling_lib_.codegen_func_ = [](const std::string &, const ascir::FusedScheduledResult &,
+                                         std::map<std::string, std::string> &options,
+                                         std::map<std::string, std::string> &, bool) -> bool {
+    pgo_options.push_back(options.at(att::kInternalEnableAutofusePgo));
+    return pgo_options.size() > 1U;
+  };
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.GenerateForInductor(schedule_result, result), af::SUCCESS);
+  EXPECT_EQ(pgo_options, (std::vector<std::string>{"true", "false"}));
+  EXPECT_FALSE(result.kernel.empty());
+  EXPECT_FALSE(result.tiling.empty());
 }
 
 TEST_F(TestCodegenTiling, FrontendDynamicShapeMissingInfoIsRejected) {
@@ -8682,6 +8741,43 @@ TEST_F(TestCodegenTiling, InductorMatmulDispatchShouldPruneOnlyUnreachableBasicS
   }
 }
 
+namespace {
+void ExpectFixpipeSemanticRecord(const codegen::CodegenResult &marked, const codegen::FixpipeReluCube &selected_cube) {
+  const auto semantic_marker = marked.tiling.find("record.template_name = \"Fixpipe\"");
+  ASSERT_NE(semantic_marker, std::string::npos);
+  const auto record_begin = marked.tiling.rfind("    if (ShouldEmitFinalTiling()) {", semantic_marker);
+  const auto warning = marked.tiling.find("} catch (...) {}", semantic_marker);
+  ASSERT_NE(record_begin, std::string::npos);
+  ASSERT_NE(warning, std::string::npos);
+  const auto record_end = marked.tiling.find("    }\n", warning);
+  ASSERT_NE(record_end, std::string::npos);
+  const auto record_code = marked.tiling.substr(record_begin, record_end + 6U - record_begin);
+  const std::string fixture = R"(
+#include <cstdint>
+#include <string>
+struct TemplateSemanticRecord {
+  std::string stage, template_name, semantic_name, name_status;
+  bool has_group = false, has_identity = false;
+  uint32_t graph = 0, result = 0, group = 0, tiling_key = 0;
+};
+TemplateSemanticRecord observed;
+bool emitted = false;
+bool ShouldEmitFinalTiling() { return true; }
+void WarnFinalTilingObservation(const char *) {}
+void EmitTemplateSemanticRecord(const TemplateSemanticRecord &record) { observed = record; emitted = true; }
+int main() {
+  uint64_t cube_tiling_key = 17;
+)" + record_code + R"(
+  return !(emitted && observed.stage == "cube_tiling" && observed.template_name == "Fixpipe" &&
+           observed.semantic_name == "MatMul/Fixpipe#Relu" && observed.name_status == "exact" &&
+           observed.has_group && observed.has_identity && observed.tiling_key == 17U && observed.graph == )" +
+                              std::to_string(selected_cube.graph_index) +
+                              "U && observed.result == " + std::to_string(selected_cube.result_index) +
+                              "U && observed.group == " + std::to_string(selected_cube.group_index) + "U);\n}\n";
+  EXPECT_TRUE(CompileAndRunCode(fixture)) << fixture;
+}
+}  // namespace
+
 TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallback) {
   auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
   optimize::Optimizer optimizer(optimize::OptimizerOptions{});
@@ -8703,7 +8799,8 @@ TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallba
     }
     ASSERT_NO_FATAL_FAILURE(SetScheduledMatmulFixpipeMarker(result.schedule_groups));
   }
-  ASSERT_NE(codegen::FindInductorFixpipeReluCube(fused).impl, nullptr);
+  const auto selected_cube = codegen::FindInductorFixpipeReluCube(fused);
+  ASSERT_NE(selected_cube.impl, nullptr);
 
   codegen::CodegenResult marked;
   ASSERT_EQ(codegen.GenerateForInductor(fused, marked), af::SUCCESS);
@@ -8713,6 +8810,7 @@ TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallba
   EXPECT_NE(marked.kernel.find("if constexpr (FUSION_MODE == 2)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("if constexpr (MIX_MODE == 2)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("_DISPATCH_MATMUL(2, 1, 0, 0, MatMulV3BasicTilingData);"), std::string::npos);
+  ASSERT_NO_FATAL_FAILURE(ExpectFixpipeSemanticRecord(marked, selected_cube));
 }
 
 TEST_F(TestCodegenTiling, GeDynamicFixpipeKeepsTheSameNativeKeyOnHostAndDevice) {
@@ -9845,6 +9943,53 @@ TEST_F(TestCodegenTiling, StaticBmmInputViewIsRestrictedToInductor) {
   EXPECT_EQ(b->outputs[0].attr.strides[1], af::Symbol(64));
 }
 
+namespace {
+void ExpectBmmInputPackSemanticRecord(const codegen::TilingLib &tiling_lib, ascir::FusedScheduledResult &fused) {
+  const auto body = tiling_lib.GenCubeFusionTilingBodyInductor(fused, fused, "");
+  EXPECT_NE(body.find("input_record.graph = 0U"), std::string::npos);
+  EXPECT_NE(body.find("input_record.result = 0U"), std::string::npos);
+  EXPECT_NE(body.find("input_record.group = 0U"), std::string::npos);
+  EXPECT_NE(body.find("input_record.tiling_key = static_cast<uint32_t>(cube_tiling_key)"), std::string::npos);
+  EXPECT_NE(body.find("RegisterGather"), std::string::npos);
+  EXPECT_LT(body.find("ShouldEmitFinalTiling()"), body.find("TemplateSemanticRecord input_record"));
+  // Run the native Cube tiling observation generated for this very input-pack plan.
+  const auto record_begin = body.find("  if (ShouldEmitFinalTiling() && tiling->cv_tiling_data.materialize_b");
+  ASSERT_NE(record_begin, std::string::npos);
+  const auto record_end = body.find("  }\n", body.find("} catch (...) {}", record_begin));
+  ASSERT_NE(record_end, std::string::npos);
+  const auto record_code = body.substr(record_begin, record_end + 4U - record_begin);
+  const std::string record_fixture = R"(
+#include <cstdint>
+#include <string>
+struct TemplateSemanticRecord {
+  std::string stage, template_name, semantic_name, name_status;
+  bool has_group = false, has_identity = false;
+  uint32_t graph = 0, result = 0, group = 0, tiling_key = 0;
+};
+TemplateSemanticRecord observed;
+bool emitted = false;
+bool ShouldEmitFinalTiling() { return true; }
+void WarnFinalTilingObservation(const char *) {}
+void EmitTemplateSemanticRecord(const TemplateSemanticRecord &record) { observed = record; emitted = true; }
+int main() {
+  struct { struct { bool materialize_b = true; } cv_tiling_data; } data;
+  auto *tiling = &data;
+  uint64_t cube_tiling_key = 17;
+)" + record_code + R"(
+  return !(emitted && observed.stage == "cube_tiling" && observed.template_name == "CvMaterializeBmmInput" &&
+           observed.semantic_name == "Transpose/Load@RegisterGather" && observed.name_status == "exact" &&
+           observed.has_group && observed.has_identity && observed.graph == 0U && observed.result == 0U &&
+           observed.group == 0U && observed.tiling_key == 17U);
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(record_fixture)) << record_fixture;
+  fused.node_idx_to_scheduled_results.insert(fused.node_idx_to_scheduled_results.begin(),
+                                             std::vector<ascir::ScheduledResult>{});
+  EXPECT_NE(tiling_lib.GenCubeFusionTilingBodyInductor(fused, fused, "").find("input_record.graph = 1U"),
+            std::string::npos);
+}
+}  // namespace
+
 TEST_F(TestCodegenTiling, StaticBmmInputViewUnitNPackKeepsLoadIdentityAndSemanticApi) {
   af::AscGraph graph("static_bmm_pack");
   CreateBatchMatmulElemwiseFusedGraph(graph);
@@ -9868,16 +10013,7 @@ TEST_F(TestCodegenTiling, StaticBmmInputViewUnitNPackKeepsLoadIdentityAndSemanti
   EXPECT_EQ(api->semantic_feature, ascgen_utils::template_semantic::kRegisterGather);
   EXPECT_EQ(b->outputs[0].attr.strides.back(), af::Symbol(0));
   EXPECT_EQ(codegen::CodegenApiParam::TryGetNodeApiParam(graph.FindNode("load")), nullptr);
-  const auto body = GenCubeFusionTilingBodyInductor(fused, fused, "");
-  EXPECT_NE(body.find("input_record.graph = 0U"), std::string::npos);
-  EXPECT_NE(body.find("input_record.result = 0U"), std::string::npos);
-  EXPECT_NE(body.find("input_record.group = 0U"), std::string::npos);
-  EXPECT_NE(body.find("input_record.tiling_key = static_cast<uint32_t>(cube_tiling_key)"), std::string::npos);
-  EXPECT_NE(body.find("RegisterGather"), std::string::npos);
-  EXPECT_LT(body.find("ShouldEmitFinalTiling()"), body.find("TemplateSemanticRecord input_record"));
-  fused.node_idx_to_scheduled_results.insert(fused.node_idx_to_scheduled_results.begin(),
-                                             std::vector<ascir::ScheduledResult>{});
-  EXPECT_NE(GenCubeFusionTilingBodyInductor(fused, fused, "").find("input_record.graph = 1U"), std::string::npos);
+  ASSERT_NO_FATAL_FAILURE(ExpectBmmInputPackSemanticRecord(*this, fused));
 
   // Larger batches retain the same RegisterGather API and use bounded groups in its prologue.
   b->outputs[0].attr.repeats[0] = af::Symbol(64);
@@ -10709,4 +10845,524 @@ int main() {
 }
 )";
   EXPECT_TRUE(CompileAndRunCode(fixture + selection + check));
+}
+
+namespace {
+namespace semantic_fixture {
+inline af::AscGraph CreateNativeLayerNormReduceGraph(const std::string &name, int64_t tail_size) {
+  using namespace af::ascir_op;
+  af::AscGraph graph(name.c_str());
+  auto s0 = graph.CreateSizeVar("s0");
+  const af::Expression tail = af::Symbol(tail_size);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", tail);
+
+  Data x_op("x", graph);
+  x_op.y.dtype = ge::DT_FLOAT;
+  x_op.ir_attr.SetIndex(0);
+
+  Load load_op("load");
+  load_op.x = x_op.y;
+  load_op.attr.sched.axis = {z0.id, z1.id};
+  *load_op.y.axis = {z0.id, z1.id};
+  *load_op.y.repeats = {s0, tail};
+  *load_op.y.strides = {tail, af::ops::One};
+  load_op.y.dtype = ge::DT_FLOAT;
+
+  Sum sum_op("sum");
+  sum_op.ir_attr.SetNative_layernorm_reduce(true);
+  sum_op.x = load_op.y;
+  sum_op.attr.sched.axis = {z0.id, z1.id};
+  *sum_op.y.axis = {z0.id, z1.id};
+  *sum_op.y.repeats = {s0, af::ops::One};
+  *sum_op.y.strides = {af::ops::One, af::ops::Zero};
+  sum_op.y.dtype = ge::DT_FLOAT;
+
+  Store store_op("store");
+  store_op.x = sum_op.y;
+  store_op.attr.sched.axis = {z0.id, z1.id};
+  *store_op.y.axis = {z0.id, z1.id};
+  *store_op.y.repeats = {s0, af::ops::One};
+  *store_op.y.strides = {af::ops::One, af::ops::Zero};
+  store_op.y.dtype = ge::DT_FLOAT;
+
+  Output y_op("y");
+  y_op.x = store_op.y;
+  y_op.y.dtype = ge::DT_FLOAT;
+  y_op.ir_attr.SetIndex(0);
+  return graph;
+}
+
+struct SplitGraph {
+  static void CreateSplitAscGraph(af::AscGraph &graph, const std::vector<std::string> &dim_sizes,
+                                  af::DataType dtype = af::DT_INT32) {
+    af::ascir_op::Data x0("split_data0", graph);
+    x0.ir_attr.SetIndex(0);
+    x0.y.dtype = dtype;
+
+    af::ascir_op::Load load_0("load0");
+    load_0.x = x0.y;
+    load_0.y.dtype = dtype;
+
+    af::ascir_op::Split split("split");
+    split.InstanceOutputy(2U);  // 需要先指定输出个数
+    split.x = load_0.y;
+
+    split.y[0].dtype = dtype;
+    split.y[1].dtype = dtype;
+
+    af::ascir_op::Store x_out("store");
+    x_out.x = split.y[0];
+    x_out.y.dtype = dtype;
+
+    af::ascir_op::Store x_out2("store1");
+    x_out2.x = split.y[1];
+    x_out2.y.dtype = dtype;
+
+    af::ascir_op::Output y("output");
+    y.x = x_out.y;
+    y.ir_attr.SetIndex(0);
+    y.y.dtype = dtype;
+
+    af::ascir_op::Output y2("output1");
+    y2.x = x_out2.y;
+    y2.ir_attr.SetIndex(1);
+    y2.y.dtype = dtype;
+
+    ConstructVVAscGraphAxisInfo(graph, dim_sizes);
+    auto split_node = graph.FindNode("split");
+    auto size = split_node->attr.sched.axis.size();
+    auto repeats = split_node->outputs()[0]->attr.repeats;
+    repeats[size - 1] = repeats[size - 1] + repeats[size - 1];
+    auto strides = split_node->outputs()[0]->attr.strides;
+    for (int i = dim_sizes.size() - 2; i >= 0; i--) {
+      strides[i] = af::sym::Mul(repeats[i + 1], strides[i + 1]);
+    }
+    auto repeat_string = af::ToString(repeats).c_str();
+
+    auto store_node = graph.FindNode("load0");
+    store_node->outputs()[0]->attr.strides = strides;
+    store_node->outputs()[0]->attr.repeats = repeats;
+
+    auto data_node = graph.FindNode("split_data0");
+    data_node->outputs()[0]->attr.strides = strides;
+    data_node->outputs()[0]->attr.repeats = repeats;
+  }
+
+  static void ConstructVVAscGraphAxisInfo(af::AscGraph &graph, const std::vector<std::string> &dim_sizes) {
+    std::vector<int64_t> axis;
+    std::vector<af::Expression> repeats;
+    std::vector<af::Expression> strides;
+    auto ONE = af::Symbol(1);
+
+    // 构造符号、轴信息
+    for (size_t i = 0; i < dim_sizes.size(); i++) {
+      af::Expression sym_s;
+      if (dim_sizes[i][0] == 's') {
+        sym_s = graph.CreateSizeVar(dim_sizes[i]);
+      } else {
+        sym_s = af::Symbol(std::atoi(dim_sizes[i].c_str()));
+      }
+      std::string sym_str = "s" + std::to_string(i);
+      std::string axis_str = "z" + std::to_string(i);
+      auto aixs_z = graph.CreateAxis(axis_str.c_str(), sym_s);
+      axis.push_back(aixs_z.id);
+      repeats.push_back(sym_s);
+      strides.push_back(ONE);
+    }
+    // 计算每个轴的stride
+    for (int32_t i = static_cast<int32_t>(dim_sizes.size()) - 2; i >= 0; i--) {
+      strides[i] = af::sym::Mul(repeats[i + 1], strides[i + 1]);
+    }
+    // 将原始轴信息设置到图中所有节点上
+    for (auto node : graph.GetAllNodes()) {
+      node->attr.sched.axis = axis;
+      auto name_string = node->GetNamePtr();
+      auto node_output_size = node->outputs().size();
+      for (auto output_attr : node->outputs()) {
+        output_attr->attr.axis = axis;
+        output_attr->attr.repeats = repeats;
+        output_attr->attr.strides = strides;
+      }
+    }
+  }
+};
+template <typename Op>
+void SetLoadToNddmaLayout(Op &op, const std::vector<int64_t> &axes, const std::vector<af::Expression> &repeats,
+                          const std::vector<af::Expression> &strides) {
+  op.attr.sched.axis = axes;
+  *op.y.axis = axes;
+  op.y.dtype = af::DT_FLOAT;
+  *op.y.repeats = repeats;
+  *op.y.strides = strides;
+}
+
+inline af::AscGraph CreateLoadToNddmaGraph() {
+  using namespace af::ascir_op;
+  using namespace af::ops;
+  af::AscGraph graph("gen_transpose_load");
+
+  auto s0 = graph.CreateSizeVar(129);
+  auto s1 = graph.CreateSizeVar(32);
+  auto s2 = graph.CreateSizeVar(32);
+  auto s3 = graph.CreateSizeVar(68);
+
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  auto z3 = graph.CreateAxis("z3", s3);
+
+  const std::vector<int64_t> axes{z0.id, z1.id, z2.id, z3.id};
+  Data data0("data0", graph);
+  data0.y.dtype = af::DT_FLOAT;
+  data0.ir_attr.SetIndex(0);
+
+  Data data1("data1", graph);
+  data1.y.dtype = af::DT_FLOAT;
+  data1.ir_attr.SetIndex(1);
+
+  Load load0("load0");
+  load0.x = data0.y;
+  SetLoadToNddmaLayout(load0, axes, {s0, s1, s2, s3}, {s1 * s2 * s3, s2 * s3, s3, One});
+
+  Load load1("load1");
+  load1.x = data1.y;
+  SetLoadToNddmaLayout(load1, axes, {s0, s1, s2, One}, {s1 * s2, s2, One, Zero});
+
+  Broadcast broadcast1("broadcast1");
+  broadcast1.x = load1.y;
+  SetLoadToNddmaLayout(broadcast1, axes, {s0, s1, s2, s3}, {s1 * s2 * s3, s2 * s3, s3, One});
+
+  Mul mul0("mul0");
+  mul0.x1 = load0.y;
+  mul0.x2 = broadcast1.y;
+  SetLoadToNddmaLayout(mul0, axes, {s0, s1, s2, s3}, {s1 * s2 * s3, s2 * s3, s3, One});
+
+  Sum sum0("sum0");
+  sum0.x = mul0.y;
+  SetLoadToNddmaLayout(sum0, axes, {s0, One, One, s3}, {s3, Zero, Zero, One});
+
+  Store store_op("store");
+  store_op.x = sum0.y;
+  SetLoadToNddmaLayout(store_op, axes, {s0, One, One, s3}, {s3, Zero, Zero, One});
+
+  Output output_op("output");
+  output_op.x = store_op.y;
+  output_op.y.dtype = af::DT_FLOAT;
+  output_op.ir_attr.SetIndex(8);
+
+  return graph;
+}
+
+}  // namespace semantic_fixture
+}  // namespace
+
+namespace {
+// Execute the same ATT lookup generated from the complete, real model group.  An empty
+// name_status is the schema's exact-name representation; unavailable and ambiguous are explicit.
+void ExpectAttSemanticLookup(const att::TilingModelInfo &models, uint32_t key, const std::string &name,
+                             uint32_t graph_id, uint32_t result_id, uint32_t group_id) {
+  att::TilingCodeGenConfig config;
+  config.tiling_data_type_name = "Data";
+  att::HighPerfTilingCodeGenImpl generator("test", config, models, {}, true);
+  ASSERT_EQ(generator.GenTemplateSemanticInfos(), af::SUCCESS);
+  const std::string source =
+      R"(
+#define CheckCachedLogLevel(level) true
+#define ATT_FINAL_TILING_LOGI(op, fmt, value) (void)0
+#define OP_NAME "test"
+)" + att::final_tiling::GenFinalTilingLogHelpers(false) +
+      R"(
+struct Data { uint32_t key; uint32_t get_tiling_key() const { return key; } };
+)" + generator.tiling_func_.GetOutputStr() +
+      "\nint main() {\n  Data data{" + std::to_string(key) +
+      "U}; const auto infos = GetTemplateSemanticInfos(data);\n" +
+      "  if (infos.size() != 1U || infos[0].semantic_name != \"" + name +
+      "\" || !infos[0].name_status.empty()) { return 1; }\n" + "  if (infos[0].graph != " + std::to_string(graph_id) +
+      "U || infos[0].result != " + std::to_string(result_id) + "U || infos[0].group != " + std::to_string(group_id) +
+      "U || infos[0].tiling_key != " + std::to_string(key) + "U) { return 2; }\n  return 0;\n}\n";
+  ASSERT_TRUE(CompileAndRunCode(source));
+}
+
+void ExpectCandidateApi(const ascir::FusedScheduledResult &schedule, const att::FusedParsedScheduleResult &models,
+                        const std::string &kernel, size_t result, size_t group, size_t candidate,
+                        const std::string &node_name, const std::string &api_name, const std::string &feature,
+                        const std::string &semantic_name) {
+  const auto &impls = schedule.node_idx_to_scheduled_results.at(0).at(result).schedule_groups.at(group).impl_graphs;
+  ASSERT_LT(candidate, impls.size());
+  const auto &impl = impls[candidate];
+  const auto node = impl.FindNode(node_name.c_str());
+  ASSERT_NE(node, nullptr);
+  const auto api = codegen::CodegenApiParam::TryGetNodeApiParam(node);
+  ASSERT_NE(api, nullptr);
+  EXPECT_EQ(api->api_name, api_name);
+  EXPECT_EQ(api->semantic_feature, feature);
+  EXPECT_NE(kernel.find(api_name), std::string::npos);
+  const auto &group_models = models.at(0).at(result).groups_tiling_model_info.at(group);
+  ASSERT_LT(candidate, group_models.size());
+  const auto &model = group_models[candidate];
+  EXPECT_EQ(model.graph_name, impl.GetName());
+  EXPECT_EQ(model.semantic_name, semantic_name);
+  ExpectAttSemanticLookup(group_models, model.tiling_case_id, semantic_name, 0U, result, group);
+}
+}  // namespace
+
+TEST_F(TestCodegenTiling, SemanticE2eReduceBroadcastAndNddma) {
+  const auto input = ascir::ShareGraph::TailBrcTailReduceFusedGraph(3);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(input, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  const std::string common = "Reduce/Common#Broadcast.Tail|AR|NoReuseSrc|MultiRound|ReuseSrc";
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "max", "ReduceMaxExtend", "AR/NoReuseSrc/MultiRound",
+                     common);
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "brc0", "BroadcastExtend", "Broadcast.Tail", common);
+  ExpectCandidateApi(schedule, models, kernel, 1U, 1U, 1U, "tail_brc_tail_reduce_test_0_r_multicore_phase_2_graph_load",
+                     "DataCopyNddma", "", "Reduce/RCore@Phase2#RA|ReuseSrc|MultiRound+NDDMA.Slice");
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eTransposeAndNddma) {
+  const auto input = ascir::ShareGraph::SubTransposeAbsFusedGraph(3, {1, 0, 2});
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(input, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "transpose", "TransposeExtend", "Inner3/Total3",
+                     "Transpose/UB@Reorder#Inner3|Total3");
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 1U, "load1", "DataCopyNddma", "",
+                     "Transpose/UB@Reorder+NDDMA.Transpose");
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eConcatImplementations) {
+  af::AscGraph graph("concat_semantic");
+  ascir::ShareGraph::ConcatAscGraph(graph, {"2", "32"}, false);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(graph, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "concat", "Concat", "UB/AllAligned", "Concat/UB#AllAligned");
+  const auto &rewritten = schedule.node_idx_to_scheduled_results.at(0).at(1).schedule_groups.at(0).impl_graphs.at(0);
+  EXPECT_EQ(rewritten.FindNode("concat"), nullptr);
+  ExpectCandidateApi(schedule, models, kernel, 1U, 0U, 0U, "store", "DataCopyPadExtend", "", "Concat/GM#OffsetStore");
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eIndirectLoadImplementations) {
+  const auto input = ascir::ShareGraph::IndirectLoadStoreFusedGraph(
+      2, 1, af::DT_FLOAT16, af::DT_INT32, ascir::IndirectLoadInputPreType::kRelu, true,
+      ascir::IndirectLoadOutputPostType::kDefault, {}, {});
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(input, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "indirect_load", "IndirectLoad", "SIMD/RegisterGather",
+                     "IndirectLoad/SIMD@RegisterGather");
+  ExpectCandidateApi(schedule, models, kernel, 1U, 0U, 0U, "indirect_load", "IndirectLoad", "SIMD/GatherAPI",
+                     "IndirectLoad/SIMD@GatherAPI");
+  ExpectCandidateApi(schedule, models, kernel, 3U, 2U, 0U, "indirect_load", "IndirectLoad", "SK", "IndirectLoad/SK");
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eBroadcastInlineV1) {
+  ge::PlatformContext::GetInstance().SetPlatform("2201");
+  const auto input = ascir::ShareGraph::BrcInlineFusedGraph(2);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(input, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  const auto &impl = schedule.node_idx_to_scheduled_results.at(0).at(0).schedule_groups.at(0).impl_graphs.at(1);
+  EXPECT_EQ(impl.FindNode("broadcast1"), nullptr);
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 1U, "mul0", "Mul", "", "Broadcast/Inline");
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eOrdered64AndFallback) {
+  ge::PlatformContext::GetInstance().SetPlatform("2201");
+  for (const bool ordered : {true, false}) {
+    SCOPED_TRACE(ordered);
+    auto graph = semantic_fixture::CreateNativeLayerNormReduceGraph("semantic_ordered", 70);
+    const auto sum = graph.FindNode("sum");
+    ASSERT_NE(sum, nullptr);
+    auto *attr = sum->attr.ir_attr->DownCastTo<af::ascir_op::Sum::AscSumIrAttrDef>();
+    ASSERT_NE(attr, nullptr);
+    ASSERT_EQ(attr->SetNative_layernorm_reduce(ordered), af::GRAPH_SUCCESS);
+    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+    ascir::FusedScheduledResult schedule;
+    ASSERT_EQ(optimizer.Optimize(graph, schedule), af::SUCCESS);
+    codegen::Codegen codegen(codegen::CodegenOptions{});
+    std::string kernel;
+    ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+    att::FusedParsedScheduleResult models;
+    ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+    if (ordered) {
+      ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "sum", "ReduceSumOrdered64", "Ordered64",
+                         "Reduce/AllLoad#Ordered64|AR|ReuseSrc");
+    } else {
+      ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "sum", "ReduceSum", "",
+                         "Reduce/Common#AR|ReuseSrc|MultiRound");
+    }
+  }
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eSplitImplementations) {
+  af::AscGraph graph("split_semantic");
+  semantic_fixture::SplitGraph::CreateSplitAscGraph(graph, {"s0", "32"}, af::DT_INT8);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(graph, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  EXPECT_NE(kernel.find("SplitAllAligned"), std::string::npos);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 0U, "split", "Split", "UB/AllAligned", "Split/UB#AllAligned");
+  const auto &rewritten = schedule.node_idx_to_scheduled_results.at(0).at(1).schedule_groups.at(0).impl_graphs.at(0);
+  EXPECT_EQ(rewritten.FindNode("split"), nullptr);
+  ExpectCandidateApi(schedule, models, kernel, 1U, 0U, 0U, "load0_0", "DataCopyPadExtend", "", "Split/GM#OffsetLoad");
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eLoadToNddma) {
+  auto graph = semantic_fixture::CreateLoadToNddmaGraph();
+  const auto output = graph.FindNode("output");
+  ASSERT_NE(output, nullptr);
+  auto *attr = output->attr.ir_attr->DownCastTo<af::ascir_op::Output::AscOutputIrAttrDef>();
+  ASSERT_NE(attr, nullptr);
+  ASSERT_EQ(attr->SetIndex(0), af::GRAPH_SUCCESS);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(graph, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  const auto &impl = schedule.node_idx_to_scheduled_results.at(0).at(0).schedule_groups.at(0).impl_graphs.at(2);
+  ASSERT_NE(impl.FindNode("load1"), nullptr);
+  EXPECT_EQ(impl.FindNode("load1")->GetType(), "Nddma");
+  EXPECT_EQ(impl.FindNode("broadcast1"), nullptr);
+  ASSERT_NE(impl.FindNode("load0"), nullptr);
+  EXPECT_EQ(impl.FindNode("load0")->GetType(), "Load");
+  ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 2U, "load1", "DataCopyNddma", "",
+                     "Reduce/Common#RA|ReuseSrc|MultiRound+NDDMA.Broadcast");
+}
+
+namespace {
+void ExpectOutputReuseSemanticMapping(const att::TilingModelInfo &group_models, uint32_t key) {
+  att::TilingCodeGenConfig config;
+  config.tiling_data_type_name = "Data";
+  att::HighPerfTilingCodeGenImpl generator("test", config, group_models, {}, false);
+  ASSERT_EQ(generator.GenReuseGroupTilingWrapperTemplateIdentity("info", true), af::SUCCESS);
+  const std::string fixture = R"(
+#define CheckCachedLogLevel(level) true
+#define ATT_FINAL_TILING_LOGI(op, fmt, value) (void)0
+#define OP_NAME "test"
+)" + att::final_tiling::GenFinalTilingLogHelpers(false) +
+                              R"(
+struct Data { uint32_t key; uint32_t get_tiling_key() const { return key; } };
+void MapIdentity(Data &tiling_data, TemplateSemanticInfo &info) {
+)" + generator.tiling_func_.GetOutputStr() +
+                              R"(
+}
+int main() {
+  TemplateSemanticInfo info{};
+  info.semantic_name = "stale";
+  info.semantic_names = {info.semantic_name};
+  Data known{)" + std::to_string(key) +
+                              R"(U};
+  MapIdentity(known, info);
+  if (info.semantic_name != "Pointwise/Common" || !info.name_status.empty()) { return 1; }
+  Data missing{UINT32_MAX};
+  MapIdentity(missing, info);
+  if (!info.semantic_name.empty() || !info.semantic_names.empty() || info.name_status != "unavailable") { return 2; }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(fixture));
+}
+
+void AddDirectMatmulOutput(af::AscGraph &graph) {
+  af::ascir_op::Store direct_store("direct_store");
+  af::ascir_op::Output direct_output("direct_output");
+  graph.AddNode(direct_store);
+  graph.AddNode(direct_output);
+  ASSERT_EQ(direct_output.ir_attr.SetIndex(1), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(graph.FindNode("matmul")->GetOutDataAnchor(0),
+                                    graph.FindNode("direct_store")->GetInDataAnchor(0)),
+            af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(graph.FindNode("direct_store")->GetOutDataAnchor(0),
+                                    graph.FindNode("direct_output")->GetInDataAnchor(0)),
+            af::GRAPH_SUCCESS);
+  for (const auto *name : {"direct_store", "direct_output"}) {
+    const auto node = graph.FindNode(name);
+    node->attr.sched.axis = graph.FindNode("matmul")->attr.sched.axis;
+    node->outputs[0].attr = graph.FindNode("matmul")->outputs[0].attr;
+  }
+}
+}  // namespace
+
+TEST_F(TestCodegenTiling, SemanticE2eOutputReuseAndMapping) {
+  af::AscGraph graph("cv_output_reuse_semantic");
+  ascir::ShareGraph::CreateMatmulOutputBroadcastGraph(graph, ascir::CvBroadcastShapeMode::kStatic, false, false);
+  ASSERT_NO_FATAL_FAILURE(AddDirectMatmulOutput(graph));
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(graph, schedule), af::SUCCESS);
+  const auto &common = schedule.node_idx_to_scheduled_results.at(0).at(1);
+  const auto plan = codegen::CommonOutputReusePlan::Create(schedule, common, false);
+  ASSERT_NE(plan, nullptr);
+  EXPECT_EQ(plan->output_name, "direct_output");
+  EXPECT_FALSE(plan->uses_legacy_vector_output);
+  ASSERT_EQ(plan->copy_stores.size(), 1U);
+  const auto &copy = *plan->copy_stores.begin();
+  const ascir::ImplGraph *source = nullptr;
+  for (const auto &group : common.schedule_groups) {
+    for (const auto &impl : group.impl_graphs) {
+      if (impl.GetName() == copy.first) {
+        source = &impl;
+      }
+    }
+  }
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(source->FindNode(copy.second.c_str()), nullptr);
+  ascir::ImplGraph direct("output_reuse_direct");
+  ASSERT_EQ(plan->CreateDirectOutputGraph(*source, direct), af::SUCCESS);
+  EXPECT_EQ(direct.FindNode(copy.second.c_str()), nullptr);
+  EXPECT_EQ(ascgen_utils::NormalizeTemplateSemanticName(ascgen_utils::GetTemplateSemanticName(direct)),
+            "Pointwise/Common+OutputReuse");
+
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult generated;
+  ASSERT_EQ(codegen.GenerateForInductor(schedule, generated), af::SUCCESS);
+  EXPECT_NE(generated.kernel.find("cv_reuse_common_output"), std::string::npos);
+  EXPECT_NE(generated.kernel.find("_OutputReuse"), std::string::npos);
+  auto elemwise = schedule;
+  ASSERT_EQ(ascgen_utils::ProcessCubeFusionResultDynamic(elemwise), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(elemwise, {}, models), af::SUCCESS);
+  const auto &group_models = models.at(0).at(0).groups_tiling_model_info.at(0);
+  ASSERT_FALSE(group_models.empty());
+  ASSERT_NE(group_models[0].reuse_schedule_group, nullptr);
+  EXPECT_EQ(group_models[0].semantic_name, "Pointwise/Common");
+  const auto key = group_models[0].tiling_case_id;
+  ExpectAttSemanticLookup(group_models, key, "Pointwise/Common", 0U, 0U, 0U);
+
+  ASSERT_NO_FATAL_FAILURE(ExpectOutputReuseSemanticMapping(group_models, key));
 }

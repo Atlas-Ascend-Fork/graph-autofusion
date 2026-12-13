@@ -150,7 +150,8 @@ af::Status BaseTemplateGenerator::GenerateTemplates(const af::AscGraph &origin_g
   std::vector<autoschedule::AutoScheduleOutput> generated_cases;
   std::unordered_set<std::string> drop_case_names;
 
-  for (const auto &strategy : strategies_) {
+  for (const auto &registration : strategies_) {
+    const auto &strategy = registration.first;
     GE_CHECK_NOTNULL(strategy);
     const auto &based_cases = GetBasedCasesByGenMode(strategy->GetGenerationMode(), tiling_cases, generated_cases);
     GE_ASSERT_SUCCESS(Generate(*strategy, origin_graph, based_cases, generated_cases, drop_case_names));
