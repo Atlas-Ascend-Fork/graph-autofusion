@@ -48,59 +48,8 @@ namespace bridge {
 
 namespace detail {
 
-// AFIR 的元素类型域有哪几位，权威定义在 `support/AfirElementTypes.h`。这里只剩两件 bridge
-// 自己的事：`ge::DataType` 怎么对到那张表上，以及下面那张暂缓名单。
-//
-// 暂缓名单与支持表是两回事，改造之前它们挤在同一个 switch 里，于是立刻出事：头文件写着
-// 「bf16 已经开了」，而这个函数对 `DT_BF16` 返回 `false`——两句话互相矛盾，谁都不会红。
-// 分开写之后，「这一位建模了没有」由表回答，「建模了为什么还不放进来」由名单回答，而且
-// 名单上每一行都必须带得出理由。
-
-// 这张名单现在是空的。bf16 那一行 2026-10-22 撤掉，理由是量出来的，不是推断。
-//
-// 它原先写的是「搬运两端同 dtype 的 verifier 挡着，开闸会把 9 格干净回落变成硬失败」。
-// 开闸实测（reg 侧接管表，`(bf16|bfloat16).*_codegen_v2`，28 格有目标）：
-//
-//     takeover 10 / hard-failure 12 / fallback 6
-//
-// 那条诊断确实在，12 格都是它——所以那一行拦得对，但拦的理由找错了地方：
-//
-//     'afir.store' op transfer source and destination must have the same element type
-//
-// 但首因不在搬运建模上，在 legacy 的用例样板上。 把 `cos_bf16`（硬失败）与
-// `acos_bf16`（接管）的 `AutoFuseAfterOptimize` 图摆在一起，差别只有一处：
-//
-//   - 两张图的 Store 自己都是同 dtype 的（`Cast(f32→bf16) → Store(bf16→bf16)`，
-//     `improve_precision` 的 `ProcessStoreNodes` 按预期插了那个 Cast）；
-//   - `cos_bf16` 的 `Output` 节点落在缺省的 f32 上，而它与 Store 共用同一个 GM
-//     `tensor_id`。于是那块 GM 被两处声明成两种 dtype，桥按 `Output` 建 GM 张量的元素
-//     类型，verifier 看到的是 bf16 → f32。
-//
-// 源头是 `tests/framework/share_graph/src/share_graph.cc` 的建图函数漏了一行
-// `y.y.dtype = af::DT_BF16;`。legacy codegen 从不读 `Output` 这一位，所以漏了也一直是绿的。
-// 逐个查过 22 个 bf16 建图函数，这条判据一格不差：12 个硬失败的全缺那一行，10 个接管
-// 的全有。（`add_exp_bf16` 一类也缺，但它们先被 VectorFunc 那道闸拦下，到不了 verifier。）
-//
-// 所以 `verifyTransfer` / `verifyTransferIndexingMaps` 是对的，不要去放宽它：那 12 张
-// 图真的自相矛盾，放宽只会把硬失败换成静默按 f32 读一块 bf16 的内存。账收在用例样板那一侧
-// ——那 12 个建图函数各补一行 `y.y.dtype`，再量：
-//
-//     takeover 18 / hard-failure 0 / fallback 10
-//
-// 12 格里 8 格直接翻成接管（acosh / ceil / cos / erf / log1p / pow / round / sign），另 4 格
-// 变成干净回落，露出的是下一层另一个缺口：`afir.add`（add_floor / bf16_add）、
-// `afir.nddma`、`afir.reciprocal` 这三个 op 在 bf16 上找不到 implementation，而
-// `ascir_op_lowering_matrix.csv` 的 `reg_dtypes` 列里 legacy 三个都有 bf16。
-// `ElementTypeMatrixTest` 的 `kKnownNarrower` 快照里没有它们，也就是说那道门禁本该报而没报
-// ——为什么没报还没查清，别拿这段当已知结论用。
-//
-// 补那 12 行对 legacy 无影响，是量过的：12 个用例的第二阶段（`_e2e_v2`，编生成的 kernel 并
-// 比对 expect_kernel）在 MLIR 全关（不设 `AF_ENABLE_MLIR_CODEGEN`，`ReadMlirCodegenOptions`
-// 的 `enabled` 就是 false）下 12/12 过。legacy codegen 不读 `Output` 这一位，但这是实测，
-// 不是据此推断。
-//
-// 新增一行的格式：支持表上那一位的 NAME / `ge::DataType` 的枚举名 / 一句话理由。理由必须
-// 是量出来的首因——上一行就是败在「推断得很合理，但没人量过」。
+// 仅列出 AFIR 已建模但 bridge 暂不接受的元素类型。
+// 每项格式为 M(NAME, GE, REASON)，其中 REASON 需说明经验证的限制原因。
 #define AFIR_ELEMENT_TYPE_HELD_BACK(M)
 
 // 这个 dtype AFIR 表达得了吗。判据与成因见头文件里的声明。
@@ -199,9 +148,8 @@ std::optional<std::string> ExecConditionStr(af::ExecuteCondition condition) {
 
 namespace {
 
-// Expression (symbolic shape dim) → static int64. Non-constant dims become
-// ShapedType::kDynamic (-9223372036854775808 sentinel used by MLIR); the demo
-// keeps them dynamic rather than doing full symengine evaluation.
+// 维度表达式 → 静态 int64：常量表达式返回它的值
+// 其余一律返回 ShapedType::kDynamic。这里不求符号表达式的值。
 int64_t DimToStatic(const ge::Expression &e) {
   ge::Expression simplified = e.Simplify();
   int64_t v = 0;
@@ -1290,9 +1238,7 @@ constexpr const char *kVectorFuncNodeType = "VectorFunc";
 // 子图内的计算节点与父图共用同一条翻译路径，所以要前向声明它。
 mlir::LogicalResult AppendTemplateNode(const af::AscNodePtr &node, TemplateInfo &info, TemplateNodeContext &ctx);
 
-// `VectorFunc` 的边界收哪些 dtype。按 `support/AfirElementTypes.h` 支持表的位来写：bridge 传下去的
-// dtype 名字就是那张表的 builder 列，这里不重写拼写，判定时按表查。哪些位放进来是量出来的，成因见
-// `CheckVectorFuncBoundaryDtypes` 上面那段说明。
+// VectorFunc 边界支持的元素类型，使用 `support/AfirElementTypes.h` 定义的位掩码。
 constexpr uint32_t kVectorFuncBoundaryElementTypes = afir::kAfirBitF32 | afir::kAfirBitF16 | afir::kAfirBitBF16 |
                                                      afir::kAfirBitUI8 | afir::kAfirBitI16 | afir::kAfirBitI8;
 
@@ -1317,47 +1263,8 @@ bool IsVectorFuncBoundaryDtype(llvm::StringRef dtype) {
 //
 // 这次转换分几步，下面一步一个函数；`AppendVectorFuncBody` 只负责按顺序把它们走完。
 
-// **dtype 白名单，M1 只收 f16 / f32。**
-//
-// 这一条不是「这一期懒得做」，它是在守一个不变量：VF 这道门禁此前替一批图挡着，
-// 那些图里还有别的没接的东西（bf16 / i8 / ui8 / bool 的类型域、1 维形状的 load 下降）。
-// 放它们进来之后，拦住它们的是 ODS 的类型约束与 conversion——那两种都是硬失败，
-// 而硬失败会把本来干净回落的图变成红的。实测：不加这一条，reg 侧接管表的
-// hard-failure 从 79 涨到 89。
-//
-// 判据按边界与子图节点的 dtype 来，而不是按「这个 op 支不支持」：dtype 的缺口在
-// AFIR 的支持表上（功能需求 3），与 VF 无关；VF 这一侧能做的是不要把它们放进来。
-//
-// 这道门禁今天仍然必要，而且理由要收窄。 2026-10-20 那一轮的说法是「bf16 / uint8 /
-// int16 卡的是同一个缺口，放开后都变硬失败」，依据是那条
-//
-//     'afir.store' op transfer source and destination must have the same element type
-//
-// 但那一轮量在 `6a525700`（补 12 个 bf16 用例样板漏设的 `Output` dtype）之前，所以
-// 那个数不能直接用。2026-10-26 把 bf16 / uint8 放开重量了一遍，结论是部分成立——
-// 接管表上「只差 VF」那 8 格，放开后各自落在：
-//
-//   | 用例 | 放开后 | 真实首因 |
-//   |---|---|---|
-//   | `abs_bf16` / `add_exp_bf16` / `truediv_bf16` / `relu_uint8` | **硬失败** | 上面那条 `afir.store` |
-//   | `abs_fma_bf16` | 回落 | `Fma` 这个节点类型 bridge 没接（功能需求 5） |
-//   | `abs_uint8` | 回落 | VF 边界上还有 **int16** 这一位 |
-//   | `abs_brc_add` / `load_compare_scalar_where_store` | 回落 | VF 子图里的 `Scalar` 没建模 |
-//
-// 所以：4 格确实是「搬运能不能换 dtype」，那一条修好它们才进得来，这道门禁替它们挡着
-// 硬失败；另外 2 格的卡点压根不是 dtype（一个是 op、一个是 int16），拿这道门禁当它们的
-// 原因会把活排错层。
-//
-// 订正（2026-10-28）：`abs_fma_bf16` 那一行只写对了第一因。 `Fma` 接通之后实测它不是
-// 回落而是硬失败，诊断就是上面那条 `afir.store`——legacy 调度出的签名是
-// `%output: f32`，而 store 的源经 `DtypeConsistency` 插回的 Cast 是 bf16。所以它属于上表
-// 第一行那一类（4 格变 5 格），不属于「卡点不是 dtype」那两格；接 `Fma` 这件事已因此退回，
-// 见工作总表 step 3 那一节。
-//
-// 探针那一侧的剖面与接管表不同，别混着读：同样放开之后探针 reg 侧 `ok` +17、硬失败
-// +5，而那 5 格的诊断是 `DescriptorCountMismatch: 'afir.destination_descs' expected 2
-// element but found 1`——全是 T5c（菱形两消费者）融出来的双输出 VF，bridge 只挂了一个
-// destination desc。那是 VF 这条路自己的缺陷，与搬运换 dtype 无关。
+// 在构建 AFIR 前检查 VectorFunc 的输入输出类型。若类型不在 `kVectorFuncBoundaryElementTypes` 中，
+// 则报告能力不足，避免在后续校验或转换阶段失败。
 mlir::LogicalResult CheckVectorFuncBoundaryDtypes(const NodeInfo &vfInfo, mlir::Location loc) {
   for (const TensorValueDTO &boundary : vfInfo.inputs) {
     if (!IsVectorFuncBoundaryDtype(boundary.tensor.dtype)) {

@@ -349,8 +349,8 @@ mlir::FailureOr<std::string> GenerateTiling(llvm::ArrayRef<mlir::ModuleOp> plan_
 }
 
 // Runs the aggregate + AutofuseLaunch driver over `plan_modules` and copies
-// its artifacts, plus the per-candidate ATT tiling functions in `bundle`,
-// into `result`.
+// its artifacts, plus the host tiling program derived from `artifact`, into
+// `result`.
 bool FinalizeMlirCodegenResult(llvm::ArrayRef<mlir::ModuleOp> plan_modules, const std::string &op_name,
                                const mlir::bridge::TilingCodeBundle &artifact, MlirCallerScene scene,
                                codegen::CodegenResult &result) {

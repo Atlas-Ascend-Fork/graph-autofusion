@@ -48,12 +48,12 @@ namespace bridge {
 // Shared dtype conversion for AFIR values and their GM view byte sizes.
 Type parseDtype(MLIRContext *ctx, llvm::StringRef dtype);
 
-// Which storage forms of an AFIR operation the bridge can build. The production
-// path (ScheduleToAfir) only ever asks for Buffer; Tensor is the legacy DTO path
-// and the af-afir-gen demo, so a Tensor-only operation is not yet usable in a
-// generated kernel.
 bool isReduceNodeType(llvm::StringRef type);
 
+// Which storage forms of an AFIR operation the bridge can build. `Both` covers
+// the Buffer form of the kernel body and the Tensor form used inside the
+// `afir.vector_func` region, by the legacy DTO path and by the af-afir-gen demo.
+// An operation that does not list Buffer cannot be built in the kernel body.
 enum class BridgeOpForm : uint8_t {
   Tensor,
   Buffer,
@@ -67,8 +67,8 @@ struct AFIRBridgeOpMapping {
 };
 
 // Return the scheduler compute nodes materialized as AFIR operations by
-// BuildAfirModule. This is the source of truth for the bridgeable operation set,
-// its `form` column included.
+// BuildAfirModule, derived from AFIR_BRIDGE_OPERATION_REGISTRY below. The
+// `form` column is included.
 llvm::ArrayRef<AFIRBridgeOpMapping> getAFIRBridgeableOperations();
 
 // Schedule bridge 可构建 op 的共享表：调度器节点类型、AFIR op 类和支持的存储形态。
@@ -308,8 +308,6 @@ struct TensorValueDTO {
   ScheduleBindingDTO schedule;
 };
 
-// One node of the schedule graph. Inputs reference producer values by name
-// (either a kernel input tensor name or an earlier node's name).
 // A tmp buffer the scheduler allocated for one node. Only the identity is
 // carried across: the byte count is not AFIR's to know, because the value that
 // is actually reserved is aggregated on the ATT side across every node sharing
@@ -344,6 +342,9 @@ struct VectorFuncBodyDTO {
   std::vector<NodeInfo> nodes;
 };
 
+// A schedule graph node. Each entry in `input_names` names a kernel input tensor,
+// a VectorFunc region input, or an earlier node's result. A single result uses
+// the node name; multiple results use `<node>.result<index>`.
 struct NodeInfo {
   std::string name;
   std::string type;  // Scheduler op name; see getAFIRBridgeableOperations().
