@@ -111,19 +111,15 @@ static std::vector<std::unique_ptr<TmpBufDesc>> GetCompareInt32OrderingTmpSize(c
 }
 
 // int64 比较的 tmp 估算：EQ/NE 与 GT/GE/LE/LT 在设备端是两种实现，所需空间不同。
-static std::vector<std::unique_ptr<TmpBufDesc>> GetCompareInt64TmpSize(const AscNode &node, const std::string &mode,
+static std::vector<std::unique_ptr<TmpBufDesc>> GetCompareInt64TmpSize(const std::string &mode,
                                                                        const Expression &vec_rows) {
-  auto node_inputs = node.inputs;
   if (mode == "EQ" || mode == "NE") {
     // CompareExtendInt64EqNe: ONE_REPEAT_BYTE_SIZE + 2 * ONE_REPEAT_BYTE_SIZE * rows
     Expression total_size = vec_rows * Symbol(256) * Symbol(2) + Symbol(256);
     return GetTmpBuffer(total_size);
   } else {
-    // 找到last axis, 并32字节对齐
-    Expression last_axis_size = sym::Align(node_inputs[0].attr.repeats[GetCompareVecLastAxisPos(node)], 32);
-    GELOGD("[GetInputSize] last axis size is: %s", last_axis_size.Str().get());
-    // CompareExtendInt64Ordering: 40 * rows * Align(last_axis, 32)
-    Expression total_size = vec_rows * last_axis_size * Symbol(8) * Symbol(5);
+    // CompareExtendInt64Ordering: 每行固定按 32 个 lane 切分中间缓冲，需求与 last_axis 无关
+    Expression total_size = vec_rows * Symbol(1280);
     GELOGD("[GetInputSize] int64 compare tmp size is: %s", total_size.Str().get());
     return GetTmpBuffer(total_size);
   }
@@ -146,7 +142,7 @@ static std::vector<std::unique_ptr<TmpBufDesc>> GetCompareMultiAxisTmpSize(const
   } else if (node_inputs[0].attr.dtype == ge::DataType::DT_INT32) {
     return GetCompareInt32OrderingTmpSize(node, axis_ids);
   } else if (node_inputs[0].attr.dtype == ge::DataType::DT_INT64) {
-    return GetCompareInt64TmpSize(node, mode, vec_rows);
+    return GetCompareInt64TmpSize(mode, vec_rows);
   } else {
     return CalcDefaultTmpSize(node);
   }
