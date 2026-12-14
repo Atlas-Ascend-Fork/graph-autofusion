@@ -200,6 +200,41 @@ TEST_F(BufQueAllocatorUT, MarkUnreusableTensorsKeepsExplicitAttrPath) {
   EXPECT_EQ(GetNoReuseOutputIndices(load), (std::vector<int64_t>{0}));
 }
 
+// P2：Broadcast 输入 is_can_reuse_others 保持 true（可复用他人 buffer），life_end 有限
+// （扩展到广播输出消费者而非 INT64_MAX），广播完成后 buffer 可被后续张量共享
+TEST_F(BufQueAllocatorUT, BroadcastInputRetainsReuseOthersAndFiniteLifeEnd) {
+  af::AscGraph graph = MakeBroadcastInputGraph("broadcast_input_finite_life");
+  ASSERT_EQ(optimize::BufQueAllocator::MarkUnreusableTensors(graph), af::SUCCESS);
+
+  optimize::TensorInfoMap tensor_info_map;
+  optimize::BufQueAllocator allocator;
+  ASSERT_EQ(allocator.InitTensorInfo(graph, tensor_info_map, true), af::SUCCESS);
+
+  const auto load = graph.FindNode("load");
+  ASSERT_NE(load, nullptr);
+  const auto load_iter = tensor_info_map.find(&load->outputs[0].attr);
+  ASSERT_NE(load_iter, tensor_info_map.end());
+  const auto &tensor_info = load_iter->second;
+
+  // Broadcast 输入：不可复用给他人（is_reusable = false），但可复用他人 buffer
+  EXPECT_FALSE(tensor_info.is_reusable);
+  EXPECT_TRUE(tensor_info.is_can_reuse_others);
+
+  // life_end 有限（非 INT64_MAX），且覆盖广播输出的消费者（store）
+  EXPECT_NE(tensor_info.life_end, std::numeric_limits<int64_t>::max());
+  const auto store = graph.FindNode("store");
+  ASSERT_NE(store, nullptr);
+  const auto store_id = store->GetOpDescBarePtr()->GetId();
+  EXPECT_GE(tensor_info.life_end, store_id);
+
+  // 对照：非 Broadcast 消费的节点（如 data）不受影响
+  const auto data = graph.FindNode("data");
+  ASSERT_NE(data, nullptr);
+  const auto data_iter = tensor_info_map.find(&data->outputs[0].attr);
+  ASSERT_NE(data_iter, tensor_info_map.end());
+  EXPECT_TRUE(data_iter->second.is_can_reuse_others);
+}
+
 TEST_F(BufQueAllocatorUT, CachedIntermediateSurvivesCachedConsumer) {
   for (const auto condition : {af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis,
                                af::ExecuteCondition::kCacheBlockSplitOriginBroadcastAxis}) {
@@ -1947,12 +1982,12 @@ TEST_F(BufQueAllocatorUT, test_broadcast_id_mem_unique) {
   EXPECT_EQ(load1_result->outputs[0].attr.que.id, 1);
   EXPECT_EQ(load1_result->outputs[0].attr.mem.reuse_id, 1);
   auto load2_result = graph.FindNode(load2.GetName().c_str());
-  // Broadcast 输入标记不可复用后，load1 不再参与队列共享，分配序整体后移
-  EXPECT_EQ(load2_result->outputs[0].attr.que.id, 2);
+  // Broadcast 输入保留复用他人 buffer 的能力后，load2 共享 load0 的队列（load0 生命周期已结束）
+  EXPECT_EQ(load2_result->outputs[0].attr.que.id, 0);
   EXPECT_EQ(load2_result->outputs[0].attr.mem.reuse_id, 5);
   auto load3_result = graph.FindNode(load3.GetName().c_str());
-  // load3 改为共享 load0 的队列（load0 生命周期已结束），而非 load1（其输出已标记不可复用）
-  EXPECT_EQ(load3_result->outputs[0].attr.que.id, 0);
+  // load3 分配到新队列
+  EXPECT_EQ(load3_result->outputs[0].attr.que.id, 2);
   EXPECT_EQ(load3_result->outputs[0].attr.mem.reuse_id, 7);
 }
 

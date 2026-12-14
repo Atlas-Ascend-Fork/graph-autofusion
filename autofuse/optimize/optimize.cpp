@@ -532,20 +532,22 @@ bool HasSameComputeNode(std::map<int64_t, int64_t> &dir_father_nodes, int64_t no
   return root0 == root1;
 }
 
-Status GetMapFromQueId2LoadId(const af::AscGraph &impl_graph,
-                              std::map<int64_t, vector<int64_t>> &loads_with_same_queid) {
+// 统计各队列上的节点：Load 一律按其输出的 que.id 计入；其余节点（如 Gather）的输出若为队列张量同样计入。
+// 只统计 Load 会漏掉与 Load 共用队列的间接加载类张量：这类 Load 被前移后，两者在同一 TQue 上的入队区间重叠
+Status GetMapFromQueId2NodeId(const af::AscGraph &impl_graph,
+                              std::map<int64_t, vector<int64_t>> &nodes_with_same_queid) {
   for (const auto &node : impl_graph.GetAllNodes()) {
     GE_CHECK_NOTNULL(node);
     GE_CHECK_NOTNULL(node->GetOpDesc());
-    if (!af::ops::IsOps<Load>(node)) {
+    if (af::ops::IsOps<Load>(node)) {
+      nodes_with_same_queid[node->outputs[0].attr.que.id].emplace_back(node->GetOpDesc()->GetId());
       continue;
     }
-    if (loads_with_same_queid.find(node->outputs[0].attr.que.id) != loads_with_same_queid.end()) {
-      loads_with_same_queid[node->outputs[0].attr.que.id].emplace_back(node->GetOpDesc()->GetId());
-      continue;
+    for (const auto &output : node->outputs()) {
+      if (output->attr.mem.alloc_type == af::AllocType::kAllocTypeQueue) {
+        nodes_with_same_queid[output->attr.que.id].emplace_back(node->GetOpDesc()->GetId());
+      }
     }
-    vector<int64_t> temp_load_ids = {node->GetOpDesc()->GetId()};
-    loads_with_same_queid.insert(std::make_pair(node->outputs[0].attr.que.id, temp_load_ids));
   }
   return af::SUCCESS;
 }
@@ -557,8 +559,8 @@ Status SearchNodesNeedForward(const af::AscGraph &impl_graph, std::map<int64_t, 
   constexpr size_t load_thresh = 2UL;    // 能够参与调序的load节点个数阈值
   size_t num_of_load_need_adjust = 0UL;  // 用于记录需要调序的load节点个数，判断是否达到阈值
   size_t index_data_and_load = 0UL;
-  std::map<int64_t, vector<int64_t>> loads_with_same_queid;  // 获取TQue的共复用情况
-  GE_ASSERT_SUCCESS(GetMapFromQueId2LoadId(impl_graph, loads_with_same_queid));
+  std::map<int64_t, vector<int64_t>> nodes_with_same_queid;  // 获取TQue的共复用情况（含非Load节点的队列张量）
+  GE_ASSERT_SUCCESS(GetMapFromQueId2NodeId(impl_graph, nodes_with_same_queid));
   for (const auto &node : impl_graph.GetAllNodes()) {
     GE_CHECK_NOTNULL(node);
     GE_CHECK_NOTNULL(node->GetOpDesc());
@@ -572,10 +574,10 @@ Status SearchNodesNeedForward(const af::AscGraph &impl_graph, std::map<int64_t, 
       num_of_load_need_adjust++;
       continue;
     }
-    // 记录需要调序的input(data/workspace)和load节点：1. 非首load 2. 未被共复用 3. 和首load有公共计算节点 4.
-    // 输出节点为非多输入节点
+    // 记录需要调序的input(data/workspace)和load节点：1. 非首load 2. 所在队列未被共复用（队列上没有其它节点的
+    // 张量，含Gather等非Load节点的队列张量） 3. 和首load有公共计算节点 4. 输出节点为非多输入节点
     if (first_load_id != kInvalidNodeId && af::ops::IsOps<Load>(node) && node->GetOpDesc()->GetId() > first_load_id &&
-        loads_with_same_queid[node->outputs[0].attr.que.id].size() == 1UL &&
+        nodes_with_same_queid[node->outputs[0].attr.que.id].size() == 1UL &&
         HasSameComputeNode(dir_father_nodes, node->GetOpDesc()->GetId(), first_load_id)) {
       for (const auto &in_node : node->GetInAllNodes()) {
         GE_CHECK_NOTNULL(in_node);

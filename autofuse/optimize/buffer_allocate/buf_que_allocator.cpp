@@ -649,6 +649,17 @@ void BufQueAllocator::InitTensorReuseInfoAndLifeTime(const ascir::NodeView &node
   InitTensorLifeTime(node, output, tensor_info, is_node_cached, is_cube_none_db);
 }
 
+// 输出张量是否被 Broadcast 节点消费（用于广播输入的生命周期扩展判定）
+static bool HasBroadcastConsumer(const af::AscTensor &output) {
+  for (const auto &peer_anchor : output.anchor.GetPeerInDataAnchorsPtr()) {
+    const auto peer_node = std::dynamic_pointer_cast<af::AscNode>(peer_anchor->GetOwnerNode());
+    if (peer_node != nullptr && IsOps<Broadcast>(peer_node)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void BufQueAllocator::InitTensorReuseInfo(const ascir::NodeView &node, const af::AscTensor *output,
                                           TensorInfo &tensor_info, bool is_reduce_mem_reuse,
                                           bool is_node_cached) const {
@@ -672,7 +683,11 @@ void BufQueAllocator::InitTensorReuseInfo(const ascir::NodeView &node, const af:
   if (std::find(no_reuse_output_indices.cbegin(), no_reuse_output_indices.cend(), output->anchor.GetIdx()) !=
       no_reuse_output_indices.cend()) {
     tensor_info.is_reusable = false;
-    tensor_info.is_can_reuse_others = false;
+    // Broadcast 输入保留复用他人 buffer 的能力（is_can_reuse_others = true），
+    // 减少广播密集图的 UB 静态占用；仅阻止他人复用本张量 buffer（is_reusable = false）
+    if (!HasBroadcastConsumer(*output)) {
+      tensor_info.is_can_reuse_others = false;
+    }
   }
   if (is_node_cached) {
     // Cached outputs must survive iterations where their producer is skipped.
@@ -698,18 +713,41 @@ static bool IsIndirectLoadQueueInput(const af::AscTensor &output) {
   return false;
 }
 
+// 广播节点跨迭代重复读取输入，生命周期延伸到其输出的全部消费者
+static void ExtendLifeEndThroughBroadcast(TensorInfo &tensor_info, const af::Node *out_node) {
+  if (!IsOps<Broadcast>(out_node)) {
+    return;
+  }
+  for (const auto &brc_consumer : out_node->GetOutDataNodes()) {
+    if (brc_consumer != nullptr) {
+      tensor_info.life_end = std::max(tensor_info.life_end, brc_consumer->GetOpDescBarePtr()->GetId());
+    }
+  }
+}
+
+// 从输出张量的消费者推导 life_end（含广播消费者透传扩展）
+static void ComputeLifeEndFromConsumers(const af::AscTensor &output, TensorInfo &tensor_info) {
+  for (const auto &next_in_anchor : output.anchor.GetPeerInDataAnchorsPtr()) {
+    auto out_node = next_in_anchor->GetOwnerNodeBarePtr();
+    if (out_node == nullptr) {
+      continue;
+    }
+    tensor_info.life_end = std::max(tensor_info.life_end, out_node->GetOpDescBarePtr()->GetId());
+    ExtendLifeEndThroughBroadcast(tensor_info, out_node);
+  }
+}
+
 void BufQueAllocator::InitTensorLifeTime(const ascir::NodeView &node, const af::AscTensor *output,
                                          TensorInfo &tensor_info, bool is_node_cached, bool is_cube_none_db) {
   tensor_info.life_start = node->GetOpDescBarePtr()->GetId();
   tensor_info.life_end = node->GetOpDescBarePtr()->GetId();
   if (tensor_info.is_reusable) {
-    const auto &next_in_anchors = output->anchor.GetPeerInDataAnchorsPtr();
-    for (auto &next_in_anchor : next_in_anchors) {
-      auto out_node = next_in_anchor->GetOwnerNodeBarePtr();
-      if (out_node != nullptr) {
-        tensor_info.life_end = std::max(tensor_info.life_end, out_node->GetOpDescBarePtr()->GetId());
-      }
-    }
+    ComputeLifeEndFromConsumers(*output, tensor_info);
+  } else if (tensor_info.is_can_reuse_others && HasBroadcastConsumer(*output)) {
+    // Broadcast 输入：is_reusable = false（他人不可复用我的 buffer），
+    // 但生命周期扩展到广播输出的全部消费者（而非 INT64_MAX），
+    // 允许广播完成后的后续张量共享该 buffer 所在的内存块
+    ComputeLifeEndFromConsumers(*output, tensor_info);
   } else {
     tensor_info.life_end = std::numeric_limits<int64_t>::max();
   }
