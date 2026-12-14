@@ -17,6 +17,7 @@
 #include "common/ge_common/debug/log.h"
 #include "attribute_group/attr_group_shape_env.h"
 #include "common/platform_context.h"
+#include "platform/platform_info.h"
 #include "gen_model_info/api_perf_register/soc_perf_config.h"
 
 #include "pyascir_types.h"
@@ -194,6 +195,19 @@ PyObject *UtilsDurationRecord(PyObject *self_pyobject, PyObject *args, PyObject 
   }
   TracingRecordDuration(ge::TracingModule::kAutoFuseBackend, va_args, static_cast<uint64_t>(start),
                         static_cast<uint64_t>(duration));
+  Py_RETURN_NONE;
+}
+
+PyObject *UtilsInitRuntimePlatform(const PyObject *self_pyobject, PyObject *args, const PyObject *kwds) {
+  (void)self_pyobject;
+  (void)kwds;
+  const char *soc_version = nullptr;
+  if (PyArg_ParseTuple(args, "s", &soc_version) == kPythonFail) {
+    return PyErr_Format(PyExc_TypeError, "UtilsInitRuntimePlatform param parse failed, expected string");
+  }
+  if (fe::PlatformInfoManager::GeInstance().InitRuntimePlatformInfos(soc_version) != 0U) {
+    return PyErr_Format(PyExc_RuntimeError, "Failed to initialize runtime platform for SoC %s", soc_version);
+  }
   Py_RETURN_NONE;
 }
 

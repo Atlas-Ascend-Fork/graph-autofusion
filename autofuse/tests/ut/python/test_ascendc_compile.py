@@ -17,6 +17,7 @@ import time
 import types
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 
 import pytest
 
@@ -50,11 +51,20 @@ def fake_get_soc_spec(key):
 
 
 @pytest.fixture()
-def ascendc_compile_module():
+def ascendc_compile_module(monkeypatch):
+    fork_callbacks = []
+    register_at_fork = os.register_at_fork
+
+    def record_fork_callbacks(**callbacks):
+        fork_callbacks.append(callbacks)
+        register_at_fork(**callbacks)
+
+    monkeypatch.setattr(os, "register_at_fork", record_fork_callbacks)
     platform_info_module = types.ModuleType(
         "asc_op_compile_base.common.platform.platform_info"
     )
     platform_info_module.get_soc_spec = fake_get_soc_spec
+    platform_info_module.set_current_compile_soc_info = lambda soc: None
     extra_modules = {
         "asc_op_compile_base": types.ModuleType("asc_op_compile_base"),
         "asc_op_compile_base.common": types.ModuleType("asc_op_compile_base.common"),
@@ -69,6 +79,7 @@ def ascendc_compile_module():
     with load_compile_module(
         MODULE_NAME, MODULE_PATH, extra_modules=extra_modules
     ) as loaded_module:
+        loaded_module.fork_callbacks = fork_callbacks
         yield loaded_module
 
 
@@ -1332,7 +1343,11 @@ def test_try_static_shape_compile_rejects_empty_const_tiling(
     )
     ascendc_compile_module.module.ctypes.CDLL = lambda path: fake_lib
     ascendc_compile_module.module.static_shape_kernel_proc = lambda *args: None
-    ascendc_compile_module.module.init_torch_npu_for_const_tiling = lambda: None
+    ascendc_compile_module.module.init_const_tiling_platform = lambda *args: (
+        24,
+        20,
+        262144,
+    )
     args = type(
         "Args",
         (),
@@ -2661,7 +2676,11 @@ def test_bake_const_tiling_before_device_compile_bakes_const_tiling(
     ascendc_compile_module.module.static_shape_kernel_proc = lambda *unused_args: (
         rewrite_calls.append("proc")
     )
-    ascendc_compile_module.module.init_torch_npu_for_const_tiling = lambda: None
+    ascendc_compile_module.module.init_const_tiling_platform = lambda *args: (
+        24,
+        20,
+        262144,
+    )
 
     assert (
         ascendc_compile_module.bake_const_tiling_before_device_compile(
@@ -2737,7 +2756,11 @@ def test_bake_const_tiling_in_device_obj_stage(ascendc_compile_module, tmpdir):
     )
     ascendc_compile_module.module.ctypes.CDLL = lambda path: fake_lib
     ascendc_compile_module.module.static_shape_kernel_proc = lambda *unused_args: None
-    ascendc_compile_module.module.init_torch_npu_for_const_tiling = lambda: None
+    ascendc_compile_module.module.init_const_tiling_platform = lambda *args: (
+        24,
+        20,
+        262144,
+    )
 
     assert (
         ascendc_compile_module.bake_const_tiling_before_device_compile(
@@ -2858,14 +2881,11 @@ def test_main_link_stage_skips_recompile_when_baked(ascendc_compile_module, tmpd
     [(5, 7, (5, 7)), (5, 0, (5, 20)), (0, 7, (24, 7)), (0, 0, (24, 20))],
 )
 def test_const_cv_tiling_receives_compile_resource_snapshot(
-    ascendc_compile_module, tmpdir, monkeypatch, aic, aiv, expected
+    ascendc_compile_module, tmpdir, aic, aiv, expected
 ):
     device = tmpdir.mkdir("device")
     device.join("autofuse_tiling_data.h").write("old tiling")
     received = []
-
-    # 固定设备属性不可用，聚焦控核传参矩阵，避免用例结果依赖运行环境是否有 NPU 卡
-    ascendc_compile_module.module.get_npu_device_core_limits = lambda: (0, 0)
 
     def generate(config, cube, vector, ub):
         received.append((config.value, cube, vector, ub))
@@ -2873,7 +2893,7 @@ def test_const_cv_tiling_receives_compile_resource_snapshot(
 
     module = ascendc_compile_module.module
     module.static_shape_kernel_proc = lambda *args: None
-    module.init_torch_npu_for_const_tiling = lambda: None
+    module.init_const_tiling_platform = lambda *args: (24, 20, 262144)
     args = types.SimpleNamespace(
         stage="all", graph_name="cv", config_file="config", aic_num=aic, aiv_num=aiv
     )
@@ -2882,13 +2902,16 @@ def test_const_cv_tiling_receives_compile_resource_snapshot(
     assert received == [(b"config", *expected, 262144)]
     assert device.join("autofuse_tiling_data.h").read() == "limited CV tiling"
     assert device.join("autofuse_tiling_data_bak.h").read() == "old tiling"
+    args.aic_num, args.aiv_num = 9, 13
+    module.rewrite_device_kernel_with_const_tiling(args, str(tmpdir), lib)
+    assert received[-1] == (b"config", 9, 13, 262144)
 
 
 @pytest.mark.parametrize(
     "aic,aiv,expected", [(0, 0, (40, 80)), (0, 7, (40, 7)), (5, 0, (5, 80))]
 )
-def test_const_cv_tiling_unlimited_falls_back_to_device_core_limits(
-    ascendc_compile_module, tmpdir, monkeypatch, aic, aiv, expected
+def test_const_cv_tiling_unlimited_uses_initialized_soc_core_limits(
+    ascendc_compile_module, tmpdir, aic, aiv, expected
 ):
     device = tmpdir.mkdir("device")
     device.join("autofuse_tiling_data.h").write("old tiling")
@@ -2898,26 +2921,15 @@ def test_const_cv_tiling_unlimited_falls_back_to_device_core_limits(
         received.append((config.value, cube, vector, ub))
         return b"limited CV tiling"
 
-    fake_torch = types.SimpleNamespace(
-        npu=types.SimpleNamespace(
-            current_device=lambda: 0,
-            get_device_properties=lambda device_id: types.SimpleNamespace(
-                cube_core_num=40, vector_core_num=80
-            ),
-        )
-    )
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
-
     module = ascendc_compile_module.module
     module.static_shape_kernel_proc = lambda *args: None
-    module.init_torch_npu_for_const_tiling = lambda: None
+    module.init_const_tiling_platform = lambda *args: (40, 80, 262144)
     args = types.SimpleNamespace(
         stage="all", graph_name="cv", config_file="config", aic_num=aic, aiv_num=aiv
     )
     lib = types.SimpleNamespace(GenConstTilingDataWithCoreLimits=generate)
     module.rewrite_device_kernel_with_const_tiling(args, str(tmpdir), lib)
-    # 不控核维度设备属性优先；用户显式控核值优先，不被设备属性覆盖
+    # Unrestricted dimensions use the initialized SoC; explicit limits win.
     assert received == [(b"config", *expected, 262144)]
 
 
@@ -2926,7 +2938,7 @@ def test_const_cv_tiling_does_not_silently_ignore_limits_on_old_abi(
 ):
     module = ascendc_compile_module.module
     module.static_shape_kernel_proc = lambda *args: None
-    module.init_torch_npu_for_const_tiling = lambda: None
+    module.init_const_tiling_platform = lambda *args: (24, 20, 262144)
     args = types.SimpleNamespace(
         stage="all", graph_name="cv", config_file="config", aic_num=5, aiv_num=7
     )
@@ -2934,3 +2946,173 @@ def test_const_cv_tiling_does_not_silently_ignore_limits_on_old_abi(
         module.rewrite_device_kernel_with_const_tiling(
             args, str(tmpdir), types.SimpleNamespace()
         )
+
+
+@pytest.mark.parametrize("soc", ["Ascend950PR_9579", "Ascend950DT_9582", "Ascend910B4"])
+@pytest.mark.parametrize("is_cv", [False, True])
+def test_const_tiling_initializes_host_platform_without_torch(
+    ascendc_compile_module, monkeypatch, soc, is_cv
+):
+    module = ascendc_compile_module.module
+    calls = []
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    module.set_current_compile_soc_info = lambda value: calls.append(("soc", value))
+    module.is_cv_fusion_compile = lambda args: is_cv
+    module.load_const_tiling_op_lib = lambda: calls.append(("load",))
+
+    from autofuse.pyautofuse import ascir
+
+    ascir.utils.init_runtime_platform = lambda value: calls.append(("platform", value))
+    module.init_const_tiling_platform(types.SimpleNamespace(soc_version=soc))
+    expected = [("soc", soc)]
+    if is_cv:
+        expected += [("platform", soc), ("load",)]
+    assert calls == expected
+
+
+def test_const_tiling_platform_failure_stops_before_loading_ops(ascendc_compile_module):
+    from autofuse.pyautofuse import ascir
+
+    module = ascendc_compile_module.module
+    module.is_cv_fusion_compile = lambda args: True
+    module.load_const_tiling_op_lib = lambda: pytest.fail("platform init failed")
+
+    def fail(soc):
+        raise RuntimeError("Failed to initialize runtime platform")
+
+    ascir.utils.init_runtime_platform = fail
+    with pytest.raises(RuntimeError, match="initialize runtime platform"):
+        module.init_const_tiling_platform(types.SimpleNamespace(soc_version="soc"))
+
+
+def test_const_tiling_keeps_operator_libraries_loaded_once(
+    ascendc_compile_module, monkeypatch
+):
+    calls = []
+    library = object()
+    op_tiling = types.ModuleType("asc_op_compile_base.asc_op_compiler.get_op_tiling")
+    op_tiling.load_lib = lambda: calls.append("load") or library
+    monkeypatch.setitem(sys.modules, op_tiling.__name__, op_tiling)
+    load = ascendc_compile_module.load_const_tiling_op_lib
+    assert load() is library
+    assert load() is library
+    assert calls == ["load"]
+
+
+def test_const_tiling_reuses_soc_capacities_and_reinitializes_when_soc_changes(
+    ascendc_compile_module,
+):
+    module = ascendc_compile_module.module
+    capacities = {"soc_a": (28, 56, 253952), "soc_b": (32, 64, 262144)}
+    selected = []
+    queries = []
+    module.set_current_compile_soc_info = selected.append
+
+    def get_spec(key):
+        queries.append(key)
+        index = ("cube_core_cnt", "vector_core_cnt", "ub_size").index(key)
+        return str(capacities[selected[-1]][index])
+
+    module.get_soc_spec = get_spec
+    for soc in ("soc_a", "soc_a", "soc_b", "soc_b", "soc_a"):
+        assert module.get_const_tiling_soc_specs(soc) == capacities[soc]
+    assert selected == ["soc_a", "soc_b", "soc_a"]
+    assert queries == ["cube_core_cnt", "vector_core_cnt", "ub_size"] * 3
+
+
+def test_const_tiling_failed_spec_lookup_is_not_cached(ascendc_compile_module):
+    module = ascendc_compile_module.module
+    selected = []
+    module.set_current_compile_soc_info = selected.append
+
+    def fail(key):
+        raise RuntimeError("platform not ready")
+
+    module.get_soc_spec = fail
+    with pytest.raises(RuntimeError, match="platform not ready"):
+        module.get_const_tiling_soc_specs("soc")
+    module.get_soc_spec = fake_get_soc_spec
+    assert module.get_const_tiling_soc_specs("soc") == (24, 20, 262144)
+    assert selected == ["soc", "soc"]
+
+
+def test_const_tiling_cached_specs_do_not_skip_cv_initialization(
+    ascendc_compile_module,
+):
+    from autofuse.pyautofuse import ascir
+
+    module = ascendc_compile_module.module
+    calls = []
+    module.set_current_compile_soc_info = lambda soc: calls.append(("soc", soc))
+    module.is_cv_fusion_compile = lambda args: args.is_cv
+    module.load_const_tiling_op_lib = lambda: calls.append(("load",))
+    ascir.utils.init_runtime_platform = lambda soc: calls.append(("platform", soc))
+    for is_cv in (False, True, False, True):
+        args = types.SimpleNamespace(soc_version="soc", is_cv=is_cv)
+        assert module.init_const_tiling_platform(args) == (24, 20, 262144)
+    assert calls == [("soc", "soc")] + [("platform", "soc"), ("load",)] * 2
+
+
+@pytest.mark.parametrize("is_cv", [False, True])
+def test_const_tiling_serializes_first_initialization_across_threads(
+    ascendc_compile_module, monkeypatch, is_cv
+):
+    from autofuse.pyautofuse import ascir
+
+    module = ascendc_compile_module.module
+    calls = []
+
+    def set_soc(soc):
+        calls.append(("soc", soc))
+        time.sleep(0.005)
+
+    op_tiling = types.ModuleType("asc_op_compile_base.asc_op_compiler.get_op_tiling")
+    op_tiling.load_lib = lambda: calls.append(("load",)) or object()
+    monkeypatch.setitem(sys.modules, op_tiling.__name__, op_tiling)
+    module.set_current_compile_soc_info = set_soc
+    module.is_cv_fusion_compile = lambda args: is_cv
+    ascir.utils.init_runtime_platform = lambda soc: None
+    barrier = Barrier(8)
+
+    def initialize(_index):
+        barrier.wait(timeout=10)
+        return module.init_const_tiling_platform(
+            types.SimpleNamespace(soc_version="soc")
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(initialize, range(8))) == [(24, 20, 262144)] * 8
+    assert calls == [("soc", "soc")] + ([("load",)] if is_cv else [])
+
+
+@pytest.mark.parametrize("after_fork", ["after_in_parent", "after_in_child"])
+def test_const_tiling_fork_waits_for_initialization_and_releases_lock(
+    ascendc_compile_module, after_fork
+):
+    assert ascendc_compile_module.fork_callbacks
+    callbacks = ascendc_compile_module.fork_callbacks[-1]
+    module = ascendc_compile_module.module
+    lock = module.CONST_TILING_PLATFORM_LOCK
+    entered = Event()
+
+    def before_fork():
+        entered.set()
+        callbacks["before"]()
+
+    lock.acquire()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        before = pool.submit(before_fork)
+        try:
+            assert entered.wait(timeout=5)
+            assert not before.done()
+        finally:
+            lock.release()
+        before.result(timeout=5)
+    assert lock.locked()
+    callbacks[after_fork]()
+    assert not lock.locked()
+    args = types.SimpleNamespace(
+        soc_version="soc", tiling_def_content="AutofuseTilingData"
+    )
+    assert module.init_const_tiling_platform(args) == (24, 20, 262144)

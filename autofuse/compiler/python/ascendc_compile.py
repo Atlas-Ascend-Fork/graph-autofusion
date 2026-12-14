@@ -28,11 +28,14 @@ from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 from dataclasses import dataclass
-from functools import wraps
+from functools import lru_cache, wraps
 from typing import List
 
 import asc_op_compile_base.common.utils.log as logger
-from asc_op_compile_base.common.platform.platform_info import get_soc_spec
+from asc_op_compile_base.common.platform.platform_info import (
+    get_soc_spec,
+    set_current_compile_soc_info,
+)
 
 
 def _log_warning(message, *args):
@@ -1527,57 +1530,63 @@ def has_inductor_const_tiling_data(args: argparse.Namespace, temp_dir):
         return "INDUCTOR_CONST_TILING_DATA" in f.read()
 
 
-def init_torch_npu_for_const_tiling():
-    import torch
-    import torch_npu  # noqa: F401
+CONST_TILING_PLATFORM_LOCK = Lock()
+# Fork only after Host initialization completes; both processes resume unlocked.
+os.register_at_fork(
+    before=CONST_TILING_PLATFORM_LOCK.acquire,
+    after_in_parent=CONST_TILING_PLATFORM_LOCK.release,
+    after_in_child=CONST_TILING_PLATFORM_LOCK.release,
+)
 
-    torch.npu.set_device(0)
-    torch.npu.synchronize()
+
+@lru_cache(maxsize=1)
+def load_const_tiling_op_lib():
+    from asc_op_compile_base.asc_op_compiler.get_op_tiling import load_lib
+
+    return load_lib()
 
 
-def get_npu_device_core_limits():
-    """查询当前设备的 Cube/Vector 核数上限。
+@lru_cache(maxsize=1)
+def get_const_tiling_soc_specs(soc_version):
+    # Cache hardware capacities only; per-kernel core limits are applied below.
+    set_current_compile_soc_info(soc_version)
+    return tuple(
+        int(get_soc_spec(key))
+        for key in ("cube_core_cnt", "vector_core_cnt", "ub_size")
+    )
 
-    本编译进程内 get_soc_spec 依赖 SoC spec 初始化，可能返回错误的小值（如 1），
-    优先取设备属性；查询失败返回 (0, 0)，由调用方退化到既有 soc spec 兜底。
-    """
-    try:
-        import torch
-        import torch_npu  # noqa: F401
 
-        props = torch.npu.get_device_properties(torch.npu.current_device())
-        return (
-            int(getattr(props, "cube_core_num", 0)),
-            int(getattr(props, "vector_core_num", 0)),
-        )
-    except Exception as exc:
-        _log_warning("query npu device core limits failed: %s", exc)
-        return 0, 0
+def init_const_tiling_platform(args):
+    # Constant tiling only needs Host platform metadata and the operator registry.
+    # Selecting or synchronizing a device creates an unnecessary worker context.
+    # The platform SDK and operator registry share process-wide initialization state.
+    with CONST_TILING_PLATFORM_LOCK:
+        soc_specs = get_const_tiling_soc_specs(args.soc_version)
+        if is_cv_fusion_compile(args):
+            from autofuse.pyautofuse import ascir
+
+            ascir.utils.init_runtime_platform(args.soc_version)
+            load_const_tiling_op_lib()
+    return soc_specs
 
 
 def rewrite_device_kernel_with_const_tiling(args: argparse.Namespace, temp_dir, lib):
     """改写 device 源为 const 分支，生成并写入 const tiling 头文件。"""
     logger.info("static shape detected, compile kernel with const tiling data")
     static_shape_kernel_proc(args, temp_dir)
-    with InductorCompileDuration(args, "InitTorchNpu"):
-        init_torch_npu_for_const_tiling()
+    with InductorCompileDuration(args, "InitConstTilingPlatform"):
+        soc_aic_num, soc_aiv_num, ub_size = init_const_tiling_platform(args)
     with InductorCompileDuration(args, "GenerateConstTilingData"):
         config_file = ctypes.c_char_p(args.config_file.encode("utf-8"))
         aic_num = int(getattr(args, "aic_num", 0))
         aiv_num = int(getattr(args, "aiv_num", 0))
         if aic_num < 0 or aiv_num < 0:
             raise CompileError("CV constant tiling core limits must be nonnegative")
-        # 不控核（=0）的维度凑不出可求解的 C:V 任务组：aic=0 时 groups=min(aic, ...) 直接
-        # 为 0 组；本进程 get_soc_spec 依赖 SoC spec 初始化不可靠（可能返回 1），aiv 仅靠
-        # soc spec 兜底也可能凑不满一组。用户显式控核值优先，未控的核上限优先用设备属性
-        # 补齐，取不到时退化 soc spec。
-        if aic_num == 0 or aiv_num == 0:
-            device_aic, device_aiv = get_npu_device_core_limits()
-            if aic_num == 0:
-                aic_num = device_aic or int(get_soc_spec("cube_core_cnt"))
-            if aiv_num == 0:
-                aiv_num = device_aiv or int(get_soc_spec("vector_core_cnt"))
-        ub_size = int(get_soc_spec("ub_size"))
+        # SoC metadata is initialized above; explicit resource limits take precedence.
+        if aic_num == 0:
+            aic_num = soc_aic_num
+        if aiv_num == 0:
+            aiv_num = soc_aiv_num
         if hasattr(lib, "GenConstTilingDataWithCoreLimits"):
             const_generator = lib.GenConstTilingDataWithCoreLimits
             const_generator.argtypes = [

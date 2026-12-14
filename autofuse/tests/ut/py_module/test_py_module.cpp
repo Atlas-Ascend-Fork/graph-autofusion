@@ -41,6 +41,15 @@ class TestPyModule : public testing::Test {
 
 PyObject *TestPyModule::pyautofuse_module_ = nullptr;
 
+TEST_F(TestPyModule, UtilsInitRuntimePlatformRejectsNonStringSoc) {
+  PyObject *args = Py_BuildValue("(i)", 0);
+  ASSERT_NE(args, nullptr);
+  EXPECT_EQ(pyascir::UtilsInitRuntimePlatform(nullptr, args, nullptr), nullptr);
+  EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_TypeError));
+  PyErr_Clear();
+  Py_DECREF(args);
+}
+
 TEST_F(TestPyModule, UtilsSetPlatformKeepsLegacyThreeArguments) {
   PyObject *args = Py_BuildValue("(sLL)", "5102", 48, 245760);
   ASSERT_NE(args, nullptr);
