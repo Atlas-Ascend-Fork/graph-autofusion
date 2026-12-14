@@ -284,3 +284,40 @@ TEST(UnalignedTemplateReduceDomainTest, NoReduceGraphStillGenerates) {
   ASSERT_EQ(GenerateUnaligned(graph, new_case), af::SUCCESS);
   EXPECT_EQ(CountNodesOfType(new_case, "RemovePad"), 1UL);
 }
+
+namespace {
+AscGraph BuildReduceUpstreamOfBrcWithDirectLoad(const std::string &name) {
+  auto graph = AscGraphBuilder(name)
+                   .Loops({Sym("s0"), Sym("s1")})
+                   .Data("data", 0)
+                   .Load("load", "data", {Sym("s0"), Sym("s1")}, {Sym("s1"), af::sym::kSymbolOne})
+                   .Sum("sum", "load", {0})
+                   .Broadcast("brc", "sum", {Sym("s0"), Sym("s1")})
+                   .Load("load_direct", "data", {Sym("s0"), Sym("s1")}, {Sym("s1"), af::sym::kSymbolOne})
+                   .Div("div", "load_direct", "brc")
+                   .Store("store", "div", {Sym("s0"), Sym("s1")}, {Sym("s1"), af::sym::kSymbolOne})
+                   .Output("out", "store")
+                   .Build();
+  MarkStoreVectorizedPadded(graph, "store");
+  return graph;
+}
+}  // namespace
+
+TEST(UnalignedTemplateReduceDomainTest, NormRecomputeTemplateIsSkipped) {
+  const auto graph =
+      BuildReduceUpstreamOfBrcWithDirectLoad(std::string("fused") + optimize::kNormRecomputeNameSuffix + "_0");
+  EXPECT_TRUE(optimize::UnalignedTemplate::IsNormRecomputeTemplate(graph));
+
+  af::AscGraph new_case("norm_recompute_case");
+  EXPECT_EQ(GenerateUnaligned(graph, new_case), af::FAILED);
+  EXPECT_EQ(CountNodesOfType(new_case, "RemovePad"), 0UL);
+}
+
+TEST(UnalignedTemplateReduceDomainTest, OtherReduceTemplateStillGenerates) {
+  const auto graph = BuildReduceUpstreamOfBrcWithDirectLoad("reduce_upstream_of_brc_with_direct_load");
+  EXPECT_FALSE(optimize::UnalignedTemplate::IsNormRecomputeTemplate(graph));
+
+  af::AscGraph new_case("reduce_direct_load_case");
+  ASSERT_EQ(GenerateUnaligned(graph, new_case), af::SUCCESS);
+  EXPECT_EQ(CountNodesOfType(new_case, "RemovePad"), 1UL);
+}
