@@ -37,7 +37,7 @@ af::AscNodePtr AddUnaryNode(af::AscGraph &graph, const char *name, const Load &l
   return graph.FindNode(name);
 }
 
-// 构造 Data -> Load -> unary 测试图，返回 unary 节点。kind: 0=Erf 1=Erfc 2=Rsqrt 3=Isnan
+// 构造 Data -> Load -> unary 测试图，返回 unary 节点。kind: 0=Erf 1=Erfc 2=Rsqrt 3=Isnan 4=Relu
 af::AscNodePtr BuildUnarySimtGraph(af::AscGraph &graph, ge::DataType in_dtype, ge::DataType out_dtype, int kind) {
   auto s0 = graph.CreateSizeVar("s0");
   auto z0 = graph.CreateAxis("z0", s0);
@@ -62,6 +62,9 @@ af::AscNodePtr BuildUnarySimtGraph(af::AscGraph &graph, ge::DataType in_dtype, g
       break;
     case 2:
       unary = AddUnaryNode<Rsqrt>(graph, "Rsqrt", load_op, z0.id, s0);
+      break;
+    case 4:
+      unary = AddUnaryNode<Relu>(graph, "Relu", load_op, z0.id, s0);
       break;
     default:
       unary = AddUnaryNode<Isnan>(graph, "Isnan", load_op, z0.id, s0);
@@ -108,6 +111,8 @@ TEST(CodegenKernel, TestCFuncIncludeIsSupersetOfParent) {
        af::ascir::AcoshAscIrCodegenImplV2().IncludeApiHeaderFiles()},
       {"Atan", af::ascir::AtanCFuncAscIrCodegenImplV2().IncludeApiHeaderFiles(),
        af::ascir::AtanAscIrCodegenImplV2().IncludeApiHeaderFiles()},
+      {"Relu", af::ascir::ReluCFuncAscIrCodegenImplV2().IncludeApiHeaderFiles(),
+       af::ascir::ReluAscIrCodegenImplV2().IncludeApiHeaderFiles()},
   };
   for (const auto &c : cases) {
     for (const auto &parent_header : c.parent_includes) {
@@ -186,4 +191,45 @@ TEST(CodegenKernel, TestIsnanFloatSimtExprKeepsPredicateSemantics) {
   af::ascir::IsnanAscIrCodegenImplV2 codegen;
   EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
   EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "AscendC::Simt::IsNan(static_cast<float>(v_0))");
+}
+
+// torch.relu（950 系列 C 接口版）：ReluCFuncAscIrCodegenImplV2（按 SoC 注册分流至 3510）
+// 的 SIMT 标量表达式调用 C 数学库接口 fmaxf，表达式层前置 (x != x) 保 NaN 直通（fmaxf 遇
+// NaN 返回另一操作数，守卫不可省）；结果转回输入类型，表达式类型与原版一致。
+TEST(CodegenKernel, TestReluCFuncFloatSimtExprPropagatesNaN) {
+  af::AscGraph graph("test_relu_cfunc_float");
+  auto node = BuildUnarySimtGraph(graph, DT_FLOAT, DT_FLOAT, 4);
+  af::ascir::ReluCFuncAscIrCodegenImplV2 codegen;
+  EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node),
+            "(v_0 != v_0) ? v_0 : static_cast<decltype(v_0)>(fmaxf(static_cast<float>(v_0), 0.0f))");
+}
+
+// torch.relu（950 系列 C 接口版，fp16）：与 float 同一表达式。
+TEST(CodegenKernel, TestReluCFuncFp16SimtExprPropagatesNaN) {
+  af::AscGraph graph("test_relu_cfunc_fp16");
+  auto node = BuildUnarySimtGraph(graph, DT_FLOAT16, DT_FLOAT16, 4);
+  af::ascir::ReluCFuncAscIrCodegenImplV2 codegen;
+  EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node),
+            "(v_0 != v_0) ? v_0 : static_cast<decltype(v_0)>(fmaxf(static_cast<float>(v_0), 0.0f))");
+}
+
+// torch.relu（950 系列 C 接口版，整型）：整型无 NaN，保持父类表达式，不引入 fmaxf。
+TEST(CodegenKernel, TestReluCFuncIntSimtExprKeepsParentExpr) {
+  af::AscGraph graph("test_relu_cfunc_int32");
+  auto node = BuildUnarySimtGraph(graph, DT_INT32, DT_INT32, 4);
+  af::ascir::ReluCFuncAscIrCodegenImplV2 codegen;
+  EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "AscendC::Simt::Max(v_0, static_cast<decltype(v_0)>(0))");
+}
+
+// torch.relu（非 950 平台 C++ 接口版）：ReluAscIrCodegenImplV2（注册于 5102/9201/9202）
+// 表达式保持不变。
+TEST(CodegenKernel, TestReluCppFloatSimtExprUnchanged) {
+  af::AscGraph graph("test_relu_cpp_float");
+  auto node = BuildUnarySimtGraph(graph, DT_FLOAT, DT_FLOAT, 4);
+  af::ascir::ReluAscIrCodegenImplV2 codegen;
+  EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "AscendC::Simt::Max(v_0, static_cast<decltype(v_0)>(0))");
 }

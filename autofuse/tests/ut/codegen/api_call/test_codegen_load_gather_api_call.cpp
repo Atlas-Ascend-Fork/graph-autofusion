@@ -1268,3 +1268,55 @@ TEST(CodegenKernel, LoadGatherApiCall_WhenOutputHasNoVectorizedAxes) {
     EXPECT_EQ(result, expect);
   }
 }
+
+// 末轴单下标 gather：输出向量化视图只有 index 轴且 size=1，调度按约定把该退化轴的 stride 记 0。
+// 视图仅 1 个元素，属紧凑布局，须正常发射（修复前按"非单位步长"拒绝，融合核编译失败 E40021）；
+// 轴 size 非 1 且 stride 为 0 时不是连续布局，仍须显式拒绝。
+TEST(CodegenKernel, LoadGatherApiCall_WhenLastAxisOutputIsOneAxisSizeOneStrideZero) {
+  const std::string expect =
+      "GatherExtend(local_2, global_0[z0z1z2z3 * (s4)/(1)], global_1[(int64_t)z5z6T * "
+      "(int64_t)z5z6t_size], (s4)/(1), local_2_actual_size, tmp_buf_0);\n";
+  for (int case_id = 0; case_id < 2; ++case_id) {
+    codegen::Tiler tiler;
+    codegen::TPipe tpipe("tpipe", tiler);
+    af::AscGraph graph("test");
+    auto current_axis = CreateGraphAttrAxisIsLastAxisAndParamHasMoreThanOneAxis<ge::DT_FLOAT>(graph, tiler, 4);
+    auto node = graph.FindNode("gather");
+    node->attr.tmp_buffers = {{{af::Symbol(8192), -1}, af::MemAttr(), 0}};
+    af::AxisId tile_inner_id = af::kIdNone;
+    for (const auto &axis : graph.GetAllAxis()) {
+      if (axis->name == "z5z6t") {
+        tile_inner_id = axis->id;
+      }
+    }
+    ASSERT_NE(tile_inner_id, af::kIdNone);
+    auto &out = node->outputs[0].attr;
+    const auto out_it = std::find(out.axis.begin(), out.axis.end(), tile_inner_id);
+    ASSERT_NE(out_it, out.axis.end());
+    if (case_id == 0) {
+      out.repeats[out_it - out.axis.begin()] = af::Symbol(1);
+    }
+    out.vectorized_axis = {tile_inner_id};
+    out.vectorized_strides = {af::sym::kSymbolZero};
+    tpipe.AddTensor(node->inputs[0]);
+    tpipe.AddTensor(node->inputs[1]);
+    tpipe.AddTensor(node->outputs[0]);
+    codegen::ApiTensor x1;
+    codegen::ApiTensor x2;
+    x1.id = node->inputs[0].attr.mem.tensor_id;
+    x2.id = node->inputs[1].attr.mem.tensor_id;
+    codegen::GatherApiCall call("GatherExtend");
+    EXPECT_EQ(call.Init(node), 0);
+    call.inputs.push_back(&x1);
+    call.inputs.push_back(&x2);
+    std::string result;
+    auto status = call.Generate(tpipe, current_axis, result);
+    if (case_id == 0) {
+      EXPECT_EQ(status, af::SUCCESS);
+      EXPECT_EQ(result, expect);
+    } else {
+      EXPECT_NE(status, af::SUCCESS);
+      EXPECT_EQ(result.find("GatherExtend"), std::string::npos);
+    }
+  }
+}
