@@ -1311,7 +1311,119 @@ TEST_F(TestAscendcApiPerf, TestLogicalOr) {
   ;
   Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
   EXPECT_EQ(result, af::SUCCESS);
-  EXPECT_EQ(Str(res), "88.1791579127312");
+  EXPECT_EQ(Str(res), "166.589203238487");
+}
+
+// 测试 LogicalAnd API - uint8类型
+TEST_F(TestAscendcApiPerf, TestLogicalAndUint8) {
+  std::vector<att::TensorShapeInfo> input_shapes;
+  std::vector<att::TensorShapeInfo> output_shapes;
+
+  // 构造输入形状
+  att::TensorShapeInfo input;
+  input.data_type = "uint8";
+  input.dims = {CreateExpr(64), CreateExpr(128)};
+  input_shapes.push_back(input);
+
+  // 构造输出形状
+  att::TensorShapeInfo output;
+  output.data_type = "uint8";
+  output.dims = {CreateExpr(64), CreateExpr(128)};
+  output_shapes.push_back(output);
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  std::string op_type = "LogicalAnd";
+  auto perf = GetPerfFunc(op_type);
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp(op_type, 1, 1);
+  auto result = perf(input_shapes, output_shapes, node, perf_res);
+  Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
+  EXPECT_EQ(result, af::SUCCESS);
+  EXPECT_EQ(Str(res), "597.400608062744");
+}
+
+// 测试 LogicalAnd API - uint8类型
+TEST_F(TestAscendcApiPerf, TestLogicalAndUint8LargeTile) {
+  std::vector<att::TensorShapeInfo> input_shapes;
+  std::vector<att::TensorShapeInfo> output_shapes;
+
+  // 构造输入形状
+  att::TensorShapeInfo input;
+  input.data_type = "uint8";
+  input.dims = {CreateExpr(256), CreateExpr(128)};
+  input_shapes.push_back(input);
+
+  // 构造输出形状
+  att::TensorShapeInfo output;
+  output.data_type = "uint8";
+  output.dims = {CreateExpr(256), CreateExpr(128)};
+  output_shapes.push_back(output);
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  std::string op_type = "LogicalAnd";
+  auto perf = GetPerfFunc(op_type);
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp(op_type, 1, 1);
+  auto result = perf(input_shapes, output_shapes, node, perf_res);
+  Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
+  EXPECT_EQ(result, af::SUCCESS);
+  EXPECT_EQ(Str(res), "1711.30005875535");
+}
+
+// 测试 LogicalOr API - uint8类型
+TEST_F(TestAscendcApiPerf, TestLogicalOrUint8) {
+  std::vector<att::TensorShapeInfo> input_shapes;
+  std::vector<att::TensorShapeInfo> output_shapes;
+
+  // 构造输入形状
+  att::TensorShapeInfo input;
+  input.data_type = "uint8";
+  input.dims = {CreateExpr(64), CreateExpr(128)};
+  input_shapes.push_back(input);
+
+  // 构造输出形状
+  att::TensorShapeInfo output;
+  output.data_type = "uint8";
+  output.dims = {CreateExpr(64), CreateExpr(128)};
+  output_shapes.push_back(output);
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  std::string op_type = "LogicalOr";
+  auto perf = GetPerfFunc(op_type);
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp(op_type, 1, 1);
+  auto result = perf(input_shapes, output_shapes, node, perf_res);
+  Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
+  EXPECT_EQ(result, af::SUCCESS);
+  EXPECT_EQ(Str(res), "592.211208343506");
+}
+
+// 测试 LogicalAnd API - uint8类型，空tensor
+TEST_F(TestAscendcApiPerf, TestLogicalAndUint8EmptyTensor) {
+  std::vector<att::TensorShapeInfo> input_shapes;
+  std::vector<att::TensorShapeInfo> output_shapes;
+
+  // 构造输入形状
+  att::TensorShapeInfo input;
+  input.data_type = "uint8";
+  input.dims = {CreateExpr(0), CreateExpr(128)};
+  input_shapes.push_back(input);
+
+  // 构造输出形状
+  att::TensorShapeInfo output;
+  output.data_type = "uint8";
+  output.dims = {CreateExpr(0), CreateExpr(128)};
+  output_shapes.push_back(output);
+
+  PerfOutputInfo perf_res;
+  NodeInfo node;
+  std::string op_type = "LogicalAnd";
+  auto perf = GetPerfFunc(op_type);
+  node.node_ptr = GraphConstructUtils::ConstructSingleOp(op_type, 1, 1);
+  auto result = perf(input_shapes, output_shapes, node, perf_res);
+  Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
+  EXPECT_EQ(result, af::SUCCESS);
+  EXPECT_EQ(Str(res), "136.089101791382");
 }
 
 // 测试 MoveGmToUb API
@@ -3883,7 +3995,7 @@ TEST_F(TestAscendcApiPerf, TestLogicalAndFloat32) {
   ;
   Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
   EXPECT_EQ(result, af::SUCCESS);
-  EXPECT_EQ(Str(res), "552.477502822876");
+  EXPECT_EQ(Str(res), "468.533802032471");
 }
 
 // 测试 LogicalOr API - float32类型
@@ -3914,7 +4026,7 @@ TEST_F(TestAscendcApiPerf, TestLogicalOrFloat32) {
   ;
   Expr res = perf_res.pipe_res[PipeType::AIV_VEC];
   EXPECT_EQ(result, af::SUCCESS);
-  EXPECT_EQ(Str(res), "544.283803939819");
+  EXPECT_EQ(Str(res), "463.344402313232");
 }
 
 // 测试 Maximum API - float32类型

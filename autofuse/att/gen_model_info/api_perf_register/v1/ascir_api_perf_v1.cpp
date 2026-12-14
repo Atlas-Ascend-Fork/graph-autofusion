@@ -49,6 +49,14 @@ af::Status CopyPerf(const std::string &op_type, uint32_t data_type_size, const s
   res = Mul(cycles, weight);
   return af::SUCCESS;
 }
+
+/*
+ * LogicalAnd/LogicalOr 的设备实现按输入类型选择缓冲布局：int32/int64 与 float16 仍使用默认大小的 tmp，
+ * 其余类型经 OtherTypeLogicalCommon 计算，tmp 按 tile 大小分配。此处判定必须与 CalcLogicalCommonTmpSize 一致。
+ */
+bool IsOtherTypeLogical(const std::string &data_type) {
+  return (data_type != "int32") && (data_type != "int64") && (data_type != "float16");
+}
 }  // namespace
 
 namespace ascir_v1 {
@@ -758,8 +766,13 @@ af::Status LogicalCommonApi([[maybe_unused]] const std::vector<TensorShapeInfo> 
   auto const &node_ptr = node.node_ptr;
   GE_ASSERT_TRUE(!input_shapes.empty());
   Expr data_size;
-  Expr max_repeat_size = af::sym::Min(kTempBufSize / kSymPowerofEight, kMaxRepeatTime) * kSymPowerofSeven;
   GE_ASSERT_SUCCESS(ascendcperf::GetDatasize(output_shapes[0], data_size));
+  Expr max_repeat_size = af::sym::Min(kTempBufSize / kSymPowerofEight, kMaxRepeatTime) * kSymPowerofSeven;
+  if (IsOtherTypeLogical(input_shapes[0].data_type)) {
+    // 该路径的 tmp 按 tile 大小分配（见 CalcLogicalCommonTmpSize），单个 tile 内一次处理的元素数不超过 tmp 上限；
+    // 该值用作除数，下限取 1 以免空 tile 除零
+    max_repeat_size = af::sym::Min(af::sym::Max(data_size, kSymOne), kLogicalMaxRepeatSize);
+  }
   PerfOutputInfo cast_perf1;
   PerfOutputInfo cast_perf2;
   PerfOutputInfo cast_perf3;
