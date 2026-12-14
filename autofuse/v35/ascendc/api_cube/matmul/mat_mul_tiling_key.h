@@ -36,7 +36,12 @@ ASCENDC_TPL_ARGS_DECL(AscBackend,  // 算子OpType
                                             MAT_MUL_ITER_BATCH_SINGLE_BIAS),
                       ASCENDC_TPL_UINT_DECL(MODEL, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, MAT_MUL_BASIC,
                                             MAT_MUL_STREAM_K, MAT_MUL_K_EQUAL_ZERO, MAT_MUL_TO_MUL, MAT_MUL_FMA_MUL,
-                                            MAT_MUL_SLICE, MAT_MUL_BASIC_SPLIT_K, MAT_MUL_SK_SPLIT_K),
+                                            MAT_MUL_SLICE, MAT_MUL_BASIC_SPLIT_K, MAT_MUL_SK_SPLIT_K
+#ifdef MAT_MUL_EMU_BF16X9
+                                            ,
+                                            MAT_MUL_EMU_BF16X9
+#endif
+                                            ),
                       ASCENDC_TPL_UINT_DECL(FULL_LOAD, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, MAT_MUL_NO_FULL_LOAD,
                                             MAT_MUL_A_FULL_LOAD, MAT_MUL_B_FULL_LOAD, MAT_MUL_AB_FULL_LOAD),
                       ASCENDC_TPL_UINT_DECL(L0C2OUT_MODEL, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, MAT_MUL_ON_THE_FLY,
@@ -45,6 +50,17 @@ ASCENDC_TPL_ARGS_DECL(AscBackend,  // 算子OpType
 // 模板参数组合
 // 用于调用GET_TPL_TILING_KEY获取TilingKey时，接口内部校验TilingKey是否合法
 ASCENDC_TPL_SEL(
+#if defined(MAT_MUL_EMU_BF16X9) && !defined(CV_UB_FUSION)
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_MIX_AIC_1_2),
+                         ASCENDC_TPL_UINT_SEL(API_LEVEL, ASCENDC_TPL_UI_LIST, MAT_MUL_TENSOR_LEVEL),
+                         ASCENDC_TPL_UINT_SEL(A_TRANS, ASCENDC_TPL_UI_LIST, MAT_MUL_NO_TRANS, MAT_MUL_TRANS),
+                         ASCENDC_TPL_UINT_SEL(B_TRANS, ASCENDC_TPL_UI_LIST, MAT_MUL_NO_TRANS, MAT_MUL_TRANS),
+                         ASCENDC_TPL_UINT_SEL(BATCH_MODEL, ASCENDC_TPL_UI_LIST, MAT_MUL_FOR_BATCH),
+                         ASCENDC_TPL_UINT_SEL(MODEL, ASCENDC_TPL_UI_LIST, MAT_MUL_EMU_BF16X9),
+                         ASCENDC_TPL_UINT_SEL(FULL_LOAD, ASCENDC_TPL_UI_LIST, MAT_MUL_NO_FULL_LOAD),
+                         ASCENDC_TPL_UINT_SEL(L0C2OUT_MODEL, ASCENDC_TPL_UI_LIST, MAT_MUL_ON_THE_FLY),
+                         ASCENDC_TPL_TILING_STRUCT_SEL(MatMulEmuBf16x9TilingData)),
+#endif
     ASCENDC_TPL_ARGS_SEL(
 #if (defined(CV_UB_FUSION) || defined(CV_SAFETY_FUSION))
         ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_MIX_AIC_1_2),

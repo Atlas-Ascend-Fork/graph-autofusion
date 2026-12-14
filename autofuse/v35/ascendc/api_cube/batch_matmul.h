@@ -311,9 +311,9 @@ __global__ __aicore__ void batch_mat_mul_v3(
 #else
       constexpr uint64_t tensor_relu = 0;
 #endif
-      MatmulV3Advanced::MatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
-                                                 BMODEL, BATCH_FULL_LOAD, BATCH_L0C2OUT_MODEL, tensor_relu>(
-          aGM, bGM, biasGM, cGM, workspaceGM, tilingData.matMulTilingData, tilingData.batchDimAll);
+      MatmulV3Advanced::BatchMatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
+                                                      layoutC, BMODEL, BATCH_FULL_LOAD, BATCH_L0C2OUT_MODEL,
+                                                      tensor_relu>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData, 0);
     }
 #endif
   }

@@ -7443,6 +7443,16 @@ void AppendInductorMatMulSpecialDispatch(std::stringstream &ss, int api_level, b
   }
 }
 
+void AppendInductorEmuBf16x9Dispatch(std::stringstream &ss, const std::string &dispatch_name) {
+  ss << "#ifdef MAT_MUL_EMU_BF16X9\n"
+        "  } else if (API_LEVEL == MAT_MUL_TENSOR_LEVEL && MODEL == MAT_MUL_EMU_BF16X9 && "
+        "FULL_LOAD == MAT_MUL_NO_FULL_LOAD && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {\n"
+     << "    " << dispatch_name
+     << "(MAT_MUL_TENSOR_LEVEL, MAT_MUL_EMU_BF16X9, "
+        "MAT_MUL_NO_FULL_LOAD, MAT_MUL_ON_THE_FLY, MatMulEmuBf16x9TilingData);\n"
+        "#endif\n";
+}
+
 void AppendInductorMatMulDispatch(std::stringstream &ss, bool avoid_tensor_api) {
   // Matmul: 参考 mat_mul_v3.h 的 if constexpr 分支结构
   // 只检查 API_LEVEL, FULL_LOAD, MODEL, L0C2OUT_MODEL
@@ -7456,6 +7466,7 @@ void AppendInductorMatMulDispatch(std::stringstream &ss, bool avoid_tensor_api) 
     AppendInductorMatMulStreamDispatch(ss, api_level, avoid_tensor_api);
     AppendInductorMatMulSpecialDispatch(ss, api_level, avoid_tensor_api);
   }
+  AppendInductorEmuBf16x9Dispatch(ss, "_DISPATCH_MATMUL");
   ss << "  } else {" << std::endl;
   ss << "    return -1;" << std::endl;
   ss << "  }" << std::endl;
@@ -7521,6 +7532,10 @@ constexpr const char *kInductorMatMulTemplateArgs = R"(
 
 void AppendInductorCvDispatchChecks(std::stringstream &ss, bool is_batch, const std::string &tensor_b_full_load,
                                     bool relu_fixpipe, bool is_static, const ascir::FusedScheduledResult &fused) {
+  // The host pass skips the device-only MatMul includes but also dispatches by native model.
+  if (!is_batch) {
+    ss << "#include \"arch35/mat_mul_v3_tiling_key_public.h\"\n";
+  }
   // Reuse host selection rules: a runtime branch must not instantiate an unreachable kernel mode.
   AppendCvSafetyMixModeHelperDefs(ss, is_batch);
   AppendCvUbSupportedKeyHelperDef(ss, tensor_b_full_load, false, is_batch && ascir::HasCvBroadcast(fused));
@@ -7940,6 +7955,9 @@ void AppendCvEntryModeChain(std::stringstream &ss, bool is_batch, bool avoid_ten
          << ", " << branch.l0c2out_model << ", " << branch.matmul_tiling << ");" << std::endl;
     }
     branch_idx++;
+  }
+  if (!is_batch) {
+    AppendInductorEmuBf16x9Dispatch(ss, dispatch_name);
   }
   ss << "  } else {" << std::endl;
   ss << "    return;" << std::endl;

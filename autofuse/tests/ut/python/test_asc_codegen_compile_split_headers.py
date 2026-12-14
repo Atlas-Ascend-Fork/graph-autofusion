@@ -26,12 +26,49 @@ def asc_codegen_compile_module():
 
 
 @pytest.mark.parametrize(
+    "dynamic,ub_candidate,capability,expected",
+    [
+        (False, False, True, True),
+        (False, True, True, False),
+        (True, False, True, True),
+        (True, True, True, True),
+        (False, False, False, False),
+        (True, True, False, False),
+    ],
+)
+def test_bf16x9_registration_preserves_dynamic_common_fallback(
+    tmp_path, dynamic, ub_candidate, capability, expected
+):
+    from pathlib import Path
+    import subprocess
+
+    arch = tmp_path / "arch35"
+    arch.mkdir()
+    (arch / "mat_mul_v3_tiling_key_public.h").write_text(
+        "#define MAT_MUL_EMU_BF16X9 8\n" if capability else ""
+    )
+    (tmp_path / "template_argument.h").write_text("")
+    suffix = "_dynamic" if dynamic else ""
+    header = (
+        Path(__file__).resolve().parents[3]
+        / "v35/ascendc/api_cube/matmul"
+        / f"mat_mul_tiling_key{suffix}.h"
+    )
+    command = ["g++", "-E", "-P", "-x", "c++", "-I" + str(tmp_path)]
+    if ub_candidate:
+        command.append("-DCV_UB_FUSION=1")
+    output = subprocess.check_output(command + [str(header)], text=True)
+    assert ("MatMulEmuBf16x9TilingData" in output) is expected
+
+
+@pytest.mark.parametrize(
     "vector_key,cube_key,large_k,expected_common",
     [
         (0, 1, False, False),
         (0, 2, False, False),
         (0, 0x20001, False, False),
         (0, 0x40001, False, True),
+        (0, 0x8002, False, True),
         (-1, 0x20001, False, True),
         (0, 1, True, True),
         (0, 0x20001, True, True),
@@ -130,6 +167,28 @@ def test_tensor_common_keeps_native_mix_requirements(
         "#define CV_AIC_NUM " + ("28" if cube_key == 258 else "1")
         in tiling.file_content
     )
+
+
+@pytest.mark.parametrize("cube_key", [0x8002, 0x8012, 0x8042, 0x8052])
+def test_bf16x9_common_preserves_mix_and_all_launch_cores(
+    asc_codegen_compile_module, monkeypatch, cube_key
+):
+    module = asc_codegen_compile_module
+    monkeypatch.setattr(
+        module,
+        "static_shape_cv_common_compile",
+        lambda **kwargs: (56, 4096, False, True),
+    )
+    tiling = SimpleNamespace(tiling_key=cube_key, file_content="")
+    context = module.SafetyFusionCtx({}, None, tiling, False, 16, -1, [False])
+
+    macros = module._apply_safety_fusion(context)
+
+    assert "#define CV_SAFETY_FUSION_MIX_MODE 1" in tiling.file_content
+    assert "#define CV_SAFETY_FUSION_AIV_ONLY" not in tiling.file_content
+    assert "#define CV_AIC_NUM 28" in tiling.file_content
+    assert "#define CV_AIV_NUM 56" in tiling.file_content
+    assert "#define CUBE_BLOCK_DIM 28" in macros
 
 
 def test_pgo_compile_command_links_autofuse_collector(

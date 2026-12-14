@@ -10845,6 +10845,25 @@ int main() {
   EXPECT_TRUE(CompileAndRunCode(fixture + selection + check));
 }
 
+TEST_F(TestCodegenTiling, EmuBf16x9CommonParticipatesInAllMixedLaunchBlocks) {
+  std::stringstream ss;
+  codegen::AppendCvSafetyMixModeHelperDefs(ss, false, false);
+  codegen::AppendCvUbSupportedKeyHelperDef(ss, "false", false);
+  const std::string main = R"(
+#include <cstdint>
+int main() {
+  for (int64_t key : {0x8002LL, 0x8012LL, 0x8042LL, 0x8052LL}) {
+    if (is_cv_safety_fusion_mode(key) != 1 || !is_cv_safety_blockidx_scheduled_mode(key) ||
+        is_cv_safety_aiv_only_mode(key) || is_cv_ub_supported_key(key)) {
+      return 1;
+    }
+  }
+  return is_cv_safety_mix_mode(2) || !is_cv_ub_supported_key(2) ? 2 : 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode("#include <cstdint>\n#include <initializer_list>\n" + ss.str() + main));
+}
+
 TEST_F(TestCodegenTiling, CvNativeClassificationAndBudgetUseActualExecutionMode) {
   EXPECT_TRUE(codegen::IsCvSafetyAivOnlyKey(0x4001, false));
   EXPECT_FALSE(codegen::IsCvSafetyAivOnlyKey(0x4001, true));

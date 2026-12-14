@@ -261,6 +261,10 @@ CV_COMMON_MIX_WHITE_LIST = [
     16401,
     16449,
     16465,
+    32769,
+    32785,
+    32833,
+    32849,
     28673,
     28689,
     28737,
@@ -2467,6 +2471,8 @@ def create_matmul_tiling_data(
     data_prefix = "tmpTilingData->matMulTilingData" if is_batch else "(*tmpTilingData)"
 
     native_iterbatch = _uses_native_iterbatch_cv(tiling_info, cube_info)
+    if not is_batch and (tiling_info.tiling_key & ~0xF0) == 0x8002:
+        struct_name = "MatMulEmuBf16x9TilingData"
     if native_iterbatch:
         struct_name = "BatchMatMulV3IterBatchBasicTilingData"
         data_prefix = "(*tmpTilingData)"

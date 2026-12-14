@@ -315,6 +315,7 @@ extern "C" bool GetCvCoreLimits(uint32_t *aic_num, uint32_t *aiv_num, uint32_t *
 namespace {
 // Native key: Tensor API (2), BroadcastBatch (5), without transpose bits.
 constexpr int64_t kTensorBroadcastBatchTilingKey = 1282;
+constexpr int64_t kMatMulEmuBf16x9TilingKey = 0x8002;
 
 const std::vector<int64_t> &CvSafetyAivOnlyKeys(bool is_batch) {
   static const std::vector<int64_t> batch_keys{513, 8193};
@@ -349,6 +350,10 @@ void AppendCvSafetyBlockIdxScheduledModeDef(std::stringstream &ss, bool is_batch
     ss << "      return true;" << std::endl;
     ss << "    }" << std::endl;
   }
+  if (!is_batch) {
+    // Native BF16x9 splits/merges on AIV and synchronizes all launched AIC/AIV cores.
+    ss << "    if ((tiling_key & ~0xF0LL) == " << kMatMulEmuBf16x9TilingKey << "LL) { return true; }" << std::endl;
+  }
   ss << "    switch (tiling_key) {" << std::endl;
   if (is_batch) {
     for (auto key : {257, 273, 321, 337, 769, 785, 833, 849, 2097409, 2097425, 2097473, 2097489}) {
@@ -366,6 +371,10 @@ void AppendCvSafetyBlockIdxScheduledModeDef(std::stringstream &ss, bool is_batch
 void AppendCvSafetyMixModeDef(std::stringstream &ss, bool is_batch, bool is_device) {
   ss << "static inline " << (is_device ? "__aicore__ " : "")
      << "constexpr bool is_cv_safety_mix_mode(int64_t tiling_key) {" << std::endl;
+  if (!is_batch) {
+    // Native BF16x9 splits/merges on AIV and synchronizes all launched AIC/AIV cores.
+    ss << "    if ((tiling_key & ~0xF0LL) == " << kMatMulEmuBf16x9TilingKey << "LL) { return true; }" << std::endl;
+  }
   ss << "    switch (tiling_key) {" << std::endl;
   if (is_batch) {
     for (auto key :
