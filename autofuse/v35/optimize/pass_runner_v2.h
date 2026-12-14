@@ -22,6 +22,7 @@
 #include "optimize/graph_pass/pow_equiv_substitution_pass.h"
 #include "optimize/graph_pass/masked_fill_input_reorder_pass.h"
 #include "optimize/graph_pass/duplicate_elewise_cse_pass.h"
+#include "optimize/graph_pass/floor_div_operand_dtype_consistency_pass.h"
 #include "v35/optimize/graph_pass/continues_broadcast_optimization.h"
 #include "v35/optimize/graph_pass/same_source_broadcast_cse_pass.h"
 #include "v35/optimize/graph_pass/gather_to_load.h"
@@ -47,6 +48,7 @@ class PassRunnerV2 final : public BasePassRunner {
     this->RegisterPass<SwapCastBroadcastPass>();
     this->RegisterPass<GatherToLoadPass>();
     this->RegisterPass<SplitConcatOptimizationPass>();
+    this->RegisterPass<FloorDivOperandDtypeConsistencyPass>();
   }
 };
 }  // namespace optimize
