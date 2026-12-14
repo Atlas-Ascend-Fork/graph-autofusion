@@ -75,12 +75,14 @@ def test_native_context_restores_limits_on_success_and_failure(module, fail):
     assert context.values == {"_op_aicore_num": 5, "_op_vectorcore_num": 7}
 
 
-@pytest.mark.parametrize("ratio,expected", [(1, (5, 5)), (2, (3, 6))])
+@pytest.mark.parametrize(
+    "is_conv,ratio,expected", [(True, 1, (5, 5)), (True, 2, (3, 6)), (False, 2, (5, 7))]
+)
 def test_tf_compile_native_and_vector_receive_same_limits(
-    module, monkeypatch, ratio, expected
+    module, monkeypatch, is_conv, ratio, expected
 ):
     context = OpContext(5, 7)
-    schedule = SimpleNamespace(is_cube_type=lambda: True)
+    schedule = SimpleNamespace(is_cube_type=lambda: True, is_conv_type=lambda: is_conv)
     codegen = SimpleNamespace(
         get_kernel_task_type=lambda _: f"KERNEL_TYPE_MIX_AIC_1_{ratio}"
     )
@@ -148,7 +150,7 @@ def test_session_platform_limits_are_normalized_without_operator_overrides(
     module, monkeypatch
 ):
     context = OpContext(None, None)
-    schedule = SimpleNamespace(is_cube_type=lambda: True)
+    schedule = SimpleNamespace(is_cube_type=lambda: True, is_conv_type=lambda: False)
     monkeypatch.setattr(
         module,
         "get_soc_spec",
@@ -179,6 +181,115 @@ def test_session_platform_limits_are_normalized_without_operator_overrides(
         temp_dir="unused",
         params={"schedule_results": schedule, "vector_core_num": None},
     )
-    assert received == [(3, 6, "3", "6")]
+    assert received == [(5, 7, "5", "7")]
     assert context.get_addition("_op_aicore_num") is None
     assert context.get_addition("_op_vectorcore_num") is None
+
+
+@pytest.mark.parametrize(
+    "aic,aiv,expected", [(1, 56, (1, 56)), (28, 1, (28, 1)), (100, 100, (28, 56))]
+)
+def test_native_selection_keeps_independent_limits(module, aic, aiv, expected):
+    assert (
+        module.normalize_cv_core_limits(
+            aic, aiv, "KERNEL_TYPE_MIX_AIC_1_2", pair_mixed=False
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "aic,aiv,keys,expected_calls,expected_limits,regenerated",
+    [
+        (1, 56, [0x4001], [(1, 56)], (1, 56), False),
+        (1, 1, [0x4001], [(1, 1)], (1, 1), False),
+        (5, 7, [2, 2], [(5, 7), (3, 6)], (3, 6), True),
+        (5, 7, [2, 0x4001], [(5, 7), (3, 6)], (5, 7), False),
+        (5, None, [2], [(5, 0)], (5, None), False),
+    ],
+)
+def test_native_key_controls_budget_retiling(
+    module, monkeypatch, aic, aiv, keys, expected_calls, expected_limits, regenerated
+):
+    module.AscendCLogLevel.LOG_INFO = "info"
+    context = OpContext(str(aic), str(aiv) if aiv is not None else None)
+    context.get_compile_info = lambda: {}
+    monkeypatch.setattr(module, "get_context", lambda: context)
+    monkeypatch.setattr(
+        module,
+        "CodeGen",
+        lambda: SimpleNamespace(is_cv_safety_aiv_only=lambda key, batch: key == 0x4001),
+    )
+    calls, writes, generations = [], [], []
+
+    def native_tiling(*args):
+        calls.append(
+            (
+                int(context.get_addition("_op_aicore_num")),
+                int(context.get_addition("_op_vectorcore_num") or 0),
+            )
+        )
+        return SimpleNamespace(
+            tiling_key=keys[len(calls) - 1], tiling_data=[], file_content=""
+        ), 1
+
+    monkeypatch.setattr(module, "_process_tiling_info", native_tiling)
+    monkeypatch.setattr(
+        module,
+        "create_matmul_tiling_data",
+        lambda ctx, *a, **k: writes.append(k["native_core_limits"]),
+    )
+    monkeypatch.setattr(
+        module, "generate_device_and_host_code", lambda **k: generations.append(k)
+    )
+    params = {
+        "cv_requires_mixed": aiv is not None,
+        "ai_core_num": aic,
+        "vector_core_num": aiv,
+    }
+    vector_limit = module.ascbc_matmul_kernel_tiling_pro(
+        (
+            dict(shape=(8, 8), dtype="float32"),
+            dict(shape=(8, 8), dtype="float32"),
+            dict(shape=(8, 8), dtype="float32"),
+            "kernel",
+        ),
+        temp_dir="unused",
+        graph_name="graph",
+        kernel_name="kernel",
+        input_num=2,
+        output_num=1,
+        use_list_tensor_desc=False,
+        cube_attrs={"cube_attributes": dict(input_num=2, is_batch=False)},
+        tiling_key_list=[-1],
+        vector_core_num=aiv,
+        compile_params=params,
+    )
+    assert calls == expected_calls
+    assert (params["ai_core_num"], params["vector_core_num"]) == expected_limits
+    assert vector_limit == expected_limits[1]
+    assert bool(generations) == regenerated
+    assert writes == [(expected_limits[0], expected_limits[1] or 0)]
+    assert context.values == {
+        "_op_aicore_num": str(aic),
+        "_op_vectorcore_num": str(aiv) if aiv is not None else None,
+    }
+
+
+@pytest.mark.parametrize("cube_attrs", [None, {}, {"cube_attributes": {}}])
+def test_missing_cube_attributes_preserve_vector_limit(module, cube_attrs):
+    assert (
+        module.ascbc_matmul_kernel_tiling_pro(
+            (),
+            temp_dir="unused",
+            graph_name="graph",
+            kernel_name="kernel",
+            input_num=2,
+            output_num=1,
+            use_list_tensor_desc=False,
+            cube_attrs=cube_attrs,
+            tiling_key_list=[-1],
+            vector_core_num=7,
+        )
+        == 7
+    )

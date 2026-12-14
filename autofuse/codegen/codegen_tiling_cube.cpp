@@ -638,7 +638,39 @@ void TilingLib::GenerateTensorListCode(std::stringstream &code_ss, const std::ve
   code_ss << "\n";
 }
 
-void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch) const {
+namespace {
+void AppendNativeCvBudgetRetiling(std::stringstream &code_ss, bool is_batch) {
+  code_ss << R"(
+// First select a native branch with the independent resource limits. Only
+// actual mixed execution requires complete C:V groups.
+const uint32_t requested_native_aic = cv_aic_num;
+const uint32_t requested_native_aiv = cv_aiv_num;
+if (!is_cv_safety_aiv_only_mode(result.tiling_key)) {
+  if (!NormalizeCvCoreLimit(cv_aic_num, cv_aiv_num, requested_native_aic, requested_native_aiv, true)) {
+    return false;
+  }
+  if (cv_aic_num != requested_native_aic || cv_aiv_num != requested_native_aiv) {
+    compile_info.aicore_num = cv_aic_num;
+    compile_info.aiv_num = cv_aiv_num;
+)";
+  code_ss << "    result = wrapper.DoMatMulTiling(compile_info, inputs, outputs, attrs, "
+          << (is_batch ? "true" : "false") << ");\n";
+  code_ss << R"(    if (!result.success || result.tiling_data.empty()) { return false; }
+    // A reselected AIV-only native kernel may use fewer blocks than its
+    // epilogue; restore the independent vector budget without changing its tiling.
+    if (is_cv_safety_aiv_only_mode(result.tiling_key)) {
+      cv_aic_num = requested_native_aic;
+      cv_aiv_num = requested_native_aiv;
+      compile_info.aicore_num = requested_native_aic;
+      compile_info.aiv_num = requested_native_aiv;
+    }
+  }
+}
+)";
+}
+}  // namespace
+
+void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch, bool requires_mixed) const {
   code_ss << "// Call DoMatMulTiling\n";
   code_ss << "CubeKernelTilingWrapper wrapper;\n";
   code_ss << "TilingResult result = wrapper.DoMatMulTiling(compile_info, inputs, outputs, attrs, "
@@ -647,6 +679,9 @@ void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch
   code_ss << "  OP_LOGE(OP_NAME, \"Cube tiling failed: %s\", result.error_msg.c_str());\n";
   code_ss << "  return false;\n";
   code_ss << "}\n";
+  if (requires_mixed) {
+    AppendNativeCvBudgetRetiling(code_ss, is_batch);
+  }
   code_ss << "ws_size = result.workspace_size;\n";
   code_ss << "#ifdef CV_BMM_INPUT_VIEW\n";
   code_ss << "tiling_data->cv_tiling_data.materialize_b = result.materialize_b;\n";
@@ -676,7 +711,8 @@ void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch
 
 std::string TilingLib::GenerateMatMulTilingCode(const CompileInfo &compile_info, const std::vector<TensorInfo> &inputs,
                                                 const std::vector<TensorInfo> &outputs,
-                                                const std::vector<AttrInfo> &attrs, bool is_batch) const {
+                                                const std::vector<AttrInfo> &attrs, bool is_batch,
+                                                bool requires_mixed) const {
   std::stringstream code_ss;
 
   // 注意：全局变量g_matmul_tiling_bytes已在CallCubeTiling函数外部单独定义
@@ -710,7 +746,7 @@ std::string TilingLib::GenerateMatMulTilingCode(const CompileInfo &compile_info,
   }
   code_ss << "\n";
 
-  GenerateTilingCallCode(code_ss, is_batch);
+  GenerateTilingCallCode(code_ss, is_batch, requires_mixed);
   return code_ss.str();
 }
 
@@ -765,7 +801,8 @@ std::string TilingLib::ProcessCubeKernelTilingFromFusedResult(const ascir::Fused
   std::vector<AttrInfo> attrs;
   PrepareMatMulAttrs(cube_info, attrs);
 
-  return GenerateMatMulTilingCode(compile_info, inputs, outputs, attrs, cube_info.is_batch);
+  return GenerateMatMulTilingCode(compile_info, inputs, outputs, attrs, cube_info.is_batch,
+                                  GetKernelTaskType(fused_schedule_result) != kKernelTaskTypeAICOnly);
 }
 
 std::map<std::string, std::string> TilingLib::GenerateCVFusionStatic(
@@ -774,6 +811,12 @@ std::map<std::string, std::string> TilingLib::GenerateCVFusionStatic(
     const std::string &pgo_dir, const std::string &core_num, uint32_t aicore_num) const {
   std::stringstream ss;
   AppendCvUbStageSizeSelection(fused_schedule_result, elemwise_schedule_result, ss);
+  const bool is_conv = ascgen_utils::IsConv2DFusedScheduled(fused_schedule_result);
+  if (!is_conv) {
+    MatMulCubeInfo cube_info;
+    GE_ASSERT_SUCCESS(ExtractMatMulCubeInfoFromFusedResult(fused_schedule_result, cube_info));
+    AppendCvSafetyMixModeHelperDefs(ss, cube_info.is_batch);
+  }
   AppendCvCoreLimitHelperDefs(ss, fused_schedule_result);
   ss << TilingFuncDef(fused_schedule_result, elemwise_schedule_result, shape_info, pgo_dir, core_num, aicore_num)
      << std::endl;
@@ -789,7 +832,6 @@ std::map<std::string, std::string> TilingLib::GenerateCVFusionStatic(
     MatMulCubeInfo cube_info;
     GE_ASSERT_SUCCESS(ExtractMatMulCubeInfoFromFusedResult(fused_schedule_result, cube_info),
                       "Failed to extract MatMul cube info for static CV kernel mode.");
-    AppendCvSafetyMixModeHelperDefs(ss, cube_info.is_batch);
     ss << R"(
 extern "C" bool IsCVSafetyAivOnly(int64_t tiling_key) {
   return is_cv_safety_aiv_only_mode(tiling_key);
@@ -824,11 +866,11 @@ std::map<std::string, std::string> TilingLib::GenerateCVFusionDynamic(
                   "CVAutofuseTilingData *tiling_data";
   call_cube_tiling << "using namespace ge::autofuse;" << std::endl;
   AppendCvBaseAlignHelperDefs(call_cube_tiling);
-  AppendCvCoreLimitHelperDefs(call_cube_tiling, fused_schedule_result);
   MatMulCubeInfo cube_info;
   GE_ASSERT_SUCCESS(ExtractMatMulCubeInfoFromFusedResult(fused_schedule_result, cube_info),
                     "[Extract][MatMulCubeInfo]Failed to extract MatMul cube info from FusedScheduledResult");
   AppendCvSafetyMixModeHelperDefs(call_cube_tiling, cube_info.is_batch);
+  AppendCvCoreLimitHelperDefs(call_cube_tiling, fused_schedule_result);
   AppendCvUbSupportedKeyHelperDef(call_cube_tiling,
                                   (!cube_info.is_batch && cube_info.type_size == sizeof(float)) ? "true" : "false",
                                   false, cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));

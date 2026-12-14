@@ -655,8 +655,8 @@ def get_static_compile_vector_core_num(vector_core_num=None):
     return min(int(vector_core_num), soc_vector_core_cnt)
 
 
-def normalize_cv_core_limits(aic_num, aiv_num, kernel_type):
-    """Choose the largest legal mixed task group within both resource limits."""
+def normalize_cv_core_limits(aic_num, aiv_num, kernel_type, pair_mixed=True):
+    """Resolve independent limits, pairing them only for a confirmed mixed task."""
     if kernel_type not in _CV_TASK_RATIOS:
         raise ValueError(f"Unsupported CV kernel task type: {kernel_type}")
     platform_aic = int(get_soc_spec("cube_core_cnt"))
@@ -672,6 +672,8 @@ def normalize_cv_core_limits(aic_num, aiv_num, kernel_type):
             )
         return min(value, available)
 
+    if not pair_mixed:
+        return resolve(aic_num, platform_aic), resolve(aiv_num, platform_aiv)
     ratio = _CV_TASK_RATIOS[kernel_type]
     groups = min(
         resolve(aic_num, platform_aic), resolve(aiv_num, platform_aiv) // ratio
@@ -2453,7 +2455,7 @@ def _write_matmul_device_tiling_files(compile_context, tiling_info, cube_info):
 
 
 def create_matmul_tiling_data(
-    compile_context, tiling_info, cube_info, enable_hf32=False
+    compile_context, tiling_info, cube_info, enable_hf32=False, native_core_limits=None
 ):
     cube_output_type_size = cube_info[0]
     is_batch = cube_info[1]
@@ -2500,6 +2502,12 @@ GET_TILING_DATA_PTR_WITH_STRUCT({struct_name}, tmpTilingData, tmpTilingGM);
 
     # 写入host端文件(空tiling_key/cube_block_dim占位)
     host_tiling_content = tiling_info.file_content + host_tiling_data + class_body
+    if native_core_limits is not None:
+        aic_limit, aiv_limit = native_core_limits
+        host_tiling_content += (
+            f"#define CV_COMPILED_AIC_LIMIT {int(aic_limit)}U\n"
+            f"#define CV_COMPILED_AIV_LIMIT {int(aiv_limit)}U\n"
+        )
     host_tiling_content_old = host_tiling_content
     host_tiling_content += "#define CUBE_TILING_KEY 0\n"
     host_tiling_content += "#define CUBE_BLOCK_DIM 0\n"
@@ -2915,6 +2923,7 @@ def ascbc_matmul_kernel_tiling_pro(
     cross_compiler_prefix=None,
     target_machine=None,
     cv_task_ratio=2,
+    compile_params=None,
 ):
     graph_name = camel_to_snake(graph_name)
     args_list = args[0]
@@ -2927,11 +2936,11 @@ def ascbc_matmul_kernel_tiling_pro(
 
     if cube_attrs is None:
         logger.error("kernel_name=[%s] can't find cube attrs", kernel_name)
-        return
+        return vector_core_num
     cube_attributes = cube_attrs.get("cube_attributes", {})
     if not cube_attributes:
         logger.error("kernel_name=[%s] can't find cube attributes", kernel_name)
-        return
+        return vector_core_num
 
     is_batch = cube_attributes.get("is_batch", False)
     has_relu = cube_attributes.get("has_relu", False)
@@ -3005,6 +3014,40 @@ def ascbc_matmul_kernel_tiling_pro(
         tiling_key_list,
     )
 
+    # The schedule is only a preliminary task classification. Select the native
+    # key before applying a mixed C:V budget to an eventual AIV-only kernel.
+    if (
+        compile_params is not None
+        and compile_params.get("cv_requires_mixed", False)
+        and not CodeGen().is_cv_safety_aiv_only(tiling_info.tiling_key, is_batch)
+    ):
+        raw_aic = context.get_addition("_op_aicore_num")
+        raw_aiv = vector_core_num
+        effective_aic, effective_aiv = normalize_cv_core_limits(
+            raw_aic, raw_aiv, "KERNEL_TYPE_MIX_AIC_1_2"
+        )
+        if (effective_aic, effective_aiv) != (int(raw_aic), int(raw_aiv)):
+            with cv_core_limit_context(context, effective_aic, effective_aiv):
+                tiling_info, cube_block_dim = _process_tiling_info(
+                    is_batch,
+                    compile_info,
+                    _origin_inputs_,
+                    _origin_outputs_,
+                    attrs,
+                    tiling_key_list,
+                )
+            if not CodeGen().is_cv_safety_aiv_only(tiling_info.tiling_key, is_batch):
+                vector_core_num = effective_aiv
+                compile_params["ai_core_num"] = effective_aic
+                compile_params["vector_core_num"] = effective_aiv
+                # TilingParse and the trial vector tiler must share this budget.
+                generate_device_and_host_code(
+                    graph_name=graph_name,
+                    temp_dir=temp_dir,
+                    params=compile_params,
+                    code_gen=CodeGen(),
+                )
+
     logger.info(
         "kernel_name=[%s], cube tiling_key[%s], tiling_data=[%s], tiling_file_context=[%s]",
         kernel_name,
@@ -3038,7 +3081,15 @@ def ascbc_matmul_kernel_tiling_pro(
         tiling_info,
         cube_info,
         enable_hf32=_matmul_uses_hf32(cube_attributes, is_batch),
+        native_core_limits=(
+            compile_params.get("ai_core_num", context.get_addition("_op_aicore_num"))
+            or 0,
+            vector_core_num or 0,
+        )
+        if compile_params is not None
+        else None,
     )
+    return vector_core_num
 
 
 def ascbc_matmul_kernel_dynamic_tiling_pro(
@@ -3211,11 +3262,15 @@ def asc_graph_compile(*args, temp_dir, params):
         return _asc_graph_compile_impl(*args, temp_dir=temp_dir, params=params)
     cv_params = dict(params)
     cv_params["cv_task_ratio"] = _CV_TASK_RATIOS[kernel_type]
+    cv_params["cv_requires_mixed"] = True
     context = get_context()
     requested_aic = context.get_addition("_op_aicore_num")
     requested_aiv = params.get("vector_core_num")
     aic_num, aiv_num = normalize_cv_core_limits(
-        requested_aic, requested_aiv, kernel_type
+        requested_aic,
+        requested_aiv,
+        kernel_type,
+        pair_mixed=schedule_results.is_conv_type(),
     )
     cv_params["ai_core_num"] = aic_num
     cv_params["vector_core_num"] = aiv_num
@@ -3278,7 +3333,7 @@ def _asc_graph_compile_impl(*args, temp_dir, params):
                     cv_task_ratio=params.get("cv_task_ratio", 2),
                 )
             else:
-                ascbc_matmul_kernel_tiling_pro(
+                vector_core_num = ascbc_matmul_kernel_tiling_pro(
                     args,
                     temp_dir=temp_dir,
                     graph_name=graph_name,
@@ -3294,6 +3349,7 @@ def _asc_graph_compile_impl(*args, temp_dir, params):
                     is_cross_compile_flag=cross_compile_flag,
                     target_machine=target_machine,
                     cv_task_ratio=params.get("cv_task_ratio", 2),
+                    compile_params=params,
                 )
             replace_host_files_if_needed(
                 replace_root, temp_dir, use_cv_common, graph_name
