@@ -37,18 +37,14 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <cstdlib>
+#include <cstddef>
 #include <cstring>
-#include <elf.h>
-#include <boost/filesystem.hpp>
-#include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
 #include <optional>
 #include <poll.h>
 #include <string>
-#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -76,6 +72,8 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
 }
 
 namespace model_spec {
+
+std::vector<uint8_t> MakeKernelBinary();
 
 class AclSpecOptimizerTestAccess {
  public:
@@ -174,6 +172,16 @@ std::vector<std::string> commitOperations;
 std::vector<aclmdlRITask> disabled;
 std::vector<aclError> disableResults;
 
+void ResetTaskUpdateMocks() {
+  setResults.clear();
+  updateResults.clear();
+  touched.clear();
+  commitOperations.clear();
+  disabled.clear();
+  disableResults.clear();
+  updateCount = 0;
+}
+
 aclError RecordSetTaskParams(aclmdlRITask task, aclmdlRITaskParams *params) {
   commitOperations.emplace_back("SetParams");
   return SetTaskParams(task, params);
@@ -219,6 +227,14 @@ aclError GetTaskType(aclmdlRITask task, aclmdlRITaskType *type) {
   return state.typeError;
 }
 
+void ExpectLaunchAttributes(const TaskState &task, uint8_t schemMode, uint32_t dynUBufSize) {
+  ASSERT_EQ(task.launchAttributes.size(), 2U);
+  EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
+  EXPECT_EQ(task.launchAttributes[0].value.schemMode, schemMode);
+  EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
+  EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, dynUBufSize);
+}
+
 class AclSpecOptimizerUpdateTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -228,13 +244,7 @@ class AclSpecOptimizerUpdateTest : public testing::Test {
     MOCKER(aclmdlRITaskDisable).stubs().will(invoke(DisableTask));
     MOCKER(aclmdlRIUpdate).stubs().will(invoke(RecordUpdateModel));
     ut_log::LogBuffer::Instance().Clear();
-    commitOperations.clear();
-    disabled.clear();
-    disableResults.clear();
-    setResults.clear();
-    updateResults.clear();
-    touched.clear();
-    updateCount = 0;
+    ResetTaskUpdateMocks();
     for (size_t index = 0; index < tasks.size(); ++index) {
       auto &params = tasks[index].params;
       params = {};
@@ -308,18 +318,15 @@ TEST_F(AclSpecOptimizerUpdateTest, PreservesEachTaskLaunchAttributesWhenGetParam
   tasks[0].schemMode = 1;
   tasks[1].schemMode = 0;
   tasks[2].schemMode = 1;
-  tasks[0].dynUBufSize = 128;
+  tasks[0].dynUBufSize = 0;
+  tasks[1].dynUBufSize = 128;
   tasks[2].dynUBufSize = 196608;
   for (auto &request : rewrites) {
     request->originalParams.kernelTaskParams.cfg = nullptr;
   }
   ASSERT_EQ(updater.UpdateTasks(model, rewrites), ACL_SUCCESS);
   for (const auto &task : tasks) {
-    ASSERT_EQ(task.launchAttributes.size(), 2U);
-    EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
-    EXPECT_EQ(task.launchAttributes[0].value.schemMode, task.schemMode);
-    EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
-    EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, task.dynUBufSize);
+    ASSERT_NO_FATAL_FAILURE(ExpectLaunchAttributes(task, task.schemMode, task.dynUBufSize));
   }
 }
 
@@ -332,11 +339,7 @@ TEST_F(AclSpecOptimizerUpdateTest, IgnoresOriginalCfgAndWritesQueriedValuesInclu
   config = {attrs, std::size(attrs)};
   ASSERT_EQ(updater.UpdateTasks(model, rewrites), ACL_SUCCESS);
   for (const auto &task : tasks) {
-    ASSERT_EQ(task.launchAttributes.size(), 2U);
-    EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
-    EXPECT_EQ(task.launchAttributes[0].value.schemMode, 0);
-    EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
-    EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, 0U);
+    ASSERT_NO_FATAL_FAILURE(ExpectLaunchAttributes(task, 0, 0U));
   }
 }
 
@@ -390,286 +393,6 @@ TEST_F(AclSpecOptimizerUpdateTest, FailedUpdateIsReportedOnce) {
   EXPECT_EQ(updateCount, 1U);
 }
 
-TEST(SpecOutputDirectoryTest, SameModelGetsUniqueDirectoriesAndRestrictedPermissions) {
-  SpecOutputDirectory first;
-  SpecOutputDirectory second;
-  ASSERT_EQ(first.Create(17), ACL_SUCCESS);
-  ASSERT_EQ(second.Create(17), ACL_SUCCESS);
-  EXPECT_NE(first.Path(), second.Path());
-  struct stat info {};
-  ASSERT_EQ(stat(first.Path().c_str(), &info), 0);
-  EXPECT_EQ(info.st_mode & 0777, 0700);
-  EXPECT_NE(first.Path().find("_17_"), std::string::npos);
-  EXPECT_EQ(first.Create(17), ACL_ERROR_INVALID_PARAM);
-}
-
-TEST(SpecOutputDirectoryTest, CleanupRemovesOnlyOwnedDirectoryAndDoesNotFollowSymlinks) {
-  SpecOutputDirectory neighbor;
-  ASSERT_EQ(neighbor.Create(17), ACL_SUCCESS);
-  const auto protectedFile = boost::filesystem::path(neighbor.Path()) / "keep.elf";
-  std::ofstream(protectedFile.string()) << "keep";
-  std::string removedPath;
-  {
-    SpecOutputDirectory current;
-    ASSERT_EQ(current.Create(17), ACL_SUCCESS);
-    removedPath = current.Path();
-    std::ofstream((boost::filesystem::path(removedPath) / "task.elf").string()) << "temporary";
-    boost::filesystem::create_directory_symlink(neighbor.Path(), boost::filesystem::path(removedPath) / "link");
-  }
-  EXPECT_FALSE(boost::filesystem::exists(removedPath));
-  EXPECT_TRUE(boost::filesystem::exists(protectedFile));
-}
-
-TEST(SpecOutputDirectoryTest, UncreatedDirectoryHasNothingToClean) {
-  SpecOutputDirectory directory;
-  EXPECT_TRUE(directory.Path().empty());
-}
-
-TEST(SpecOutputDirectoryTest, InvalidTemporaryRootFailsWithoutDeletingExistingFiles) {
-  SpecOutputDirectory parent;
-  ASSERT_EQ(parent.Create(17), ACL_SUCCESS);
-  const std::string existingFile = parent.Path() + "/not-a-directory";
-  std::ofstream(existingFile) << "keep";
-  const char *previous = std::getenv("TMPDIR");
-  const bool hadPrevious = previous != nullptr;
-  const std::string saved = hadPrevious ? previous : "";
-  ASSERT_EQ(setenv("TMPDIR", existingFile.c_str(), 1), 0);
-  SpecOutputDirectory directory;
-  const aclError result = directory.Create(17);
-  if (hadPrevious) {
-    EXPECT_EQ(setenv("TMPDIR", saved.c_str(), 1), 0);
-  } else {
-    EXPECT_EQ(unsetenv("TMPDIR"), 0);
-  }
-  EXPECT_EQ(result, ACL_ERROR_FAILURE);
-  EXPECT_TRUE(directory.Path().empty());
-  EXPECT_TRUE(boost::filesystem::exists(existingFile));
-}
-
-namespace {
-struct MetaEntry {
-  uint16_t type;
-  uint16_t length;
-  std::vector<uint8_t> value;
-};
-
-// {4, 4, feature} is the shape every asc-devkit feature header contributes to .ascend.meta:
-// l2cache = 3, debug = 1, assert = 5 and print = 4. Each is eight bytes, so in a kernel built
-// with any of them the resource ID is not the first entry of the section.
-MetaEntry FeatureEntry(uint8_t feature) {
-  return {4, 4, {feature, 0, 0, 0}};
-}
-
-MetaEntry ResourceIdEntry(char digit) {
-  return {SPEC_RESOURCE_ID_TLV_TYPE, SPEC_RESOURCE_ID_TLV_LENGTH,
-          std::vector<uint8_t>(SPEC_RESOURCE_ID_TLV_LENGTH, static_cast<uint8_t>(digit))};
-}
-
-std::vector<uint8_t> MakeMetaSection(const std::vector<MetaEntry> &entries) {
-  std::vector<uint8_t> section;
-  for (const auto &entry : entries) {
-    const uint16_t head[]{entry.type, entry.length};
-    const auto *headBytes = reinterpret_cast<const uint8_t *>(head);
-    section.insert(section.end(), headBytes, headBytes + sizeof(head));
-    section.insert(section.end(), entry.value.begin(), entry.value.end());
-  }
-  return section;
-}
-
-// Section 0 is null and section 1 is .shstrtab, so the sole metadata section of a default
-// ELF stays at index 2 for the tests that rewrite it through ChangeSection.
-std::vector<uint8_t> MakeElfWithMetaSections(const std::vector<std::vector<uint8_t>> &metaSections) {
-  const char names[] = "\0.shstrtab\0.ascend.meta\0";
-  const size_t sectionCount = 2 + metaSections.size();
-  const size_t stringsOffset = sizeof(Elf64_Ehdr) + sectionCount * sizeof(Elf64_Shdr);
-  std::vector<size_t> metaOffsets;
-  size_t nextOffset = stringsOffset + sizeof(names);
-  for (const auto &metaSection : metaSections) {
-    metaOffsets.push_back(nextOffset);
-    nextOffset += metaSection.size();
-  }
-  std::vector<uint8_t> bytes(nextOffset, 0);
-  Elf64_Ehdr header{};
-  std::memcpy(header.e_ident, ELFMAG, SELFMAG);
-  header.e_ident[EI_CLASS] = ELFCLASS64;
-  header.e_ident[EI_DATA] = ELFDATA2LSB;
-  header.e_ident[EI_VERSION] = EV_CURRENT;
-  header.e_version = EV_CURRENT;
-  header.e_ehsize = sizeof(header);
-  header.e_shoff = sizeof(header);
-  header.e_shentsize = sizeof(Elf64_Shdr);
-  header.e_shnum = static_cast<Elf64_Half>(sectionCount);
-  header.e_shstrndx = 1;
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  std::vector<Elf64_Shdr> sections(sectionCount);
-  sections[1].sh_name = 1;
-  sections[1].sh_type = SHT_STRTAB;
-  sections[1].sh_offset = stringsOffset;
-  sections[1].sh_size = sizeof(names);
-  for (size_t index = 0; index < metaSections.size(); ++index) {
-    sections[2 + index].sh_name = 11;
-    sections[2 + index].sh_type = SHT_NOTE;
-    sections[2 + index].sh_offset = metaOffsets[index];
-    sections[2 + index].sh_size = metaSections[index].size();
-  }
-  std::memcpy(bytes.data() + header.e_shoff, sections.data(), sectionCount * sizeof(Elf64_Shdr));
-  std::memcpy(bytes.data() + stringsOffset, names, sizeof(names));
-  for (size_t index = 0; index < metaSections.size(); ++index) {
-    if (metaSections[index].empty()) {
-      continue;
-    }
-    std::memcpy(bytes.data() + metaOffsets[index], metaSections[index].data(), metaSections[index].size());
-  }
-  return bytes;
-}
-
-std::vector<uint8_t> MakeElf() {
-  return MakeElfWithMetaSections({MakeMetaSection({ResourceIdEntry('a')})});
-}
-
-void ChangeSection(std::vector<uint8_t> &bytes, size_t index, const Elf64_Shdr &section) {
-  std::memcpy(bytes.data() + sizeof(Elf64_Ehdr) + index * sizeof(section), &section, sizeof(section));
-}
-
-Elf64_Shdr GetSection(const std::vector<uint8_t> &bytes, size_t index) {
-  Elf64_Shdr section{};
-  std::memcpy(&section, bytes.data() + sizeof(Elf64_Ehdr) + index * sizeof(section), sizeof(section));
-  return section;
-}
-}  // namespace
-
-TEST(SpecResourceIdTest, ReadsNonNullTerminatedResourceId) {
-  const auto bytes = MakeElf();
-  std::string result;
-  ASSERT_TRUE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  EXPECT_EQ(result, std::string(64, 'a'));
-}
-
-TEST(SpecResourceIdTest, RejectsEveryTruncatedPrefixWithoutChangingOutput) {
-  const auto bytes = MakeElf();
-  for (size_t size = 0; size < bytes.size(); ++size) {
-    std::string result = "unchanged";
-    EXPECT_FALSE(ReadSpecResourceId(bytes.data(), size, result)) << size;
-    EXPECT_EQ(result, "unchanged");
-  }
-}
-
-TEST(SpecResourceIdTest, RejectsInvalidHeadersAndNullInput) {
-  auto bytes = MakeElf();
-  std::string result;
-  EXPECT_FALSE(ReadSpecResourceId(nullptr, bytes.size(), result));
-  bytes[EI_MAG0] = 0;
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  bytes[EI_DATA] = ELFDATA2MSB;
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  Elf64_Ehdr header{};
-  std::memcpy(&header, bytes.data(), sizeof(header));
-  header.e_shoff = std::numeric_limits<uint64_t>::max();
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-}
-
-TEST(SpecResourceIdTest, RejectsInvalidSectionBoundsAndNames) {
-  auto bytes = MakeElf();
-  std::string result;
-  auto section = GetSection(bytes, 2);
-  section.sh_offset = std::numeric_limits<uint64_t>::max();
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  section = GetSection(bytes, 2);
-  section.sh_name = std::numeric_limits<uint32_t>::max();
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  section = GetSection(bytes, 1);
-  std::memset(bytes.data() + section.sh_offset, 'x', section.sh_size);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-}
-
-TEST(SpecResourceIdTest, RejectsMissingOrInvalidResourcePayload) {
-  auto bytes = MakeElf();
-  std::string result;
-  bytes.back() = 'z';
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  auto section = GetSection(bytes, 2);
-  section.sh_size = 63;
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  section = GetSection(bytes, 2);
-  section.sh_type = SHT_NOBITS;
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-}
-
-TEST(SpecResourceIdTest, WireFormatMatchesAscDevkitMetadataEntry) {
-  // Pins what this repository hard-codes. The defining header lives in asc-devkit and is not
-  // reachable from this build, so a rename or renumbering there cannot fail here; this only
-  // catches an accidental local edit and records where the other half of the contract lives.
-  EXPECT_EQ(SPEC_RESOURCE_ID_SECTION_NAME, ".ascend.meta");
-  EXPECT_EQ(SPEC_RESOURCE_ID_TLV_TYPE, 6);
-  EXPECT_EQ(SPEC_RESOURCE_ID_TLV_LENGTH, 64);
-  // sizeof(BinaryMetaSpecializationResourceId): a two-field BaseTlv head plus the value.
-  EXPECT_EQ(2 * sizeof(uint16_t) + SPEC_RESOURCE_ID_TLV_LENGTH, 68U);
-  std::string result = "unchanged";
-  for (const uint16_t neighbouringType : {uint16_t{5}, uint16_t{7}}) {
-    auto entry = ResourceIdEntry('a');
-    entry.type = neighbouringType;
-    const auto bytes = MakeElfWithMetaSections({MakeMetaSection({entry})});
-    EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result)) << neighbouringType;
-  }
-  auto shortEntry = ResourceIdEntry('a');
-  shortEntry.length = SPEC_RESOURCE_ID_TLV_LENGTH - 1;
-  shortEntry.value.pop_back();
-  const auto bytes = MakeElfWithMetaSections({MakeMetaSection({shortEntry})});
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  EXPECT_EQ(result, "unchanged");
-}
-
-TEST(SpecResourceIdTest, ReadsResourceIdAmongTheFeatureEntries) {
-  // A kernel's .ascend.meta is the concatenation of every contributing header's entry, so the
-  // resource ID is neither the first nor necessarily the last entry of the section.
-  const std::vector<std::vector<MetaEntry>> layouts{
-      {FeatureEntry(3), FeatureEntry(1), FeatureEntry(5), ResourceIdEntry('a')},
-      {FeatureEntry(3), ResourceIdEntry('a'), FeatureEntry(4)},
-  };
-  for (const auto &entries : layouts) {
-    const auto bytes = MakeElfWithMetaSections({MakeMetaSection(entries)});
-    std::string result;
-    ASSERT_TRUE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-    EXPECT_EQ(result, std::string(SPEC_RESOURCE_ID_TLV_LENGTH, 'a'));
-  }
-}
-
-TEST(SpecResourceIdTest, RejectsRepeatedResourceIdWhereverItIsDuplicated) {
-  std::string result = "unchanged";
-  // ld.lld -r concatenates same-name entries rather than replacing them.
-  const auto repeatedInOneSection =
-      MakeElfWithMetaSections({MakeMetaSection({ResourceIdEntry('a'), ResourceIdEntry('b')})});
-  EXPECT_FALSE(ReadSpecResourceId(repeatedInOneSection.data(), repeatedInOneSection.size(), result));
-  // objcopy --add-section on an existing section appends a second section of the same name.
-  const auto repeatedAcrossSections =
-      MakeElfWithMetaSections({MakeMetaSection({ResourceIdEntry('a')}), MakeMetaSection({ResourceIdEntry('b')})});
-  EXPECT_FALSE(ReadSpecResourceId(repeatedAcrossSections.data(), repeatedAcrossSections.size(), result));
-  EXPECT_EQ(result, "unchanged");
-  // A single entry stays unambiguous even when the section itself is duplicated.
-  const auto singleAcrossSections =
-      MakeElfWithMetaSections({MakeMetaSection({FeatureEntry(3)}), MakeMetaSection({ResourceIdEntry('b')})});
-  ASSERT_TRUE(ReadSpecResourceId(singleAcrossSections.data(), singleAcrossSections.size(), result));
-  EXPECT_EQ(result, std::string(SPEC_RESOURCE_ID_TLV_LENGTH, 'b'));
-}
-
-TEST(SpecResourceIdTest, RejectsSectionThatCarriesOnlyFeatureEntries) {
-  std::string result = "unchanged";
-  const auto bytes = MakeElfWithMetaSections({MakeMetaSection({FeatureEntry(3), FeatureEntry(1)})});
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  EXPECT_EQ(result, "unchanged");
-}
-
 namespace {
 struct KernelState {
   std::string name = "AddCustom";
@@ -720,14 +443,6 @@ bool loadErrorHasHandle = false;
 int staticBinaryToken = 0;
 int staticFunctionToken = 0;
 
-std::vector<uint8_t> MakeKernelBinary() {
-  auto bytes = MakeElf();
-  const auto resource = GetSection(bytes, 2);
-  std::fill(bytes.begin() + resource.sh_offset + sizeof(uint16_t) * 2,
-            bytes.begin() + resource.sh_offset + resource.sh_size, 'b');
-  return bytes;
-}
-
 aclError GetStreams(aclmdlRI model, aclrtStream *streams, uint32_t *count);
 aclError GetStreamId(aclrtStream stream, int32_t *id) {
   ++streamIdQueries;
@@ -751,7 +466,11 @@ aclError CopyArgs(void *dst, size_t capacity, const void *src, size_t size, aclr
   if (SkUtFailAclrtMemcpy() || src == nullptr || dst == nullptr || size > capacity) {
     return ACL_ERROR_FAILURE;
   }
-  std::memcpy(dst, src, size);
+  const auto *source = static_cast<const std::byte *>(src);
+  std::string bytes(size, '\0');
+  std::transform(source, source + size, bytes.begin(), [](std::byte byte) { return std::to_integer<char>(byte); });
+  auto *destination = static_cast<std::byte *>(dst);
+  std::transform(bytes.begin(), bytes.end(), destination, [](char byte) { return static_cast<std::byte>(byte); });
   return ACL_SUCCESS;
 }
 
@@ -786,13 +505,7 @@ class AclSpecOptimizerCollectionTest : public testing::Test {
     binaryLoadHandles.clear();
     unloadedBinaries.clear();
     loadErrorHasHandle = false;
-    setResults.clear();
-    updateResults.clear();
-    touched.clear();
-    commitOperations.clear();
-    disabled.clear();
-    disableResults.clear();
-    updateCount = 0;
+    ResetTaskUpdateMocks();
     kernel.binary = MakeKernelBinary();
     task.type = ACL_MODEL_RI_TASK_KERNEL;
     task.params.type = ACL_MODEL_RI_TASK_KERNEL;
@@ -942,15 +655,18 @@ aclError GetFunctionName(aclrtFuncHandle function, uint32_t capacity, char *name
   if (state.nameError != ACL_SUCCESS) {
     return state.nameError;
   }
+  if (name == nullptr || capacity == 0) {
+    return ACL_ERROR_INVALID_PARAM;
+  }
   if (state.unterminatedName) {
-    std::memset(name, 'x', capacity);
+    std::fill_n(name, capacity, 'x');
     return ACL_SUCCESS;
   }
   const auto &value = state.name;
   if (value.size() >= capacity) {
     return ACL_ERROR_FAILURE;
   }
-  std::memcpy(name, value.c_str(), value.size() + 1);
+  *std::copy(value.begin(), value.end(), name) = '\0';
   return ACL_SUCCESS;
 }
 
@@ -1223,11 +939,7 @@ TEST_P(AclSpecOptimizerScopeTest, MultiStreamSelectionPreservesOtherTasksAndComm
   EXPECT_EQ(sequenceQueries, stream.tasks.size() + empty.tasks.size() + second.tasks.size());
   EXPECT_EQ(streamIdQueries, model.streams.size());
   ExpectTaskParametersPreserved(task, original);
-  ASSERT_EQ(task.launchAttributes.size(), 2U);
-  EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
-  EXPECT_EQ(task.launchAttributes[0].value.schemMode, task.schemMode);
-  EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
-  EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, task.dynUBufSize);
+  ASSERT_NO_FATAL_FAILURE(ExpectLaunchAttributes(task, task.schemMode, task.dynUBufSize));
   EXPECT_EQ(args, originalArgs);
   if (GetParam()) {
     EXPECT_EQ(std::memcmp(&before.params, &original, sizeof(original)), 0);
@@ -1768,7 +1480,10 @@ TEST_F(AclSpecOptimizerCollectionTest, UnknownArgsTypeKeepsDynamicTask) {
 TEST_F(AclSpecOptimizerCollectionTest, HostBufferBindsPlaceholderDataInsteadOfPointerSlot) {
   aclrtPlaceHolderInfo placeHolder{16, 64};
   const std::array<uint32_t, 2> tiling{16384, 8};
-  std::memcpy(args.data() + placeHolder.dataOffset, tiling.data(), sizeof(tiling));
+  ASSERT_LE(placeHolder.dataOffset, args.size());
+  ASSERT_LE(sizeof(tiling), args.size() - placeHolder.dataOffset);
+  std::copy_n(reinterpret_cast<const unsigned char *>(tiling.data()), sizeof(tiling),
+              args.data() + placeHolder.dataOffset);
   auto &params = task.params.kernelTaskParams;
   params.argsType = ACL_RT_KERNEL_ARGS_HOST_BUFFER;
   params.hostBuffer = {args.data(), args.size(), &placeHolder, 1};
@@ -1814,10 +1529,13 @@ TEST_F(AclSpecOptimizerCollectionTest, RealAclnnTilingSnapshotIsIndependentOfLau
     EXPECT_EQ(request.argumentAddresses[4], request.hostArgs.data() + 56);
     EXPECT_EQ(request.argumentBytes[4], 32U);
     EXPECT_EQ(std::memcmp(request.argumentAddresses[4], expected.data(), sizeof(expected)), 0);
+    ASSERT_EQ(request.hostArgs.size(), sizeof(captured));
     EXPECT_EQ(std::memcmp(request.hostArgs.data(), captured.data(), sizeof(captured)), 0);
-    uint64_t savedPointer = 0;
-    std::memcpy(&savedPointer, request.hostArgs.data() + 32, sizeof(savedPointer));
-    EXPECT_EQ(savedPointer, pointer);
+    const std::string savedPointerBytes(request.hostArgs.begin() + placeHolder.addrOffset,
+                                        request.hostArgs.begin() + placeHolder.addrOffset + sizeof(pointer));
+    const auto *expectedPointer = static_cast<const unsigned char *>(static_cast<const void *>(&pointer));
+    const std::string expectedPointerBytes(expectedPointer, expectedPointer + sizeof(pointer));
+    EXPECT_EQ(savedPointerBytes, expectedPointerBytes);
     for (size_t index = 0; index < 4; ++index) {
       EXPECT_EQ(request.argumentAddresses[index], request.hostArgs.data() + index * 8);
       EXPECT_EQ(request.argumentBytes[index], 8U);

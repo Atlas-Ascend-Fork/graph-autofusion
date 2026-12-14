@@ -46,6 +46,7 @@ run_llt_test(
 
 add_executable(acl_spec_optimize_ut
     ${CMAKE_CURRENT_SOURCE_DIR}/test_acl_spec_optimizer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_spec_optimizer_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_spec_scope_launch.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/acl_spec_optimizer.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/compile_process_pool.cpp
