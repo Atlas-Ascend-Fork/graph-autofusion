@@ -4121,9 +4121,7 @@ std::string Kernel::IncludeAndDefines(const ascir::FusedScheduledResult &fused_s
     ascgen_utils::MatMulAttr matmul_attr;
     GE_ASSERT_SUCCESS(
         ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr));
-    AppendCvPlatformSelectionDefs(ss, matmul_attr.offset_x == kAvoidTensorApiOffset,
-                                  (matmul_attr.transpose_x1 != 0) || (matmul_attr.adj_x1 != 0),
-                                  (matmul_attr.transpose_x2 != 0) || (matmul_attr.adj_x2 != 0));
+    AppendCvPlatformSelectionDefs(ss, fused_schedule_result, matmul_attr);
   }
   if (use_tensor_desc) {
     ss << "#include \"kernel_operator_list_tensor_intf.h\"" << std::endl;

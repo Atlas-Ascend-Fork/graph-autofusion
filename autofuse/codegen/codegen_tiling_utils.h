@@ -17,6 +17,10 @@
 #include "ascir.h"
 #include "schedule_result.h"
 
+namespace ascgen_utils {
+struct MatMulAttr;
+}
+
 namespace codegen {
 __attribute__((visibility("hidden"))) std::vector<ge::Expression> GetCvBroadcastOutputShape(
     const ascir::FusedScheduledResult &result);
@@ -59,8 +63,9 @@ __attribute__((visibility("hidden"))) void AppendCvCoreLimitHelperDefs(std::stri
                                                                        const ascir::FusedScheduledResult &result);
 
 __attribute__((visibility("hidden"))) void AppendCvBaseAlignHelperDefs(std::stringstream &ss);
-__attribute__((visibility("hidden"))) void AppendCvPlatformSelectionDefs(std::stringstream &ss, bool avoid_tensor_api,
-                                                                         bool a_trans, bool b_trans);
+__attribute__((visibility("hidden"))) void AppendCvPlatformSelectionDefs(std::stringstream &ss,
+                                                                         const ascir::FusedScheduledResult &fused,
+                                                                         const ascgen_utils::MatMulAttr &attr);
 __attribute__((visibility("hidden"))) void AppendCvSafetyMixModeHelperDefs(std::stringstream &ss, bool is_batch,
                                                                            bool is_device = false);
 __attribute__((visibility("hidden"))) void AppendCvUbSupportedKeyHelperDef(std::stringstream &ss,
