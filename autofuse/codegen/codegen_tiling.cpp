@@ -1755,8 +1755,8 @@ std::string TilingLib::GenCallCubeTilingForInductor(const ascir::FusedScheduledR
                     "[Extract][MatMulCubeInfo]Failed to extract MatMul cube info from FusedScheduledResult");
   ss << "using namespace ge::autofuse;" << std::endl;
   AppendCvBaseAlignHelperDefs(ss);
-  AppendCvCoreLimitHelperDefs(ss, fused_schedule_result);
   AppendCvSafetyMixModeHelperDefs(ss, cube_info.is_batch);
+  AppendCvCoreLimitHelperDefs(ss, fused_schedule_result);
   AppendCvUbSupportedKeyHelperDef(ss, (!cube_info.is_batch && cube_info.type_size == sizeof(float)) ? "true" : "false",
                                   false, cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));
 

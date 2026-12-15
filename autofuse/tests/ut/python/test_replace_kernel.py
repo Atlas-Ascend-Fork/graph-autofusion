@@ -243,15 +243,17 @@ def _mock_compile_preparation(asc_codegen_compile_module, monkeypatch, tmpdir):
 
 
 def _mock_compile_execution(asc_codegen_compile_module, monkeypatch, tmpdir, calls):
+    def fake_matmul_kernel_tiling(*args, **kwargs):
+        kwargs["use_cv_common"][0] = True
+        return kwargs["vector_core_num"]
+
     def fake_static_shape_compile(**kwargs):
         if "use_cv_common" in kwargs:
             kwargs["use_cv_common"][0] = True
         calls.append(("static_shape_compile", kwargs["graph_name"], kwargs))
 
     mocks = {
-        "ascbc_matmul_kernel_tiling_pro": lambda *args, **kwargs: kwargs[
-            "use_cv_common"
-        ].__setitem__(0, True),
+        "ascbc_matmul_kernel_tiling_pro": fake_matmul_kernel_tiling,
         "static_shape_compile": fake_static_shape_compile,
         "get_replace_kernel_root": lambda: tmpdir.ensure("replace_root", dir=True),
         "replace_host_files": lambda root, host_dir, graph_name: calls.append(

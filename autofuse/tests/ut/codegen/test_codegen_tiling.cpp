@@ -1980,10 +1980,8 @@ TEST_F(TestCodegenTiling, InductorAivOnlyLaunchCoversNativeAndEpilogueBlocks) {
   const auto end = body.find("return 0;", begin);
   ASSERT_NE(end, std::string::npos);
   const auto call_cube_tiling = this->GenCallCubeTilingForInductor(fused, {}, codegen::PgoShapeStringStream{});
-  // GenInductorCvSafetyFallback输出的启动块表达式引用kCvTaskRatio，真实生成链路中
-  // GenTilingFuncForInductor将其与CallCubeTiling输出在同一编译单元，此处提取区间
-  // 需从kCvTaskRatio定义起始，保证helpers片段与body拼接后定义完整。
-  const auto helpers_begin = call_cube_tiling.find("constexpr uint32_t kCvTaskRatio");
+  // Include the native classifiers and core ratio used by the fallback body.
+  const auto helpers_begin = call_cube_tiling.find("static inline constexpr bool is_cv_safety_aiv_only_mode");
   const auto helpers_end = call_cube_tiling.find("// Global variable", helpers_begin);
   ASSERT_NE(helpers_begin, std::string::npos);
   ASSERT_NE(helpers_end, std::string::npos);
@@ -10704,4 +10702,46 @@ int main() {
 }
 )";
   EXPECT_TRUE(CompileAndRunCode(fixture + selection + check));
+}
+
+TEST_F(TestCodegenTiling, CvNativeClassificationAndBudgetUseActualExecutionMode) {
+  EXPECT_TRUE(codegen::IsCvSafetyAivOnlyKey(0x4001, false));
+  EXPECT_FALSE(codegen::IsCvSafetyAivOnlyKey(0x4001, true));
+  EXPECT_TRUE(codegen::IsCvSafetyAivOnlyKey(513, true));
+  EXPECT_FALSE(codegen::IsCvSafetyAivOnlyKey(2, false));
+  af::AscGraph graph("native_mode_budget");
+  CreateBatchMatmulElemwiseFusedGraph(graph);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  std::stringstream helpers;
+  codegen::AppendCvCoreLimitHelperDefs(helpers, fused);
+  const std::string prefix = "#include <algorithm>\n#include <cstdint>\n";
+  const std::string check = R"(
+int main() {
+  uint32_t c = 1, v = 64;
+  if (!NormalizeCvCoreLimit(c, v, 32, 64) || c != 1 || v != 64) { return 1; }
+  c = 32; v = 1;
+  if (!NormalizeCvCoreLimit(c, v, 32, 64) || c != 32 || v != 1) { return 2; }
+  c = 5; v = 7;
+  if (!NormalizeCvCoreLimit(c, v, 32, 64, true) || c != 3 || v != 6) { return 3; }
+  c = 1; v = 1;
+  if (NormalizeCvCoreLimit(c, v, 32, 64, true)) { return 4; }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(prefix + helpers.str() + check));
+  std::stringstream native_helpers;
+  codegen::AppendCvSafetyMixModeHelperDefs(native_helpers, false);
+  const std::string static_limits =
+      "#define CUBE_TILING_KEY 16385\n#define CV_COMPILED_AIC_LIMIT 1U\n#define CV_COMPILED_AIV_LIMIT 1U\n";
+  const std::string check_static_limits = R"(
+int main() {
+  uint32_t c = 40, v = 80, ratio = 0;
+  if (!GetCvCoreLimits(&c, &v, &ratio) || c != 1 || v != 1 || ratio != 2) { return 1; }
+  if (GetCvCoreLimits(nullptr, &v, &ratio)) { return 2; }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(prefix + static_limits + native_helpers.str() + helpers.str() + check_static_limits));
 }

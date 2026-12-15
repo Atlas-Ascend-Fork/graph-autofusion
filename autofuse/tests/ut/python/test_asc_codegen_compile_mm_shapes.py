@@ -415,9 +415,14 @@ def test_native_iterbatch_static_headers_keep_typed_payload_and_full_batch_reser
         [dict(dtype="float16")],
         output_broadcast,
     ]
-    compiler.create_matmul_tiling_data(context, info, cube_info)
+    compiler.create_matmul_tiling_data(
+        context, info, cube_info, native_core_limits=(1, 64)
+    )
     native = output_broadcast and (key & ~0xF0) == 258
     host, device = files["tmp/host"], files["tmp/device"]
+    assert "#define CV_COMPILED_AIC_LIMIT 1U" in host
+    assert "#define CV_COMPILED_AIV_LIMIT 64U" in host
+    assert "CV_COMPILED_AIC_LIMIT" not in device
     assert (
         "GET_TILING_DATA_PTR_WITH_STRUCT(BatchMatMulV3IterBatchBasicTilingData" in host
     ) == native
