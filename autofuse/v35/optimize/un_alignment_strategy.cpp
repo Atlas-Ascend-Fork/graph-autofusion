@@ -22,13 +22,15 @@ namespace optimize {
 namespace {
 constexpr uint32_t kAlignBytes = 32U;
 
-bool IsStaticUnalignedStride(const af::Expression &stride, int64_t dtype_size) {
+// 行距是否非 32B 对齐。静态行距按数值判定；动态行距无法静态判定，仅当调用方确知运行期恒按
+// 32B 对齐行距读写（allow_dynamic）时才视为需要垫整，其余场景保持原样。
+bool IsUnalignedRowStride(const af::Expression &stride, int64_t dtype_size, bool allow_dynamic) {
   if (dtype_size <= 0) {
     return false;
   }
   int64_t stride_val = 0;
   if (!stride.IsConstExpr() || !stride.GetConstValue(stride_val)) {
-    return false;
+    return allow_dynamic;
   }
   return (stride_val * dtype_size) % static_cast<int64_t>(kAlignBytes) != 0;
 }
@@ -72,10 +74,11 @@ af::Status NormalizeStoreSingletonStrides(const af::AscNodePtr &node) {
   return af::SUCCESS;
 }
 
-// 紧凑连续布局静态校验：向量化轴规模自洽、dtype 有效、尾轴 stride==1 且 repeat>1、次内维
-// stride==尾轴 repeat（紧凑连续）且行距静态非 32B 对齐；校验通过时输出 dtype 字节数与尾轴 stride。
+// 紧凑连续布局校验：向量化轴规模自洽、dtype 有效、尾轴 stride==1 且 repeat>1、次内维
+// stride==尾轴 repeat（紧凑连续）且行距非 32B 对齐（静态按数值判定，动态行距由
+// allow_dynamic_row_stride 决定）；校验通过时输出 dtype 字节数与尾轴 stride。
 bool IsCompactUnalignedRowStride(const af::AscTensorAttr &attr, int64_t &dtype_size, af::Expression &tail_stride,
-                                 size_t &row_axis) {
+                                 size_t &row_axis, bool allow_dynamic_row_stride = false) {
   const auto vec_stride_size = attr.vectorized_strides.size();
   if (vec_stride_size < 2UL || attr.vectorized_axis.size() != vec_stride_size ||
       attr.axis.size() != attr.repeats.size()) {
@@ -112,18 +115,18 @@ bool IsCompactUnalignedRowStride(const af::AscTensorAttr &attr, int64_t &dtype_s
       af::TriBool::kTrue) {
     return false;
   }
-  return IsStaticUnalignedStride(penultimate_stride, dtype_size);
+  return IsUnalignedRowStride(penultimate_stride, dtype_size, allow_dynamic_row_stride);
 }
 
 // 对单个 tensor 的向量化 stride 做 32B 行距垫整：紧凑连续布局（见 IsCompactUnalignedRowStride）
-// 且次内维行距静态非 32B 对齐时，自尾侧重建——次内维垫整到 32B/dtype 对齐粒度，外层轴按垫整后
-// 行距逐层累积，广播零 stride 轴保持不变；非紧凑跳变（batch/slice 间隙）或符号无法静态判定时
-// 保持原样。返回是否发生垫整。
-bool PadCompactVectorizedRowStrides(af::AscTensorAttr &attr) {
+// 且次内维行距非 32B 对齐时，自尾侧重建——次内维垫整到 32B/dtype 对齐粒度，外层轴按垫整后
+// 行距逐层累积，广播零 stride 轴保持不变；非紧凑跳变（batch/slice 间隙）或动态行距未放开
+// （allow_dynamic_row_stride 为 false）时保持原样。返回是否发生垫整。
+bool PadCompactVectorizedRowStrides(af::AscTensorAttr &attr, bool allow_dynamic_row_stride = false) {
   int64_t dtype_size = 0;
   af::Expression tail_stride;
   size_t row_axis = 0UL;
-  if (!IsCompactUnalignedRowStride(attr, dtype_size, tail_stride, row_axis)) {
+  if (!IsCompactUnalignedRowStride(attr, dtype_size, tail_stride, row_axis, allow_dynamic_row_stride)) {
     return false;
   }
   const auto vec_stride_size = attr.vectorized_strides.size();
@@ -171,6 +174,9 @@ bool PadCompactVectorizedRowStrides(af::AscTensorAttr &attr) {
 // 而尾轴 reduce 的对齐推导（Reduce 输出尾轴 stride==0 判 kNotAligned）沿链回传后生成紧凑
 // vectorized_strides，buffer size 与 tiling 预算按紧凑 span 计算，行数 > 1 时 Store/Reduce
 // 读写越过 buffer 末端。链上成员（IL 输出至 Reduce 输入的各 tensor）统一垫整到同一对齐行距。
+// 行宽为运行期符号（如 t->ksN）时 Store/ReduceInit 运行期仍按 SizeAlign 行距读写，虽无法静态
+// 判定是否对齐也必须垫整，否则 Reduce 按紧凑行距取行首会得到非 32B 对齐的 UB 地址；运行期
+// 行宽已对齐时 Align(inner, 32/sizeof(dtype)) == inner，布局与紧凑形式一致。
 void PadSimtPostReduceChainRowStrides(af::AscGraph &graph) {
   for (const auto &node : graph.GetAllNodes()) {
     const auto indirect_load = std::dynamic_pointer_cast<af::AscNode>(node);
@@ -193,7 +199,7 @@ void PadSimtPostReduceChainRowStrides(af::AscGraph &graph) {
       }
       for (const auto &output : chain_node->outputs()) {
         if (output != nullptr) {
-          (void)PadCompactVectorizedRowStrides(output->attr);
+          (void)PadCompactVectorizedRowStrides(output->attr, /*allow_dynamic_row_stride=*/true);
         }
       }
       // Reduce 输出视图无紧凑行形态，天然不满足垫整判据；不越过 Reduce 继续传播
