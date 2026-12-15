@@ -589,6 +589,84 @@ class TestApiCompareV2UT : public testing::Test {
     AscendC::GmFree(y);
     AscendC::GmFree(exp);
   }
+
+  // 按比较模式计算 int32 比较的期望结果
+  static bool Int32CompareExpect(CMPMODE mode, int32_t lhs, int32_t rhs) {
+    switch (mode) {
+      case CMPMODE::EQ:
+        return lhs == rhs;
+      case CMPMODE::NE:
+        return lhs != rhs;
+      case CMPMODE::GT:
+        return lhs > rhs;
+      case CMPMODE::GE:
+        return lhs >= rhs;
+      case CMPMODE::LT:
+        return lhs < rhs;
+      case CMPMODE::LE:
+        return lhs <= rhs;
+      default:
+        return false;
+    }
+  }
+
+  // int32 单 block 标量宽行比较：行循环外抛后，多个 repeat 必须按行内连续分片读取。
+  // 各行数据按行号区分，repeat 一旦读到别的行就会得到相反的比较结果。
+  template <CMPMODE mode>
+  static void TensorCompareV2Int32OneBlockWidthRowTest(uint32_t first_axis, uint32_t row_size) {
+    const uint32_t total_size = first_axis * row_size;
+    const uint32_t one_block_cnt = ONE_BLK_SIZE / sizeof(int32_t);
+    const uint32_t output_stride = AlignUp(row_size, ONE_BLK_SIZE);
+    const int32_t scalar = 0;
+    int32_t *src0 = static_cast<int32_t *>(AscendC::GmAlloc(sizeof(int32_t) * total_size));
+    int32_t *src1 = static_cast<int32_t *>(AscendC::GmAlloc(sizeof(int32_t) * one_block_cnt));
+    uint8_t *y = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * total_size));
+    bool *exp = static_cast<bool *>(AscendC::GmAlloc(sizeof(bool) * total_size));
+    for (uint32_t i = 0; i < one_block_cnt; i++) {
+      src1[i] = scalar;  // 标量复制满一个 block
+    }
+    for (uint32_t row = 0; row < first_axis; row++) {
+      for (uint32_t i = 0; i < row_size; i++) {
+        src0[row * row_size + i] = (row % 2 == 0) ? 0 : 100;
+        exp[row * row_size + i] = Int32CompareExpect(mode, src0[row * row_size + i], scalar);
+        y[row * row_size + i] = 2;
+      }
+    }
+
+    auto kernel = [src0, src1, y, first_axis, row_size, total_size, one_block_cnt, output_stride] {
+      TPipe tpipe;
+      TBuf<TPosition::VECCALC> x1buf, x2buf, ybuf, tmp;
+      tpipe.InitBuffer(x1buf, sizeof(int32_t) * total_size);
+      tpipe.InitBuffer(x2buf, ONE_BLK_SIZE);
+      tpipe.InitBuffer(ybuf, sizeof(uint8_t) * AlignUp(first_axis * output_stride, ONE_BLK_SIZE));
+      tpipe.InitBuffer(tmp, TMP_UB_SIZE);
+
+      LocalTensor<int32_t> l_x1 = x1buf.Get<int32_t>();
+      LocalTensor<int32_t> l_x2 = x2buf.Get<int32_t>();
+      LocalTensor<uint8_t> l_y = ybuf.Get<uint8_t>();
+      LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
+
+      GmToUb(l_x1, src0, total_size);
+      GmToUb(l_x2, src1, one_block_cnt);
+      CompareExtend<int32_t, mode>(l_y, l_x1, l_x2, first_axis, row_size, row_size, output_stride, l_tmp, ONE_BLK_SIZE);
+      for (uint32_t row = 0; row < first_axis; row++) {
+        for (uint32_t i = 0; i < row_size; i++) {
+          y[row * row_size + i] = l_y.GetValue(row * output_stride + i);
+        }
+      }
+    };
+
+    // 调用kernel
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+
+    // 验证结果
+    EXPECT_EQ(Valid(y, exp, total_size), 0) << "first_axis " << first_axis << " row_size " << row_size;
+    AscendC::GmFree(src0);
+    AscendC::GmFree(src1);
+    AscendC::GmFree(y);
+    AscendC::GmFree(exp);
+  }
 };
 
 // 场景1：GT-int32
@@ -938,5 +1016,16 @@ TEST_F(TestApiCompareV2UT, ST2_PairReduceSumPacking) {
 }
 
 /* End: ST 门禁 ---------------------------------------------------------------- */
+
+// int32 单 block 标量比较的宽行覆盖：last_axis 超过 repeat_times 个 repeat 时走 ProcessLargeAxisCase
+TEST_F(TestApiCompareV2UT, CompareV2_Gt_input_one_block_int32_wide_row) {
+  TensorCompareV2Int32OneBlockWidthRowTest<CMPMODE::GT>(4, 400);
+  TensorCompareV2Int32OneBlockWidthRowTest<CMPMODE::GT>(10, 776);
+}
+
+TEST_F(TestApiCompareV2UT, CompareV2_Lt_input_one_block_int32_wide_row) {
+  TensorCompareV2Int32OneBlockWidthRowTest<CMPMODE::LT>(4, 400);
+  TensorCompareV2Int32OneBlockWidthRowTest<CMPMODE::LT>(10, 776);
+}
 
 }  // namespace af
