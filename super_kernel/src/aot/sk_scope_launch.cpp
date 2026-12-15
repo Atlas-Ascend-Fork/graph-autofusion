@@ -27,6 +27,12 @@ extern "C" void sk_placeholder_kernel_do_dav_2201(void *stream, ScopeKernelArgs 
 extern "C" void sk_scope_kernel_begin_do_dav_3510(void *stream, ScopeKernelArgs args);
 extern "C" void sk_scope_kernel_end_do_dav_3510(void *stream, ScopeKernelArgs args);
 extern "C" void sk_placeholder_kernel_do_dav_3510(void *stream, ScopeKernelArgs args);
+extern "C" void sk_scope_kernel_begin_do_dav_9201(void *stream, ScopeKernelArgs args);
+extern "C" void sk_scope_kernel_end_do_dav_9201(void *stream, ScopeKernelArgs args);
+extern "C" void sk_placeholder_kernel_do_dav_9201(void *stream, ScopeKernelArgs args);
+extern "C" void sk_scope_kernel_begin_do_dav_9202(void *stream, ScopeKernelArgs args);
+extern "C" void sk_scope_kernel_end_do_dav_9202(void *stream, ScopeKernelArgs args);
+extern "C" void sk_placeholder_kernel_do_dav_9202(void *stream, ScopeKernelArgs args);
 
 typedef void (*ScopeFuncImpl)(void *, ScopeKernelArgs);
 
@@ -45,6 +51,18 @@ ScopeKernelImpls GetScopeKernelImpls() {
   switch (arch) {
     case SkKernelArch::DAV_3510:
       return {sk_scope_kernel_begin_do_dav_3510, sk_scope_kernel_end_do_dav_3510, sk_placeholder_kernel_do_dav_3510};
+    case SkKernelArch::DAV_9201:
+#ifdef SK_BUILD_DAV_9201
+      return {sk_scope_kernel_begin_do_dav_9201, sk_scope_kernel_end_do_dav_9201, sk_placeholder_kernel_do_dav_9201};
+#else
+      return {};
+#endif
+    case SkKernelArch::DAV_9202:
+#ifdef SK_BUILD_DAV_9202
+      return {sk_scope_kernel_begin_do_dav_9202, sk_scope_kernel_end_do_dav_9202, sk_placeholder_kernel_do_dav_9202};
+#else
+      return {};
+#endif
     case SkKernelArch::DAV_2201:
     default:
       return {sk_scope_kernel_begin_do_dav_2201, sk_scope_kernel_end_do_dav_2201, sk_placeholder_kernel_do_dav_2201};
@@ -79,6 +97,10 @@ aclError LaunchScopeKernelImpl(const char *scopeName, aclrtStream stream, ScopeF
 
 aclError LaunchScopeKernel(const char *scopeName, aclrtStream stream, bool isBegin) {
   ScopeKernelImpls impls = GetScopeKernelImpls();
+  if (impls.begin == nullptr) {
+    SK_LOGE("Scope kernel unavailable for %s", to_string(GetCurrentSkKernelArch()));
+    return ACL_ERROR_FEATURE_UNSUPPORTED;
+  }
   if (isBegin) {
     SK_DLOGI("Scope begin marker kernel dispatch started");
     aclError ret = LaunchScopeKernelImpl(scopeName, stream, impls.begin, "begin");

@@ -27,6 +27,8 @@
 namespace {
 
 constexpr const char *ASCEND950_SOC_NAME = "Ascend950";
+constexpr const char *ASCEND960DT_SOC_NAME = "Ascend960DT";
+constexpr const char *ASCEND960PR_SOC_NAME = "Ascend960PR";
 
 std::once_flag g_skRuntimeConfigInitFlag;
 SkRuntimeConfig g_skRuntimeConfig;
@@ -44,6 +46,14 @@ SkRuntimeConfig BuildSkRuntimeConfig() {
     config.kernelArch = SkKernelArch::DAV_3510;
     config.eventCoreNum = SK_EVENT_DAV_3510_CORE_NUM;
     config.tickUsMultiplier = SK_DAV_3510_TICK_US_MULTIPLIER;
+  } else if (strstr(socName, ASCEND960DT_SOC_NAME) != nullptr) {
+    config.kernelArch = SkKernelArch::DAV_9201;
+    config.eventCoreNum = SK_EVENT_A6_SLOT_COUNT;
+    config.tickUsMultiplier = SK_DAV_9201_TICK_US_MULTIPLIER;
+  } else if (strstr(socName, ASCEND960PR_SOC_NAME) != nullptr) {
+    config.kernelArch = SkKernelArch::DAV_9202;
+    config.eventCoreNum = SK_EVENT_A6_SLOT_COUNT;
+    config.tickUsMultiplier = 0;  // Disable SK timing until the PR counter frequency is known.
   }
 
   SK_DLOGI("SK runtime config initialized: socName=%s, arch=%s, eventCoreNum=%u, tickUsMultiplier=%u", socName,
@@ -71,6 +81,10 @@ const char *GetSkKernelArchSymbolSuffix(SkKernelArch arch) {
       return "dav_2201";
     case SkKernelArch::DAV_3510:
       return "dav_3510";
+    case SkKernelArch::DAV_9201:
+      return "dav_9201";
+    case SkKernelArch::DAV_9202:
+      return "dav_9202";
     default:
       return "unknown";
   }

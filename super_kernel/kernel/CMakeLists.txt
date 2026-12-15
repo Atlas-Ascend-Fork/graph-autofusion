@@ -8,6 +8,13 @@
 # ======================================================================================================================
 
 set(SK_KERNEL_ARCHS dav-2201 dav-3510)
+# A6 targets require matching AscendC headers in the build toolkit.
+foreach(arch IN ITEMS 9201 9202)
+   option(SK_BUILD_DAV_${arch} "Build SuperKernel binaries for dav-${arch}" OFF)
+   if(SK_BUILD_DAV_${arch})
+      list(APPEND SK_KERNEL_ARCHS dav-${arch})
+   endif()
+endforeach()
 set(SK_ENTRY_STUB_INPUTS)
 set(SK_ENTRY_OBJECTS)
 set(SK_ENTRY_TARGETS)

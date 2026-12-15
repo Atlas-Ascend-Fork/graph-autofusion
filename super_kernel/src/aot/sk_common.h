@@ -28,6 +28,8 @@ enum class SkKernelArch : uint32_t {
   UNKNOWN = 0,
   DAV_2201,
   DAV_3510,
+  DAV_9201,
+  DAV_9202,
 };
 
 inline const char *to_string(SkKernelArch arch) {
@@ -36,20 +38,29 @@ inline const char *to_string(SkKernelArch arch) {
       return "DAV_2201";
     case SkKernelArch::DAV_3510:
       return "DAV_3510";
+    case SkKernelArch::DAV_9201:
+      return "DAV_9201";
+    case SkKernelArch::DAV_9202:
+      return "DAV_9202";
     default:
       return "UNKNOWN";
   }
 }
 
-constexpr std::array<SkKernelArch, 2> SK_SUPPORTED_KERNEL_ARCHS = {
+constexpr std::array<SkKernelArch, 4> SK_SUPPORTED_KERNEL_ARCHS = {
     SkKernelArch::DAV_2201,
     SkKernelArch::DAV_3510,
+    SkKernelArch::DAV_9201,
+    SkKernelArch::DAV_9202,
 };
 
 constexpr uint32_t SK_EVENT_DAV_2201_CORE_NUM = 75;
 constexpr uint32_t SK_EVENT_DAV_3510_CORE_NUM = 108;
+// A6 events and op_trace index by get_coreid() & 0xff. Cover sparse IDs regardless of active core count.
+constexpr uint32_t SK_EVENT_A6_SLOT_COUNT = 1U << 8;
 constexpr uint32_t SK_DAV_2201_TICK_US_MULTIPLIER = 50;
 constexpr uint32_t SK_DAV_3510_TICK_US_MULTIPLIER = 1000;
+constexpr uint32_t SK_DAV_9201_TICK_US_MULTIPLIER = 1000;
 
 constexpr uint32_t MAX_SCOPE_NAME_LEN = 256;
 constexpr char DEFAULT_SK_SCOPE_NAME[] = "default_sk_scope_name";

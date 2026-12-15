@@ -106,6 +106,12 @@ static const char *GetSkEntryArch()
     if (socName != nullptr && strstr(socName, "Ascend950") != nullptr) {{
         return "dav-3510";
     }}
+    if (socName != nullptr && strstr(socName, "Ascend960DT") != nullptr) {{
+        return "dav-9201";
+    }}
+    if (socName != nullptr && strstr(socName, "Ascend960PR") != nullptr) {{
+        return "dav-9202";
+    }}
     return "dav-2201";
 }}
 
@@ -118,6 +124,10 @@ static size_t GetSkEntryBinIndex()
             return i;
         }}
     }}
+    if (strcmp(targetArch, "dav-9201") == 0 || strcmp(targetArch, "dav-9202") == 0) {{
+        SK_LOGE("No sk_entry binary for arch %s", targetArch);
+        return binCount;
+    }}
     SK_LOGW("No sk_entry binary for arch %s, fallback to %s", targetArch, g_sk_entry_bins[0].arch);
     return 0;
 }}
@@ -127,7 +137,7 @@ aclrtBinHandle AscendGetEntryBinHandle()
     static thread_local aclrtBinHandle __sk_bin_handles__[{len(bin_files)}] = {{{handle_init}}};
     size_t binIndex = GetSkEntryBinIndex();
     if (binIndex >= sizeof(g_sk_entry_bins) / sizeof(g_sk_entry_bins[0])) {{
-        binIndex = 0;
+        return nullptr;
     }}
     if (__sk_bin_handles__[binIndex] == nullptr) {{
         const SkEntryBinary &bin = g_sk_entry_bins[binIndex];
