@@ -114,6 +114,29 @@ void SetLoopModeParamsExpr(const DataCopyParams &data_copy_param, LoopModeParams
   }
 }
 
+namespace {
+
+bool AreDataCopyBlocksAdjacentInUb(const DataCopyParams &data_copy_param) {
+  if (data_copy_param.repeats.size() <= 1 || data_copy_param.ub_strides.size() < kDmaMaxLen) {
+    return false;
+  }
+  const ascir::SizeExpr &repeat = data_copy_param.repeats.back();
+  const ascir::SizeExpr &stride = data_copy_param.ub_strides[data_copy_param.ub_strides.size() - kDmaMaxLen];
+  return af::SymbolicUtils::StaticCheckEq(repeat, stride) == af::TriBool::kTrue;
+}
+
+std::string GetDataCopyPadPaddingMode(const Tensor &ub_tensor, const DataCopyParams &data_copy_param,
+                                      bool has_transpose) {
+  const std::string padding_mode = GetPaddingMode(ub_tensor, data_copy_param, has_transpose);
+  if (padding_mode == kNormalPddingMode && AreDataCopyBlocksAdjacentInUb(data_copy_param) &&
+      data_copy_param.repeats.back().IsConstExpr()) {
+    return kCompactPddingMode;
+  }
+  return padding_mode;
+}
+
+}  // namespace
+
 std::string GetPaddingMode(const Tensor &ub_tensor, const DataCopyParams &data_copy_param, bool has_transpose) {
   af::AscTensorAttr attr;
   attr.axis = ub_tensor.axis;
@@ -124,9 +147,7 @@ std::string GetPaddingMode(const Tensor &ub_tensor, const DataCopyParams &data_c
   if (data_copy_param.repeats.size() <= 1) {
     return kNormalPddingMode;
   }
-  ascir::SizeExpr repeat = data_copy_param.repeats.back();
-  ascir::SizeExpr stride = data_copy_param.ub_strides[data_copy_param.ub_strides.size() - kDmaMaxLen];
-  bool status = af::SymbolicUtils::StaticCheckEq(repeat, stride) == af::TriBool::kTrue;
+  bool status = AreDataCopyBlocksAdjacentInUb(data_copy_param);
 
   ascgen_utils::DiscontinuityInfo info;
   auto analyze_success = ascgen_utils::TensorLayoutUtils::AnalyzeLoadDiscontinuity(attr, info) == af::SUCCESS;
@@ -192,7 +213,7 @@ void CreateEnhanceDmaCall(const TPipe &tpipe, const Tensor &input, const Tensor 
   LoopModeParams loop_mode_param;
   SetLoopModeParams(tpipe, data_copy_param, loop_mode_param, copy_in);
   const Tensor &ub_tensor = copy_in ? output : input;
-  std::string padding_mode = GetPaddingMode(ub_tensor, data_copy_param, has_transpose);
+  std::string padding_mode = GetDataCopyPadPaddingMode(ub_tensor, data_copy_param, has_transpose);
   if (total_len <= kDmaMaxLen) {
     CreateBaseDmaCall(input, output, dma_param, padding_mode, ss, copy_in);
     return;
@@ -376,7 +397,7 @@ Status BuildDataCopyApiParamInNormal(const TPipe &tpipe, CodegenApiParam &api_pa
   GE_ASSERT_TRUE(CalculateDmaParams(tpipe, dst, copy_in ? dst : src, data_copy_param), "CalculateDmaParams failed");
   size_t total_len = data_copy_param.repeats.size();
   const Tensor &ub_tensor = copy_in ? dst : src;
-  std::string padding_mode = GetPaddingMode(ub_tensor, data_copy_param, has_transpose);
+  std::string padding_mode = GetDataCopyPadPaddingMode(ub_tensor, data_copy_param, has_transpose);
   // Transpose uses actual extents for its compact UB strides, including tail tiles.
   // Keep the matching DMA layout instead of inserting a full-tile row pitch.
   if (padding_mode == kCompactPddingMode && !has_transpose) {

@@ -147,12 +147,12 @@ TEST(CodegenKernel, LoadRegApiCall_CvUbFuseUsesDtypeAwareStrides) {
   EXPECT_NE(result.find("shapeN - curAivN"), std::string::npos);
 }
 
-TEST(CodegenKernel, NormalModeDataCopyIfDualSplitting) {
-  af::AscGraph graph("test_graph");
+namespace {
+
+void InitDualSplittingLoadGraph(af::AscGraph &graph, codegen::Tiler &tiler) {
   af::Expression Two = af::Symbol(2);
   af::Expression Three = af::Symbol(3);
   af::Expression Four = af::Symbol(4);
-
   auto s0 = af::Symbol(16);
   auto s1 = af::Symbol(8);
   auto s2 = af::Symbol(4);
@@ -180,23 +180,9 @@ TEST(CodegenKernel, NormalModeDataCopyIfDualSplitting) {
   *store_op.y.strides = {s1 * s2 * s3 * Four, s2 * s3 * Three, s3 * Two, One};
 
   auto load = graph.FindNode("load");
-  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
-  load->attr.api.type = af::ApiType::kAPITypeCompute;
-  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
   load->attr.sched.loop_axis = z0.id;
   load->outputs[0].attr.vectorized_axis = {z1.id, z2.id, z3.id};
   load->outputs[0].attr.vectorized_strides = {af::Symbol(8), af::Symbol(2), One};
-  load->outputs[0].attr.dtype = af::DT_FLOAT;
-  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
-  load->outputs[0].attr.mem.tensor_id = 0;
-  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
-  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
-  load->outputs[0].attr.que.id = 1;
-  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
-
-  codegen::Tiler tiler;
-  codegen::TPipe tpipe("tpipe", tiler);
-  tpipe.AddTensor(load->outputs[0]);
 
   tiler.AddAxis(z0);
   tiler.AddAxis(z1);
@@ -206,6 +192,33 @@ TEST(CodegenKernel, NormalModeDataCopyIfDualSplitting) {
   tiler.AddSizeVar(af::SizeVar(s1));
   tiler.AddSizeVar(af::SizeVar(s2));
   tiler.AddSizeVar(af::SizeVar(s3));
+}
+
+void InitDualSplittingLoadApiAttrs(af::AscGraph &graph) {
+  auto load = graph.FindNode("load");
+  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load->attr.api.type = af::ApiType::kAPITypeCompute;
+  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load->outputs[0].attr.dtype = af::DT_FLOAT;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.tensor_id = 0;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load->outputs[0].attr.que.id = 1;
+  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
+}
+
+}  // namespace
+
+TEST(CodegenKernel, CompactModeDataCopyIfDualSplitting) {
+  af::AscGraph graph("test_graph");
+  codegen::Tiler tiler;
+  InitDualSplittingLoadGraph(graph, tiler);
+  InitDualSplittingLoadApiAttrs(graph);
+
+  auto load = graph.FindNode("load");
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(load->outputs[0]);
 
   codegen::ApiTensor x1;
   x1.id = load->outputs[0].attr.mem.tensor_id;
@@ -218,7 +231,7 @@ TEST(CodegenKernel, NormalModeDataCopyIfDualSplitting) {
   call_0.Generate(tpipe, vector<af::AxisId>{}, result);
   EXPECT_EQ(
       result,
-      std::string{"DataCopyPadExtend<float, AscendC::PaddingMode::Normal>(local_0[0], local_0[0 + 0], 4, 2, 2, (2 "
+      std::string{"DataCopyPadExtend<float, AscendC::PaddingMode::Compact>(local_0[0], local_0[0 + 0], 4, 2, 2, (2 "
                   "- 2), {static_cast<uint32_t>(8), "
                   "static_cast<uint32_t>(1), static_cast<uint64_t>(24 * 4), static_cast<uint64_t>(8 * 4), "
                   "static_cast<uint64_t>(0 * 4), static_cast<uint64_t>(0 * 4)});\n"});
@@ -296,7 +309,7 @@ TEST(CodegenKernel, LoadRegApiCall_ThreeDimLoad) {
   call_0.Generate(tpipe, vector<af::AxisId>{}, result);
   EXPECT_EQ(
       result,
-      std::string{"DataCopyPadExtend<float, AscendC::PaddingMode::Normal>(local_0[0], local_0[0 + 0], 4, 2, 2, (2 "
+      std::string{"DataCopyPadExtend<float, AscendC::PaddingMode::Compact>(local_0[0], local_0[0 + 0], 4, 2, 2, (2 "
                   "- 2), {static_cast<uint32_t>(8), "
                   "static_cast<uint32_t>(1), static_cast<uint64_t>(24 * 4), static_cast<uint64_t>(8 * 4), "
                   "static_cast<uint64_t>(0 * 4), static_cast<uint64_t>(0 * 4)});\n"});
@@ -385,7 +398,7 @@ TEST(CodegenKernel, LoadRegApiCall_FiveDimLoad) {
   call_0.Generate(tpipe, vector<af::AxisId>{}, result);
   EXPECT_EQ(result,
             std::string{"for (int outer_for_0 = 0; outer_for_0 < 8; outer_for_0++) {\nDataCopyPadExtend<float, "
-                        "AscendC::PaddingMode::Normal>(local_0[outer_for_0 * "
+                        "AscendC::PaddingMode::Compact>(local_0[outer_for_0 * "
                         "32], local_0[(0 + 0 + outer_for_0 * 160)], 2, 2, 2, (2 - 2), {static_cast<uint32_t>(2), "
                         "static_cast<uint32_t>(4), static_cast<uint64_t>(12 * 4), static_cast<uint64_t>(4 * 4), "
                         "static_cast<uint64_t>(32 * 4), static_cast<uint64_t>(8 * 4)});\n}\n"});
