@@ -334,6 +334,15 @@ TEST_F(TestAxesReorderSolverGen, PackedStoreProbeRequiresFullWidthAndEnabledSear
   ASSERT_NE(probe, std::string::npos);
   EXPECT_GT(probe, code.find("solver.IsEmptyTensor()"));
   EXPECT_LT(probe, code.find("tiling_data.set_rows"));
+  EXPECT_EQ(code.find("enable_formula_core_search"), std::string::npos);
+  solver.SetEnableAutofusePGO(true);
+  const auto pgo_code = solver.GenSolverFuncImpl();
+  const auto core_search_decl = pgo_code.find("const bool enable_formula_core_search =");
+  const auto guarded_probe = pgo_code.find(
+      "if (enable_formula_core_search) {\n"
+      "    if (cols.value == 9 && !solver.ProbeAlignedOuterTile(rows, 32))");
+  ASSERT_NE(guarded_probe, std::string::npos);
+  EXPECT_LT(core_search_decl, guarded_probe);
   solver.SetEnableCoreSearch(false);
   EXPECT_EQ(solver.GenSolverFuncImpl().find("ProbeAlignedOuterTile"), std::string::npos);
 }
@@ -1281,6 +1290,15 @@ TEST_F(TestAxesReorderSolverGen, GenSolverFuncImpl_DisableGroupParallel_EnableTr
   std::string actual = solver.GenSolverFuncImpl();
   // 验证生成的代码中 multicore_ub_tradeoff 为 "true"
   EXPECT_TRUE(actual.find("solver.Run(true, ") != std::string::npos);
+
+  solver.SetEnableCoreSearch(true);
+  EXPECT_EQ(solver.GenSolverRunInvoke("Solver").find(", !true)"), std::string::npos);
+  solver.SetEnableMulticoreUBTradeoff(true);
+  EXPECT_NE(solver.GenSolverRunInvoke("Solver").find(", !true)"), std::string::npos);
+  solver.SetIsInductorScene(true);
+  EXPECT_NE(solver.GenSolverRunInvoke("Solver").find(", !runtime_enable_multicore_ub_tradeoff)"), std::string::npos);
+  solver.SetEnableCoreSearch(false);
+  EXPECT_NE(solver.GenSolverRunInvoke("Solver").find(", false)"), std::string::npos);
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetBlockDimStatic_ShouldClampToOneWhenCoreNumExprIsZero) {
