@@ -11,6 +11,7 @@
 #include "graph/model_serialize.h"
 #include <google/protobuf/text_format.h>
 #include <queue>
+#include <unordered_set>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 
@@ -744,7 +745,9 @@ bool ModelSerializeImp::HandleNodeNameRef() {
 bool ModelSerializeImp::RebuildOwnership(ComputeGraphPtr &compute_graph,
                                          std::map<std::string, ComputeGraphPtr> &subgraphs) const {
   std::queue<ComputeGraphPtr> all_graphs;
+  std::unordered_set<const ComputeGraph *> visited;
   all_graphs.emplace(compute_graph);
+  visited.emplace(compute_graph.get());
   while (!all_graphs.empty()) {
     const ComputeGraphPtr graph = all_graphs.front();
     all_graphs.pop();
@@ -766,6 +769,19 @@ bool ModelSerializeImp::RebuildOwnership(ComputeGraphPtr &compute_graph,
 
         ComputeGraphPtr &subgraph = it->second;
         GE_ASSERT_NOTNULL(subgraph);
+        // A subgraph that has already been visited means the proto contains a duplicate or circular subgraph
+        // reference (for example A refers B and B refers A). Reject it directly so that the traversal terminates
+        // instead of enqueueing forever and consuming memory (CWE-674), and avoid returning success with an
+        // inconsistent graph.
+        if (!visited.emplace(subgraph.get()).second) {
+          REPORT_INNER_ERR_MSG("E19999",
+                               "Graph:%s already visited when referenced by node:%s, subgraph:%s, "
+                               "circular or duplicate subgraph reference.",
+                               graph->GetName().c_str(), op_desc->GetName().c_str(), name.c_str());
+          GELOGE(GRAPH_FAILED, "[Check][Subgraph] Graph:%s already visited when referenced by node:%s, subgraph:%s.",
+                 graph->GetName().c_str(), op_desc->GetName().c_str(), name.c_str());
+          return false;
+        }
         subgraph->SetParentGraph(graph);
         subgraph->SetParentNode(node);
         (void)compute_graph->AddSubgraph(subgraph->GetName(), subgraph);

@@ -27,6 +27,42 @@ class UtestExpression : public testing::Test {
   void TearDown() {}
 };
 
+std::string RepeatUnit(const std::string &unit, size_t times) {
+  std::string result;
+  result.reserve(unit.size() * times);
+  for (size_t i = 0UL; i < times; ++i) {
+    result += unit;
+  }
+  return result;
+}
+
+// 语法合法的超深嵌套曾经无递归深度上限，递归下降解析耗尽线程栈触发 SIGSEGV；
+// 现超限按解析失败返回无效表达式，且括号、一元负号、函数、Mod 各递归环均受保护
+TEST_F(UtestExpression, Deserialize_RejectsDeeplyNestedInput) {
+  constexpr size_t kTooDeepNesting = 10000UL;
+
+  const std::string deep_paren = RepeatUnit("(", kTooDeepNesting) + "s0" + RepeatUnit(")", kTooDeepNesting);
+  EXPECT_FALSE(Expression::Deserialize(deep_paren.c_str()).IsValid());
+
+  const std::string deep_minus = RepeatUnit("-", kTooDeepNesting) + "s0";
+  EXPECT_FALSE(Expression::Deserialize(deep_minus.c_str()).IsValid());
+
+  const std::string deep_log = RepeatUnit("Log(", kTooDeepNesting) + "s0" + RepeatUnit(")", kTooDeepNesting);
+  EXPECT_FALSE(Expression::Deserialize(deep_log.c_str()).IsValid());
+
+  const std::string deep_mod = RepeatUnit("Mod(", kTooDeepNesting) + "s0" + RepeatUnit(", s0)", kTooDeepNesting);
+  EXPECT_FALSE(Expression::Deserialize(deep_mod.c_str()).IsValid());
+}
+
+// 深度上限不应影响正常嵌套的合法输入
+TEST_F(UtestExpression, Deserialize_AcceptsModerateNesting) {
+  constexpr size_t kModerateNesting = 64UL;
+  const std::string expr_str = RepeatUnit("(", kModerateNesting) + "s0" + RepeatUnit(")", kModerateNesting);
+  const auto expr = Expression::Deserialize(expr_str.c_str());
+  EXPECT_TRUE(expr.IsValid());
+  EXPECT_EQ(expr, Symbol("s0"));
+}
+
 // SymEngine 规范打印会重排负系数 Add 项：语义相等但字节不等的合法串（如来自
 // 不同打印路径的 guard 序列化串）经重解析+Compare 接受（曾因字节不等被拒返回
 // 空表达式，上层 guard 集合比较器解引用空指针断言崩溃）

@@ -9,6 +9,7 @@
  */
 
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -22,6 +23,7 @@
 #undef protected
 #include "generator_utils/tilingdata_gen_utils.h"
 #include "common/tiling_source_dependencies.h"
+#include "common_utils.h"
 
 #include <symengine/symengine_rcp.h>
 #include <symengine/basic.h>
@@ -521,6 +523,67 @@ TEST(GeneratorUT, TensorFlowFinalTilingIncludesCompleteTilingRepresentation) {
   EXPECT_NE(all_code.find("GetTilingDataRepr("), std::string::npos);
   EXPECT_NE(all_code.find("final_repr_kind = final_tiling_repr.empty() ? \"unavailable\" : \"full_json\""),
             std::string::npos);
+}
+
+TEST(GeneratorUT, TilingCodeSanitizesUntrustedOpName) {
+  auto model_info = CreateModelInfo();
+  model_info.schedule_group_ident = {0UL, 0UL, 0UL};
+  TilingModelInfo model_infos{model_info};
+  ASSERT_EQ(ReuseGroupUtils::InitReuseScheduleGroup({0UL, 0UL, 0UL}, model_infos), af::SUCCESS);
+
+  TilingCodeGenConfig config;
+  config.type = TilingImplType::HIGH_PERF;
+  config.tiling_data_type_name = "OpTestTilingData";
+  config.gen_tiling_data = true;
+  std::map<std::string, std::string> tiling_res;
+  TilingCodeGenerator generator;
+  const std::string untrusted_op_name = "evil\");system(\"id\");//";
+  ASSERT_EQ(generator.GenTilingCode(untrusted_op_name, model_infos, config, tiling_res), af::SUCCESS);
+
+  std::string all_code;
+  for (const auto &[key, value] : tiling_res) {
+    (void)key;
+    all_code += value;
+  }
+  EXPECT_EQ(all_code.find(untrusted_op_name), std::string::npos);
+  EXPECT_EQ(all_code.find("evil_system_id_\");"), std::string::npos);
+  EXPECT_NE(all_code.find("#define OP_NAME \"evil_system_id_\""), std::string::npos);
+  EXPECT_NE(all_code.find("REGISTER_TILING_DATA_CLASS(evil_system_id_, OpTestTilingData)"), std::string::npos);
+}
+
+TEST(GeneratorUT, TilingCodeDumpUsesSanitizedOpName) {
+  auto model_info = CreateModelInfo();
+  model_info.schedule_group_ident = {0UL, 0UL, 0UL};
+  TilingModelInfo model_infos{model_info};
+  ASSERT_EQ(ReuseGroupUtils::InitReuseScheduleGroup({0UL, 0UL, 0UL}, model_infos), af::SUCCESS);
+
+  const std::string out_dir = "./att_tiling_dump_sanitize_ut";
+  std::filesystem::remove_all(out_dir);
+  ASSERT_TRUE(std::filesystem::create_directories(out_dir));
+
+  TilingCodeGenConfig config;
+  config.type = TilingImplType::HIGH_PERF;
+  config.tiling_data_type_name = "OpTestTilingData";
+  config.gen_tiling_data = true;
+  config.path = out_dir;
+  const std::string untrusted_op_name = "evil-op.name";
+  const std::string valid_op_name = ascgen_utils::GenValidName(untrusted_op_name);
+  const std::string valid_header = valid_op_name + "_tiling_data.h";
+
+  TilingCodeGenerator generator;
+  ASSERT_EQ(generator.GenTilingCode(untrusted_op_name, model_infos, config), af::SUCCESS);
+  EXPECT_TRUE(std::filesystem::exists(out_dir + "/" + valid_header));
+  EXPECT_FALSE(std::filesystem::exists(out_dir + "/" + untrusted_op_name + "_tiling_data.h"));
+
+  std::map<std::string, std::string> tiling_res;
+  ASSERT_EQ(generator.GenTilingCode(untrusted_op_name, model_infos, config, tiling_res), af::SUCCESS);
+  std::string all_code;
+  for (const auto &[key, value] : tiling_res) {
+    (void)key;
+    all_code += value;
+  }
+  EXPECT_NE(all_code.find("#include \"" + valid_header + "\""), std::string::npos);
+  std::filesystem::remove_all(out_dir);
 }
 
 TEST(GeneratorUT, TensorFlowMultiGroupFinalTilingUsesGroupRepresentation) {
