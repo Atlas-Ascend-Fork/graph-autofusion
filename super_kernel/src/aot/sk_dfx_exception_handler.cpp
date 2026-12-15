@@ -32,6 +32,10 @@ constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV2201 = 21;
 // DAV_3510: errReg[32] is low 32 bits, errReg[33] is high 32 bits
 constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV3510 = 32;
 constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV3510 = 33;
+constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV9201 = 32;
+constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV9201 = 33;
+constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV9202 = 32;
+constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV9202 = 33;
 
 SuperKernelExceptionHandler::SuperKernelExceptionHandler()
     : aicoreNums(GetSkRuntimeConfig().eventCoreNum),
@@ -415,13 +419,19 @@ bool SuperKernelExceptionHandler::GetExceptionRegInfo(const aclrtExceptionInfo &
 uint64_t SuperKernelExceptionHandler::GetCondRegValue(const rtExceptionErrRegInfo_t &coreErrRegInfo) {
   // COND register is 64-bit
   // For DAV_2201: errReg[20] is low 32 bits, errReg[21] is high 32 bits
-  // For DAV_3510: errReg[32] is low 32 bits, errReg[33] is high 32 bits
+  // For DAV_3510, DAV_9201 and DAV_9202: errReg[32] is low 32 bits, errReg[33] is high 32 bits
   uint32_t condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV2201;
   uint32_t condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV2201;
   SkKernelArch arch = GetCurrentSkKernelArch();
   if (arch == SkKernelArch::DAV_3510) {
     condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV3510;
     condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV3510;
+  } else if (arch == SkKernelArch::DAV_9201) {
+    condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV9201;
+    condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV9201;
+  } else if (arch == SkKernelArch::DAV_9202) {
+    condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV9202;
+    condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV9202;
   }
   SK_LOGE("GetCondRegValue: arch=%s, condRegLowIdx=%u, condRegHighIdx=%u", to_string(arch), condRegLowIdx,
           condRegHighIdx);
@@ -508,9 +518,9 @@ void SuperKernelExceptionHandler::PrintCondSubKernelInfo(uint32_t coreId, uint64
   }
 }
 
-void SuperKernelExceptionHandler::PrintSymbolByCoreId(uint32_t coreId, rtCoreType_t coreType, uint64_t startPC,
+void SuperKernelExceptionHandler::PrintSymbolByCoreId(uint32_t coreId, std::optional<rtCoreType_t> coreType, uint64_t startPC,
                                                       uint64_t currentPC, const KernelFuncName &kernelFuncName) {
-  const char *coreTypeName = (coreType == RT_CORE_TYPE_AIC) ? "AIC" : "AIV";
+  const char *coreTypeName = !coreType ? "UNKNOWN" : (*coreType == RT_CORE_TYPE_AIC ? "AIC" : "AIV");
 
   SK_LOGI("========== coreId=%u, coreType=%s, startPC=0x%lx, currentPC=0x%lx ==========", coreId, coreTypeName, startPC,
           currentPC);
@@ -732,7 +742,7 @@ bool SuperKernelExceptionHandler::FindErrorNodeByPC(rtCoreType_t coreType, uint6
   return false;
 }
 
-void SuperKernelExceptionHandler::PrintCoreSymbols(uint32_t coreId, rtCoreType_t coreType, uint64_t startPC,
+void SuperKernelExceptionHandler::PrintCoreSymbols(uint32_t coreId, std::optional<rtCoreType_t> coreType, uint64_t startPC,
                                                    uint64_t currentPC) {
   if (coreId >= aicoreNums) {
     SK_LOGE("coreId=%u exceeds aicoreNums=%u", coreId, aicoreNums);
@@ -749,7 +759,7 @@ void SuperKernelExceptionHandler::PrintCoreSymbols(uint32_t coreId, rtCoreType_t
 
   uint32_t opState = counterInfo[coreId].opState;
   uint32_t opId = counterInfo[coreId].index;
-  const char *coreTypeName = (coreType == RT_CORE_TYPE_AIC) ? "AIC" : "AIV";
+  const char *coreTypeName = !coreType ? "UNKNOWN" : (*coreType == RT_CORE_TYPE_AIC ? "AIC" : "AIV");
 
   SK_LOGE("[Core %u] Type=%s, opState=%u, opId=%u", coreId, coreTypeName, opState, opId);
 
@@ -816,7 +826,10 @@ void SuperKernelExceptionHandler::PrintAllCoreSymbols() {
 
   for (uint32_t coreId = 0; coreId < aicoreNums; coreId++) {
     // Determine core type
-    rtCoreType_t coreType = CoreIsAiv(coreId) ? RT_CORE_TYPE_AIV : RT_CORE_TYPE_AIC;
+    std::optional<rtCoreType_t> coreType;
+    if (HasCoreIdMapping()) {
+      coreType = CoreIsAiv(coreId) ? RT_CORE_TYPE_AIV : RT_CORE_TYPE_AIC;
+    }
 
     // Temporarily use default values, as real PC values cannot be obtained from counter info
     uint64_t startPC = 0;
@@ -846,7 +859,6 @@ bool SuperKernelExceptionHandler::ParseAndPrintSubKernelSymbols(aclrtExceptionIn
 
     PrintCoreSymbols(coreErrRegInfo.coreId, coreType, coreErrRegInfo.startPC, coreErrRegInfo.currentPC);
 
-    // Parse COND register value from errReg[20](low32) and errReg[21](high32)
     uint64_t condValue = GetCondRegValue(coreErrRegInfo);
     ParseAndPrintCondInfo(coreErrRegInfo.coreId, coreType, condValue);
   }

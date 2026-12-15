@@ -608,7 +608,7 @@ bool SkEventRecorder::WriteNodeEventToJson(SkEventDeviceCtx *ctx, const SkKernel
     int len = snprintf_s(jsonLine, sizeof(jsonLine), sizeof(jsonLine) - 1,
                          "\"ph\":\"X\",\"name\":\"[%u/%u]%s\",\"pid\":\"%s\",\"tid\":%u,"
                          "%s,\"args\":{\"modelId\":\"%s\",\"skId\":%u,\"nodeId\":%u}},\n{}]",
-                         record->blockIdx, record->blockNum, escapedName.c_str(), CoreIsAiv(core) ? "AIV" : "AIC", core,
+                         record->blockIdx, record->blockNum, escapedName.c_str(), GetSkCoreTypeName(core), core,
                          timestamps.str().c_str(), escapedModelId.c_str(), record->skId, record->nodeId);
 
     if (len < 0 || !timestamps.good()) {
@@ -682,7 +682,7 @@ bool SkEventRecorder::WriteSkEventToJson(SkEventDeviceCtx *ctx, const SkKernelEv
     int len = snprintf_s(jsonLine, sizeof(jsonLine), sizeof(jsonLine) - 1,
                          "\"ph\":\"X\",\"name\":\"[%u/%u] %s\",\"pid\":\"%s\",\"tid\":%u,"
                          "%s,\"args\":{\"modelId\":\"%s\",\"skId\":%u}},\n{}]",
-                         record->blockIdx, record->blockNum, escapedName.c_str(), CoreIsAiv(core) ? "AIV" : "AIC", core,
+                         record->blockIdx, record->blockNum, escapedName.c_str(), GetSkCoreTypeName(core), core,
                          timestamps.str().c_str(), escapedModelId.c_str(), record->skId);
 
     if (len < 0 || !timestamps.good()) {

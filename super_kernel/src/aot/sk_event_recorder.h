@@ -192,11 +192,23 @@ bool DumpProfilingDetail(const std::vector<SuperKernelBaseNode *> &taskNodes, Sk
 std::string GetSkFuncName(const std::vector<SuperKernelBaseNode *> &nodes, uint16_t scopeId,
                           const std::string &scopeName);
 
+inline bool HasCoreIdMapping() {
+  const auto arch = GetSkRuntimeConfig().kernelArch;
+  return arch == SkKernelArch::DAV_2201 || arch == SkKernelArch::DAV_3510;
+}
+
 inline bool CoreIsAiv(int coreId) {
   if (GetSkRuntimeConfig().kernelArch == SkKernelArch::DAV_3510) {
     return (coreId >= 18 && coreId <= 53) || (coreId >= 72 && coreId <= 107);
   }
   return coreId >= 25;
+}
+
+inline const char *GetSkCoreTypeName(int coreId) {
+  if (!HasCoreIdMapping()) {
+    return "UNKNOWN";
+  }
+  return CoreIsAiv(coreId) ? "AIV" : "AIC";
 }
 
 #endif  // SK_EVENT_RECORDER_H
