@@ -58,6 +58,7 @@ def ascendc_compile_module():
         return ""
 
     platform_info_module.get_soc_spec = get_soc_spec
+    platform_info_module.set_current_compile_soc_info = lambda soc: None
     extra_modules = {
         "asc_op_compile_base": types.ModuleType("asc_op_compile_base"),
         "asc_op_compile_base.common": types.ModuleType("asc_op_compile_base.common"),

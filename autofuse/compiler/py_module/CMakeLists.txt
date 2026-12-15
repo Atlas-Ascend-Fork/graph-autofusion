@@ -35,6 +35,7 @@ target_link_libraries(pyautofuse PRIVATE
     $<BUILD_INTERFACE:atrace_headers>
     atrace_share
     aihac_codegen
+    platform
     aihac_ir
     ascend_protobuf
     json
