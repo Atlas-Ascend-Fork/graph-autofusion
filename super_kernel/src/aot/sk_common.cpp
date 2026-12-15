@@ -48,12 +48,12 @@ SkRuntimeConfig BuildSkRuntimeConfig() {
     config.tickUsMultiplier = SK_DAV_3510_TICK_US_MULTIPLIER;
   } else if (strstr(socName, ASCEND960DT_SOC_NAME) != nullptr) {
     config.kernelArch = SkKernelArch::DAV_9201;
-    config.eventCoreNum = SK_EVENT_A6_SLOT_COUNT;
-    config.tickUsMultiplier = SK_DAV_9201_TICK_US_MULTIPLIER;
   } else if (strstr(socName, ASCEND960PR_SOC_NAME) != nullptr) {
     config.kernelArch = SkKernelArch::DAV_9202;
+  }
+  if (config.kernelArch == SkKernelArch::DAV_9201 || config.kernelArch == SkKernelArch::DAV_9202) {
     config.eventCoreNum = SK_EVENT_A6_SLOT_COUNT;
-    config.tickUsMultiplier = 0;  // Disable SK timing until the PR counter frequency is known.
+    config.tickUsMultiplier = SK_A6_TICK_US_MULTIPLIER;
   }
 
   SK_DLOGI("SK runtime config initialized: socName=%s, arch=%s, eventCoreNum=%u, tickUsMultiplier=%u", socName,

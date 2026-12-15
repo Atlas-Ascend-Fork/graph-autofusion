@@ -244,11 +244,6 @@ bool SkEventRecorder::ParseEnvAndSetSize() {
     return false;
   }
 
-  if (GetSkRuntimeConfig().tickUsMultiplier == 0) {
-    SK_LOGW("[sk time profiling] SYS_CNT frequency unavailable, SK profiling disabled");
-    return false;
-  }
-
   // 解析环境变量值为 KB
   char *end = nullptr;
   long val = std::strtol(env, &end, 10);
