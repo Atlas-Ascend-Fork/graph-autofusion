@@ -56,11 +56,11 @@ constexpr std::array<SkKernelArch, 4> SK_SUPPORTED_KERNEL_ARCHS = {
 
 constexpr uint32_t SK_EVENT_DAV_2201_CORE_NUM = 75;
 constexpr uint32_t SK_EVENT_DAV_3510_CORE_NUM = 108;
-// A6 events and op_trace index by get_coreid() & 0xff. Cover sparse IDs regardless of active core count.
-constexpr uint32_t SK_EVENT_A6_SLOT_COUNT = 1U << 8;
+constexpr uint32_t SK_EVENT_A6_SLOT_COUNT = 256;
 constexpr uint32_t SK_DAV_2201_TICK_US_MULTIPLIER = 50;
 constexpr uint32_t SK_DAV_3510_TICK_US_MULTIPLIER = 1000;
-constexpr uint32_t SK_A6_TICK_US_MULTIPLIER = 1000;
+constexpr uint32_t SK_DAV_9201_TICK_US_MULTIPLIER = 1000;
+constexpr uint32_t SK_DAV_9202_TICK_US_MULTIPLIER = 1000;
 
 constexpr uint32_t MAX_SCOPE_NAME_LEN = 256;
 constexpr char DEFAULT_SK_SCOPE_NAME[] = "default_sk_scope_name";

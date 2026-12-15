@@ -53,7 +53,8 @@ SkRuntimeConfig BuildSkRuntimeConfig() {
   }
   if (config.kernelArch == SkKernelArch::DAV_9201 || config.kernelArch == SkKernelArch::DAV_9202) {
     config.eventCoreNum = SK_EVENT_A6_SLOT_COUNT;
-    config.tickUsMultiplier = SK_A6_TICK_US_MULTIPLIER;
+    config.tickUsMultiplier = (config.kernelArch == SkKernelArch::DAV_9201) ? SK_DAV_9201_TICK_US_MULTIPLIER
+                                                                           : SK_DAV_9202_TICK_US_MULTIPLIER;
   }
 
   SK_DLOGI("SK runtime config initialized: socName=%s, arch=%s, eventCoreNum=%u, tickUsMultiplier=%u", socName,
