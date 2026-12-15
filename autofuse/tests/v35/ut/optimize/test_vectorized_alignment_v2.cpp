@@ -852,10 +852,9 @@ void CreateChainOutput(const af::ascir_op::Asin &asin_op, const std::vector<af::
 // 对齐行距读写；尾轴 reduce 的对齐推导（Reduce 输出尾轴 stride==0 判 kNotAligned）
 // 沿链回传生成紧凑 vectorized_strides，buffer 预算按紧凑 span 计算，行数 > 1 时
 // Store/Reduce 读写越过 buffer 末端。链上成员（IL 输出至 Reduce 输入）需统一垫整。
-af::AscGraph BuildSimtPostReduceChainGraph(const bool with_reduce) {
+af::AscGraph BuildSimtPostReduceChainGraph(const bool with_reduce, const af::Expression &inner = af::Symbol(10)) {
   af::AscGraph graph("simt_post_reduce_chain");
   const af::Expression outer = af::Symbol(6);
-  const af::Expression inner = af::Symbol(10);
   auto z0 = graph.CreateAxis("z0", outer);
   auto z1 = graph.CreateAxis("z1", inner);
   const std::vector<af::AxisId> axes = {z0.id, z1.id};
@@ -920,6 +919,58 @@ TEST_F(VectorizedAlignmentUTV2, simt_post_reduce_chain_pads_static_unaligned_row
   // IL 上游输入侧不受链垫整影响
   EXPECT_EQ(graph.FindNode("x_load")->outputs[0].attr.vectorized_strides,
             (std::vector<af::Expression>{af::Symbol(10), One}));
+}
+
+// 动态行宽（运行期符号，如 t->ks1）无法静态判定是否 32B 对齐，但 SIMT Store 与 ReduceInit
+// 运行期恒按 SizeAlign(inner, 32/sizeof(dtype)) 的行距读写；链上必须保守垫整到
+// Align(ks1, 32/4)，否则 Reduce 按紧凑行距取行首会得到非 32B 对齐的 UB 地址。
+TEST_F(VectorizedAlignmentUTV2, simt_post_reduce_chain_pads_dynamic_row_stride) {
+  const af::Expression ks1 = af::Symbol("ks1");
+  af::AscGraph graph = BuildSimtPostReduceChainGraph(true, ks1);
+  auto il_node = graph.FindNode("indirect_load");
+  ASSERT_NE(il_node, nullptr);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateRole(il_node, ascgen_utils::indirect_load::TemplateRole::kSimtOp),
+            af::SUCCESS);
+
+  optimize::UnAlignmentStrategy strategy;
+  ASSERT_EQ(strategy.ModifyVectorizedStrides(graph), af::SUCCESS);
+
+  // 运行期 ks1 已 32B 对齐时 Align(ks1, 8) == ks1，布局与紧凑形式一致
+  const std::vector<af::Expression> padded = {af::sym::Align(ks1, 8U), One};
+  for (const char *name : {"indirect_load", "floor_op", "asin_op"}) {
+    SCOPED_TRACE(name);
+    const auto node = graph.FindNode(name);
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->outputs[0].attr.vectorized_strides, padded);
+  }
+  // Reduce 输出（尾轴 stride==0）与其下游不在存储链上，保持原布局
+  const std::vector<af::Expression> reduced = {One, Zero};
+  EXPECT_EQ(graph.FindNode("sum")->outputs[0].attr.vectorized_strides, reduced);
+  EXPECT_EQ(graph.FindNode("store")->outputs[0].attr.vectorized_strides, reduced);
+  // IL 上游输入侧不受链垫整影响
+  const std::vector<af::Expression> compact = {ks1, One};
+  EXPECT_EQ(graph.FindNode("x_load")->outputs[0].attr.vectorized_strides, compact);
+}
+
+TEST_F(VectorizedAlignmentUTV2, simt_chain_without_reduce_keeps_dynamic_compact_strides) {
+  const af::Expression ks1 = af::Symbol("ks1");
+  af::AscGraph graph = BuildSimtPostReduceChainGraph(false, ks1);
+  auto il_node = graph.FindNode("indirect_load");
+  ASSERT_NE(il_node, nullptr);
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateRole(il_node, ascgen_utils::indirect_load::TemplateRole::kSimtOp),
+            af::SUCCESS);
+
+  optimize::UnAlignmentStrategy strategy;
+  ASSERT_EQ(strategy.ModifyVectorizedStrides(graph), af::SUCCESS);
+
+  // 无后置 Reduce 消费者时没有行对齐写回契约，动态行宽的链上也保持紧凑布局
+  const std::vector<af::Expression> compact = {ks1, One};
+  for (const char *name : {"indirect_load", "floor_op", "asin_op", "store"}) {
+    SCOPED_TRACE(name);
+    const auto node = graph.FindNode(name);
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->outputs[0].attr.vectorized_strides, compact);
+  }
 }
 
 TEST_F(VectorizedAlignmentUTV2, simt_chain_without_reduce_keeps_compact_strides) {

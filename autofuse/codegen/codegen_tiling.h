@@ -510,10 +510,10 @@ class TilingLib {
   void PrepareMatMulAttrs(const MatMulCubeInfo &cube_info, std::vector<AttrInfo> &attrs) const;
   void GenerateTensorListCode(std::stringstream &code_ss, const std::vector<TensorInfo> &inputs,
                               const std::vector<TensorInfo> &outputs) const;
-  void GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch) const;
+  void GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch, bool requires_mixed = true) const;
   std::string GenerateMatMulTilingCode(const CompileInfo &compile_info, const std::vector<TensorInfo> &inputs,
                                        const std::vector<TensorInfo> &outputs, const std::vector<AttrInfo> &attrs,
-                                       bool is_batch) const;
+                                       bool is_batch, bool requires_mixed = true) const;
   std::string ProcessCubeKernelTilingFromFusedResult(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                                      bool enable_input_view = false) const;
   bool AppendCvInductorCubeTilingCall(const ::ascir::FusedScheduledResult &fused_schedule_result,

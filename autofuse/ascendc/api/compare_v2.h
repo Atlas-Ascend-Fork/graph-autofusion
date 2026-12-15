@@ -648,7 +648,9 @@ inline __aicore__ void ProcessLargeAxisCase(const AscendC::LocalTensor<uint8_t> 
   constexpr uint32_t elem_in_one_repeat = ONE_REPEAT_BYTE_SIZE / sizeof(int32_t);
   uint32_t element_extent = last_axis / elem_in_one_repeat;
   uint32_t element_reminder = last_axis - element_extent * elem_in_one_repeat;
-  const uint8_t src_repeat_stride = input_last_dim_stride * sizeof(int32_t) / ONE_BLK_SIZE;
+  // 行循环已外抛，单条向量指令内的多个 repeat 处理的是同一行的连续分片，
+  // 相邻 repeat 的源地址只相差一个 repeat 的字节数（8 个 block），而不是跨行步长。
+  constexpr uint8_t src_repeat_stride = ONE_REPEAT_BYTE_SIZE / ONE_BLK_SIZE;
 
   for (auto outer_for = 0; outer_for < repeat_times; outer_for++) {
     AscendC::PipeBarrier<PIPE_V>();

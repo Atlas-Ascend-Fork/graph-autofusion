@@ -50,9 +50,10 @@ __aicore__ inline void FillTensorCommonMmadParams(Params &params, GM_ADDR aGM, G
 }
 
 template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
-          int8_t Model, int8_t FullLoad, uint64_t NonContiguous, uint64_t FusedOpType>
+          int8_t Model, int8_t FullLoad, uint64_t NonContiguous, uint64_t FusedOpType, class... ResidentStride>
 __aicore__ inline void MatMulTensorCommonScheduledKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
-                                                         const MatMulV3BasicTilingData &tiling, int64_t batch) {
+                                                         const MatMulV3BasicTilingData &tiling, int64_t batch,
+                                                         ResidentStride... resident_batch_stride) {
   using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
   using BlockScheduler =
       Blaze::Gemm::Block::TensorCommonBlockScheduler<ProblemShape, FullLoad, AscendC::Std::is_same_v<BType, float>,
@@ -76,6 +77,9 @@ __aicore__ inline void MatMulTensorCommonScheduledKernel(GM_ADDR aGM, GM_ADDR bG
   typename Kernel::Params params{};
   params.problemShape = {tiling.m, tiling.n, tiling.k, batch};
   FillTensorCommonMmadParams<Model, FullLoad>(params.mmadParams, aGM, bGM, biasGM, cGM, tiling);
+  if constexpr (FullLoad != MAT_MUL_NO_FULL_LOAD) {
+    ((params.mmadParams.residentBatchStride = resident_batch_stride), ...);
+  }
   params.schParams = {tiling.mL1,
                       tiling.nL1,
                       tiling.kL1,
@@ -99,19 +103,20 @@ __aicore__ inline void MatMulTensorCommonScheduledKernel(GM_ADDR aGM, GM_ADDR bG
 }
 
 template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
-          int8_t Model, int8_t FullLoad, uint64_t NonContiguous, uint64_t FusedOpType>
+          int8_t Model, int8_t FullLoad, uint64_t NonContiguous, uint64_t FusedOpType, class... ResidentStride>
 __aicore__ inline void MatMulTensorOnTheFlyCommonKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
                                                         GM_ADDR workspaceGM, const MatMulV3BasicTilingData &tiling,
-                                                        int64_t batch) {
+                                                        int64_t batch, ResidentStride... resident_batch_stride) {
   if (AscendC::GetBlockNum() > tiling.usedCoreNum && tiling.usedCoreNum > 0) {
     MatMulTensorCommonScheduledKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, Model, FullLoad,
-                                      NonContiguous, FusedOpType>(aGM, bGM, biasGM, cGM, tiling, batch);
+                                      NonContiguous, FusedOpType>(aGM, bGM, biasGM, cGM, tiling, batch,
+                                                                  resident_batch_stride...);
   } else if constexpr (FullLoad == MAT_MUL_A_FULL_LOAD) {
     MatMulAL1FullLoadKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad, FusedOpType>(
-        aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch);
+        aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch, resident_batch_stride...);
   } else if constexpr (FullLoad == MAT_MUL_B_FULL_LOAD) {
     MatMulBL1FullLoadKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad, MAT_MUL_ON_THE_FLY,
-                            FusedOpType>(aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch);
+                            FusedOpType>(aGM, bGM, biasGM, cGM, workspaceGM, tiling, batch, resident_batch_stride...);
   } else if constexpr (Model == MAT_MUL_BASIC_SPLIT_K) {
     MatMulBasicSplitKKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC>(aGM, bGM, biasGM, cGM,
                                                                                       workspaceGM, tiling, batch);
@@ -229,15 +234,15 @@ __aicore__ inline void MatMulStreamKCommonWithCacheHint(GM_ADDR a, GM_ADDR b, GM
 // An omitted batch denotes one matrix; the native StreamK kernel uses this count directly.
 // Static and dynamic Common fusion preserve the native Tensor kernel selected by its tiling key.
 template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
-          int8_t Model, int8_t FullLoad, int8_t L0C2Out, uint64_t FusedOpType = 0>
+          int8_t Model, int8_t FullLoad, int8_t L0C2Out, uint64_t FusedOpType = 0, class... ResidentStride>
 __aicore__ inline void MatMulTensorCommonKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
                                                 GM_ADDR workspaceGM, const MatMulV3BasicTilingData &tilingData,
-                                                int64_t batch = 1) {
+                                                int64_t batch = 1, ResidentStride... resident_batch_stride) {
   if constexpr (L0C2Out == MAT_MUL_ON_THE_FLY &&
                 (Model == MAT_MUL_BASIC || Model == MAT_MUL_SLICE || Model == MAT_MUL_BASIC_SPLIT_K)) {
     MatMulTensorOnTheFlyCommonKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, Model, FullLoad,
-                                     Model == MAT_MUL_SLICE ? 1 : 0, FusedOpType>(aGM, bGM, biasGM, cGM, workspaceGM,
-                                                                                  tilingData, batch);
+                                     Model == MAT_MUL_SLICE ? 1 : 0, FusedOpType>(
+        aGM, bGM, biasGM, cGM, workspaceGM, tilingData, batch, resident_batch_stride...);
   } else if constexpr (FullLoad == MAT_MUL_NO_FULL_LOAD && Model == MAT_MUL_STREAM_K) {
     MatMulStreamKKernel<AType, BType, CType, BiasType, LayoutA, LayoutB,
                         static_cast<Blaze::Gemm::MatMulL0C2Out>(L0C2Out)>(aGM, bGM, biasGM, cGM, workspaceGM,
@@ -248,11 +253,32 @@ __aicore__ inline void MatMulTensorCommonKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADD
                                                                                 tilingData);
   } else if constexpr (FullLoad == MAT_MUL_B_FULL_LOAD && Model == MAT_MUL_BASIC) {
     MatMulBL1FullLoadKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad, L0C2Out>(
-        aGM, bGM, biasGM, cGM, workspaceGM, tilingData, batch);
+        aGM, bGM, biasGM, cGM, workspaceGM, tilingData, batch, resident_batch_stride...);
   } else if constexpr (FullLoad == MAT_MUL_NO_FULL_LOAD && Model == MAT_MUL_BASIC) {
     MatMulFixpipeOptiTensorKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, FullLoad, L0C2Out>(
         aGM, bGM, biasGM, cGM, workspaceGM, tilingData, batch);
   }
+}
+
+// New BMM tiling carries the resident input stride outside matMulTilingData. Keep
+// the native argument omitted for older ops-nn headers, whose full-load entry has no such argument.
+template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
+          int8_t Model, int8_t FullLoad, int8_t L0C2Out, uint64_t FusedOpType = 0, class Tiling>
+__aicore__ inline auto BatchMatMulTensorCommonKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
+                                                     GM_ADDR workspaceGM, const Tiling &tiling,
+                                                     int) -> decltype(tiling.residentBatchStride, void()) {
+  MatMulTensorCommonKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, Model, FullLoad, L0C2Out,
+                           FusedOpType>(aGM, bGM, biasGM, cGM, workspaceGM, tiling.matMulTilingData, tiling.batchDimAll,
+                                        tiling.residentBatchStride);
+}
+
+template <class AType, class BType, class CType, class BiasType, class LayoutA, class LayoutB, class LayoutC,
+          int8_t Model, int8_t FullLoad, int8_t L0C2Out, uint64_t FusedOpType = 0, class Tiling>
+__aicore__ inline void BatchMatMulTensorCommonKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR cGM,
+                                                     GM_ADDR workspaceGM, const Tiling &tiling, long) {
+  MatMulTensorCommonKernel<AType, BType, CType, BiasType, LayoutA, LayoutB, LayoutC, Model, FullLoad, L0C2Out,
+                           FusedOpType>(aGM, bGM, biasGM, cGM, workspaceGM, tiling.matMulTilingData,
+                                        tiling.batchDimAll);
 }
 
 }  // namespace MatmulV3Advanced

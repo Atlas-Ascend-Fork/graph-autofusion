@@ -226,6 +226,16 @@ __global__ __aicore__ void mat_mul_v3(
     GET_TILING_DATA_WITH_STRUCT(MatMulFmaTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulFmaMulActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout,
                                             layout::RowMajor>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
+#if defined(MAT_MUL_EMU_BF16X9) && !defined(CV_UB_FUSION)
+  } else if constexpr (API_LEVEL == MAT_MUL_TENSOR_LEVEL && MODEL == MAT_MUL_EMU_BF16X9 &&
+                       FULL_LOAD == MAT_MUL_NO_FULL_LOAD && L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY &&
+                       AscendC::Std::is_same_v<DTYPE_X1, float> && AscendC::Std::is_same_v<DTYPE_X2, float> &&
+                       AscendC::Std::is_same_v<DTYPE_Y, float> && AscendC::Std::is_same_v<DTYPE_BIAS, float> &&
+                       format_x1 == CubeFormat::ND && format_x2 == CubeFormat::ND) {
+    GET_TILING_DATA_WITH_STRUCT(MatMulEmuBf16x9TilingData, tilingData, tilingGM);
+    MatmulV3Advanced::MatMulEmuBf16x9Kernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC>(
+        aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
+#endif
   } else if constexpr (API_LEVEL == MAT_MUL_TENSOR_LEVEL) {
     GET_TILING_DATA_WITH_STRUCT(MatMulV3BasicTilingData, tilingData, tilingGM);
 #ifdef CV_UB_FUSION

@@ -268,9 +268,9 @@ __aicore__ inline __attribute__((always_inline)) void batch_mat_mul_v3(GM_ADDR a
   } else if constexpr (BATCH_API_LEVEL == MAT_MUL_TENSOR_LEVEL && BMODEL == MAT_MUL_BASIC &&
                        BATCH_L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY && BATCH_ITER_MODEL == MAT_MUL_FOR_BATCH) {
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3BasicTilingData, tilingData, tilingGM);
-    MatmulV3Advanced::MatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
-                                               BMODEL, BATCH_FULL_LOAD, BATCH_L0C2OUT_MODEL, OP_TYPE_RELU_VALUE>(
-        aGM, bGM, biasGM, cGM, workspaceGM, tilingData.matMulTilingData, tilingData.batchDimAll);
+    MatmulV3Advanced::BatchMatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB, layoutC,
+                                                    BMODEL, BATCH_FULL_LOAD, BATCH_L0C2OUT_MODEL, OP_TYPE_RELU_VALUE>(
+        aGM, bGM, biasGM, cGM, workspaceGM, tilingData, 0);
 #endif
   }
 }

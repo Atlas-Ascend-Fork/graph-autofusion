@@ -472,6 +472,7 @@ class CodeGen {
 
   static PyObject *device_code_generator(PyObject *self_pyobject, PyObject *args, PyObject *kwds);
   static PyObject *get_kernel_task_type(PyObject *self, PyObject *args);
+  static PyObject *is_cv_safety_aiv_only(PyObject *self, PyObject *args);
   static PyObject *host_code_generator(PyObject *self_pyobject, PyObject *args, PyObject *kwds);
   static PyObject *get_kernel_and_json_generator(PyObject *self_pyobject, PyObject *args, const PyObject *kwds);
   static PyObject *pgo_code_generator(PyObject *self_pyobject, PyObject *args, const PyObject *kwds);
@@ -500,6 +501,8 @@ class CodeGen {
 };
 
 PyMethodDef CodeGen::methods[] = {
+    {"is_cv_safety_aiv_only", reinterpret_cast<PyCFunction>(CodeGen::is_cv_safety_aiv_only), METH_VARARGS,
+     "Classify a native tiling key with the same table used by generated kernels."},
     {"get_kernel_task_type", reinterpret_cast<PyCFunction>(CodeGen::get_kernel_task_type), METH_VARARGS,
      "Return the task type used by kernel code generation."},
     {"device_code_generator", reinterpret_cast<PyCFunction>(CodeGen::device_code_generator),
@@ -826,6 +829,16 @@ PyObject *CodeGen::GenerateHostCodeResult(CodeGen::Object *self,
     GELOGE(af::FAILED, "Caught a codegen exception: %s", e.what());
     return PyErr_Format(PyExc_ValueError, "codegen generate host fail: %s", e.what());
   }
+}
+
+PyObject *CodeGen::is_cv_safety_aiv_only(PyObject *self, PyObject *args) {
+  (void)self;
+  long long tiling_key = 0;
+  int is_batch = 0;
+  if (!PyArg_ParseTuple(args, "Lp", &tiling_key, &is_batch)) {
+    return nullptr;
+  }
+  return PyBool_FromLong(codegen::IsCvSafetyAivOnlyKey(static_cast<int64_t>(tiling_key), is_batch != 0));
 }
 
 PyObject *CodeGen::get_kernel_task_type(PyObject *self, PyObject *args) {

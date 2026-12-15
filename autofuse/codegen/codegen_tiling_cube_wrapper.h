@@ -34,6 +34,7 @@ inline const std::string kCubeKernelTilingWrapperHppValue = R"(
 
 #include "graph/types.h"
 #include "arch35/mat_mul_tiling_data.h"
+#include "arch35/mat_mul_v3_tiling_key_public.h"
 
 namespace ge {
 namespace autofuse {
@@ -950,6 +951,19 @@ void FillBatchTilingMeta(TilingResult &result, const size_t tiling_data_len) {
 }
 
 void FillMatMulTilingMeta(TilingResult &result, const size_t tiling_data_len) {
+#ifdef MAT_MUL_EMU_BF16X9
+  constexpr int64_t kEmuBf16x9Key = 0x8002;
+  if ((result.tiling_key & ~0xF0LL) == kEmuBf16x9Key) {
+    MatMulEmuBf16x9TilingData tiling = {};
+    if (CopyExactTilingData(result, tiling_data_len, tiling)) {
+      // BF16x9 uses the launch block count for every SyncAll phase.
+      result.cube_used_core_num = PositiveOrDefault(result.block_dim, 1U);
+      result.cube_base_m = tiling.baseM;
+      result.cube_base_n = tiling.baseN;
+    }
+    return;
+  }
+#endif
   constexpr int64_t kMatMulTransposeBits = 0xF0;
   constexpr int64_t kMatMulFmaKey = 0x4001;
   if ((result.tiling_key & ~kMatMulTransposeBits) == kMatMulFmaKey) {

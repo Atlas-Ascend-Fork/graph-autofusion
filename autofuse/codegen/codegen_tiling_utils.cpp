@@ -234,23 +234,28 @@ std::string GetKernelTaskType(const ascir::FusedScheduledResult &schedule_result
   return schedule_results.workspace_nodes.size() != 0 ? kKernelTaskTypeMixAIVOneZero : kKernelTaskTypeAIVOnly;
 }
 
-void AppendCvCoreLimitHelperDefs(std::stringstream &ss, const ascir::FusedScheduledResult &result) {
-  const auto kernel_type = GetKernelTaskType(result);
-  const uint32_t task_ratio = kernel_type == kKernelTaskTypeMixAICOneOne ? 1U : 2U;
-  ss << "#include <mutex>\n";
-  ss << "constexpr uint32_t kCvTaskRatio = " << task_ratio << "U;\n";
+namespace {
+void AppendCvCoreLimitNormalizer(std::stringstream &ss, const std::string &kernel_type, bool is_conv) {
   ss << R"(
 // Resource limits are resolved before either tiler assigns work.
 inline bool NormalizeCvCoreLimit(uint32_t &aic_num, uint32_t &aiv_num,
-                                 uint32_t platform_aic, uint32_t platform_aiv) {
+                                 uint32_t platform_aic, uint32_t platform_aiv,
+)";
+  ss << "                                 bool mixed = " << (is_conv ? "true" : "false") << ") {\n";
+  ss << R"(
   const uint32_t aic_limit = aic_num == 0U ? platform_aic : std::min(aic_num, platform_aic);
   const uint32_t aiv_limit = aiv_num == 0U ? platform_aiv : std::min(aiv_num, platform_aiv);
 )";
   if (kernel_type == kKernelTaskTypeAICOnly) {
-    ss << "  aic_num = aic_limit;\n  aiv_num = aiv_limit;\n  return aic_num != 0U;\n}\n";
+    ss << "  (void)mixed;\n  aic_num = aic_limit;\n  aiv_num = aiv_limit;\n  return aic_num != 0U;\n}\n";
     return;
   }
   ss << R"(
+  if (!mixed) {
+    aic_num = aic_limit;
+    aiv_num = aiv_limit;
+    return aic_num != 0U && aiv_num != 0U;
+  }
   const uint32_t groups = std::min(aic_limit, aiv_limit / kCvTaskRatio);
   if (groups == 0U) {
     return false;
@@ -259,12 +264,46 @@ inline bool NormalizeCvCoreLimit(uint32_t &aic_num, uint32_t &aiv_num,
   aiv_num = groups * kCvTaskRatio;
   return true;
 }
+)";
+}
+}  // namespace
+
+void AppendCvCoreLimitHelperDefs(std::stringstream &ss, const ascir::FusedScheduledResult &result) {
+  const auto kernel_type = GetKernelTaskType(result);
+  const bool is_conv = ascgen_utils::IsConv2DFusedScheduled(result);
+  const uint32_t task_ratio = kernel_type == kKernelTaskTypeMixAICOneOne ? 1U : 2U;
+  ss << "#include <mutex>\n";
+  ss << "constexpr uint32_t kCvTaskRatio = " << task_ratio << "U;\n";
+  AppendCvCoreLimitNormalizer(ss, kernel_type, is_conv);
+  if (kernel_type == kKernelTaskTypeAICOnly) {
+    return;
+  }
+  ss << R"(
 
 // GE also tiles static CV nodes after compilation. Export the actual kernel ratio
 // so that its Cube and Vector tilers use the same resource budget.
 extern "C" bool GetCvCoreLimits(uint32_t *aic_num, uint32_t *aiv_num, uint32_t *task_ratio) {
-  if (aic_num == nullptr || aiv_num == nullptr || task_ratio == nullptr ||
-      !NormalizeCvCoreLimit(*aic_num, *aiv_num, *aic_num, *aiv_num)) {
+)";
+  if (!is_conv) {
+    ss << "#ifdef CUBE_TILING_KEY\n"
+          "  const bool mixed = !is_cv_safety_aiv_only_mode(CUBE_TILING_KEY);\n"
+          "#else\n  const bool mixed = false;\n#endif\n";
+  } else {
+    ss << "  const bool mixed = true;\n";
+  }
+  ss << R"(
+  if (aic_num == nullptr || aiv_num == nullptr || task_ratio == nullptr) {
+    return false;
+  }
+  const uint32_t platform_aic = *aic_num;
+  const uint32_t platform_aiv = *aiv_num;
+#if defined(CV_COMPILED_AIC_LIMIT) && defined(CV_COMPILED_AIV_LIMIT)
+  // Static native tiling is baked into device code. GE's second tiling must
+  // retain the compilation budget instead of restoring physical core counts.
+  *aic_num = CV_COMPILED_AIC_LIMIT;
+  *aiv_num = CV_COMPILED_AIV_LIMIT;
+#endif
+  if (!NormalizeCvCoreLimit(*aic_num, *aiv_num, platform_aic, platform_aiv, mixed)) {
     return false;
   }
   *task_ratio = kCvTaskRatio;
@@ -276,19 +315,21 @@ extern "C" bool GetCvCoreLimits(uint32_t *aic_num, uint32_t *aiv_num, uint32_t *
 namespace {
 // Native key: Tensor API (2), BroadcastBatch (5), without transpose bits.
 constexpr int64_t kTensorBroadcastBatchTilingKey = 1282;
+constexpr int64_t kMatMulEmuBf16x9TilingKey = 0x8002;
+
+const std::vector<int64_t> &CvSafetyAivOnlyKeys(bool is_batch) {
+  static const std::vector<int64_t> batch_keys{513, 8193};
+  static const std::vector<int64_t> matmul_keys{8193,  8209,  8257,  8273,  12289, 12305,
+                                                12353, 12369, 16385, 16401, 16449, 16465};
+  return is_batch ? batch_keys : matmul_keys;
+}
 
 void AppendCvSafetyAivOnlyModeDef(std::stringstream &ss, bool is_batch, bool is_device) {
   ss << "static inline " << (is_device ? "__aicore__ " : "")
      << "constexpr bool is_cv_safety_aiv_only_mode(int64_t tiling_key) {" << std::endl;
   ss << "    switch (tiling_key) {" << std::endl;
-  if (is_batch) {
-    for (auto key : {513, 8193}) {
-      ss << "      case " << key << ":" << std::endl;
-    }
-  } else {
-    for (auto key : {8193, 8209, 8257, 8273, 12289, 12305, 12353, 12369, 16385, 16401, 16449, 16465}) {
-      ss << "      case " << key << ":" << std::endl;
-    }
+  for (const auto key : CvSafetyAivOnlyKeys(is_batch)) {
+    ss << "      case " << key << ":" << std::endl;
   }
   ss << "        return true;" << std::endl;
   ss << "      default:" << std::endl;
@@ -309,6 +350,10 @@ void AppendCvSafetyBlockIdxScheduledModeDef(std::stringstream &ss, bool is_batch
     ss << "      return true;" << std::endl;
     ss << "    }" << std::endl;
   }
+  if (!is_batch) {
+    // Native BF16x9 splits/merges on AIV and synchronizes all launched AIC/AIV cores.
+    ss << "    if ((tiling_key & ~0xF0LL) == " << kMatMulEmuBf16x9TilingKey << "LL) { return true; }" << std::endl;
+  }
   ss << "    switch (tiling_key) {" << std::endl;
   if (is_batch) {
     for (auto key : {257, 273, 321, 337, 769, 785, 833, 849, 2097409, 2097425, 2097473, 2097489}) {
@@ -326,6 +371,10 @@ void AppendCvSafetyBlockIdxScheduledModeDef(std::stringstream &ss, bool is_batch
 void AppendCvSafetyMixModeDef(std::stringstream &ss, bool is_batch, bool is_device) {
   ss << "static inline " << (is_device ? "__aicore__ " : "")
      << "constexpr bool is_cv_safety_mix_mode(int64_t tiling_key) {" << std::endl;
+  if (!is_batch) {
+    // Native BF16x9 splits/merges on AIV and synchronizes all launched AIC/AIV cores.
+    ss << "    if ((tiling_key & ~0xF0LL) == " << kMatMulEmuBf16x9TilingKey << "LL) { return true; }" << std::endl;
+  }
   ss << "    switch (tiling_key) {" << std::endl;
   if (is_batch) {
     for (auto key :
@@ -397,6 +446,11 @@ void AppendCvSafetyMixModeHelperDefs(std::stringstream &ss, bool is_batch, bool 
      << "constexpr int is_cv_safety_fusion_mode(int64_t tiling_key) {\n"
         "  return is_cv_safety_aiv_only_mode(tiling_key) ? 2 : (is_cv_safety_mix_mode(tiling_key) ? 1 : 0);\n"
         "}\n";
+}
+
+bool IsCvSafetyAivOnlyKey(int64_t tiling_key, bool is_batch) {
+  const auto &keys = CvSafetyAivOnlyKeys(is_batch);
+  return std::find(keys.begin(), keys.end(), tiling_key) != keys.end();
 }
 
 void AppendCvUbSupportedKeyHelperDef(std::stringstream &ss, const std::string &tensor_b_full_load, bool is_device,

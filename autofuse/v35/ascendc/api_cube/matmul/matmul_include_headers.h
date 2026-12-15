@@ -12,6 +12,12 @@
 #define MATMUL_INCLUDE_HEADERS_H
 
 #include "arch35/mat_mul_tiling_data.h"
+#include "arch35/mat_mul_v3_tiling_key_public.h"
+#ifdef MAT_MUL_EMU_BF16X9
+#include "arch35/mat_mul_emu_bf16x9_kernel.h"
+static_assert(sizeof(MatMulEmuBf16x9TilingData) <= sizeof(MatMulV3TilingDataCopy),
+              "BF16x9 tiling must fit the existing CV native payload storage");
+#endif
 #include "mat_mul_v3_common.h"
 #include "arch35/mat_mul_asw_block.h"
 #include "arch35/mat_mul_asw_kernel.h"
