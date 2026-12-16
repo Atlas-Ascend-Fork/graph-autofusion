@@ -8952,12 +8952,32 @@ TEST_F(TestCodegenTiling, InductorRtLaunchBatchDispatchShouldPruneTensorOnlyBasi
     EXPECT_NE(entry.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 0, BatchMatMulV3BasicTilingData);"), std::string::npos);
     // BroadcastBatch（ITER=kBroadcastBatchModel=5）有原生 Common 实现，与 legacy
     // AutofuseLaunch 同口径发射 api_level=2 分支，缺失时该 key 落兜底静默空跑。
-    EXPECT_NE(entry.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, BatchMatMulV3TilingData);"), std::string::npos);
+    EXPECT_NE(entry.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, CvBatchBroadcastTiling);"), std::string::npos);
 
     SetScheduledMatmulOffset(fused, 0x80);
     const auto basic_entry = codegen::Kernel::GenCvDispatchEntryForInductor(fused, "KERNEL_TYPE_MIX_AIC_1_2", false);
     EXPECT_NE(basic_entry.find("_DISPATCH_BATCH_MATMUL(1, 1, 0, 0, 0,"), std::string::npos);
     EXPECT_NE(basic_entry.find("_DISPATCH_BATCH_MATMUL(1, 1, 0, 2, 0,"), std::string::npos);
+  }
+}
+
+TEST_F(TestCodegenTiling, BroadcastBatchSelectsNativePayloadForOldAndNewHeaders) {
+  const std::string selector = codegen::kCvBatchBroadcastTilingDef;
+  const auto start = selector.find("struct BatchMatMulV3BroadcastBasicTilingData;");
+  ASSERT_NE(start, std::string::npos);
+  const auto end = selector.find("#endif", start);
+  ASSERT_NE(end, std::string::npos);
+  for (const bool has_basic : {false, true}) {
+    SCOPED_TRACE(has_basic);
+    std::string source = "struct BatchMatMulV3TilingData {};\n";
+    if (has_basic) {
+      source += "struct BatchMatMulV3BroadcastBasicTilingData {};\n";
+    }
+    source += selector.substr(start, end - start);
+    source += has_basic ? "void BatchMatMulBroadcastKernel(const BatchMatMulV3BroadcastBasicTilingData &) {}\n"
+                        : "void BatchMatMulBroadcastKernel(const BatchMatMulV3TilingData &) {}\n";
+    source += "int main() { BatchMatMulBroadcastKernel(CvBatchBroadcastTiling{}); }";
+    ASSERT_TRUE(CompileAndRunCode(source));
   }
 }
 
@@ -8969,7 +8989,7 @@ TEST_F(TestCodegenTiling, BroadcastBatchUsesCommonPayloadAndRejectsUbDispatch) {
     ascir::FusedScheduledResult fused;
     ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
     const auto launch = codegen::Kernel::GenKernelFuncCallForInductor(fused);
-    EXPECT_NE(launch.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, BatchMatMulV3TilingData)"), std::string::npos);
+    EXPECT_NE(launch.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, CvBatchBroadcastTiling)"), std::string::npos);
     EXPECT_NE(launch.find(
                   "if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 0, 0))"),
               std::string::npos);

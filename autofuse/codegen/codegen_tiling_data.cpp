@@ -11,6 +11,7 @@
 #include "codegen_tiling_data.h"
 #include "codegen_kernel.h"
 #include "codegen_tiling_utils.h"
+#include "codegen_bmm_broadcast_tiling.h"
 #include <map>
 #include <sstream>
 #include <iomanip>
@@ -342,6 +343,9 @@ std::string codegen::TilingData::Generate(const ascir::FusedScheduledResult &fus
         ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr),
         "Failed to get cube info from FusedScheduledResult");
     const auto axis_name = AppendInductorCvTilingPreamble(fused_schedule_result, elemwise_schedule_result, ss);
+    if (is_batch) {
+      ss << codegen::kCvBatchBroadcastTilingDef;
+    }
     ss << "#ifndef DYNAMIC_MM_TILING_DATA\n"
        << "#define DYNAMIC_MM_TILING_DATA\n"
        << "#include \"arch35/mat_mul_tiling_data.h\"\n"
