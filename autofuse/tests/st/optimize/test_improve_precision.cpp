@@ -407,45 +407,25 @@ AscGraph BuildMatMulReluCastGraph(bool return_matmul, DataType dtype = DT_FLOAT1
 }
 }  // namespace
 
-TEST_F(TestImprovePrecisionST, MatMulRelu_RemovesRedundantCastRoundTrip) {
-  auto graph = BuildMatMulReluCastGraph(false);
+TEST_F(TestImprovePrecisionST, MatMulRelu_PreservesVectorFallbackCasts) {
+  for (const auto dtype : {DT_FLOAT16, DT_BF16}) {
+    auto graph = BuildMatMulReluCastGraph(false, dtype);
+    ASSERT_EQ(PreProcess::Run(graph), af::SUCCESS);
 
-  ASSERT_EQ(PreProcess::Run(graph), af::SUCCESS);
-
-  EXPECT_EQ(CountNodesByType(graph, Cast::Type), 0U);
-  EXPECT_TRUE(CheckNodeOutputDtype(graph, "relu", DT_FLOAT16));
-  const auto matmul = graph.FindNode("matmul");
-  const auto relu = graph.FindNode("relu");
-  ASSERT_NE(matmul, nullptr);
-  ASSERT_NE(relu, nullptr);
-  EXPECT_EQ(relu->GetInDataAnchor(0)->GetPeerOutAnchor(), matmul->GetOutDataAnchor(0));
-  const auto *attrs = dynamic_cast<const MatMul::AscMatMulIrAttrDef *>(matmul->attr.ir_attr.get());
-  ASSERT_NE(attrs, nullptr);
-  int64_t has_relu = 0;
-  ASSERT_EQ(attrs->GetHas_relu(has_relu), af::GRAPH_SUCCESS);
-  EXPECT_EQ(has_relu, 1);
-  bool fixpipe = false;
-  ASSERT_TRUE(af::AttrUtils::GetBool(matmul->GetOpDesc(), kInductorFixpipeReluAttr, fixpipe));
-  EXPECT_TRUE(fixpipe);
-}
-
-TEST_F(TestImprovePrecisionST, MatMulRelu_KeepsBF16FallbackCasts) {
-  auto graph = BuildMatMulReluCastGraph(false, DT_BF16);
-
-  ASSERT_EQ(PreProcess::Run(graph), af::SUCCESS);
-
-  EXPECT_EQ(CountNodesByType(graph, Cast::Type), 2U);
-  EXPECT_TRUE(CheckNodeOutputDtype(graph, "relu", DT_FLOAT));
-  const auto matmul = graph.FindNode("matmul");
-  ASSERT_NE(matmul, nullptr);
-  const auto *attrs = dynamic_cast<const MatMul::AscMatMulIrAttrDef *>(matmul->attr.ir_attr.get());
-  ASSERT_NE(attrs, nullptr);
-  int64_t has_relu = 0;
-  ASSERT_EQ(attrs->GetHas_relu(has_relu), af::GRAPH_SUCCESS);
-  EXPECT_EQ(has_relu, 1);
-  bool fixpipe = false;
-  ASSERT_TRUE(af::AttrUtils::GetBool(matmul->GetOpDesc(), kInductorFixpipeReluAttr, fixpipe));
-  EXPECT_TRUE(fixpipe);
+    EXPECT_EQ(CountNodesByType(graph, Cast::Type), 2U);
+    EXPECT_TRUE(CheckNodeOutputDtype(graph, "widen", DT_FLOAT));
+    EXPECT_TRUE(CheckNodeOutputDtype(graph, "relu", DT_FLOAT));
+    EXPECT_TRUE(CheckNodeOutputDtype(graph, "narrow", dtype));
+    const auto matmul = graph.FindNode("matmul");
+    ASSERT_NE(matmul, nullptr);
+    const auto *attrs = dynamic_cast<const MatMul::AscMatMulIrAttrDef *>(matmul->attr.ir_attr.get());
+    ASSERT_NE(attrs, nullptr);
+    int64_t has_relu = 0;
+    ASSERT_EQ(attrs->GetHas_relu(has_relu), af::GRAPH_SUCCESS);
+    EXPECT_EQ(has_relu, 0);
+    bool fixpipe = false;
+    EXPECT_FALSE(af::AttrUtils::GetBool(matmul->GetOpDesc(), kInductorFixpipeReluAttr, fixpipe));
+  }
 }
 
 TEST_F(TestImprovePrecisionST, MatMulRelu_KeepsUnactivatedMatMulOutput) {

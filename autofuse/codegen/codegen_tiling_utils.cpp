@@ -402,7 +402,16 @@ void AppendCvBaseAlignHelperDefs(std::stringstream &ss) {
   ss << "}" << std::endl;
 }
 
-void AppendCvPlatformSelectionDefs(std::stringstream &ss, bool avoid_tensor_api, bool a_trans, bool b_trans) {
+void AppendCvPlatformSelectionDefs(std::stringstream &ss, const ascir::FusedScheduledResult &fused,
+                                   const ascgen_utils::MatMulAttr &attr) {
+  const auto b_view = FindBmmInputView(fused);
+  int64_t input_n = 0;
+  const bool may_normalize_unit_n =
+      b_view != nullptr && (!b_view->outputs[0].attr.repeats.back().GetConstValue(input_n) || input_n == 1);
+  const bool avoid_tensor_api = attr.offset_x == ascgen_utils::kAvoidTensorApiOffset;
+  const bool a_trans = (attr.transpose_x1 != 0) || (attr.adj_x1 != 0);
+  const bool b_trans = (attr.transpose_x2 != 0) || (attr.adj_x2 != 0) || may_normalize_unit_n;
+
   // Match native MM/BMM capabilities in both host and device compilation.
   ss << "#if defined(__FIXED_POINT_ONLY_CUBE_TO_L0C__) && __FIXED_POINT_ONLY_CUBE_TO_L0C__\n"
      << "#define CV_TENSOR_API_SUPPORTED 0\n#else\n#define CV_TENSOR_API_SUPPORTED 1\n#endif\n"
@@ -417,7 +426,8 @@ void AppendCvPlatformSelectionDefs(std::stringstream &ss, bool avoid_tensor_api,
      << "   ((MD) == 0 && (LO) == 0 && (((API) == 0 && (ITER) == 0) || \\\n"
      << "    ((API) == 1 && ((ITER) == 0 || (ITER) == 1)))))\n";
   // Choices include native normalization: K=0/ToMul/MergeBatch may clear transpose; unit-N B may set it.
-  ss << "#if defined(INDUCTOR_CV_FUSION) && CV_TENSOR_API_SUPPORTED && !CV_AVOID_TENSOR_API\n"
+  ss << "#define CV_USE_TENSOR_API (CV_TENSOR_API_SUPPORTED && !CV_AVOID_TENSOR_API)\n"
+     << "#if CV_USE_TENSOR_API\n"
      << "#define CV_A_TRANS_CHOICES MAT_MUL_NO_TRANS" << (a_trans ? ", MAT_MUL_TRANS" : "") << "\n"
      << "#define CV_B_TRANS_CHOICES MAT_MUL_NO_TRANS" << (b_trans ? ", MAT_MUL_TRANS" : "") << "\n"
      << "#define CV_TRANSPOSE_SUPPORTED(AT, BT) (((AT) == 0 || " << (a_trans ? 1 : 0) << ") && ((BT) == 0 || "
