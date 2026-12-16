@@ -47,14 +47,7 @@ target_include_directories(ascendsk PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/aot
 )
 target_link_libraries(ascendsk PRIVATE c_sec_headers runtime_headers)
-target_link_libraries(ascendsk PUBLIC sk_scope_dav_2201 sk_scope_dav_3510 acl_rt acl_rtc ascend_dump runtime error_manager c_sec unified_dlog ascendc_runtime profapi profimpl msprofiler json)
-
-foreach(arch IN ITEMS 9201 9202)
-    if(TARGET sk_scope_dav_${arch})
-        target_link_libraries(ascendsk PUBLIC sk_scope_dav_${arch})
-        target_compile_definitions(ascendsk PRIVATE SK_BUILD_DAV_${arch})
-    endif()
-endforeach()
+target_link_libraries(ascendsk PUBLIC sk_scope_dav_2201 sk_scope_dav_3510 sk_scope_dav_9201 sk_scope_dav_9202 acl_rt acl_rtc ascend_dump runtime error_manager c_sec unified_dlog ascendc_runtime profapi profimpl msprofiler json)
 
 if(ENABLE_CPP_UTEST OR ENABLE_CPP_STEST)
     add_subdirectory(tests/aot)
