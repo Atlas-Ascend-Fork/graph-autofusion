@@ -16,7 +16,6 @@
 #ifndef __SK_DFX_EXCEPTION_HANDLER_H__
 #define __SK_DFX_EXCEPTION_HANDLER_H__
 
-#include <optional>
 #include <stdio.h>
 #include <stdlib.h>
 #include <iostream>
@@ -96,8 +95,8 @@ class SuperKernelExceptionHandler {
                            const uint64_t *entries, const SkDfxInfo &dfxNode);
   void PrintNodeDevArgs(uint32_t coreId, rtCoreType_t coreType, uint32_t nodeIdx) const;
   void PrintNoMatchInfo(uint32_t coreId, rtCoreType_t coreType, uint64_t startPC, uint64_t currentPC) const;
-  void PrintCoreSymbols(uint32_t coreId, std::optional<rtCoreType_t> coreType, uint64_t startPC, uint64_t currentPC);
-  void PrintSymbolByCoreId(uint32_t coreId, std::optional<rtCoreType_t> coreType, uint64_t startPC, uint64_t currentPC,
+  void PrintCoreSymbols(uint32_t coreId, rtCoreType_t coreType, uint64_t startPC, uint64_t currentPC);
+  void PrintSymbolByCoreId(uint32_t coreId, rtCoreType_t coreType, uint64_t startPC, uint64_t currentPC,
                            const KernelFuncName &kernelFuncName);
   void PrintAllCoreSymbols();
   void FreeResources();

@@ -518,9 +518,9 @@ void SuperKernelExceptionHandler::PrintCondSubKernelInfo(uint32_t coreId, uint64
   }
 }
 
-void SuperKernelExceptionHandler::PrintSymbolByCoreId(uint32_t coreId, std::optional<rtCoreType_t> coreType, uint64_t startPC,
+void SuperKernelExceptionHandler::PrintSymbolByCoreId(uint32_t coreId, rtCoreType_t coreType, uint64_t startPC,
                                                       uint64_t currentPC, const KernelFuncName &kernelFuncName) {
-  const char *coreTypeName = !coreType ? "UNKNOWN" : (*coreType == RT_CORE_TYPE_AIC ? "AIC" : "AIV");
+  const char *coreTypeName = (coreType == RT_CORE_TYPE_AIC) ? "AIC" : "AIV";
 
   SK_LOGI("========== coreId=%u, coreType=%s, startPC=0x%lx, currentPC=0x%lx ==========", coreId, coreTypeName, startPC,
           currentPC);
@@ -742,7 +742,7 @@ bool SuperKernelExceptionHandler::FindErrorNodeByPC(rtCoreType_t coreType, uint6
   return false;
 }
 
-void SuperKernelExceptionHandler::PrintCoreSymbols(uint32_t coreId, std::optional<rtCoreType_t> coreType, uint64_t startPC,
+void SuperKernelExceptionHandler::PrintCoreSymbols(uint32_t coreId, rtCoreType_t coreType, uint64_t startPC,
                                                    uint64_t currentPC) {
   if (coreId >= aicoreNums) {
     SK_LOGE("coreId=%u exceeds aicoreNums=%u", coreId, aicoreNums);
@@ -759,7 +759,7 @@ void SuperKernelExceptionHandler::PrintCoreSymbols(uint32_t coreId, std::optiona
 
   uint32_t opState = counterInfo[coreId].opState;
   uint32_t opId = counterInfo[coreId].index;
-  const char *coreTypeName = !coreType ? "UNKNOWN" : (*coreType == RT_CORE_TYPE_AIC ? "AIC" : "AIV");
+  const char *coreTypeName = (coreType == RT_CORE_TYPE_AIC) ? "AIC" : "AIV";
 
   SK_LOGE("[Core %u] Type=%s, opState=%u, opId=%u", coreId, coreTypeName, opState, opId);
 
@@ -826,10 +826,7 @@ void SuperKernelExceptionHandler::PrintAllCoreSymbols() {
 
   for (uint32_t coreId = 0; coreId < aicoreNums; coreId++) {
     // Determine core type
-    std::optional<rtCoreType_t> coreType;
-    if (HasCoreIdMapping()) {
-      coreType = CoreIsAiv(coreId) ? RT_CORE_TYPE_AIV : RT_CORE_TYPE_AIC;
-    }
+    rtCoreType_t coreType = CoreIsAiv(coreId) ? RT_CORE_TYPE_AIV : RT_CORE_TYPE_AIC;
 
     // Temporarily use default values, as real PC values cannot be obtained from counter info
     uint64_t startPC = 0;
