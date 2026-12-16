@@ -38,6 +38,7 @@
 #include "task_generator/indirect_load/indirect_load_view_layout.h"
 #include "task_generator/indirect_load/indirect_load_output_analysis.h"
 #include "task_generator/indirect_load/indirect_load_ub_feasibility.h"
+#include "task_generator/indirect_load/indirect_load_axis_normalize.h"
 #include "utils/axis_utils.h"
 
 namespace {
@@ -2445,6 +2446,17 @@ const std::vector<int64_t> kPlaneTableSizes = {71L, 51L, 51L, 20L};
 const std::vector<int64_t> kPlaneTableStrides = {1L, 276900L, 2769L, 71L};
 const std::vector<int64_t> kSmallPlaneTableSizes = {3L, 2L, 2L, 2L};
 const std::vector<int64_t> kSmallPlaneTableStrides = {1L, 100L, 20L, 5L};
+// 尾轴整行放不下 UB 的表：输出 (1,51,51,40000) f32，尾轴 R 域 160KB。
+const std::vector<int64_t> kTailPlaneTableSizes = {71L, 51L, 51L, 40000L};
+const std::vector<int64_t> kTailPlaneTableStrides = {1L, 144840000L, 2840000L, 71L};
+
+// 找到就地重定向生成的分段候选（IL 模板为 SIMT 且带 SK 分段标记）。
+std::vector<af::AscGraph>::iterator FindSegmentedCandidate(std::vector<af::AscGraph> &graphs) {
+  return std::find_if(graphs.begin(), graphs.end(), [](const af::AscGraph &graph) {
+    const auto node = graph.FindNode("indirect_load");
+    return node != nullptr && ascir::IsSkSegmentedSimt(*node);
+  });
+}
 
 // [边界化平面] IsSimtUbInfeasible 的 R 域：归约轴在非尾轴时按"归约轴 × 后缀"整平面计。
 // 0136 形态 [1,51,51,20] f32 沿 dim1 归约：尾轴口径 5×80+32K≈33KB 判可行，平面口径
@@ -2556,6 +2568,197 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkKeepsInlineSimtWhenBoundaryPlaneFi
     const auto candidate = candidate_graph.FindNode("indirect_load");
     EXPECT_FALSE(candidate != nullptr && ascir::IsSkSegmentedSimt(*candidate));
   }
+}
+
+// [尾轴归约 UB 不可行] 归约轴在尾轴且整行超 UB 时触发器命中：SK 候选就地重定向为分段
+// 形态并按 SK 模板打分，不再注册普通 SK。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkRedirectsInPlaceForTailReduceUbInfeasible) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto graph = BuildBoundaryPlaneReduceGraph(kTailPlaneTableSizes, kTailPlaneTableStrides, 3UL);
+  const auto indirect_load = graph.FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  EXPECT_FALSE(optimize::indirect_load_detail::HasNonTailPostReduceAxis(indirect_load));
+  EXPECT_TRUE(optimize::indirect_load_detail::IsSimtUbInfeasible(graph, indirect_load));
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  const auto segmented = FindSegmentedCandidate(graphs);
+  ASSERT_NE(segmented, graphs.end());
+  EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSK), graphs.end());
+  ASSERT_EQ(score_functions.size(), graphs.size());
+  const auto score = score_functions[static_cast<size_t>(segmented - graphs.begin())];
+  EXPECT_NE(score.find("return -1;"), std::string::npos);
+  EXPECT_EQ(score.find("tiling_data."), std::string::npos);
+}
+
+// 尾轴整行放得下 UB 时不触发：不生成分段候选。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkKeepsPlainSkWhenTailReduceFitsUb) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto graph = BuildBoundaryPlaneReduceGraph(kPlaneTableSizes, kPlaneTableStrides, 3UL);
+  const auto indirect_load = graph.FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  EXPECT_FALSE(optimize::indirect_load_detail::IsSimtUbInfeasible(graph, indirect_load));
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  EXPECT_EQ(FindSegmentedCandidate(graphs), graphs.end());
+}
+
+// [SK 分段 gather 段元素分组] single_embedding 形态：输出 {行数, 行宽}，沿第 0 轴 gather，index 沿行宽零步长
+// （源头收敛），尾轴 Sum 归约，归约尾链（Abs→Exp2→Sum）与 rand_fuzz_0136 形态一致。
+af::AscGraph BuildRowGatherReduceGraph(int64_t row_width, int64_t rows) {
+  af::AscGraph graph("sk_segmented_row_gather_ut_graph");
+  const auto a = graph.CreateAxis("a", af::Symbol(rows));
+  const auto w = graph.CreateAxis("w", af::Symbol(row_width));
+  const auto table = graph.CreateAxis("table", af::Symbol(1024L));
+  const std::vector<af::AxisId> table_axes = {table.id, w.id};
+  const std::vector<af::Expression> table_sizes = {table.size, w.size};
+  const std::vector<af::Expression> table_strides = {w.size, af::ops::One};
+  const std::vector<af::AxisId> out_axes = {a.id, w.id};
+  const std::vector<af::Expression> out_sizes = {a.size, w.size};
+  const std::vector<af::Expression> out_strides = {w.size, af::ops::One};
+  const std::vector<af::Expression> index_strides = {af::ops::One, af::ops::Zero};
+  af::ascir_op::Data data("data", graph);
+  data.ir_attr.SetIndex(0);
+  SetNodeView(data, af::DT_FLOAT, table_axes, table_sizes, table_strides);
+  af::ascir_op::Load load("load");
+  load.x = data.y;
+  SetNodeView(load, af::DT_FLOAT, table_axes, table_sizes, table_strides);
+  af::ascir_op::Data index("index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT32, out_axes, out_sizes, index_strides);
+  af::ascir_op::Load index_load("index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT32, out_axes, out_sizes, index_strides);
+  af::ascir_op::IndirectLoad il("indirect_load");
+  il.x1 = load.y;
+  il.x2 = index_load.y;
+  il.ir_attr.SetAxis(0L);
+  SetNodeView(il, af::DT_FLOAT, out_axes, out_sizes, out_strides);
+  af::ascir_op::Abs abs("row_abs");
+  abs.x = il.y;
+  SetNodeView(abs, af::DT_FLOAT, out_axes, out_sizes, out_strides);
+  SetVectorApi(abs);
+  af::ascir_op::Exp2 exp2("row_exp2");
+  exp2.x = abs.y;
+  SetNodeView(exp2, af::DT_FLOAT, out_axes, out_sizes, out_strides);
+  SetVectorApi(exp2);
+  auto reduce_sizes = out_sizes;
+  auto reduce_strides = out_strides;
+  reduce_sizes[1UL] = af::ops::One;
+  reduce_strides[1UL] = af::ops::Zero;
+  af::ascir_op::Sum sum("sum");
+  sum.x = exp2.y;
+  sum.attr.api.compute_type = af::ComputeType::kComputeReduce;
+  sum.attr.sched.axis = out_axes;
+  SetNodeView(sum, af::DT_FLOAT, out_axes, reduce_sizes, reduce_strides);
+  af::ascir_op::Store store("store");
+  store.x = sum.y;
+  SetNodeView(store, af::DT_FLOAT, out_axes, reduce_sizes, reduce_strides);
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, out_axes, reduce_sizes, reduce_strides);
+  return graph;
+}
+
+// 分段任务（IL 模板为 SIMT 且带 SK 分段标记）中含 IndirectLoad 的 gather 段；不存在时返回 nullptr。
+ascir::ImplGraph *FindSegmentedGatherSegment(std::vector<optimize::ScheduleTask> &tasks) {
+  const auto segmented = std::find_if(tasks.begin(), tasks.end(), [](const optimize::ScheduleTask &task) {
+    const auto node = task.optimize_graph.FindNode("indirect_load");
+    return node != nullptr && ascir::IsSkSegmentedSimt(*node);
+  });
+  if (segmented == tasks.end()) {
+    return nullptr;
+  }
+  const auto gather =
+      std::find_if(segmented->grouped_graphs.begin(), segmented->grouped_graphs.end(),
+                   [](const ascir::ImplGraph &grouped) { return grouped.FindNode("indirect_load") != nullptr; });
+  return gather == segmented->grouped_graphs.end() ? nullptr : &*gather;
+}
+
+// [SK 分段 gather 段元素分组] 二维 axis-0 的 SK 分段 gather 段按 warp 级元素组划分：宽行每组 32 个元素，
+// 整行由多个核分摊。
+TEST(IndirectLoadScheduleCaseGeneratorTest, GeneratorTaskGroupsSkSegmentedRank2WideRowGather) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto graph = BuildRowGatherReduceGraph(129280L, 1L);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<optimize::ScheduleTask> tasks;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, {}), af::SUCCESS);
+  auto *gather = FindSegmentedGatherSegment(tasks);
+  ASSERT_NE(gather, nullptr);
+  const auto node = std::dynamic_pointer_cast<af::AscNode>(gather->FindNode("indirect_load"));
+  ASSERT_NE(node, nullptr);
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(node, axes), af::SUCCESS);
+  const auto *inner = gather->FindAxis(axes.tile_inner_axis);
+  ASSERT_NE(inner, nullptr);
+  // 静态 outer 走固定切分：tile inner 即一组 32 个元素，不使用运行期分组字段。
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(32L)), af::TriBool::kTrue);
+  EXPECT_EQ(axes.tile_group_elements, 0L);
+}
+
+// 二维以外的输出不在放行范围内：四维 (1, 51, 51, 40000) 的 SK 分段 gather 段保持逐元素 tile。
+TEST(IndirectLoadScheduleCaseGeneratorTest, GeneratorTaskKeepsElementTilesForSkSegmentedRank4Gather) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto graph = BuildBoundaryPlaneReduceGraph(kTailPlaneTableSizes, kTailPlaneTableStrides, 3UL);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<optimize::ScheduleTask> tasks;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, {}), af::SUCCESS);
+  auto *gather = FindSegmentedGatherSegment(tasks);
+  ASSERT_NE(gather, nullptr);
+  const auto node = std::dynamic_pointer_cast<af::AscNode>(gather->FindNode("indirect_load"));
+  ASSERT_NE(node, nullptr);
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(node, axes), af::SUCCESS);
+  const auto *inner = gather->FindAxis(axes.tile_inner_axis);
+  ASSERT_NE(inner, nullptr);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(inner->size, af::Symbol(1L)), af::TriBool::kTrue);
+  EXPECT_EQ(axes.tile_group_elements, 0L);
+}
+
+// [SK 分段 gather 段元素分组] gather 段内出现 SK output 边界的 Load（消费段读取 output workspace 的边界）
+// 时不分组：带 direct-GM 角色也不放行。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SkSegmentedGatherWithOutputBoundaryLoadIsNotGrouped) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  auto graph = BuildRowGatherReduceGraph(129280L, 1L);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<optimize::ScheduleTask> tasks;
+  ASSERT_EQ(generator.GeneratorTask(graph, tasks, {}), af::SUCCESS);
+  auto *gather = FindSegmentedGatherSegment(tasks);
+  ASSERT_NE(gather, nullptr);
+  const auto node = std::dynamic_pointer_cast<af::AscNode>(gather->FindNode("indirect_load"));
+  ASSERT_NE(node, nullptr);
+  ascgen_utils::indirect_load::TemplateAxes axes;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateAxes(node, axes), af::SUCCESS);
+  const auto *outer = gather->FindAxis(axes.outer_axis);
+  ASSERT_NE(outer, nullptr);
+  // 基线：gather 段只含 output 边界的 Store / Workspace 时按 warp 级元素组分组。
+  EXPECT_EQ(
+      optimize::indirect_load_detail::GetSimtGroupSize(*gather, node, ascir::TemplateId::kIndirectLoadSimt, *outer),
+      32L);
+  ascir::ImplGraph with_load(gather->GetName().c_str());
+  ASSERT_TRUE(with_load.CopyFrom(*gather));
+  af::ascir_op::Load output_load("indirect_load_sk_output_load");
+  const auto load = std::dynamic_pointer_cast<af::AscNode>(with_load.AddNode(output_load));
+  ASSERT_NE(load, nullptr);
+  ASSERT_EQ(
+      ascgen_utils::indirect_load::SetTemplateRole(load, ascgen_utils::indirect_load::TemplateRole::kSimtInputBoundary),
+      af::SUCCESS);
+  const auto copied = std::dynamic_pointer_cast<af::AscNode>(with_load.FindNode("indirect_load"));
+  ASSERT_NE(copied, nullptr);
+  const auto *outer_copy = with_load.FindAxis(axes.outer_axis);
+  ASSERT_NE(outer_copy, nullptr);
+  EXPECT_EQ(optimize::indirect_load_detail::GetSimtGroupSize(with_load, copied, ascir::TemplateId::kIndirectLoadSimt,
+                                                             *outer_copy),
+            1L);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsInvalidLogicalLayout) {
@@ -3855,11 +4058,16 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, PostReduceUsesSkWhenOuterAxisIsReduc
   std::vector<std::string> score_functions;
   ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
 
-  // [SK-segmented SIMT] R>G layout: SIMD whole-graph still gated, but the SK->SIMT
-  // redirect registers a segmented SIMT candidate alongside plain SK.
+  // [SK-segmented SIMT] R>G layout: SIMD whole-graph still gated; the SK candidate is
+  // redirected in place to the segmented SIMT form and keeps the SK scoring.
   EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimd), graphs.end());
-  EXPECT_NE(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimt), graphs.end());
-  EXPECT_NE(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSK), graphs.end());
+  ASSERT_EQ(graphs.size(), 1UL);
+  const auto indirect_load = graphs.front().FindNode("indirect_load");
+  ASSERT_NE(indirect_load, nullptr);
+  EXPECT_EQ(ascir::GetTemplateIdOrDefault(*indirect_load), ascir::TemplateId::kIndirectLoadSimt);
+  EXPECT_TRUE(ascir::IsSkSegmentedSimt(*indirect_load));
+  ASSERT_EQ(score_functions.size(), 1UL);
+  EXPECT_NE(score_functions.front().find("return -1;"), std::string::npos);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, PostReduceRejectsMultipleReduceSegmentsForBothTemplates) {
@@ -4054,11 +4262,15 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SkKeepsCandidateWhenReduceFansOutToS
   std::vector<af::AscGraph> graphs;
   std::vector<std::string> score_functions;
   ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
-  // [SK-segmented SIMT] R>G fanout layout: SIMD whole-graph still gated; the SK->SIMT
-  // redirect may register a segmented candidate. SK plain candidate must survive with
-  // both fanout branches intact.
+  // [SK-segmented SIMT] R>G fanout layout: SIMD whole-graph still gated; the SK candidate
+  // (redirected in place, or the plain SK fallback) must survive with both fanout
+  // branches intact.
   EXPECT_EQ(FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimd), graphs.end());
-  const auto sk_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSK);
+  const auto sk_iter = std::find_if(graphs.begin(), graphs.end(), [](const af::AscGraph &graph) {
+    const auto node = graph.FindNode("indirect_load");
+    return node != nullptr && (ascir::GetTemplateIdOrDefault(*node) == ascir::TemplateId::kIndirectLoadSK ||
+                               ascir::IsSkSegmentedSimt(*node));
+  });
   ASSERT_NE(sk_iter, graphs.end());
   // 双直连分支必须都在 SK 候选图中存活：物化 Store（含独立 Output）与 Elementwise 链各自终止于 Store。
   EXPECT_NE(sk_iter->FindNode("store"), nullptr);
@@ -4639,6 +4851,28 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SoftmaxDedicatedLargeWindowUsesSegme
   EXPECT_GE(norm_boundaries, 4);
 }
 
+// [尾轴 Softmax 不由 UB 触发器分段] 窗口可行（小表、小 index）但 R 域超 UB（平台 UB 取 1024 字节，低于
+// 32KB 预留）的尾轴 Softmax 图：既有触发器（窗口超限、动态尾轴）都不成立，SK 候选不重定向为分段形态，
+// 维持 post-Reduce UB 触发器引入前的行为。
+TEST(IndirectLoadScheduleCaseGeneratorTest, TailSoftmaxIsNotRedirectedByPostReduceUbTrigger) {
+  PlatformContextReset platform_reset;
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  auto graph = BuildIndirectLoadSoftmaxPostGraph(false);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  for (const auto &candidate : graphs) {
+    const auto node = candidate.FindNode("indirect_load");
+    ASSERT_NE(node, nullptr);
+    EXPECT_FALSE(ascir::IsSkSegmentedSimt(*node));
+  }
+}
 // 窗口不可行但 4R+32K ≤ UB（fp16 R=16000：4R+32K=160768 ≤ 245760）：fused SIMT
 // 可行，不触发重定向，SIMT 候选保持规范化——守卫 softmax 感知下界不过度触发。
 TEST(IndirectLoadScheduleCaseGeneratorTest, SoftmaxKeepsFusedSimtWhenUbFitsFourRDomains) {
@@ -5100,6 +5334,12 @@ struct DualGatherGraphOptions {
   // true: post Reduce 归约外轴（R>G 形态：SIMD/SIMT 不可行，SK 分段桥接承接）；仅与
   // with_post_reduce 组合生效
   bool reduce_outer = false;
+  // >0：输出尾轴（z3）取该宽度，默认 16（with_post_reduce / concrete_shapes 时为具体值）
+  int64_t tail_width = 0L;
+  // true：两路 index 均为标量广播（逻辑形状与输出相同、步长全 0）；配合 gather_axis0 才构成源头收敛
+  bool scalar_index = false;
+  // true：两路均沿第 0 轴 gather（默认沿第 1 轴；embedding 形态）
+  bool gather_axis0 = false;
   // true: 全部尺寸符号改用具体值（span 静态可解 → lowering 可判定 offset_width=uint32，
   // 驱动位宽感知寄存器模型的 32 位细化路径）
   bool concrete_shapes = false;
@@ -5142,11 +5382,13 @@ af::AscGraph BuildDualIndirectLoadGraph(const DualGatherGraphOptions &options = 
                                                                  : graph.CreateSizeVar(name);
   };
   const af::Expression s0 = make_size("s0", 32);
-  const af::Expression s1 = make_size("s1", 16);
+  // 沿第 0 轴 gather 时表尾维须不小于输出尾维（ValidateIndirectLoadNode），随 tail_width 取值。
+  const int64_t table_tail = options.gather_axis0 && options.tail_width > 0L ? options.tail_width : 16;
+  const af::Expression s1 = make_size("s1", table_tail);
   const af::Expression s0b = make_size("s0b", 32);
-  const af::Expression s1b = make_size("s1b", 16);
+  const af::Expression s1b = make_size("s1b", table_tail);
   const af::Expression s2 = make_size("s2", 8);
-  const af::Expression s3 = make_size("s3", 16);
+  const af::Expression s3 = make_size("s3", options.tail_width > 0L ? options.tail_width : 16);
   const af::Expression s3b = make_size("s3b", 32);
   const auto z0 = graph.CreateAxis("z0", s0);
   const auto z1 = graph.CreateAxis("z1", s1);
@@ -5167,10 +5409,14 @@ af::AscGraph BuildDualIndirectLoadGraph(const DualGatherGraphOptions &options = 
   const std::vector<af::Expression> input1_strides =
       options.same_input_axes ? input0_strides : std::vector<af::Expression>{s1b, af::sym::kSymbolOne};
   const std::vector<af::Expression> output_strides = {s3, af::sym::kSymbolOne};
+  // 标量 index：逻辑形状与输出一致（ValidateIndirectLoadNode 要求两者相同），各维步长为 0 表示取值不变。
+  const std::vector<af::Expression> index0_strides =
+      options.scalar_index ? std::vector<af::Expression>{af::ops::Zero, af::ops::Zero} : output_strides;
   const std::vector<af::Expression> index1_repeats =
       options.index_shape_mismatch ? std::vector<af::Expression>{s2, s3b} : output_repeats;
-  const std::vector<af::Expression> index1_strides =
-      options.index_shape_mismatch ? std::vector<af::Expression>{s3b, af::sym::kSymbolOne} : output_strides;
+  const std::vector<af::Expression> index1_strides = options.index_shape_mismatch
+                                                         ? std::vector<af::Expression>{s3b, af::sym::kSymbolOne}
+                                                         : (options.scalar_index ? index0_strides : output_strides);
 
   af::ascir_op::Data x0("dual_x0", graph);
   x0.ir_attr.SetIndex(0);
@@ -5180,10 +5426,10 @@ af::AscGraph BuildDualIndirectLoadGraph(const DualGatherGraphOptions &options = 
   SetNodeView(input_load0, value0_dtype, input0_axes, input0_repeats, input0_strides);
   af::ascir_op::Data index0("dual_index0", graph);
   index0.ir_attr.SetIndex(1);
-  SetNodeView(index0, af::DT_INT32, output_axes, output_repeats, output_strides);
+  SetNodeView(index0, af::DT_INT32, output_axes, output_repeats, index0_strides);
   af::ascir_op::Load index_load0("dual_index_load0");
   index_load0.x = index0.y;
-  SetNodeView(index_load0, af::DT_INT32, output_axes, output_repeats, output_strides);
+  SetNodeView(index_load0, af::DT_INT32, output_axes, output_repeats, index0_strides);
   if (options.first_index_illegal_consumer) {
     // 与单 gather kIllegalConsumer 形态一致：index 链尾部喂给非 store 的外部消费者，
     // SIMT 标量求值器无法供值（SIMT 候选否决）；SIMD/SK 按张量整体读 index，不受影响。
@@ -5286,7 +5532,8 @@ af::AscGraph BuildDualIndirectLoadGraph(const DualGatherGraphOptions &options = 
     indirect_load0.x1 = input_load0.y;
   }
   indirect_load0.x2 = options.shared_index_with_mask ? shared_mul.y : index_load0.y;
-  indirect_load0.ir_attr.SetAxis(1);
+  const int64_t il0_axis = options.gather_axis0 ? 0 : 1;
+  indirect_load0.ir_attr.SetAxis(il0_axis);
   {
     // [split 防御用例] 可选的第一路 dim0 分 tile 类型轴（primary 侧同口径拒绝的锁定）。
     std::vector<af::AxisId> il0_output_axes = output_axes;
@@ -5308,7 +5555,7 @@ af::AscGraph BuildDualIndirectLoadGraph(const DualGatherGraphOptions &options = 
     indirect_load1.x1 = input_load1.y;
   }
   indirect_load1.x2 = options.shared_index_with_mask ? shared_broadcast.y : index_load1.y;
-  indirect_load1.ir_attr.SetAxis(options.axis_mismatch ? 0 : 1);
+  indirect_load1.ir_attr.SetAxis(options.axis_mismatch ? 1 - il0_axis : il0_axis);
   {
     // [组共享轴等价化] 可选的第二路 output 副本轴（Broadcast 产物：同形不同 id）、
     // 尺寸不匹配（不同索引空间，应被等价化拒绝）或 stride 不匹配（须配合副本轴，
@@ -6998,6 +7245,49 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkBridgeFallbackSegmentsM
   }
 }
 
+// [组路径 SK 分段] 分段组候选经 GeneratorTask 分区后的结构：每个成员各成一个 gather 段，归并/输出链是
+// 独立的消费段，段内至多一个 IndirectLoad，每个成员恰有一个 output 边界的写侧 Store。
+void ExpectSegmentedGatherPartition(const af::AscGraph &graph) {
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<optimize::ScheduleTask> tasks;
+  af::AscGraph task_graph = graph;
+  ASSERT_EQ(generator.GeneratorTask(task_graph, tasks, {}), af::SUCCESS);
+  ASSERT_EQ(tasks.size(), 1UL);
+  const auto &grouped = tasks[0].grouped_graphs;
+  ASSERT_EQ(grouped.size(), 3UL);
+  const auto find_group = [&grouped](const char *name) {
+    for (size_t index = 0UL; index < grouped.size(); ++index) {
+      if (grouped[index].FindNode(name) != nullptr) {
+        return index;
+      }
+    }
+    return grouped.size();
+  };
+  const size_t group_il0 = find_group("dual_indirect_load0");
+  const size_t group_il1 = find_group("dual_indirect_load1");
+  const size_t group_merge = find_group("dual_merge_add");
+  ASSERT_LT(group_il0, grouped.size());
+  ASSERT_LT(group_il1, grouped.size());
+  ASSERT_LT(group_merge, grouped.size());
+  EXPECT_NE(group_il0, group_il1);
+  EXPECT_NE(group_il0, group_merge);
+  EXPECT_NE(group_il1, group_merge);
+  size_t store0 = 0UL;
+  size_t store1 = 0UL;
+  for (const auto &segment : grouped) {
+    EXPECT_FALSE(segment.FindNode("dual_indirect_load0") != nullptr &&
+                 segment.FindNode("dual_indirect_load1") != nullptr);
+    if (segment.FindNode("dual_indirect_load0_sk_output_store") != nullptr) {
+      ++store0;
+    }
+    if (segment.FindNode("dual_indirect_load1_sk_output_store") != nullptr) {
+      ++store1;
+    }
+  }
+  EXPECT_EQ(store0, 1UL);
+  EXPECT_EQ(store1, 1UL);
+}
+
 TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherReduceBeforeGatherAxisSkipsNonSkCandidates) {
   // [R-before-gather-axis 门控] 共享 post Reduce 归约外轴（R>G 布局）且 index 链干净
   // （无非法外部消费者——区别于 MultiGatherSkBridgeFallbackSegmentsMembers 的否决路径）：
@@ -7016,8 +7306,195 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherReduceBeforeGatherAxisSki
   const auto il1 = sk_graph.FindNode("dual_indirect_load1");
   ASSERT_NE(il0, nullptr);
   ASSERT_NE(il1, nullptr);
-  EXPECT_EQ(ascir::GetTemplateIdOrDefault(*il0), ascir::TemplateId::kIndirectLoadSK);
-  EXPECT_EQ(ascir::GetTemplateIdOrDefault(*il1), ascir::TemplateId::kIndirectLoadSK);
+  // [组路径 SK 分段] 归约轴在 gather 轴之前的成员满足重定向条件：候选为分段 SIMT（模板 SIMT 且带
+  // 分段标记），不再注册普通 SK 桥接。
+  EXPECT_EQ(ascir::GetTemplateIdOrDefault(*il0), ascir::TemplateId::kIndirectLoadSimt);
+  EXPECT_EQ(ascir::GetTemplateIdOrDefault(*il1), ascir::TemplateId::kIndirectLoadSimt);
+  EXPECT_TRUE(ascir::IsSkSegmentedSimt(*il0));
+  EXPECT_TRUE(ascir::IsSkSegmentedSimt(*il1));
+  EXPECT_NE(sk_graph.FindNode("dual_indirect_load0_sk_output_store"), nullptr);
+  EXPECT_NE(sk_graph.FindNode("dual_indirect_load1_sk_output_store"), nullptr);
+  ExpectSegmentedGatherPartition(BuildDualIndirectLoadGraph(options));
+}
+
+// 共用 index 生产者的组不在本次范围：即使满足触发条件也不重定向（回退普通 SK 桥接）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkSegmentedRedirectSkipsSharedIndexProducer) {
+  DualGatherGraphOptions options;
+  options.with_post_reduce = true;
+  options.reduce_outer = true;
+  af::AscGraph graph = BuildDualIndirectLoadGraph(options);
+  const std::vector<af::AscNodePtr> members{
+      std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_indirect_load0")),
+      std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_indirect_load1"))};
+  ASSERT_NE(members[0], nullptr);
+  ASSERT_NE(members[1], nullptr);
+  EXPECT_TRUE(optimize::IsGroupSkSegmentedRedirectRequired(graph, members));
+  const auto index_load0 = std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_index_load0"));
+  ASSERT_NE(index_load0, nullptr);
+  const auto index_anchor = members[1]->GetInDataAnchor(ascgen_utils::indirect_load::kIndexTensorIndex);
+  ASSERT_NE(index_anchor, nullptr);
+  const auto old_producer_anchor = index_anchor->GetPeerOutAnchor();
+  ASSERT_NE(old_producer_anchor, nullptr);
+  ASSERT_EQ(af::GraphUtils::RemoveEdge(old_producer_anchor, index_anchor), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(index_load0->GetOutDataAnchor(0UL), index_anchor), af::GRAPH_SUCCESS);
+  EXPECT_FALSE(optimize::IsGroupSkSegmentedRedirectRequired(graph, members));
+}
+
+// [SK 分段尾块对齐守卫] 组路径：二维 axis-0、尾轴 reduce 的成员，行宽按 reduce 输入 dtype 折算不是 32 字节
+// 整数倍时不注册分段候选（fp16 值：129281 不对齐，129280 对齐）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkSegmentedRedirectNeedsAlignedTailReduce) {
+  for (const auto &[tail_width, expect_segmented] :
+       std::initializer_list<std::tuple<int64_t, bool>>{{129281L, false}, {129280L, true}}) {
+    PlatformContextReset platform_reset;
+    SetBoundaryPlanePlatform(256 * 1024);
+    DualGatherGraphOptions options;
+    options.with_post_reduce = true;
+    options.tail_width = tail_width;
+    options.scalar_index = true;
+    options.gather_axis0 = true;
+    const auto graphs = GenerateDualGatherCases(options);
+    bool segmented = false;
+    for (const auto &candidate : graphs) {
+      const auto il = candidate.FindNode("dual_indirect_load0");
+      if (il != nullptr && ascir::IsSkSegmentedSimt(*il)) {
+        segmented = true;
+      }
+    }
+    EXPECT_EQ(segmented, expect_segmented) << "tail_width=" << tail_width;
+  }
+}
+
+// [SK 分段尾块对齐守卫] 单 gather 路径：二维 axis-0、尾轴 reduce，行宽 129281 不重定向，129280 仍重定向；
+// 无 reduce 的图不受影响。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SingleGatherSkSegmentedRedirectNeedsAlignedTailReduce) {
+  for (const auto &[row_width, expect_segmented] :
+       std::initializer_list<std::tuple<int64_t, bool>>{{129281L, false}, {129280L, true}}) {
+    PlatformContextReset platform_reset;
+    SetBoundaryPlanePlatform(256 * 1024);
+    auto graph = BuildRowGatherReduceGraph(row_width, 1L);
+    optimize::IndirectLoadScheduleCaseGenerator generator;
+    std::vector<af::AscGraph> graphs;
+    std::vector<std::string> score_functions;
+    ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+    bool segmented = false;
+    for (const auto &candidate : graphs) {
+      const auto il = candidate.FindNode("indirect_load");
+      if (il != nullptr && ascir::IsSkSegmentedSimt(*il)) {
+        segmented = true;
+      }
+    }
+    EXPECT_EQ(segmented, expect_segmented) << "row_width=" << row_width;
+  }
+  PlatformContextReset platform_reset;
+  auto graph = BuildRowGatherGraph(0L, 129281L, 1L);
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  bool has_simt = false;
+  for (const auto &candidate : graphs) {
+    const auto il = candidate.FindNode("indirect_load");
+    ASSERT_NE(il, nullptr);
+    EXPECT_FALSE(ascir::IsSkSegmentedSimt(*il));
+    has_simt = has_simt || ascir::GetTemplateIdOrDefault(*il) == ascir::TemplateId::kIndirectLoadSimt;
+  }
+  EXPECT_TRUE(has_simt);
+}
+
+// 两个成员各自的 Load 读同一个 Data 源时也算共用生产链：不重定向。
+TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkSegmentedRedirectSkipsSharedInputData) {
+  DualGatherGraphOptions options;
+  options.with_post_reduce = true;
+  options.reduce_outer = true;
+  af::AscGraph graph = BuildDualIndirectLoadGraph(options);
+  const std::vector<af::AscNodePtr> members{
+      std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_indirect_load0")),
+      std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_indirect_load1"))};
+  ASSERT_NE(members[0], nullptr);
+  ASSERT_NE(members[1], nullptr);
+  EXPECT_TRUE(optimize::IsGroupSkSegmentedRedirectRequired(graph, members));
+  const auto load1 = std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_input_load1"));
+  const auto x0 = std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_x0"));
+  ASSERT_NE(load1, nullptr);
+  ASSERT_NE(x0, nullptr);
+  const auto load1_input = load1->GetInDataAnchor(0UL);
+  ASSERT_NE(load1_input, nullptr);
+  const auto old_producer_anchor = load1_input->GetPeerOutAnchor();
+  ASSERT_NE(old_producer_anchor, nullptr);
+  ASSERT_EQ(af::GraphUtils::RemoveEdge(old_producer_anchor, load1_input), af::GRAPH_SUCCESS);
+  ASSERT_EQ(af::GraphUtils::AddEdge(x0->GetOutDataAnchor(0UL), load1_input), af::GRAPH_SUCCESS);
+  EXPECT_FALSE(optimize::IsGroupSkSegmentedRedirectRequired(graph, members));
+}
+
+// [组路径 SK 分段] 尾轴归约且整行超 UB、index 为标量广播（源头收敛）的双 gather：成员满足带 post-Reduce
+// 且 R 域超 UB 的触发条件，注册分段 SIMT 候选，不注册普通 SK 桥接。
+TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkSegmentedRedirectForTailReduceUbInfeasible) {
+  PlatformContextReset platform_reset;
+  SetBoundaryPlanePlatform(256 * 1024);
+  DualGatherGraphOptions options;
+  options.with_post_reduce = true;
+  options.tail_width = 400000L;
+  options.scalar_index = true;
+  options.gather_axis0 = true;
+  const auto graphs = GenerateDualGatherCases(options);
+  const auto segmented = std::find_if(graphs.begin(), graphs.end(), [](const af::AscGraph &candidate) {
+    const auto il0 = candidate.FindNode("dual_indirect_load0");
+    return il0 != nullptr && ascir::IsSkSegmentedSimt(*il0);
+  });
+  ASSERT_NE(segmented, graphs.end());
+  const auto il1 = segmented->FindNode("dual_indirect_load1");
+  ASSERT_NE(il1, nullptr);
+  EXPECT_EQ(ascir::GetTemplateIdOrDefault(*il1), ascir::TemplateId::kIndirectLoadSimt);
+  EXPECT_TRUE(ascir::IsSkSegmentedSimt(*il1));
+  EXPECT_NE(segmented->FindNode("dual_indirect_load0_sk_output_store"), nullptr);
+  EXPECT_NE(segmented->FindNode("dual_indirect_load1_sk_output_store"), nullptr);
+  ExpectSegmentedGatherPartition(BuildDualIndirectLoadGraph(options));
+  for (const auto &candidate : graphs) {
+    for (const char *name : {"dual_indirect_load0", "dual_indirect_load1"}) {
+      const auto indirect_load = candidate.FindNode(name);
+      ASSERT_NE(indirect_load, nullptr);
+      EXPECT_NE(ascir::GetTemplateIdOrDefault(*indirect_load), ascir::TemplateId::kIndirectLoadSK);
+    }
+  }
+}
+
+// 不满足任何触发条件（尾轴归约整行放得下 UB、归约轴不在 gather 轴之前）时不生成分段候选。
+TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkSegmentedRedirectNeedsTrigger) {
+  DualGatherGraphOptions options;
+  options.with_post_reduce = true;
+  const auto graphs = GenerateDualGatherCases(options);
+  ASSERT_FALSE(graphs.empty());
+  for (const auto &candidate : graphs) {
+    for (const char *name : {"dual_indirect_load0", "dual_indirect_load1"}) {
+      const auto indirect_load = candidate.FindNode(name);
+      ASSERT_NE(indirect_load, nullptr);
+      EXPECT_FALSE(ascir::IsSkSegmentedSimt(*indirect_load));
+    }
+  }
+}
+
+// 成员直接后接 Softmax 时不重定向，行为与改动前一致。
+TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkSegmentedRedirectSkipsSoftmax) {
+  auto graph = BuildDualIndirectLoadSoftmaxPostGraph();
+  // 图中 softmax 是 Max/Sub/Exp/Sum/Div 原始链（未规范化为 Softmax 节点）：按 pattern 判据排除。
+  const std::vector<af::AscNodePtr> softmax_members{
+      std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_indirect_load0")),
+      std::dynamic_pointer_cast<af::AscNode>(graph.FindNode("dual_indirect_load1"))};
+  ASSERT_NE(softmax_members[0], nullptr);
+  ASSERT_NE(softmax_members[1], nullptr);
+  EXPECT_FALSE(optimize::IsGroupSkSegmentedRedirectRequired(graph, softmax_members));
+  optimize::IndirectLoadScheduleCaseGenerator generator;
+  std::vector<af::AscGraph> graphs;
+  std::vector<std::string> score_functions;
+  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+  ASSERT_FALSE(graphs.empty());
+  for (const auto &candidate : graphs) {
+    for (const char *name : {"dual_indirect_load0", "dual_indirect_load1"}) {
+      const auto indirect_load = candidate.FindNode(name);
+      ASSERT_NE(indirect_load, nullptr);
+      EXPECT_FALSE(ascir::IsSkSegmentedSimt(*indirect_load));
+    }
+  }
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherSkBridgeRejectsOneByteValueMembers) {

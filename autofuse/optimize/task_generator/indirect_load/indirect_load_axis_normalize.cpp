@@ -153,22 +153,26 @@ constexpr int64_t kSimtEmbeddingRowsPerGroup = 8L;
 // more than about one thread tier of elements and the block count does not collapse on wide rows.
 constexpr int64_t kSimtGroupElementBudget = 1024L;
 
+// Row width (tail-axis element count) of a rank-2 output gathered along axis 0; false when the output view
+// is not that form or the width is not a positive static value.
+bool GetRowAlignedGatherWidth(const af::AscNodePtr &indirect_load, int64_t &row_width) {
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  int64_t axis = -1L;
+  row_width = 0L;
+  return ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, view) == af::SUCCESS &&
+         view.output.sizes.size() == 2UL && indirect_load->attr.ir_attr != nullptr &&
+         indirect_load->attr.ir_attr->GetAttrValue("axis", axis) == 0 && axis == 0L &&
+         view.output.sizes[1].GetConstValue(row_width) && row_width > 0L;
+}
+
 // Element count of the row-aligned group of a rank-2 output gathered along axis 0: whole rows, at
 // least a warp of elements, at most kSimtEmbeddingRowsPerGroup and within kSimtGroupElementBudget,
 // so a block never cuts a row
 // (the row-wise fast paths need aligned blocks). A row wider than the budget is left ungrouped.
 // Returns 0 when the output view is not row-structured.
 int64_t GetSimtRowGroupSize(const af::AscNodePtr &indirect_load) {
-  ascgen_utils::indirect_load::TemplateLogicalView view;
-  if (ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, view) != af::SUCCESS) {
-    return 0L;
-  }
-  const std::vector<af::Expression> &sizes = view.output.sizes;
-  int64_t axis = -1L;
   int64_t row_width = 0L;
-  if (sizes.size() != 2UL || indirect_load->attr.ir_attr == nullptr ||
-      indirect_load->attr.ir_attr->GetAttrValue("axis", axis) != 0 || axis != 0L ||
-      !sizes[1].GetConstValue(row_width) || row_width <= 0L || row_width > kSimtGroupElementBudget ||
+  if (!GetRowAlignedGatherWidth(indirect_load, row_width) || row_width > kSimtGroupElementBudget ||
       row_width > std::numeric_limits<int32_t>::max() / kSimtEmbeddingRowsPerGroup) {
     return 0L;
   }
@@ -184,6 +188,32 @@ bool IsSingleAxisOutput(const af::AscNodePtr &indirect_load) {
          view.output.sizes.size() == 1UL;
 }
 
+// [SK 分段 gather 段元素分组] SK 分段形态（IL 模板已切为 SIMT 且带 SK 分段标记）的 gather 段输出直写
+// output workspace：段内 IndirectLoad 的下游只剩 <il>_sk_output 边界（Store / Workspace），这些节点不属于
+// direct-GM 流水线，会让 GetSimtGroupSize 的节点检查判为不分组；不分组时二维 axis-0 形态的调用点回落到
+// 按行划分，行数不足时 gather 退化为单核。该形态下放行 SK output 边界的写侧节点，使其与内联 SIMT 同样
+// 按元素组分组（宽行每组 32 个元素，窄行每组 1 到 8 整行）。仅限二维、沿第 0 轴 gather 的输出；分组单位由
+// GetSimtRowGroupSize 按行宽决定，与这里的形态判定无关。
+bool IsSkSegmentedRank2Axis0Gather(const af::AscNodePtr &indirect_load) {
+  if (!ascir::IsSkSegmentedSimt(*indirect_load)) {
+    return false;
+  }
+  int64_t row_width = 0L;
+  return GetRowAlignedGatherWidth(indirect_load, row_width);
+}
+
+bool HasSkOutputBoundaryName(const af::AscNodePtr &node, const af::AscNodePtr &indirect_load) {
+  const std::string prefix = indirect_load->GetName() + "_sk_output";
+  return node != nullptr && node->GetName().compare(0UL, prefix.size(), prefix) == 0;
+}
+
+// SK output 边界只放行写侧的 Store / Workspace。同前缀的 Load（IL 输出多消费者时各消费段读取 output
+// workspace 的边界）不属于 gather 段的直读流水线，即使带 direct-GM 角色也不放行。
+bool IsSkOutputBoundaryNode(const af::AscNodePtr &node, const af::AscNodePtr &indirect_load) {
+  return HasSkOutputBoundaryName(node, indirect_load) &&
+         (af::ops::IsOps<af::ascir_op::Store>(node) || af::ops::IsOps<af::ascir_op::Workspace>(node));
+}
+
 int64_t GetSimtGroupSize(const af::AscGraph &graph, const af::AscNodePtr &indirect_load, ascir::TemplateId template_id,
                          const af::Axis &outer) {
   if (template_id != ascir::TemplateId::kIndirectLoadSimt ||
@@ -191,9 +221,19 @@ int64_t GetSimtGroupSize(const af::AscGraph &graph, const af::AscNodePtr &indire
       ascgen_utils::indirect_load::GetPostReduceConsumer(indirect_load) != nullptr) {
     return 1L;
   }
+  const bool allow_sk_output_boundary = IsSkSegmentedRank2Axis0Gather(indirect_load);
   for (const auto &node : graph.GetAllNodes()) {
+    // [SK 分段 gather 段] 只放行写侧边界；同前缀的读侧 Load（消费段读 output workspace）即使带 direct-GM
+    // 角色也必须拒绝——IL 输出在图内被消费，已不是 standalone direct-GM 区域，不能改调度单元。
+    // 非分段图不存在该前缀节点，二维以外的输出又必然被 output workspace 节点判为不分组，因此只在
+    // 放行分支内判断。
+    if (allow_sk_output_boundary && HasSkOutputBoundaryName(node, indirect_load) &&
+        !IsSkOutputBoundaryNode(node, indirect_load)) {
+      return 1L;
+    }
     if (node->GetType() != "Data" && node->GetType() != "Output" &&
-        !ascgen_utils::indirect_load::GetTemplateBehavior(node).uses_direct_gm_pipeline) {
+        !ascgen_utils::indirect_load::GetTemplateBehavior(node).uses_direct_gm_pipeline &&
+        !(allow_sk_output_boundary && IsSkOutputBoundaryNode(node, indirect_load))) {
       return 1L;
     }
   }
