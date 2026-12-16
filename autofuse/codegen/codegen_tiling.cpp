@@ -2559,7 +2559,8 @@ std::string TilingLib::GenExternTilingFuncBody(const ascir::FusedScheduledResult
   std::stringstream shape_dim_param;
 
   FillShapeDimInfo(fused_schedule_result, shape_info, shape_dim_def, shape_dim_param);
-  std::string graph_name = CamelToLowerSneak(fused_schedule_result.fused_graph_name.GetString());
+  std::string graph_name =
+      CamelToLowerSneak(ascgen_utils::GenValidName(fused_schedule_result.fused_graph_name.GetString()));
   ss << "  auto extend_context = reinterpret_cast<const gert::KernelContext *>(context);" << std::endl;
   ss << "  auto input_data_num =  extend_context->GetInputValue<size_t>(0U);" << std::endl;
   ss << "  auto parse = extend_context->GetInputValue<AfTilingParseData*>(input_data_num + 1);" << std::endl;
@@ -2648,7 +2649,8 @@ std::string TilingLib::GenExternTilingFunc(const ascir::FusedScheduledResult &fu
                      !ascgen_utils::IsJustCubeFixpip(fused_schedule_result);
   GetTilingParse(tiling_parse_def, vector_core_num, needs_api_workspace, is_cv, aicore_num);
   ss << tiling_parse_def << std::endl;
-  const std::string graph_name = CamelToLowerSneak(fused_schedule_result.fused_graph_name.GetString());
+  const std::string graph_name =
+      CamelToLowerSneak(ascgen_utils::GenValidName(fused_schedule_result.fused_graph_name.GetString()));
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) && IsFrontendStaticSchedResult(fused_schedule_result)) {
     AppendExternCubeStaticTilingFunc(ss, fused_schedule_result, elemwise_schedule_result, shape_info, tiling, pgo_dir,
                                      extern_c);

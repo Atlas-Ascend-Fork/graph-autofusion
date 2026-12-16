@@ -741,7 +741,7 @@ af::Status TilingCodeGenImpl::GenCastReuseTilingDataCode(const ReuseScheduleGrou
 TilingCodeGenImpl::TilingCodeGenImpl(const std::string &op_name, const TilingCodeGenConfig &config,
                                      const TilingModelInfo &tiling_model_info, const ScoreFuncs &score_funcs,
                                      const bool is_uniq_group)
-    : op_name_(op_name),
+    : op_name_(ascgen_utils::GenValidName(op_name)),
       config_(config),
       tiling_data_manager_(tiling_model_info, extra_info_config_),
       extra_info_generator_(extra_info_config_, tiling_model_info, tiling_data_manager_),
@@ -774,7 +774,8 @@ TilingCodeGenImpl::TilingCodeGenImpl(const std::string &op_name, const TilingCod
   config_.cache_enabled_at_compile_time = (!config_.is_cube) && cache_enabled && !pgo_enabled;
   // force_template_op_name不匹配本算子时先清理force配置，再计算分段缓存开关，
   // 避免他算子的force配置误关本算子的分段缓存
-  if (!config_.force_template_op_name.empty() && (config_.force_template_op_name != op_name_)) {
+  if (!config_.force_template_op_name.empty() &&
+      (ascgen_utils::GenValidName(config_.force_template_op_name) != op_name_)) {
     config_.force_tiling_case.Clear();
     config_.force_schedule_result = -1L;
   }

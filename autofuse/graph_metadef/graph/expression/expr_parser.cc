@@ -12,6 +12,29 @@
 #include "common/checker.h"
 #include "symengine/real_double.h"
 namespace af {
+namespace {
+// 递归下降解析的嵌套深度上限。语法合法的超深嵌套（如 "((((...s0...))))"、"Log(Log(...))"、
+// "-----s0"）会随递归层数线性消耗线程栈，默认 8MB 栈下约 1 万~1.6 万层即 SIGSEGV。
+// 正常表达式嵌套通常不足 30 层，限制到 1024 层可为外部接口保留足够兼容余量，
+// 同时按约 0.5~0.8KB/层估算仍只占用默认线程栈的约 10%。
+constexpr size_t kMaxParserRecursionDepth = 1024U;
+
+class ParserDepthGuard {
+ public:
+  explicit ParserDepthGuard(size_t &depth) : depth_(depth) {
+    ++depth_;
+  }
+  ~ParserDepthGuard() {
+    --depth_;
+  }
+  ParserDepthGuard(const ParserDepthGuard &) = delete;
+  ParserDepthGuard &operator=(const ParserDepthGuard &) = delete;
+
+ private:
+  size_t &depth_;
+};
+}  // namespace
+
 ExpressionImplPtr ExprParser::ParserExpression() {
   auto ret = ParserAddSubtract();
   GE_ASSERT_NOTNULL(ret);
@@ -29,12 +52,13 @@ graphStatus ExprParser::Eat(TokenType type) {
 }
 
 ExpressionImplPtr ExprParser::ParserFactor() {
-  // 单参函数（Log/Ceil/Floor/Abs/Exp/Sqrt）均为 Func(expr) 结构，走分发表统一派发，
-  // 新增单参函数只需在表中注册，避免本函数分支随函数 token 增长
-  static const std::unordered_map<TokenType, ExpressionImplPtr (ExprParser::*)()> kUnaryFuncParsers = {
-      {TokenType::kLog, &ExprParser::ParserLogFunction},     {TokenType::kCeil, &ExprParser::ParserCeilFunction},
-      {TokenType::kFloor, &ExprParser::ParserFloorFunction}, {TokenType::kAbs, &ExprParser::ParserAbsFunction},
-      {TokenType::kExp, &ExprParser::ParserExpFunction},     {TokenType::kSqrt, &ExprParser::ParserSqrtFunction}};
+  if (depth_ >= kMaxParserRecursionDepth) {
+    GELOGE(ge::PARAM_INVALID, "Expression nesting depth exceeds the max limit %zu.", kMaxParserRecursionDepth);
+    return nullptr;
+  }
+  // 括号、一元负号、Mod 及各函数参数的递归最终都会回到 ParserFactor，在此统一计数即可
+  // 覆盖全部递归环（ParserExpression/ParserAddSubtract/ParserMulDivide 的循环不增加嵌套深度）
+  ParserDepthGuard depth_guard(depth_);
   switch (currentToken_.type) {
     case TokenType::kIdentifier:
       return ParserIdentifier();
@@ -72,6 +96,16 @@ ExpressionImplPtr ExprParser::ParserFactor() {
     default:
       break;
   }
+  return ParserUnaryFunction();
+}
+
+ExpressionImplPtr ExprParser::ParserUnaryFunction() {
+  // 单参函数（Log/Ceil/Floor/Abs/Exp/Sqrt）均为 Func(expr) 结构，走分发表统一派发，
+  // 新增单参函数只需在表中注册，避免 ParserFactor 分支随函数 token 增长
+  static const std::unordered_map<TokenType, ExpressionImplPtr (ExprParser::*)()> kUnaryFuncParsers = {
+      {TokenType::kLog, &ExprParser::ParserLogFunction},     {TokenType::kCeil, &ExprParser::ParserCeilFunction},
+      {TokenType::kFloor, &ExprParser::ParserFloorFunction}, {TokenType::kAbs, &ExprParser::ParserAbsFunction},
+      {TokenType::kExp, &ExprParser::ParserExpFunction},     {TokenType::kSqrt, &ExprParser::ParserSqrtFunction}};
   const auto it = kUnaryFuncParsers.find(currentToken_.type);
   if (it != kUnaryFuncParsers.end()) {
     return (this->*(it->second))();

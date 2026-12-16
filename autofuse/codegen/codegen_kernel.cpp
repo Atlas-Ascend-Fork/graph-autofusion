@@ -34,6 +34,7 @@
 #include "common/l2_cache_hint_manager.h"
 #include "codegen_graph_check.h"
 #include "codegen_tiling_utils.h"
+#include "codegen_bmm_broadcast_tiling.h"
 
 using namespace std;
 using namespace af::ops;
@@ -4121,9 +4122,7 @@ std::string Kernel::IncludeAndDefines(const ascir::FusedScheduledResult &fused_s
     ascgen_utils::MatMulAttr matmul_attr;
     GE_ASSERT_SUCCESS(
         ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr));
-    AppendCvPlatformSelectionDefs(ss, matmul_attr.offset_x == kAvoidTensorApiOffset,
-                                  (matmul_attr.transpose_x1 != 0) || (matmul_attr.adj_x1 != 0),
-                                  (matmul_attr.transpose_x2 != 0) || (matmul_attr.adj_x2 != 0));
+    AppendCvPlatformSelectionDefs(ss, fused_schedule_result, matmul_attr);
   }
   if (use_tensor_desc) {
     ss << "#include \"kernel_operator_list_tensor_intf.h\"" << std::endl;
@@ -5984,6 +5983,9 @@ Status Kernel::GenerateKernelByNode(const ascir::ImplGraph &graph, stringstream 
       const bool is_matmul_tiling_key =
           header_str == kMatMulTilingKeyDynamic || header_str == kBatchMatMulV3TilingKeyDynamic ||
           header_str == "mat_mul_tiling_key.h" || header_str == "batch_mat_mul_v3_tiling_key.h";
+      if (header_str == kBatchMatMulV3TilingKeyDynamic || header_str == "batch_mat_mul_v3_tiling_key.h") {
+        ss << kCvBatchBroadcastTilingDef;
+      }
       if (is_matmul_tiling_key) {
         ss << "#ifndef ASCENDC_TPL_KERNEL" << std::endl;
         ss << "#define ASCENDC_TPL_KERNEL" << std::endl;
@@ -7342,7 +7344,7 @@ void AppendInductorBatchMatMulDispatch(std::stringstream &ss, bool avoid_tensor_
         "BATCH_ITER_MODEL == "
      << kBroadcastBatchModel << ") {" << std::endl;
   ss << "    _DISPATCH_BATCH_MATMUL(" << kTensorApiLevel << ", 0, 0, 0, " << kBroadcastBatchModel
-     << ", BatchMatMulV3TilingData);" << std::endl;
+     << ", CvBatchBroadcastTiling);" << std::endl;
   for (const int api_level : {1, 2}) {
     AppendInductorBatchMatMulBasicDispatch(ss, api_level);
     AppendInductorBatchMatMulStreamDispatch(ss, api_level, avoid_tensor_api);
@@ -7802,7 +7804,7 @@ const std::vector<CvDispatchBranch> &GetCvBatchDispatchBranches() {
                                                          {1, 0, 0, 0, 3, "BatchMatMulV3MergeBatchBasicTilingData"},
                                                          {1, 0, 0, 0, 2, "BatchMatMulToMulBasicTilingData"},
                                                          {1, 2, 0, 0, 0, "MatMulV3KEqZeroBasicTilingData"},
-                                                         {2, 0, 0, 0, 5, "BatchMatMulV3TilingData"},
+                                                         {2, 0, 0, 0, 5, "CvBatchBroadcastTiling"},
                                                          {2, 0, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
                                                          {2, 0, 1, 0, 0, "BatchMatMulV3BasicTilingData"},
                                                          {2, 0, 2, 0, 0, "BatchMatMulV3BasicTilingData"},

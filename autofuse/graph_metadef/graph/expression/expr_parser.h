@@ -34,6 +34,7 @@ class ExprParser {
   graphStatus Init();
   graphStatus Eat(TokenType type);
   ExpressionImplPtr ParserFactor();
+  ExpressionImplPtr ParserUnaryFunction();
   ExpressionImplPtr ParserAddSubtract();
   ExpressionImplPtr ParserMulDivide();
   ExpressionImplPtr ParserMaxFunction();
@@ -61,6 +62,8 @@ class ExprParser {
 
   Scanner scanner_;
   Token currentToken_;
+  // 当前递归下降的嵌套深度，用于防止超深嵌套表达式耗尽线程栈
+  size_t depth_{0};
 };
 
 }  // namespace af

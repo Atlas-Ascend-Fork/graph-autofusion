@@ -175,8 +175,13 @@ af::Status PreProcess::Run(af::AscGraph &asc_graph) {
 
   GE_CHK_STATUS_RET(ImprovePrecisionForAscGraph(asc_graph), "Failed to improve precision in graph %s",
                     asc_graph.GetName().c_str());
-  GE_CHK_STATUS_RET(OptimizeMatMulReluFixpipe(asc_graph), "Failed to optimize MatMul ReLU in graph %s",
-                    asc_graph.GetName().c_str());
+  // Schedule runs before the launch path is selected. Keep the casts for the rtLaunch vector fallback
+  // until codegen_bin can emit the Fixpipe ReLU kernel and tiling branches.
+  constexpr bool kEnableInductorFixpipeRelu = false;
+  if (kEnableInductorFixpipeRelu) {
+    GE_CHK_STATUS_RET(OptimizeMatMulReluFixpipe(asc_graph), "Failed to optimize MatMul ReLU in graph %s",
+                      asc_graph.GetName().c_str());
+  }
 
   GE_CHK_STATUS_RET(InsertBroadcastAfterScalarForAscGraph(asc_graph), "Insert broadcast after scalar failed");
   // 后续预处理步骤在此追加

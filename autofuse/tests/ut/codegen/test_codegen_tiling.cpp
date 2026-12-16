@@ -8952,12 +8952,32 @@ TEST_F(TestCodegenTiling, InductorRtLaunchBatchDispatchShouldPruneTensorOnlyBasi
     EXPECT_NE(entry.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 0, BatchMatMulV3BasicTilingData);"), std::string::npos);
     // BroadcastBatch（ITER=kBroadcastBatchModel=5）有原生 Common 实现，与 legacy
     // AutofuseLaunch 同口径发射 api_level=2 分支，缺失时该 key 落兜底静默空跑。
-    EXPECT_NE(entry.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, BatchMatMulV3TilingData);"), std::string::npos);
+    EXPECT_NE(entry.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, CvBatchBroadcastTiling);"), std::string::npos);
 
     SetScheduledMatmulOffset(fused, 0x80);
     const auto basic_entry = codegen::Kernel::GenCvDispatchEntryForInductor(fused, "KERNEL_TYPE_MIX_AIC_1_2", false);
     EXPECT_NE(basic_entry.find("_DISPATCH_BATCH_MATMUL(1, 1, 0, 0, 0,"), std::string::npos);
     EXPECT_NE(basic_entry.find("_DISPATCH_BATCH_MATMUL(1, 1, 0, 2, 0,"), std::string::npos);
+  }
+}
+
+TEST_F(TestCodegenTiling, BroadcastBatchSelectsNativePayloadForOldAndNewHeaders) {
+  const std::string selector = codegen::kCvBatchBroadcastTilingDef;
+  const auto start = selector.find("struct BatchMatMulV3BroadcastBasicTilingData;");
+  ASSERT_NE(start, std::string::npos);
+  const auto end = selector.find("#endif", start);
+  ASSERT_NE(end, std::string::npos);
+  for (const bool has_basic : {false, true}) {
+    SCOPED_TRACE(has_basic);
+    std::string source = "struct BatchMatMulV3TilingData {};\n";
+    if (has_basic) {
+      source += "struct BatchMatMulV3BroadcastBasicTilingData {};\n";
+    }
+    source += selector.substr(start, end - start);
+    source += has_basic ? "void BatchMatMulBroadcastKernel(const BatchMatMulV3BroadcastBasicTilingData &) {}\n"
+                        : "void BatchMatMulBroadcastKernel(const BatchMatMulV3TilingData &) {}\n";
+    source += "int main() { BatchMatMulBroadcastKernel(CvBatchBroadcastTiling{}); }";
+    ASSERT_TRUE(CompileAndRunCode(source));
   }
 }
 
@@ -8969,7 +8989,7 @@ TEST_F(TestCodegenTiling, BroadcastBatchUsesCommonPayloadAndRejectsUbDispatch) {
     ascir::FusedScheduledResult fused;
     ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
     const auto launch = codegen::Kernel::GenKernelFuncCallForInductor(fused);
-    EXPECT_NE(launch.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, BatchMatMulV3TilingData)"), std::string::npos);
+    EXPECT_NE(launch.find("_DISPATCH_BATCH_MATMUL(2, 0, 0, 0, 5, CvBatchBroadcastTiling)"), std::string::npos);
     EXPECT_NE(launch.find(
                   "if constexpr (!is_cv_dispatch_supported(CV_DISPATCH_KEY(API, AT, BT, ITER, BMODEL, FL, LO), 0, 0))"),
               std::string::npos);
@@ -9160,39 +9180,69 @@ TEST_F(TestCodegenTiling, CvUbAdmissionUsesCubeOutputByteSize) {
 }
 
 TEST_F(TestCodegenTiling, CvTransposePruningKeepsCanonicalZerosAndLegacyPlatforms) {
-  for (const bool is_inductor : {false, true}) {
-    for (const bool tensor_supported : {false, true}) {
-      for (const bool avoid_tensor_api : {false, true}) {
-        for (const bool a_trans : {false, true}) {
-          for (const bool b_trans : {false, true}) {
-            SCOPED_TRACE(::testing::Message() << "is_inductor=" << is_inductor << ", tensor_supported="
-                                              << tensor_supported << ", avoid_tensor_api=" << avoid_tensor_api
-                                              << ", a_trans=" << a_trans << ", b_trans=" << b_trans);
-            std::stringstream source;
-            source << "#define MAT_MUL_NO_TRANS 0\n#define MAT_MUL_TRANS 1\n"
-                   << "#define __FIXED_POINT_ONLY_CUBE_TO_L0C__ " << (tensor_supported ? 0 : 1) << "\n";
-            if (is_inductor) {
-              source << "#define INDUCTOR_CV_FUSION\n";
-            }
-            codegen::AppendCvPlatformSelectionDefs(source, avoid_tensor_api, a_trans, b_trans);
-            const bool inductor_tensor_api = is_inductor && tensor_supported && !avoid_tensor_api;
-            const bool full_registration = !inductor_tensor_api;
-            source << "static_assert(CV_TRANSPOSE_SUPPORTED(0, 0), \"native normalization remains reachable\");\n"
-                   << "static_assert(CV_TRANSPOSE_SUPPORTED(1, 0) == " << (full_registration || a_trans)
-                   << ", \"A transpose admission\");\n"
-                   << "static_assert(CV_TRANSPOSE_SUPPORTED(0, 1) == " << (full_registration || b_trans)
-                   << ", \"B transpose admission\");\n"
-                   << "constexpr int a_choices[] = {CV_A_TRANS_CHOICES};\n"
-                   << "constexpr int b_choices[] = {CV_B_TRANS_CHOICES};\n"
-                   << "static_assert(sizeof(a_choices) / sizeof(int) == " << ((full_registration || a_trans) ? 2 : 1)
-                   << ", \"A registration matches dispatcher\");\n"
-                   << "static_assert(sizeof(b_choices) / sizeof(int) == " << ((full_registration || b_trans) ? 2 : 1)
-                   << ", \"B registration matches dispatcher\");\n"
-                   << "int main() { return 0; }\n";
-            ASSERT_TRUE(CompileAndRunCode(source.str()));
-          }
+  for (const bool tensor_supported : {false, true}) {
+    for (const bool avoid_tensor_api : {false, true}) {
+      for (const bool a_trans : {false, true}) {
+        for (const bool b_trans : {false, true}) {
+          SCOPED_TRACE(::testing::Message() << "tensor_supported=" << tensor_supported << ", avoid_tensor_api="
+                                            << avoid_tensor_api << ", a_trans=" << a_trans << ", b_trans=" << b_trans);
+          std::stringstream source;
+          source << "#define MAT_MUL_NO_TRANS 0\n#define MAT_MUL_TRANS 1\n"
+                 << "#define __FIXED_POINT_ONLY_CUBE_TO_L0C__ " << (tensor_supported ? 0 : 1) << "\n";
+          ascgen_utils::MatMulAttr attr;
+          attr.offset_x = avoid_tensor_api ? ascgen_utils::kAvoidTensorApiOffset : 0;
+          attr.transpose_x1 = a_trans;
+          attr.transpose_x2 = b_trans;
+          std::stringstream mm_defs;
+          codegen::AppendCvPlatformSelectionDefs(mm_defs, {}, attr);
+          std::swap(attr.transpose_x1, attr.adj_x1);
+          std::swap(attr.transpose_x2, attr.adj_x2);
+          attr.is_batch = true;
+          std::stringstream bmm_defs;
+          codegen::AppendCvPlatformSelectionDefs(bmm_defs, {}, attr);
+          EXPECT_EQ(mm_defs.str(), bmm_defs.str());
+          source << mm_defs.str();
+          const bool full_registration = !tensor_supported || avoid_tensor_api;
+          source << "static_assert(CV_USE_TENSOR_API == " << !full_registration
+                 << ", \"native tensor API selection\");\n"
+                 << "static_assert(CV_TRANSPOSE_SUPPORTED(0, 0), \"native normalization remains reachable\");\n"
+                 << "static_assert(CV_TRANSPOSE_SUPPORTED(1, 0) == " << (full_registration || a_trans)
+                 << ", \"A transpose admission\");\n"
+                 << "static_assert(CV_TRANSPOSE_SUPPORTED(0, 1) == " << (full_registration || b_trans)
+                 << ", \"B transpose admission\");\n"
+                 << "constexpr int a_choices[] = {CV_A_TRANS_CHOICES};\n"
+                 << "constexpr int b_choices[] = {CV_B_TRANS_CHOICES};\n"
+                 << "static_assert(sizeof(a_choices) / sizeof(int) == " << ((full_registration || a_trans) ? 2 : 1)
+                 << ", \"A registration matches dispatcher\");\n"
+                 << "static_assert(sizeof(b_choices) / sizeof(int) == " << ((full_registration || b_trans) ? 2 : 1)
+                 << ", \"B registration matches dispatcher\");\n"
+                 << "int main() { return 0; }\n";
+          ASSERT_TRUE(CompileAndRunCode(source.str()));
         }
       }
+    }
+  }
+}
+
+TEST_F(TestCodegenTiling, CvTensorApiDynamicRegistrationsMatchInductor) {
+  for (const auto *header : {"mat_mul_tiling_key_dynamic.h", "batch_mat_mul_v3_tiling_key_dynamic.h"}) {
+    const auto &api = codegen::AscendCApiRegistry::GetInstance().GetFileContent(header);
+    const auto begin = api.find("ASCENDC_TPL_SEL(");
+    ASSERT_NE(begin, std::string::npos) << header;
+    const auto registrations = api.substr(begin);
+    for (const auto *mode : {"CV_UB_FUSION", "CV_SAFETY_FUSION"}) {
+      std::stringstream source;
+      codegen::AppendCvPlatformSelectionDefs(source, {}, {});
+      // Compare the expanded selections, including kernel types and tiling structures.
+      source << "#include <string_view>\n#define " << mode << "\n"
+             << "#define STRINGIFY_SELECTION(...) #__VA_ARGS__\n"
+             << "#define ASCENDC_TPL_SEL(...) STRINGIFY_SELECTION(__VA_ARGS__)\n"
+             << "constexpr std::string_view ge = " << registrations << "\n"
+             << "#define INDUCTOR_CV_FUSION\n"
+             << "constexpr std::string_view inductor = " << registrations << "\n"
+             << "static_assert(!ge.empty() && ge == inductor);\n"
+             << "int main() { return 0; }\n";
+      EXPECT_TRUE(CompileAndRunCode(source.str())) << header << " " << mode;
     }
   }
 }
@@ -10189,6 +10239,12 @@ TEST_F(TestCodegenTiling, DynamicBmmInputViewPreservesSymbolicStrides) {
   fused.origin_vars = {batch, k, n};
   fused.node_idx_to_scheduled_results.push_back({scheduled});
   ASSERT_EQ(codegen::FindBmmInputView(fused), b);
+  std::stringstream defs;
+  codegen::AppendCvPlatformSelectionDefs(defs, fused, {});
+  defs << "static_assert(CV_TRANSPOSE_SUPPORTED(0, 1), \"unit-N view may transpose B\");\n"
+       << "static_assert(!CV_TRANSPOSE_SUPPORTED(1, 0), \"A remains dense\");\n"
+       << "int main() { return 0; }\n";
+  EXPECT_TRUE(CompileAndRunCode(defs.str()));
   const auto declare = codegen::Kernel::KernelFuncDeclare("dynamic_view", fused, false, true, false);
   EXPECT_NE(declare.find("CVTilingData cv_input_plan"), std::string::npos);
   const auto runtime_declare = codegen::Kernel::KernelFuncDeclare("dynamic_view", fused, false, true, false, true);

@@ -9,6 +9,7 @@
  */
 
 #include <string>
+#include "codegen_bmm_broadcast_tiling.h"
 
 inline const std::string kCubeKernelTilingWrapperHppValue = R"(
 /**
@@ -33,7 +34,7 @@ inline const std::string kCubeKernelTilingWrapperHppValue = R"(
 #include <vector>
 
 #include "graph/types.h"
-#include "arch35/mat_mul_tiling_data.h"
+)" + std::string(codegen::kCvBatchBroadcastTilingDef) + R"(
 #include "arch35/mat_mul_v3_tiling_key_public.h"
 
 namespace ge {
@@ -919,7 +920,25 @@ void FillMetaFromTCubeTiling(TilingResult &result, const TCubeTiling &tiling_dat
   result.cube_base_n = PositiveOrDefault(tiling_data.baseN, 1U);
 }
 
+inline void FillBroadcastMeta(TilingResult &result, const MatMulV3TilingData &tiling) {
+  FillMetaFromTCubeTiling(result, tiling.tCubeTiling);
+}
+
+inline void FillBroadcastMeta(TilingResult &result, const MatMulV3BasicTilingData &tiling) {
+  FillMetaFromBasicTiling(result, tiling);
+}
+
 void FillBatchTilingMeta(TilingResult &result, const size_t tiling_data_len) {
+  // Tensor API, BroadcastBatch (5). Ignore the two transpose fields.
+  constexpr int64_t kBroadcastBatchKey = 0x502;
+  constexpr int64_t kTransposeMask = 0xF0;
+  if ((result.tiling_key & ~kTransposeMask) == kBroadcastBatchKey) {
+    CvBatchBroadcastTiling broadcast = {};
+    if (CopyExactTilingData(result, tiling_data_len, broadcast)) {
+      FillBroadcastMeta(result, broadcast.matMulTilingData);
+    }
+    return;
+  }
   BatchMatMulV3BasicTilingData batch_basic_tiling_data = {};
   if (CopyExactTilingData(result, tiling_data_len, batch_basic_tiling_data)) {
     FillMetaFromBatchBasicTiling(result, batch_basic_tiling_data);

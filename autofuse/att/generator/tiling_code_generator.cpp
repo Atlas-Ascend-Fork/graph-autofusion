@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include "common/checker.h"
 #include "common/util/mem_utils.h"
+#include "common_utils.h"
 #include "base/att_const_values.h"
 #include "tiling_data_gen/tiling_data_generator.h"
 
@@ -80,15 +81,17 @@ std::string GetSplitHeaderFileName(const std::string &key) {
 
 af::Status TilingCodeGenerator::GenTilingCode(const std::string &op_type, const TilingModelInfo &model_infos,
                                               const TilingCodeGenConfig &config) {
+  // 生成侧与落盘侧必须使用同一份合法化后的名字，否则 tiling 数据头文件名与源码 include 不一致。
+  const std::string valid_op_type = ascgen_utils::GenValidName(op_type);
   std::map<std::string, std::string> tiling_res;
-  GE_ASSERT_SUCCESS(GenTilingCode(op_type, model_infos, config, tiling_res), "Gen tiling impl code failed.");
+  GE_ASSERT_SUCCESS(GenTilingCode(valid_op_type, model_infos, config, tiling_res), "Gen tiling impl code failed.");
   ge::CodePrinter tiling_dumper;
   if (config.gen_tiling_data) {
     GE_ASSERT_TRUE(tiling_res.find(config.tiling_data_type_name) != tiling_res.end(),
                    "Generate tiling data [%s] failed.", config.tiling_data_type_name.c_str());
     tiling_dumper.AddLine(tiling_res.at(config.tiling_data_type_name));
     if (!config.path.empty()) {
-      tiling_dumper.SaveToFile(EnsureTrailingSlash(config.path) + op_type + "_" + kDefaultTilingDataFileName);
+      tiling_dumper.SaveToFile(EnsureTrailingSlash(config.path) + valid_op_type + "_" + kDefaultTilingDataFileName);
     }
   }
   if (!config.path.empty()) {
@@ -104,7 +107,7 @@ af::Status TilingCodeGenerator::GenTilingCode(const std::string &op_type, const 
         // doning nothing,在上面做过处理了
       } else {
         tiling_dumper.AddLine(value);
-        tiling_dumper.SaveToFile(EnsureTrailingSlash(config.path) + op_type + "_" + key + "_" +
+        tiling_dumper.SaveToFile(EnsureTrailingSlash(config.path) + valid_op_type + "_" + key + "_" +
                                  kDefaultTilingFuncFileName);
       }
     }
