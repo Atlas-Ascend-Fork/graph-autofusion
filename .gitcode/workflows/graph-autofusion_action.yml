@@ -117,38 +117,26 @@ stages:
           check_type: 'md_check'
           image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
       JOB_staticcheck_codespell_check:
-        permissions:
-          repository: read
-          id-token: write
         name: CodeCheck_staticcheck_codespell_check
-        uses: .gitcode/workflows/staticcheck_action.yml
+        uses: cann/.gitcode/.gitcode/workflows/staticcheck_action.yml@master
         with:
           check_type: 'codespell_check'
           image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
       JOB_staticcheck_tag_closed_check:
-        permissions:
-          repository: read
-          id-token: write
         name: CodeCheck_staticcheck_tag_closed_check
-        uses: .gitcode/workflows/staticcheck_action.yml
+        uses: cann/.gitcode/.gitcode/workflows/staticcheck_action.yml@master
         with:
           check_type: 'tag_closed_check'
           image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
       JOB_staticcheck_resource_existence_check:
-        permissions:
-          repository: read
-          id-token: write
         name: CodeCheck_staticcheck_resource_existence_check
-        uses: .gitcode/workflows/staticcheck_action.yml
+        uses: cann/.gitcode/.gitcode/workflows/staticcheck_action.yml@master
         with:
           check_type: 'resource_existence_check'
           image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
       JOB_staticcheck_link_validity_check:
-        permissions:
-          repository: read
-          id-token: write
         name: CodeCheck_staticcheck_link_validity_check
-        uses: .gitcode/workflows/staticcheck_action.yml
+        uses: cann/.gitcode/.gitcode/workflows/staticcheck_action.yml@master
         with:
           check_type: 'link_validity_check'
           image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
