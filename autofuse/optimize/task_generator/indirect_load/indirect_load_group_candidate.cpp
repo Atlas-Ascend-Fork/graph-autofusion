@@ -20,6 +20,7 @@
 #include "task_generator/indirect_load/indirect_load_ub_feasibility.h"
 #include "task_generator/indirect_load/indirect_load_sk_partition.h"
 #include "task_generator/indirect_load/indirect_load_simt_emission.h"
+#include "task_generator/indirect_load_schedule_case_generator.h"
 
 #include "v35/ascir/ascir_codegen_v2.h"
 #include "ascgraph_info_complete.h"
@@ -1103,6 +1104,46 @@ af::Status GenerateGroupCandidates(ascir::HintGraph &graph, const IndirectLoadGr
   // ATT 按性能估值比较可用的兜底候选；SK 自身
   // 不可行（Transpose / 复合 Norm / SK 校验否决 / dtype 门控）时无此候选。
   if (!sk_blocked) {
+    // [组路径 SK 分段] 先尝试分段形态：全部成员满足重定向条件（归约轴在 gather 轴之前，或带 post-Reduce
+    // 且 R 域超 UB）时逐成员就地重定向为分段 SIMT（gather 段 GM 直读，Reduce/消费段独立调度），打分沿用
+    // 组 SK。分段候选合法时只注册它（与普通 SK 桥接同分，并存会平票）；否则回退普通 SK 桥接。成员的
+    // input/index 生产链共享节点的组不在分段范围内，同样回退普通 SK 桥接。
+    bool segmented_registered = false;
+    {
+      ascir::ImplGraph segmented_graph(graph.GetName().c_str());
+      GE_ASSERT_TRUE(segmented_graph.CopyFrom(graph), "Failed to copy graph [%s].", graph.GetName().c_str());
+      std::vector<af::AscNodePtr> segmented_members;
+      for (const af::AscNodePtr &member : members) {
+        const af::AscNodePtr segmented_member = segmented_graph.FindNode(member->GetName().c_str());
+        GE_ASSERT_NOTNULL(segmented_member, "Failed to find copied IndirectLoad node[%s].", member->GetName().c_str());
+        // 与单 gather 的 SK 候选一致：重定向后的 SIMT 流水在 FinalizeLoweringMetadata 读取实现档位。
+        GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetImplementation(
+            segmented_member, ascgen_utils::indirect_load::Implementation::kDefault));
+        segmented_members.emplace_back(segmented_member);
+      }
+      bool redirect_fired = false;
+      bool segmented_legal = false;
+      GE_ASSERT_SUCCESS(BuildGroupSkSegmentedSimt(segmented_graph, segmented_members, !graphs.empty(), redirect_fired,
+                                                  segmented_legal));
+      if (segmented_legal) {
+        segmented_registered = true;
+        graphs.emplace_back(std::move(segmented_graph));
+        score_functions.emplace_back(GenerateGroupScoreFunc(
+            GroupCandidateForm::kSk,
+            TemplateCase{ascir::TemplateId::kIndirectLoadSK, ascgen_utils::indirect_load::Implementation::kDefault},
+            GroupAccessStats{}, segmented_members.front(), graphs.back(), false, 0UL, false));
+        GELOGI("[IndirectLoad] Add gather group SK segmented candidate for graph[%s] with %zu members.",
+               graph.GetName().c_str(), members.size());
+      } else if (redirect_fired) {
+        GELOGW(
+            "[IndirectLoad] Gather group SK segmented candidate rejected for graph[%s] with %zu members; fall back "
+            "to the plain SK bridge.",
+            graph.GetName().c_str(), members.size());
+      }
+    }
+    if (segmented_registered) {
+      return af::SUCCESS;
+    }
     ascir::ImplGraph candidate_graph(graph.GetName().c_str());
     GE_ASSERT_TRUE(candidate_graph.CopyFrom(graph), "Failed to copy graph [%s].", graph.GetName().c_str());
     IndirectLoadGroup candidate_group;
