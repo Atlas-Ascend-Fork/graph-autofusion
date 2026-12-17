@@ -22,14 +22,22 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcPowTmpSize(const AscNode &node) {
   const auto data_type_size = GetSizeByDataType(node_inputs[input_id].attr.dtype);
   GELOGD("Node %s[%s] inputs[%u] data type size is: %d", node.GetTypePtr(), node.GetNamePtr(), input_id,
          data_type_size);
+  const auto dtype = node_inputs[input_id].attr.dtype;
+  const bool is_float = dtype == ge::DT_FLOAT || dtype == ge::DT_FLOAT16;
+  // Power needs 256 bytes for constants and up to seven FP32 buffers of at least 32 elements.
+  constexpr int32_t min_power_bytes = 256 + 7 * 32 * sizeof(float);
+  const Expression input_bytes = Symbol(data_type_size) * input_size;
+  const Expression work_bytes = is_float ? sym::Max(input_bytes, Symbol(min_power_bytes)) : input_bytes;
   if (IsAllScalarOrUbScalar(node_inputs)) {
     // 当两个输入都为scalar，或都为ub scalar，或一个scalar，一个ub scalar时，需要额外分配2个blockSize的tmp buffer
-    const Expression total_size = Symbol(data_type_size) * input_size + Symbol(32 * 2);
+    const Expression total_size = work_bytes + Symbol(32 * 2);
     GELOGD("Node %s[%s] inputs are all scalar or ub scalar, return size= %s.", node.GetTypePtr(), node.GetNamePtr(),
            total_size.Str().get());
     return GetTmpBuffer(total_size);
   } else {
-    const Expression total_size = Symbol(data_type_size) * input_size;
+    // Reserve a bit per element for the NaN correction (2048 elements per chunk).
+    const int32_t mask_bytes = is_float ? 256 : 0;
+    const Expression total_size = work_bytes + Symbol(mask_bytes);
     GELOGD("Node %s[%s] inputs are not all scalar or ub scalar, return size= %s.", node.GetTypePtr(), node.GetNamePtr(),
            total_size.Str().get());
     return GetTmpBuffer(total_size);

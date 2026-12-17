@@ -12,7 +12,11 @@
  * test_compare.cpp
  */
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <iterator>
+#include <limits>
 #include "gtest/gtest.h"
 #include "test_api_utils.h"
 #include "tikicpulib.h"
@@ -34,7 +38,7 @@ struct PowCase1InputParam {
   BinaryRepeatParams a;
 };
 template <typename T>
-struct PowCase2InputParam {
+struct PowCase3InputParam {
   T *y{};
   T *exp{};
   T src0;
@@ -43,7 +47,7 @@ struct PowCase2InputParam {
   BinaryRepeatParams a;
 };
 template <typename T>
-struct PowCase3InputParam {
+struct PowCase2InputParam {
   T *y{};
   T *exp{};
   T *src0{};
@@ -157,7 +161,7 @@ class TestApiPowUT : public testing::Test {
   }
 
   template <typename T>
-  static void InvoPowCase2Kernel(PowCase2InputParam<T> &param) {
+  static void InvoPowCase2Kernel(PowCase2InputParam<T> &param, bool compare_power = false) {
     TPipe tpipe;
     TBuf<TPosition::VECCALC> src1buf, ybuf, tmp;
     tpipe.InitBuffer(src1buf, sizeof(T) * param.size);
@@ -169,6 +173,10 @@ class TestApiPowUT : public testing::Test {
     LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
 
     GmToUb(l_src1, param.src0, param.size);
+    if (compare_power) {
+      Power(l_y, l_src1, param.src1, l_tmp, param.size);
+      UbToGm(param.exp, l_y, param.size);
+    }
     Pow(l_y, l_src1, param.src1, l_tmp, param.size);
     UbToGm(param.y, l_y, param.size);
   }
@@ -270,6 +278,158 @@ class TestApiPowUT : public testing::Test {
     AscendC::GmFree(param.src1);
   }
 };
+
+TEST_F(TestApiPowUT, PowNanOnlyInLastLane) {
+  PowCase2InputParam<float> param{};
+  param.size = 2056U;
+  param.src1 = 5.0f;
+  param.src0 = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * param.size));
+  param.y = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * param.size));
+  std::fill_n(param.src0, param.size, 2.0f);
+  for (bool has_nan : {false, true}) {
+    if (has_nan) {
+      param.src0[param.size - 1] = std::numeric_limits<float>::quiet_NaN();
+    }
+    auto kernel = [&param] { InvoPowCase2Kernel(param); };
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+    for (uint32_t i = 0; i < param.size - 1; ++i) {
+      EXPECT_FLOAT_EQ(param.y[i], 32.0f);
+    }
+    if (has_nan) {
+      EXPECT_TRUE(std::isnan(param.y[param.size - 1]));
+    } else {
+      EXPECT_FLOAT_EQ(param.y[param.size - 1], 32.0f);
+    }
+  }
+  AscendC::GmFree(param.src0);
+  AscendC::GmFree(param.y);
+}
+
+TEST_F(TestApiPowUT, PowScalarExponent) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float bases[] = {nan, -2.0f, 0.0f, -nan, 3.0f, 1.0f, -0.0f, inf, -inf, 10.0f};
+  PowCase2InputParam<float> param{};
+  param.size = 2056U;
+  param.src0 = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * param.size));
+  param.exp = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * param.size));
+  param.y = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * param.size));
+  for (uint32_t i = 0; i < param.size; ++i) {
+    param.src0[i] = bases[i % std::size(bases)];
+  }
+  for (float exponent : {0.0f, -0.0f, 5.0f, -3.0f, 0.5f, 1e-9f, std::numeric_limits<float>::denorm_min(),
+                         std::numeric_limits<float>::max(), inf, -inf, nan}) {
+    param.src1 = exponent;
+    auto kernel = [&param] { InvoPowCase2Kernel(param, true); };
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+    for (uint32_t i = 0; i < param.size; ++i) {
+      const float x = param.src0[i];
+      if (std::isnan(x)) {
+        if (exponent == 0.0f) {
+          EXPECT_EQ(param.y[i], 1.0f);
+        } else {
+          EXPECT_TRUE(std::isnan(param.y[i])) << "exponent=" << exponent << ", index=" << i;
+        }
+      } else {
+        EXPECT_EQ(std::memcmp(param.y + i, param.exp + i, sizeof(float)), 0) << "x=" << x << ", y=" << exponent;
+      }
+    }
+  }
+  AscendC::GmFree(param.exp);
+  AscendC::GmFree(param.y);
+  AscendC::GmFree(param.src0);
+}
+
+TEST_F(TestApiPowUT, PowNanBaseTensorExponent) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float exponents[] = {0.0f,  -0.0f, 5.0f, -2.0f, 0.5f,
+                             1e-9f, inf,   -inf, nan,   std::numeric_limits<float>::denorm_min()};
+  PowCase1InputParam<float> p{};
+  p.size = 2056U;
+  p.src0 = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * p.size));
+  p.src1 = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * p.size));
+  p.y = static_cast<float *>(AscendC::GmAlloc(sizeof(float) * p.size));
+  for (uint32_t i = 0; i < p.size; ++i) {
+    p.src0[i] = nan;
+    p.src1[i] = exponents[i % std::size(exponents)];
+  }
+  for (bool scalar : {false, true}) {
+    PowCase3InputParam<float> q{};
+    q.size = p.size;
+    q.y = p.y;
+    q.src0 = nan;
+    q.src1 = p.src1;
+    auto kernel = [&] {
+      if (scalar) {
+        InvoPowCase3Kernel(q);
+      } else {
+        InvoPowCase1Kernel(p);
+      }
+    };
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+    for (uint32_t i = 0; i < p.size; ++i) {
+      if (p.src1[i] == 0.0f) {
+        EXPECT_EQ(p.y[i], 1.0f);
+      } else {
+        EXPECT_TRUE(std::isnan(p.y[i])) << "scalar=" << scalar << ", exponent=" << p.src1[i];
+      }
+    }
+  }
+  AscendC::GmFree(p.src0);
+  AscendC::GmFree(p.src1);
+  AscendC::GmFree(p.y);
+}
+
+TEST_F(TestApiPowUT, PowHalfNanBase) {
+  constexpr uint32_t size = 80U;
+  auto out = static_cast<uint16_t *>(AscendC::GmAlloc(sizeof(uint16_t) * size));
+  for (int mode = 0; mode < 4; ++mode) {
+    auto kernel = [=] {
+      TPipe pipe;
+      TBuf<TPosition::VECCALC> input, exponent, output, tmp;
+      pipe.InitBuffer(input, size * sizeof(half));
+      pipe.InitBuffer(exponent, size * sizeof(half));
+      pipe.InitBuffer(output, size * sizeof(half));
+      pipe.InitBuffer(tmp, TMP_UB_SIZE);
+      auto x = input.Get<half>();
+      auto y = exponent.Get<half>();
+      auto dst = output.Get<half>();
+      auto scratch = tmp.Get<uint8_t>();
+      const uint16_t bits[] = {0, 0x8000, 0x4500, 0x7c00, 0x7e00, 1};
+      for (uint32_t i = 0; i < size; ++i) {
+        x.ReinterpretCast<uint16_t>().SetValue(i, 0x7e00);
+        y.ReinterpretCast<uint16_t>().SetValue(i, bits[i % std::size(bits)]);
+      }
+      const half nan = x.GetValue(0);
+      const half five = static_cast<half>(5);
+      if (mode == 0) {
+        Pow(dst, x, y, scratch, size);
+      } else if (mode == 1) {
+        Pow(dst, x, five, scratch, size);
+      } else if (mode == 2) {
+        Pow(dst, nan, y, scratch, size);
+      } else {
+        Pow(dst, nan, five, scratch, size);
+      }
+      auto raw = dst.ReinterpretCast<uint16_t>();
+      UbToGm(out, raw, size);
+    };
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+    for (uint32_t i = 0; i < size; ++i) {
+      if (mode % 2 == 0 && i % 6 < 2) {
+        EXPECT_EQ(out[i], 0x3c00U);
+      } else {
+        EXPECT_GT(out[i] & 0x7fffU, 0x7c00U) << "mode=" << mode << ", i=" << i;
+      }
+    }
+  }
+  AscendC::GmFree(out);
+}
 
 TEST_F(TestApiPowUT, PowCase1) {
   PowCase1Test<int32_t>(64);

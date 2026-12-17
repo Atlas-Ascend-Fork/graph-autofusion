@@ -1078,7 +1078,7 @@ int32_t CalcReservedTmpBufSizeForAscGraph(const ascir::ImplGraph &graph) {
 void GetApiReservedBlockNum(const ascir::ImplGraph &graph, uint32_t &total_blk_num) {
   const std::unordered_set<std::string> type2api = {
       {Select::Type}, {Where::Type}, {Ge::Type}, {Eq::Type},     {Ne::Type},
-      {Gt::Type},     {Le::Type},    {Lt::Type}, {Gather::Type},
+      {Gt::Type},     {Le::Type},    {Lt::Type}, {Gather::Type}, {Pow::Type},
   };
   for (const auto &node : graph.GetAllNodes()) {
     auto iter = type2api.find(node->GetType());

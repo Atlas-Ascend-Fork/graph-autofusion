@@ -969,6 +969,16 @@ TEST_F(CommonUtilsTest, GenApiTilingValueFingerprintReflectsShapeAndSource) {
   EXPECT_EQ(GenApiTilingValueFingerprint(pad_a_node), GenApiTilingValueFingerprint(pad_c_node));
 }
 
+TEST_F(CommonUtilsTest, PowReservesSelectUbOnce) {
+  af::AscGraph graph("pow_graph");
+  af::ascir_op::Pow pow_op("pow");
+  graph.AddNode(pow_op);
+  EXPECT_EQ(CalcReservedTmpBufSizeForAscGraph(graph), 8 * 1024);
+  af::ascir_op::Where where_op("where");
+  graph.AddNode(where_op);
+  EXPECT_EQ(CalcReservedTmpBufSizeForAscGraph(graph), 8 * 1024);
+}
+
 TEST_F(CommonUtilsTest, CalcReservedTmpBufSizeForAscGraphTest) {
   af::AscGraph graph("test_graph");
   Data x_op1("x1", graph);
