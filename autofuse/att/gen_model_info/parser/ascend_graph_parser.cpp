@@ -795,10 +795,25 @@ af::Status AscendGraphParser::ParseDirectGmPipelineOutputs(const af::AscNodePtr 
   return af::SUCCESS;
 }
 
+af::Status AscendGraphParser::ConvertDirectGmNodeInfo(const af::AscNodePtr &ge_node, const af::AscGraph &graph) {
+  const auto &behavior = ascgen_utils::indirect_load::GetTemplateBehavior(ge_node);
+  NodeInfo direct_gm_node;
+  direct_gm_node.name = ge_node->GetName();
+  direct_gm_node.node_type = ge_node->GetType();
+  direct_gm_node.node_unit = "UnitVector";
+  direct_gm_node.node_ptr = ge_node;
+  direct_gm_node.skips_api_emit = behavior.skips_api_emit;
+  direct_gm_node.exec_once_per_block = true;
+  GE_ASSERT_SUCCESS(FillSpecificParams(ge_node, direct_gm_node));
+  tuning_space_->node_infos.push_back(std::move(direct_gm_node));
+  return ParseDirectGmPipelineOutputs(ge_node, graph);
+}
+
 af::Status AscendGraphParser::ConvertNodeInfos(const af::AscNodePtr &ge_node, const ScheduleAttr &attrs,
                                                const af::AscGraph &graph, const bool use_cache_flag) {
-  if (ascgen_utils::indirect_load::GetTemplateBehavior(ge_node).uses_direct_gm_pipeline) {
-    return ParseDirectGmPipelineOutputs(ge_node, graph);
+  const auto &behavior = ascgen_utils::indirect_load::GetTemplateBehavior(ge_node);
+  if (behavior.uses_direct_gm_pipeline) {
+    return ConvertDirectGmNodeInfo(ge_node, graph);
   }
   static const std::map<af::ComputeUnit, std::string> kUnitMap = {
       {af::ComputeUnit::kUnitNone, "UnitNone"},     {af::ComputeUnit::kUnitMTE1, "UnitMTE1"},
@@ -828,6 +843,7 @@ af::Status AscendGraphParser::ConvertNodeInfos(const af::AscNodePtr &ge_node, co
     }
   }
   node_info.node_ptr = ge_node;
+  node_info.skips_api_emit = behavior.skips_api_emit;
   GE_ASSERT_SUCCESS(FillSpecificParams(ge_node, node_info));
   UpdateConcatVectorizedAxes(ge_node, loop_axis, sub_axes_info_);
   GE_ASSERT_SUCCESS(GetNodeFromData(ge_node, node_info));

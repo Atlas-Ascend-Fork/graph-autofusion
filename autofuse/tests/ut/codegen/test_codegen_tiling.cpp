@@ -11274,6 +11274,9 @@ TEST_F(TestCodegenTiling, SemanticE2eConcatImplementations) {
 }
 
 TEST_F(TestCodegenTiling, SemanticE2eIndirectLoadImplementations) {
+  ASSERT_EQ(
+      att::soc_perf_test::SetSocPerfTestPlatform(att::soc_perf_test::kV35AltNpuArch, att::soc_perf_test::kSocEmpty),
+      af::SUCCESS);
   const auto input = ascir::ShareGraph::IndirectLoadStoreFusedGraph(
       2, 1, af::DT_FLOAT16, af::DT_INT32, ascir::IndirectLoadInputPreType::kRelu, true,
       ascir::IndirectLoadOutputPostType::kDefault, {}, {});
@@ -11290,6 +11293,56 @@ TEST_F(TestCodegenTiling, SemanticE2eIndirectLoadImplementations) {
   ExpectCandidateApi(schedule, models, kernel, 1U, 0U, 0U, "indirect_load", "IndirectLoad", "SIMD/GatherAPI",
                      "IndirectLoad/SIMD@GatherAPI");
   ExpectCandidateApi(schedule, models, kernel, 3U, 2U, 0U, "indirect_load", "IndirectLoad", "SK", "IndirectLoad/SK");
+}
+
+TEST_F(TestCodegenTiling, IndirectLoadModelGenerationComposesWithReduceGroups) {
+  ASSERT_EQ(
+      att::soc_perf_test::SetSocPerfTestPlatform(att::soc_perf_test::kV35AltNpuArch, att::soc_perf_test::kSocEmpty),
+      af::SUCCESS);
+  const auto input = ascir::ShareGraph::IndirectLoadStoreFusedGraph(
+      2, 1, af::DT_FLOAT, af::DT_INT32, ascir::IndirectLoadInputPreType::kNone, false,
+      ascir::IndirectLoadOutputPostType::kDirectStore, {401, 513}, {401, 137}, false, true);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(input, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult standalone;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, standalone), af::SUCCESS);
+
+  // Model generation must price each node regardless of unrelated groups in the result (!3411).
+  af::AscGraph reduce("independent_sum");
+  ASSERT_EQ(att::GraphConstructUtils::BuildConcatGroupAscendGraphS0S1ReduceMultiTiling(reduce), af::SUCCESS);
+  att::GraphConstructUtils::UpdateGraphVectorizedStride(reduce);
+  for (auto &result : schedule.node_idx_to_scheduled_results.front()) {
+    ascir::ScheduleGroup group;
+    group.impl_graphs.push_back(reduce);
+    result.schedule_groups.push_back(group);
+  }
+  att::FusedParsedScheduleResult combined;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, combined), af::SUCCESS);
+  size_t modeled_gathers = 0U;
+  for (const auto &result : standalone.at(0)) {
+    const auto &with_reduce = combined.at(0).at(result.first).groups_tiling_model_info;
+    const auto &original = result.second.groups_tiling_model_info;
+    for (const auto &group : original) {
+      for (size_t i = 0; i < group.second.size(); ++i) {
+        const auto &before = group.second[i];
+        const auto &after = with_reduce.at(group.first)[i];
+        EXPECT_EQ(after.objects, before.objects);
+        EXPECT_EQ(after.supports_model_tuning, before.supports_model_tuning);
+        if (before.has_indirect_load && before.supports_model_tuning) {
+          ++modeled_gathers;
+          EXPECT_FALSE(after.perf_breakdowns.empty());
+        }
+      }
+    }
+    const auto &reduce_model = with_reduce.rbegin()->second.front();
+    EXPECT_FALSE(reduce_model.has_indirect_load);
+    EXPECT_FALSE(reduce_model.objects.empty());
+  }
+  EXPECT_GT(modeled_gathers, 0U);
 }
 
 TEST_F(TestCodegenTiling, SemanticE2eBroadcastInlineV1) {

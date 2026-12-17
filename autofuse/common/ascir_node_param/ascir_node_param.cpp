@@ -71,6 +71,25 @@ AscirNodeParamsPtr GetOrCreateAscirNodeParams(af::AscNodePtr node) {
   return params;
 }
 
+namespace {
+constexpr char kIndirectLoadNodeParams[] = "af.internal.indirect_load.emitted_calls";
+}  // namespace
+
+IndirectLoadNodeParamsPtr GetIndirectLoadNodeParams(const af::AscNodePtr &node) {
+  if (node == nullptr || node->GetOpDesc() == nullptr) {
+    return nullptr;
+  }
+  return node->GetOpDesc()->TryGetExtAttr(kIndirectLoadNodeParams, IndirectLoadNodeParamsPtr{});
+}
+
+af::Status ResetIndirectLoadNodeParams(const af::AscNodePtr &node) {
+  GE_ASSERT_NOTNULL(node);
+  auto op_desc = node->GetOpDesc();
+  GE_ASSERT_NOTNULL(op_desc);
+  GE_ASSERT_TRUE(op_desc->SetExtAttr(kIndirectLoadNodeParams, std::make_shared<IndirectLoadNodeParams>()));
+  return af::SUCCESS;
+}
+
 const codegen::ReduceSpecificParams &GetCanonicalReduceParams(const ReduceNodeParams &params) {
   return params.canonical_params;
 }

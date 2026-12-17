@@ -20,6 +20,7 @@
 #include "api_call/utils/api_call_factory.h"
 #include "ascir_ops.h"
 #include "ascir_ops_utils.h"
+#include "ascir_node_param/ascir_node_param.h"
 #include "common/checker.h"
 #include "common_utils.h"
 #include "indirect_load_utils.h"
@@ -40,6 +41,47 @@ constexpr char kSimtBodyGuardPrefix[] = "AUTOFUSE_INDIRECT_LOAD_SIMT_BODY_DEFINE
 constexpr char kGlobalTensorNamePrefix[] = "global_";
 constexpr char kSimtGmFieldNamePrefix[] = "gm_";
 constexpr char kSimtValueNamePrefix[] = "v_";
+
+using IndirectLoadCall = ascir_param::IndirectLoadCall;
+
+void RecordIndirectLoadCall(const af::AscNodePtr &node, IndirectLoadCall call) {
+  if (node == nullptr || node->inputs.Size() < kIndirectLoadInputCount) {
+    GELOGW("Skip recording IndirectLoad call with invalid input count.");
+    return;
+  }
+  using SizeKind = IndirectLoadCall::SizeKind;
+  if ((call.size_kind == SizeKind::kBlockInnerExtent || call.size_kind == SizeKind::kGroupedElements) &&
+      !call.full_size.IsValid()) {
+    GELOGW("Skip recording IndirectLoad call with size kind %d and missing full_size.",
+           static_cast<int>(call.size_kind));
+    return;
+  }
+  if (call.size_kind == SizeKind::kGroupedElements && call.tile_group_elements <= 0) {
+    GELOGW("Skip recording grouped IndirectLoad call with invalid tile_group_elements.");
+    return;
+  }
+  if (const auto params = ascir_param::GetIndirectLoadNodeParams(node); params != nullptr) {
+    call.input_dtype = node->inputs[0].attr.dtype;
+    call.index_dtype = node->inputs[1].attr.dtype;
+    (void)ascgen_utils::indirect_load::GetImplementation(node, call.implementation);
+    if (node->attr.ir_attr != nullptr) {
+      (void)node->attr.ir_attr->GetAttrValue("negative_index_support", call.negative_index_support);
+    }
+    params->calls.emplace_back(std::move(call));
+  }
+}
+
+IndirectLoadCall MakeIndirectLoadCall(const ascgen_utils::indirect_load::TemplateLogicalView &view,
+                                      ascir::TemplateId template_id, int64_t axis, ascir::AxisId outer_axis) {
+  IndirectLoadCall call;
+  call.template_id = template_id;
+  call.axis = axis;
+  call.outer_axis = outer_axis;
+  call.input = view.input;
+  call.index = view.index;
+  call.output = view.output;
+  return call;
+}
 
 std::string PromoteSizeExpr(const std::string &expr, const std::string &type) {
   if (type == "uint32_t") {
@@ -959,16 +1001,15 @@ size_t EstimateFusedCtxBytes(const std::vector<ascgen_utils::indirect_load::Simt
   return bytes;
 }
 
-bool FindCurrentAxisVar(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, Axis::Type axis_type,
-                        ascir::AxisId ancestor_axis_id, std::string &axis_var) {
+const Axis *FindCurrentAxis(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, Axis::Type axis_type,
+                            ascir::AxisId ancestor_axis_id) {
   for (ascir::AxisId axis_id : current_axis) {
     const Axis &axis = tpipe.tiler.GetAxis(axis_id);
     if (axis.type == axis_type && IsAxisDerivedFrom(tpipe, axis_id, ancestor_axis_id)) {
-      axis_var = axis.Str();
-      return true;
+      return &axis;
     }
   }
-  return false;
+  return nullptr;
 }
 
 af::Status CheckDenseStrides(const LogicalTensorInfo &tensor, const char *tensor_name) {
@@ -1435,6 +1476,12 @@ af::Status BuildSimtLocalRowWriteIndex(const Tensor *target, const af::Expressio
 }
 }  // namespace
 
+bool SimtStoreViewMatchesLogicalShape(const SimtOutputChain &chain,
+                                      const ascgen_utils::indirect_load::LogicalTensorView &output) {
+  return chain.target_sizes.size() == output.sizes.size() && chain.target_strides.size() == output.sizes.size() &&
+         chain.target_sizes == output.sizes;
+}
+
 // [非连续 Store 目标寻址] 尾部 Store 目标视图与逻辑输出视图同 rank 同 sizes 且 strides 不同
 // （NonOwningLayout 切片 / cat 输出切片，行 stride 大于逻辑行宽）时，逻辑线性 output_index 不再
 // 等于物理元素偏移：按输出轴逐维折叠坐标（offset + Σ coord×stride）。坐标按逻辑 stride 取商、
@@ -1453,9 +1500,7 @@ std::string BuildSimtStoreTargetOffsetExpr(const SimtOutputChain &chain,
     offset = runtime_sizes.InlineOrContext(chain.target_offset, tpipe, offset_type);
   }
   const std::string linear = offset.empty() ? "output_index" : offset + " + output_index";
-  const bool view_matches_logical = chain.target_sizes.size() == rank && chain.target_strides.size() == rank &&
-                                    chain.target_sizes == logical_view.output.sizes;
-  if (!view_matches_logical) {
+  if (!SimtStoreViewMatchesLogicalShape(chain, logical_view.output)) {
     return linear;
   }
   if (chain.target_strides == logical_view.output.strides) {
@@ -1508,6 +1553,13 @@ std::string BuildSimtStoreTargetOffsetExpr(const SimtOutputChain &chain,
   return expression.empty() ? "0" : expression;
 }
 
+bool HasSimtIdentityOutput(const std::vector<SimtOutputChain> &chains, const IndirectLoadCall::View &output,
+                           const std::vector<af::AscNodePtr> &nodes, ascir::TensorId value_tensor_id) {
+  return chains.size() == 1UL && !chains[0].local_target && chains[0].target_strides == output.strides &&
+         af::SymbolicUtils::StaticCheckEq(chains[0].target_offset, af::ops::Zero) == af::TriBool::kTrue &&
+         IsLosslessSimtCastChain(nodes, value_tensor_id, chains[0].result_tensor_id);
+}
+
 af::Status GenerateSimtOutputsEvaluator(const std::string &input_dtype, const std::string &offset_type,
                                         int64_t gather_axis, ascir::TensorId value_tensor_id,
                                         const std::vector<SimtOutputChain> &chains,
@@ -1521,10 +1573,7 @@ af::Status GenerateSimtOutputsEvaluator(const std::string &input_dtype, const st
   GE_ASSERT_SUCCESS(Tensor::DtypeName(chains[0].dtype, primary_output_dtype));
   ss << "  using PrimaryOutputType = " << primary_output_dtype << ";" << std::endl;
   // 只有输出为gm，纯搬运操作，无element算子操作，且目标为 dense 零偏移布局，才走mte快速搬运路径
-  const bool identity_target_dense =
-      chains.size() == 1UL && !chains[0].local_target && chains[0].target_strides == logical_view.output.strides &&
-      af::SymbolicUtils::StaticCheckEq(chains[0].target_offset, af::ops::Zero) == af::TriBool::kTrue;
-  if (identity_target_dense && IsLosslessSimtCastChain(nodes, value_tensor_id, chains[0].result_tensor_id)) {
+  if (HasSimtIdentityOutput(chains, logical_view.output, nodes, value_tensor_id)) {
     ss << "  static constexpr bool kSimtOutputIdentity = true;" << std::endl;
   }
   ss << "  struct OutputPack {" << std::endl;
@@ -1962,8 +2011,8 @@ const char *GetSimdApiName(ascgen_utils::indirect_load::SimdFallback fallback) {
   return "IndirectLoadSimd";
 }
 
-void EmitSimdParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &input,
-                    const Tensor &output, const LogicalTensorInfo &input_info, const LogicalTensorInfo &index_info,
+void EmitSimdParams(const TPipe &tpipe, const std::string &output_offset, const Tensor &input, const Tensor &output,
+                    const LogicalTensorInfo &input_info, const LogicalTensorInfo &index_info,
                     const ascgen_utils::indirect_load::LogicalTensorView &output_layout,
                     const ascgen_utils::indirect_load::SimdLoweringMetadata &metadata, size_t axis_pos,
                     bool negative_index_support, std::stringstream &ss) {
@@ -1972,7 +2021,6 @@ void EmitSimdParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &curren
      << "static_cast<AscendC::IndirectLoadSimdFallback>(" << static_cast<int64_t>(metadata.fallback) << "), "
      << (metadata.try_embedding ? "true" : "false") << (negative_index_support ? ", true" : "") << ">;" << std::endl;
   ss << "  AscendC::IndirectLoadSimdParams<IndirectLoadSimdCase, " << rank << "> indirect_load_simd_params{";
-  const std::string output_offset = tpipe.tiler.Offset(current_axis, output.axis, output.axis_strides);
   if (metadata.try_embedding) {
     const std::string logical_output_size = GetSimdLogicalOutputSize(tpipe, output);
     const auto output_strides = GetSimdOutputStrides(tpipe, output, output_layout);
@@ -2657,7 +2705,7 @@ Status IndirectLoadRegApiCall::Generate(const TPipe &tpipe, const std::vector<as
   const Tensor *input_tensor = SimtInputTensor(tpipe);
   // policy 区前导段不随调用体发射：由 GenerateHoistedPreamble 经 Loop 在循环嵌套之外每 kernel 发一次。
   std::string hoisted_policy;
-  return GenerateSimt(tpipe, current_axis, *input_tensor, result, hoisted_policy);
+  return GenerateSimt(tpipe, current_axis, *input_tensor, result, hoisted_policy, true);
 }
 
 const Tensor *IndirectLoadRegApiCall::SimtInputTensor(const TPipe &tpipe) const {
@@ -2681,7 +2729,7 @@ Status IndirectLoadRegApiCall::GenerateHoistedPreamble(const TPipe &tpipe,
   // 状态），policy 区名字带 primary 节点标签，供调用体跨作用域引用。
   const Tensor *input_tensor = SimtInputTensor(tpipe);
   std::string call_body;
-  return GenerateSimt(tpipe, current_axis, *input_tensor, call_body, result);
+  return GenerateSimt(tpipe, current_axis, *input_tensor, call_body, result, false);
 }
 
 Status IndirectLoadRegApiCall::GenerateSk(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
@@ -2706,6 +2754,8 @@ Status IndirectLoadRegApiCall::GenerateSk(const TPipe &tpipe, const std::vector<
   GELOGD("[IndirectLoad] Generate SK body for node[%s], rank[%zu], axis[%zu].", node_name.c_str(), x_info.sizes.size(),
          axis_pos);
 
+  auto call = MakeIndirectLoadCall(logical_view_, template_id_, axis_, outer_axis_);
+  const auto output_offset = tpipe.tiler.Offset(current_axis, y.axis, y.axis_strides, &call.output_offset);
   std::stringstream ss;
   ss << "// IndirectLoad SK" << std::endl;
   // [负索引语义] 开启时 facade 追加 NegativeSupport 实参并发射回绕，语义名必须区分
@@ -2721,11 +2771,18 @@ Status IndirectLoadRegApiCall::GenerateSk(const TPipe &tpipe, const std::vector<
   ss << "  AscendC::IndirectLoadSk<" << x_dtype_name << ", " << index_dtype_name << ", " << x_info.sizes.size() << ", "
      << axis_ << (negative_index_support_ ? ", true" : "") << ">(" << std::endl;
   ss << "      " << x << ", " << index << ", " << y << ", " << tpipe.tmp_buf.name << "_" << tmp_iter->second << ", "
-     << y.actual_size << ", " << tpipe.tiler.Offset(current_axis, y.axis, y.axis_strides) << ", "
-     << tpipe.tiler.Size(x_info.sizes[axis_pos]) << ", " << JoinSizeExprs(index_info.sizes, tpipe) << ", "
-     << JoinSizeExprs(x_info.strides, tpipe) << ", " << JoinSizeExprs(index_info.strides, tpipe) << ");" << std::endl;
+     << y.actual_size << ", " << output_offset << ", " << tpipe.tiler.Size(x_info.sizes[axis_pos]) << ", "
+     << JoinSizeExprs(index_info.sizes, tpipe) << ", " << JoinSizeExprs(x_info.strides, tpipe) << ", "
+     << JoinSizeExprs(index_info.strides, tpipe) << ");" << std::endl;
   ss << "}" << std::endl;
   result = ss.str();
+  (void)tpipe.tiler.TensorActualSize(y, &call.full_size);
+  call.index.sizes = index_info.sizes;
+  call.index.strides = index_info.strides;
+  call.window_iter_axes = logical_view_.window_iter_axes;
+  call.window_outer_count = logical_view_.window_outer_count;
+  call.writes_ub = true;
+  RecordIndirectLoadCall(node, std::move(call));
   return af::SUCCESS;
 }
 
@@ -2806,7 +2863,9 @@ Status IndirectLoadRegApiCall::GenerateSimd(const TPipe &tpipe, const std::vecto
   }
   GE_ASSERT_SUCCESS(SetSemanticFeature(simd_feature));
   ss << "{" << std::endl;
-  EmitSimdParams(tpipe, current_axis, input, output, input_info, index_info, logical_view_.output, simd_metadata_,
+  auto call = MakeIndirectLoadCall(logical_view_, template_id_, axis_, outer_axis_);
+  const auto output_offset = tpipe.tiler.Offset(current_axis, output.axis, output.axis_strides, &call.output_offset);
+  EmitSimdParams(tpipe, output_offset, input, output, input_info, index_info, logical_view_.output, simd_metadata_,
                  axis_pos, negative_index_support_, ss);
   const std::string tmp_name = simd_metadata_.fallback == ascgen_utils::indirect_load::SimdFallback::kStrided
                                    ? tpipe.tmp_buf.name + "_" + std::to_string(tmp_iter->second)
@@ -2815,6 +2874,18 @@ Status IndirectLoadRegApiCall::GenerateSimd(const TPipe &tpipe, const std::vecto
                      tmp_name, ss);
   ss << "}" << std::endl;
   result = ss.str();
+  (void)tpipe.tiler.TensorActualSize(output, &call.full_size);
+  (void)tpipe.tiler.TensorActualSize(input, &call.input_full_size);
+  call.simd = simd_metadata_;
+  call.input.sizes = input_info.sizes;
+  call.input.strides = input_info.strides;
+  call.index.sizes = index_info.sizes;
+  call.index.strides = index_info.strides;
+  if (simd_metadata_.try_embedding || simd_metadata_.fallback == ascgen_utils::indirect_load::SimdFallback::kStrided) {
+    call.output.strides = GetSimdOutputStrides(tpipe, output, logical_view_.output);
+  }
+  call.writes_ub = true;
+  RecordIndirectLoadCall(node, std::move(call));
   return af::SUCCESS;
 }
 
@@ -3224,11 +3295,9 @@ bool IndirectLoadRegApiCall::IsSimtVectorTailApplicable(const TPipe &tpipe) cons
     return false;
   }
   const auto &chain = output_chains_[0];
-  const auto &sizes = logical_view_.output.sizes;
   // 与逐元素写回同一口径：目标视图的尺寸与输出逻辑视图不同（调度合并后的视图）或步长相同时，
   // 写入位置等于输出下标；其余情况逐元素形态要按目标步长逐维计算，整块写回无法表达。
-  const bool view_matches_logical = chain.target_sizes.size() == sizes.size() &&
-                                    chain.target_strides.size() == sizes.size() && chain.target_sizes == sizes;
+  const bool view_matches_logical = SimtStoreViewMatchesLogicalShape(chain, logical_view_.output);
   const bool linear_store = !view_matches_logical || chain.target_strides == logical_view_.output.strides;
   if (!linear_store || af::SymbolicUtils::StaticCheckEq(chain.target_offset, af::ops::Zero) != af::TriBool::kTrue) {
     return false;
@@ -3300,7 +3369,8 @@ bool IndirectLoadRegApiCall::GenerateSimtVectorTail(
 
 Status IndirectLoadRegApiCall::GenerateSimtInvocation(
     const TPipe &tpipe, const std::string &input_dtype, const std::string &outer_tb_var,
-    const ascgen_utils::indirect_load::SimtIndexPrepassPlan *prepass_plan, std::stringstream &ss) const {
+    const ascgen_utils::indirect_load::SimtIndexPrepassPlan *prepass_plan, IndirectLoadCall &call,
+    std::stringstream &ss) const {
   const size_t rank = logical_view_.input.sizes.size();
   const std::string offset_type = GetSimtOffsetType(simt_policy_);
   const std::string definition_name = ascgen_utils::GenValidName(node_name) + SimtDefinitionSuffix();
@@ -3312,6 +3382,12 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
   const auto local_chain_iter = std::find_if(output_chains_.begin(), output_chains_.end(),
                                              [](const SimtOutputChain &chain) { return chain.local_target; });
   const bool has_local_target = local_chain_iter != output_chains_.end();
+  call.writes_ub = has_local_target;
+  call.uses_dual_offset = DecideDualOffsetBody(prepass_plan != nullptr);
+  if (prepass_plan != nullptr) {
+    call.has_index_prepass = true;
+    call.index_prepass_inner_size = prepass_plan->inner_size;
+  }
   if (has_local_target) {
     GE_ASSERT_TRUE(has_post_reduce_ || local_chain_iter->target_tensor_id == simt_value_tensor_id_,
                    "IndirectLoad SIMT local output must be the post Reduce chain, the group member value tensor, or "
@@ -3372,10 +3448,12 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
           node_name.c_str(), has_post_reduce_ ? 1 : 0, has_post_reduce_consumer ? 1 : 0);
     }
     if (!has_post_reduce_consumer && !is_boundary_fusion && !is_fused_ub_merge_no_reduce) {
+      call.size_kind = IndirectLoadCall::SizeKind::kBlockInnerExtent;
       actual_size_expr = outer_tb_var + "_loop_size";
       output_offset_expr = "static_cast<" + offset_type + ">(block_dim_offset)";
     } else {
       GE_ASSERT_SUCCESS(CalcVectorizedElementCount(*value_tensor, local_element_count));
+      call.full_size = local_element_count;
       actual_size_expr = tpipe.tiler.ActualSize(local_element_count);
       const std::string local_tile_size_expr = tpipe.tiler.Size(local_element_count);
       output_offset_expr = "(static_cast<" + offset_type + ">(block_dim_offset) + static_cast<" + offset_type + ">(" +
@@ -3397,6 +3475,7 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
                                              output_offset_expr, ss));
     }
   } else {
+    call.size_kind = IndirectLoadCall::SizeKind::kBlockInnerExtent;
     actual_size_expr = outer_tb_var + "_loop_size";
     output_offset_expr = "static_cast<" + offset_type + ">(block_dim_offset)";
   }
@@ -3431,6 +3510,8 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
     ss << "  const " << offset_type << " simt_actual_elements = simt_element_offset < " << total_expr << " ? ("
        << total_expr << " - simt_element_offset < simt_block_elements ? " << total_expr
        << " - simt_element_offset : simt_block_elements) : 0U;\n";
+    call.size_kind = IndirectLoadCall::SizeKind::kGroupedElements;
+    call.tile_group_elements = grouped_direct_gm ? group_size : template_axes.tile_group_elements;
     actual_size_expr = "simt_actual_elements";
     output_offset_expr = "simt_element_offset";
   } else if (runtime_grouped) {
@@ -3446,10 +3527,14 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
     ss << "  const " << offset_type << " simt_actual_elements = simt_element_offset < " << total_expr << " ? ("
        << total_expr << " - simt_element_offset < simt_tile ? " << total_expr
        << " - simt_element_offset : simt_tile) : 0U;\n";
+    call.size_kind = IndirectLoadCall::SizeKind::kGroupedElements;
+    call.tile_group_elements = grouped_direct_gm ? group_size : template_axes.tile_group_elements;
     actual_size_expr = "simt_actual_elements";
     output_offset_expr = "simt_element_offset";
   }
   if (!grouped_direct_gm && !runtime_grouped && standalone_direct_gm && row_aligned_embedding) {
+    call.size_kind = IndirectLoadCall::SizeKind::kEmbeddingRows;
+    call.full_size = logical_view_.output.sizes[0] * logical_view_.output.sizes[1];
     const std::string row_count_expr = PromoteSizeExpr(tpipe.tiler.Size(logical_view_.output.sizes[0]), offset_type);
     const std::string inner_size_expr = PromoteSizeExpr(tpipe.tiler.Size(logical_view_.output.sizes[1]), offset_type);
     ss << "  const " << offset_type << " embedding_rows_per_block = (" << row_count_expr << " + static_cast<"
@@ -3496,6 +3581,7 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
   if (!DecideDualOffsetBody(prepass_plan != nullptr)) {
     EmitSimtPolicyParams(tpipe, simt_policy_, rank, axis_, ss);
     if (IsEmbeddingBagReduceEmission()) {
+      call.size_kind = IndirectLoadCall::SizeKind::kUnknown;
       GE_ASSERT_SUCCESS(
           EmitEmbeddingBagRowsInvocation(tpipe, input_dtype, body_name, output_offset_expr, actual_size_expr, ss));
       return af::SUCCESS;
@@ -3506,6 +3592,7 @@ Status IndirectLoadRegApiCall::GenerateSimtInvocation(
         GenerateSimtVectorTail(tpipe, ss, input_dtype, body_name + "<true>", "IndirectLoadSimtCase",
                                "indirect_load_simt_params", actual_size_expr, output_offset_expr, targets_fields,
                                "  ")) {
+      call.size_kind = IndirectLoadCall::SizeKind::kUnknown;
       return af::SUCCESS;
     }
     emit_simt_call_by_row_align(body_name, "IndirectLoadSimtCase", "indirect_load_simt_params", output_offset_expr,
@@ -3692,8 +3779,8 @@ const Tensor *ResolveFusedMemberInputTensor(const TPipe &tpipe, const af::AscNod
 }
 
 Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
-                                            const Tensor &input, std::string &result,
-                                            std::string &hoisted_policy) const {
+                                            const Tensor &input, std::string &result, std::string &hoisted_policy,
+                                            bool record_emitted_call) const {
   hoisted_policy.clear();
   GE_ASSERT_TRUE(logical_view_.input.kind != ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported &&
                      logical_view_.index.kind != ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported,
@@ -3702,10 +3789,9 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
   GELOGD("[IndirectLoad] Generate SIMT body for node[%s], output_chains[%zu].", node_name.c_str(),
          output_chains_.size());
 
-  std::string outer_tb_var;
-  const bool has_outer_tb =
-      FindCurrentAxisVar(tpipe, current_axis, Axis::Type::kAxisTypeBlockInner, outer_axis_, outer_tb_var);
-  GE_ASSERT_TRUE(has_outer_tb, "IndirectLoad SIMT current axes must contain the output block-inner axis.");
+  const auto *block_inner = FindCurrentAxis(tpipe, current_axis, Axis::Type::kAxisTypeBlockInner, outer_axis_);
+  GE_ASSERT_NOTNULL(block_inner, "IndirectLoad SIMT current axes must contain the output block-inner axis.");
+  const std::string outer_tb_var = block_inner->Str();
   std::string input_dtype;
   GE_ASSERT_SUCCESS(Tensor::DtypeName(input.dtype, input_dtype));
   const std::string valid_node_name = ascgen_utils::GenValidName(node_name);
@@ -4135,6 +4221,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     // policy 与 GetAddress 的算术宽度随之），运行期 guard 现场选；否则按既有单宽度发射
     // （suffix 空——非 eligible 形态的产物与历史逐字节一致）。fused_variant_size_offset
     // 按变体序收集调用点表达式（actual_size, output_offset），下标 = 变体序。
+    af::Expression fused_full_size = block_inner->size;
     std::vector<std::pair<std::string, std::string>> fused_variant_size_offset;
     const std::vector<std::pair<std::string, std::string>> fused_variants =
         fused_dual_eligible
@@ -4145,6 +4232,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     std::ostringstream fused_policy_preamble;
     size_t fused_policy_tbuf_bytes = 0UL;
     const std::string fused_policy_name_suffix = "_" + valid_node_name;
+    uint32_t emitted_thread_cap = 0U;
     for (const auto &fused_variant : fused_variants) {
       const std::string &body_offset_type = fused_variant.first;
       const std::string &body_suffix = fused_variant.second;
@@ -4497,6 +4585,9 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       if (body_offset_type != "uint32_t") {
         max_thread_tier = std::min(max_thread_tier, 1024U);
       }
+      if (fused_variants.size() == 1U) {
+        emitted_thread_cap = max_thread_tier;
+      }
       ss << "  struct FusedBody" << body_suffix << " {\n";
       ss << "    using OffsetType = " << body_offset_type << ";\n";
       // FusedBody 是函数内局部类——C++ 禁止局部类静态数据成员，枚举常量合法且为编译期
@@ -4824,6 +4915,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         GE_ASSERT_NOTNULL(value_tensor, "IndirectLoad SIMT fused value tensor is missing.");
         af::Expression local_element_count;
         GE_ASSERT_SUCCESS(CalcVectorizedElementCount(*value_tensor, local_element_count));
+        fused_full_size = local_element_count;
         const std::string local_tile_size_expr = tpipe.tiler.Size(local_element_count);
         fused_actual_size_expr = tpipe.tiler.ActualSize(local_element_count);
         fused_output_offset_expr = "(static_cast<" + body_offset_type + ">(block_dim_offset) + static_cast<" +
@@ -4910,6 +5002,34 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     }
     ss << "}\n";
     result = ss.str();
+    // The preamble pass discards this invocation. Only Generate records an emitted call.
+    if (!record_emitted_call) {
+      return af::SUCCESS;
+    }
+    auto call = MakeIndirectLoadCall(logical_view_, template_id_, axis_, outer_axis_);
+    call.simt = simt_policy_;
+    call.uses_dual_offset = fused_dual_eligible;
+    call.max_thread_tier = emitted_thread_cap;
+    call.size_kind = merge_info.register_merge ? IndirectLoadCall::SizeKind::kBlockInnerExtent
+                                               : IndirectLoadCall::SizeKind::kTensorActualSize;
+    call.full_size = fused_full_size;
+    call.writes_ub = !merge_info.register_merge;
+    for (size_t k = 0; k < member_count; ++k) {
+      call.fused_members.push_back({member_names[k], members[k].axis, members[k].policy, members[k].logical_view,
+                                    members[k].index_nodes.size()});
+    }
+    RecordIndirectLoadCall(node, std::move(call));
+    for (const auto &name : member_names) {
+      if (name == node->GetName()) {
+        continue;
+      }
+      const auto member = node_map.find(name);
+      if (member != node_map.end()) {
+        if (const auto params = ascir_param::GetIndirectLoadNodeParams(member->second); params != nullptr) {
+          params->owner = node->GetName();
+        }
+      }
+    }
     return af::SUCCESS;
   }
   ss << "// IndirectLoad SIMT" << std::endl;
@@ -5001,10 +5121,86 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
   GE_ASSERT_SUCCESS(GenerateSimtContextInitializer(
       context_name, simt_gm_tensors_, tpipe, output_inner_size_expr, output_inner_dtype, idx_table_expr, idx_base_expr,
       idx_row_stride_expr, runtime_size_exprs, input_axis_size_expr, offset_type, ss));
+  auto call = MakeIndirectLoadCall(logical_view_, template_id_, axis_, outer_axis_);
+  call.simt = simt_policy_;
   GE_ASSERT_SUCCESS(
-      GenerateSimtInvocation(tpipe, input_dtype, outer_tb_var, use_prepass ? &prepass_plan : nullptr, ss));
+      GenerateSimtInvocation(tpipe, input_dtype, outer_tb_var, use_prepass ? &prepass_plan : nullptr, call, ss));
+  if (call.size_kind == IndirectLoadCall::SizeKind::kBlockInnerExtent) {
+    call.full_size = block_inner->size;
+  } else if (call.size_kind == IndirectLoadCall::SizeKind::kGroupedElements) {
+    // The emitted loop-size operand is in groups, whereas the API consumes elements.
+    call.full_size = block_inner->size * ge::Symbol(call.tile_group_elements);
+  }
+  // This fact uses exactly the predicate that emits kSimtOutputIdentity.
+  call.is_simt_identity_gather =
+      HasSimtIdentityOutput(output_chains_, logical_view_.output, output_nodes_, simt_value_tensor_id_);
+  // Match the generated Body predicates used by IndirectLoadSimtEmbeddingMteEligible.
+  call.simt_embedding_mte_body_eligible =
+      simt_policy_.policy == ascgen_utils::indirect_load::SimtAddressPolicy::kEmbedding && !call.writes_ub &&
+      CanGenerateAicoreIndexEvaluator(index_nodes_, simt_index_loads_) && call.is_simt_identity_gather &&
+      output_chains_.front().dtype == node->inputs[0].attr.dtype;
+
+  const bool one_index_load = index_nodes_.size() == 1U && simt_index_loads_.size() == 1U &&
+                              simt_index_loads_.count(index_nodes_.front()->GetName()) == 1U;
+  if (one_index_load && simt_output_loads_.empty() && !call.writes_ub && !has_post_reduce_ && !use_prepass) {
+    const auto &load = simt_index_loads_.begin()->second;
+    SimtRuntimeSizeRegistry runtime_sizes;
+    std::map<std::pair<size_t, std::string>, std::string> coordinates;
+    std::stringstream store_code;
+    SimtLoadIndexOffsetExpressions index_offsets;
+    GE_ASSERT_SUCCESS(BuildSimtPerLoadIndexOffsetExpressions(logical_view_, index_nodes_, simt_index_loads_, tpipe,
+                                                             offset_type, "output_index", "index_offset", false, -1L,
+                                                             runtime_sizes, index_offsets, store_code));
+    const auto index_offset = index_offsets.find(index_nodes_.front()->GetName());
+    // GenSimtIndexEvaluator passes index_offset for both direct load address sources.
+    const bool direct_index =
+        index_offset == index_offsets.end()
+            ? load.address_source != ascgen_utils::indirect_load::SimtLoadAddressSource::kZeroOffset
+            : index_offset->second == "index_offset" || index_offset->second == "output_index";
+    // Every output chain must store to GM at the output index and consist only of the lossless
+    // cast pair or of unary pointwise ops over the gathered value. Each extra chain adds one GM
+    // store; the VF still gathers each element once.
+    bool identity_chains = direct_index;
+    uint32_t gm_store_count = 0U;
+    uint32_t pointwise_chain_count = 0U;
+    for (const auto &chain : output_chains_) {
+      const auto store_offset = BuildSimtStoreTargetOffsetExpr(chain, logical_view_, tpipe, offset_type, runtime_sizes,
+                                                               coordinates, store_code);
+      std::vector<af::DataType> cast_outputs;
+      uint32_t pointwise_ops = 0U;
+      bool unary_chain = true;
+      for (const auto &step : chain.nodes) {
+        if (af::ops::IsOps<af::ascir_op::Store>(step)) {
+          continue;
+        }
+        if (step->inputs().size() != 1U || step->outputs().size() != 1U) {
+          unary_chain = false;
+          break;
+        }
+        if (af::ops::IsOps<af::ascir_op::Cast>(step)) {
+          cast_outputs.push_back(step->outputs().front()->attr.dtype);
+        } else {
+          ++pointwise_ops;
+        }
+      }
+      const bool identity_casts = chain.dtype == af::DT_FLOAT16 || chain.dtype == af::DT_BF16
+                                      ? cast_outputs == std::vector<af::DataType>{af::DT_FLOAT, chain.dtype}
+                                      : chain.dtype == af::DT_FLOAT && cast_outputs.empty();
+      const bool chain_ok = unary_chain && (pointwise_ops > 0U || identity_casts) && !chain.local_target &&
+                            store_offset == "output_index";
+      identity_chains = identity_chains && chain_ok;
+      gm_store_count += chain_ok ? 1U : 0U;
+      pointwise_chain_count += chain_ok && pointwise_ops > 0U ? 1U : 0U;
+    }
+    call.is_simt_linear_gather = identity_chains;
+    call.simt_gm_store_count = identity_chains ? gm_store_count : 0U;
+    call.simt_pointwise_chain_count = identity_chains ? pointwise_chain_count : 0U;
+  }
   ss << "}" << std::endl;
   result = ss.str();
+  if (record_emitted_call) {
+    RecordIndirectLoadCall(node, std::move(call));
+  }
   return af::SUCCESS;
 }
 

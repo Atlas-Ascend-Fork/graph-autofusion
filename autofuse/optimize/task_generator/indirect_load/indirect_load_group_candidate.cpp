@@ -976,6 +976,10 @@ af::Status GenerateGroupCandidates(ascir::HintGraph &graph, const IndirectLoadGr
   bool simd_lowers_to_strided = false;
   for (const TemplateCase &template_case : cases) {
     const ascir::TemplateId template_id = template_case.template_id;
+    if (template_case.implementation == ascgen_utils::indirect_load::Implementation::kGatherApi &&
+        !std::all_of(members.begin(), members.end(), IsGatherApiCandidateLegal)) {
+      continue;
+    }
     if (reduce_before_gather_axis && template_id != ascir::TemplateId::kIndirectLoadSK) {
       GELOGI(
           "[IndirectLoad] Skip non-SK gather group candidate[%d] for R-before-gather-axis post-Reduce layout, "
@@ -1024,7 +1028,10 @@ af::Status GenerateGroupCandidates(ascir::HintGraph &graph, const IndirectLoadGr
     }
     bool is_candidate_legal = false;
     GE_ASSERT_SUCCESS(ApplyGraphPassGroup(candidate_graph, candidate_group, template_id, is_candidate_legal));
-    if (!is_candidate_legal) {
+    if (!is_candidate_legal ||
+        (template_id == ascir::TemplateId::kIndirectLoadSimd &&
+         (!IsStridedSimdCandidateLegal(candidate_group.primary) ||
+          !std::all_of(candidate_group.others.begin(), candidate_group.others.end(), IsStridedSimdCandidateLegal)))) {
       GELOGW("[IndirectLoad] Skip illegal gather group template candidate[%d] for primary[%s] with %zu members.",
              static_cast<int32_t>(template_id), candidate_group.primary->GetNamePtr(), members.size());
       continue;

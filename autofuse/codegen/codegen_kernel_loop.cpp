@@ -1483,6 +1483,10 @@ Status Loop::GenerateLoop(const Tiler &tiler, const TPipe &tpipe, std::vector<as
         }
         std::string call_code;
         GE_CHK_STATUS_RET(call->Generate(tpipe, current_axis, call_code), "Codegen generate hoisted call failed");
+        const std::vector<ascir::AxisId> hoisted_axes(current_axis.begin(), current_axis.end() - 1);
+        GE_CHK_STATUS_RET(ascir_param::CollectCacheExecution(cache_context, indirect_load, hoisted_axes, af::kIdNone,
+                                                             ascir_param::CacheExecutionMode::kNoGuard, {}),
+                          "Record hoisted IndirectLoad execution failed");
         ss << call_code << std::endl;
         call->skip_api_emit = true;
         // 提升点结束本子树的充分条件：evaluator 同时产出最终结果（单 gather 与 L2 寄存器

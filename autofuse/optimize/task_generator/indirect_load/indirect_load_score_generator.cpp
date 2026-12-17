@@ -68,6 +68,60 @@ bool LowersToStridedSimdFacade(const af::AscNodePtr &candidate_node) {
   return ascgen_utils::indirect_load::PredictSimdAlignmentPadding(candidate_node);
 }
 
+// The strided SIMD facade hangs on 950 when the inner extent of a gathered row is not 32-byte
+// aligned ([57,192]/[57,71] and [57,256]/[57,70] at pitch 2 and 4: warmup synchronization failed;
+// 64 and 72 columns pass and the dense RegisterGather path passes with 71 columns). Keep such
+// shapes on the remaining candidates.
+bool IsStridedSimdCandidateLegal(const af::AscNodePtr &indirect_load) {
+  if (indirect_load == nullptr || !LowersToStridedSimdFacade(indirect_load)) {
+    return true;
+  }
+  const auto output = indirect_load->outputs()[0];
+  // Only the reproduced form is guarded: a pitched-source row gather whose gather axis is the last
+  // axis, where the index and output tiles are as long as the index column count. Broadcast
+  // sources (zero-stride input axes) and inner-axis gathers were not measured and keep their
+  // candidates.
+  const auto input = indirect_load->inputs[0];
+  for (const auto &stride : input.attr.strides) {
+    int64_t stride_value = 0;
+    if (!stride.GetConstValue(stride_value) || stride_value == 0L) {
+      return true;
+    }
+  }
+  const size_t axis_index = GetIndirectLoadAxisIndex(indirect_load);
+  if (axis_index == kIndirectLoadInvalidAxisIndex || axis_index + 1U != output->attr.repeats.size()) {
+    return true;
+  }
+  int64_t columns = 0;
+  if (!output->attr.repeats[axis_index].GetConstValue(columns)) {
+    return true;
+  }
+  const int64_t inner_bytes = columns * static_cast<int64_t>(af::GetSizeByDataType(output->attr.dtype));
+  if (inner_bytes % 32L != 0L) {
+    GELOGI("[IndirectLoad] Reject strided SIMD facade: inner extent %ld bytes is not 32-byte aligned, node[%s].",
+           inner_bytes, indirect_load->GetNamePtr());
+    return false;
+  }
+  return true;
+}
+
+bool IsGatherApiCandidateLegal(const af::AscNodePtr &indirect_load) {
+  // GatherApi 把 uint32 字节偏移原地写回索引 UB（复用已消费的索引缓冲）。索引被多个节点
+  // 共享时（如两个 IndirectLoad 共用同一索引），第二次调用会读到被改写的索引，因此
+  // 该形态下只保留 RegisterGather。
+  if (indirect_load == nullptr) {
+    return false;
+  }
+  const auto index_producer = ascgen_utils::indirect_load::GetInputProducer(indirect_load, 1UL);
+  if (index_producer == nullptr || index_producer->GetOutDataNodesSize() != 1UL) {
+    GELOGI("[IndirectLoad] Reject GatherApi: index producer[%s] has %zu consumers, the in-place index reuse is unsafe.",
+           index_producer == nullptr ? "null" : index_producer->GetNamePtr(),
+           index_producer == nullptr ? 0UL : index_producer->GetOutDataNodesSize());
+    return false;
+  }
+  return true;
+}
+
 // ==================== 统一打分（静态/动态同算法，组/单 gather 同源） ====================
 
 // 在候选图副本上收集（access_info ext attr 由成员各自的分析流水写入，与既有

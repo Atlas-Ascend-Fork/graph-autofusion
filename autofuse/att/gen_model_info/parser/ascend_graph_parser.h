@@ -79,6 +79,8 @@ class AscendGraphParser {
   // direct-GM 流水线节点：仅登记落在 UB 的输出（SIMT post-Reduce 输入，或发射 API 且输出在 UB）
   af::Status ParseDirectGmPipelineOutputs(const af::AscNodePtr &ge_node, const af::AscGraph &graph);
 
+  af::Status ConvertDirectGmNodeInfo(const af::AscNodePtr &ge_node, const af::AscGraph &graph);
+
   void UpdateTensorLocType(const af::AscNodePtr &ge_node, size_t &in_id, TensorPtr &tensor) const;
 
   // 解析node input tensors

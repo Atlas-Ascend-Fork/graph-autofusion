@@ -225,6 +225,27 @@ TEST_F(SpecificParamsCoverageTest, CacheExecutionSurvivesSkippedSpecificPayloadA
   EXPECT_EQ(info_.cache_executions.front().call_loop_axis_id, 9);
 }
 
+TEST_F(SpecificParamsCoverageTest, IndirectLoadPreservesGenericCacheExecutionsAndEmission) {
+  info_.node_type = kIndirectLoad;
+  params_->status = ascir_param::ParamBuildStatus::kSkipped;
+  params_->cache_executions.emplace_back();
+  params_->cache_executions.back().mode = ascir_param::CacheExecutionMode::kNoGuard;
+  params_->cache_executions.back().call_loop_axis_id = 9;
+  ASSERT_EQ(ascir_param::ResetIndirectLoadNodeParams(node_), af::SUCCESS);
+  auto emitted = ascir_param::GetIndirectLoadNodeParams(node_);
+  ASSERT_NE(emitted, nullptr);
+  emitted->owner = "owner";
+
+  ASSERT_EQ(FillSpecificParams(node_, info_), af::SUCCESS);
+  ASSERT_EQ(info_.cache_executions.size(), 1U);
+  EXPECT_EQ(info_.cache_executions.front().call_loop_axis_id, 9);
+  EXPECT_EQ(info_.indirect_load_node_params.owner, "owner");
+  params_->cache_executions.front().call_loop_axis_id = 10;
+  emitted->owner = "other";
+  EXPECT_EQ(info_.cache_executions.front().call_loop_axis_id, 9);
+  EXPECT_EQ(info_.indirect_load_node_params.owner, "owner");
+}
+
 TEST_F(SpecificParamsCoverageTest, CacheExecutionRetainsDistinctCalls) {
   ascir_param::CacheExecutionParams execution;
   execution.mode = ascir_param::CacheExecutionMode::kNoGuard;

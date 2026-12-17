@@ -35,42 +35,68 @@ import sys
 import tempfile
 from pathlib import Path
 
-_SIX_ARG_TILING_RE = re.compile(
-    r'extern "C" int64_t AutofuseTiling\((uint32_t|int64_t) s0, (uint32_t|int64_t) s1'
-)
 
-
-def patch_single_operator_tiling(host_code, rows, cols):
+def patch_dynamic_tiling(host_code, sizes):
     """Return host_impl.cpp with a 4-arg tiling entry when codegen emitted a
-    6-arg ``AutofuseTiling(s0, s1, ...)`` signature.
+    dynamic-shape ``AutofuseTiling(uint32_t <name>, ..., tiling, ...)`` signature.
 
-    Shape arguments may be ``uint32_t`` or ``int64_t`` depending on the
-    generator's SizeVar width. The original 6-arg entry is renamed to
-    ``AutofuseTilingS0S1`` and a 4-arg ``AutofuseTiling`` forwards the
-    requested shape into it. The injection is placed inside the split-host
-    markers so the compiler's host-source splitter accepts it.
+    The original entry is renamed to ``AutofuseTilingSizes`` and a 4-arg
+    ``AutofuseTiling`` forwards the requested runtime sizes (matched by parameter
+    name) into it. The injection is placed inside the split-host markers so the
+    compiler's host-source splitter accepts it.
     """
-    match = _SIX_ARG_TILING_RE.search(host_code)
+    match = re.search(r'extern "C" int64_t AutofuseTiling\(([^)]*)\)\s*\{', host_code)
     if match is None:
         return host_code
-    s0_type, s1_type = match.group(1), match.group(2)
-    renamed = f'extern "C" int64_t AutofuseTilingS0S1({s0_type} s0, {s1_type} s1'
-    host_code = host_code[: match.start()] + renamed + host_code[match.end() :]
+    parameters = [item.strip() for item in match.group(1).split(",")]
+    size_params = []
+    for parameter in parameters:
+        size_match = re.fullmatch(r"(?:uint32_t|int64_t)\s+([A-Za-z_]\w*)", parameter)
+        if size_match is None:
+            break
+        size_params.append(size_match.group(1))
+    if not size_params:
+        return host_code
+    missing = [name for name in size_params if name not in sizes]
+    if missing:
+        raise ValueError(
+            f"runtime sizes missing for dynamic tiling parameters: {missing}"
+        )
+    # The renamed entry carries the size parameter names, e.g. AutofuseTilingS0S1.
+    renamed = "AutofuseTiling" + "".join(name.capitalize() for name in size_params)
+    signature = match.group(0)
+    host_code = host_code.replace(
+        signature, signature.replace("AutofuseTiling(", renamed + "(", 1), 1
+    )
+    forwarded = ", ".join(
+        [
+            *(str(sizes[name]) for name in size_params),
+            "tiling",
+            "workspaceSize",
+            "blockDim",
+            "res_limit",
+        ]
+    )
+    size_args = ", ".join(parameters[: len(size_params)])
     adapter = (
         "struct ResLimit;\n"
-        f'extern "C" int64_t AutofuseTilingS0S1({s0_type} s0, {s1_type} s1, '
+        f'extern "C" int64_t {renamed}({size_args}, '
         "AutofuseTilingData *tiling, uint64_t *workspaceSize, uint32_t *blockDim, "
         "ResLimit *res_limit);\n"
         'extern "C" int64_t AutofuseTiling(AutofuseTilingData *tiling, '
         "uint64_t *workspaceSize, uint32_t *blockDim, ResLimit *res_limit) {\n"
-        f"  return AutofuseTilingS0S1({rows}, {cols}, tiling, workspaceSize, "
-        "blockDim, res_limit);\n"
+        f"  return {renamed}({forwarded});\n"
         "}\n"
     )
     anchor = "struct ResLimit {"
     if anchor not in host_code:
         return host_code
     return host_code.replace(anchor, adapter + anchor, 1)
+
+
+def patch_single_operator_tiling(host_code, rows, cols):
+    """Backward-compatible entry for the two-parameter ``(s0, s1)`` dynamic fixture."""
+    return patch_dynamic_tiling(host_code, {"s0": rows, "s1": cols})
 
 
 def patch_device_kernel(device_code):
@@ -80,9 +106,13 @@ def patch_device_kernel(device_code):
     if unnamed_kernel not in device_code:
         return device_code
     device_code = device_code.replace(unnamed_kernel, named_kernel, 1)
-    launch = "  <<<blockDim, nullptr, stream>>>("
-    named_launch = "  autofuse_kernel<<<blockDim, nullptr, stream>>>("
-    return device_code.replace(launch, named_launch, 1)
+    # Codegen can use nullptr or a dynamic shared-memory byte count.
+    return re.sub(
+        r"(?m)^([ \t]*)(?=<<<blockDim,)",
+        r"\1autofuse_kernel",
+        device_code,
+        count=1,
+    )
 
 
 def resolve_soc_version(profile_path, cli_value):
@@ -107,6 +137,12 @@ def main(argv=None):
     parser.add_argument("--profile", default="")
     parser.add_argument("--graph-name", default="autofuse")
     parser.add_argument("--soc-version", default="")
+    parser.add_argument(
+        "--tiling-size",
+        action="append",
+        default=[],
+        help="NAME=VALUE runtime size of a dynamic tiling parameter",
+    )
     args = parser.parse_args(argv)
     codegen_dir = Path(args.codegen_dir)
     try:
@@ -119,7 +155,11 @@ def main(argv=None):
         logging.error(str(error))
         return 2
     host_code = (codegen_dir / "host_impl.cpp").read_text(encoding="utf-8")
-    host_code = patch_single_operator_tiling(host_code, args.rows, args.cols)
+    sizes = dict(zip(("s0", "s1"), (args.rows, args.cols)))
+    for item in args.tiling_size or []:
+        name, _, value = item.partition("=")
+        sizes[name.strip()] = int(value)
+    host_code = patch_dynamic_tiling(host_code, sizes)
     device_code = patch_device_kernel(
         (codegen_dir / "device_impl.cpp").read_text(encoding="utf-8")
     )
@@ -141,6 +181,12 @@ def main(argv=None):
                 except ImportError:
                     from autofuse import ascendc_compile
                 ascendc_compile.ASCEND_PATH = toolkit
+                try:
+                    from autofuse import ascendc_compile as loaded_ascendc_compile
+
+                    loaded_ascendc_compile.ASCEND_PATH = toolkit
+                except ImportError:
+                    pass
             jit_compile(
                 (codegen_dir / "tiling.h").read_text(encoding="utf-8"),
                 host_code,

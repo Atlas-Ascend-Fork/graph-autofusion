@@ -1,0 +1,9 @@
+id,family,split,template,result,tiling_case,rows,columns,index_rows,index_columns,axis,dtype,index_dtype,seed,distribution,graph_mode,aiv_budget
+bag_train_128_50_c2,bag_train_128_50,train,default,,,11734,128,128,50,0,float32,int32,911,uniform,embedding_bag,2
+bag_train_128_50_c4,bag_train_128_50,train,default,,,11734,128,128,50,0,float32,int32,911,uniform,embedding_bag,4
+bag_train_96_32_c2,bag_train_96_32,train,default,,,4096,128,96,32,0,float32,int32,915,uniform,embedding_bag,2
+bag_train_96_32_c4,bag_train_96_32,train,default,,,4096,128,96,32,0,float32,int32,915,uniform,embedding_bag,4
+bag_holdout_81_49_c8,bag_holdout_81_49,holdout,default,,,6144,128,81,49,0,float32,int32,921,uniform,embedding_bag,8
+bag_holdout_81_49_c16,bag_holdout_81_49,holdout,default,,,6144,128,81,49,0,float32,int32,921,uniform,embedding_bag,16
+bag_holdout_143_65_c8,bag_holdout_143_65,holdout,default,,,8192,128,143,65,0,float32,int32,925,uniform,embedding_bag,8
+bag_holdout_143_65_c16,bag_holdout_143_65,holdout,default,,,8192,128,143,65,0,float32,int32,925,uniform,embedding_bag,16

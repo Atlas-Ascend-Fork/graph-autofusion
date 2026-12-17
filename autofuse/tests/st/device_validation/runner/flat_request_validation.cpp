@@ -11,6 +11,7 @@
 #include "flat_request_validation.h"
 
 #include <limits>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -153,9 +154,10 @@ bool AbiMetadataCountsMatch(const nlohmann::json &json, const nlohmann::json &me
 }
 
 bool AbiAritySupported(const std::string &abi, const nlohmann::json &json) {
+  // Keep this set in sync with KernelModule::LaunchLegacy and python/abi.py.
   if (abi == "AutofuseLaunch" &&
-      (json.at("input_count").get<int32_t>() < 1 || json.at("input_count").get<int32_t>() > 3 ||
-       json.at("output_count").get<int32_t>() != 1))
+      (std::set<std::pair<int32_t, int32_t>>{{1, 1}, {2, 1}, {3, 1}, {2, 2}}.count(
+           {json.at("input_count").get<int32_t>(), json.at("output_count").get<int32_t>()}) == 0U))
     return false;
   return true;
 }

@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "case_id": "indirect_load",
+  "graph_name": "indirect_load_bench",
+  "inputs": [
+    {"shape": [32, 64], "dtype": "float16"},
+    {"shape": [32, 32], "dtype": "int32"}
+  ],
+  "outputs": [{"shape": [32, 32], "dtype": "float16"}],
+  "verification": {"functional": true, "precision": true, "atol": 0, "rtol": 0},
+  "performance": {
+    "required": true,
+    "profiler": true,
+    "metric": "device_kernel_duration",
+    "warmup_count": 0,
+    "kernel_count": 1,
+    "profiler_available": true
+  },
+  "support_matrix": [{
+    "case_id": "indirect_load",
+    "backend": "ascendc_real_device",
+    "soc": "ascend950",
+    "compile": "required",
+    "functional": "required",
+    "precision": "required",
+    "performance": "required",
+    "dtypes": ["float16", "int32"],
+    "input_dtypes": ["float16", "int32"],
+    "output_dtypes": ["float16"],
+    "shapes": [[32, 64], [32, 32]]
+  }],
+  "variants": {
+    "fused": {"codegen_entry": "input_ascir.py", "graph": "autofuse_kernel"}
+  }
+}

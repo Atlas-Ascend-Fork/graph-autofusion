@@ -3088,6 +3088,30 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SimdAcceptsStridedInputPath) {
   }
 }
 
+TEST(IndirectLoadScheduleCaseGeneratorTest, RejectsStridedSimdFacadeForUnalignedInnerExtent) {
+  // The strided facade hangs on 950 when the gathered row length in bytes is not 32-byte aligned.
+  size_t aligned_candidates = 0U;
+  for (const int64_t columns : {16L, 17L}) {
+    auto graph = BuildExpandedMultiInputGraph(false, 2L, columns);
+    SetStridedInputPath(graph);
+    optimize::IndirectLoadScheduleCaseGenerator generator;
+    std::vector<af::AscGraph> graphs;
+    std::vector<std::string> score_functions;
+    ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS) << columns;
+    const auto simd = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimd);
+    if (columns == 16L) {
+      // 16 float columns are 64 bytes: the strided facade is legal.
+      EXPECT_NE(simd, graphs.end()) << columns;
+      aligned_candidates = graphs.size();
+    } else {
+      // 17 float columns are 68 bytes: every SIMD candidate is dropped, the rest remain.
+      EXPECT_EQ(simd, graphs.end()) << columns;
+      EXPECT_LT(graphs.size(), aligned_candidates) << columns;
+      EXPECT_FALSE(graphs.empty()) << columns;
+    }
+  }
+}
+
 TEST(IndirectLoadScheduleCaseGeneratorTest, StoresTemplateAxesWithoutOverwritingSchedAxis) {
   auto graphs = GenerateIndirectLoadCases(2);
   const auto simd_iter = FindGeneratedGraphByTemplate(graphs, ascir::TemplateId::kIndirectLoadSimd);
@@ -6597,30 +6621,23 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherHeterogeneousMembersRejec
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherDenseHeterogeneousFallsBackToCommonSimd) {
-  // [L5 混模板下线·回落共模板] dense index + 单边 SIMT 结构否决：member0（fp16，
-  // index 链含非法外部消费者 → 共模板 SIMT 不可行）、member1（fp16 dense 双合法）。
-  // mixed 下线后候选池：共模板 SIMD×2 + SK 共 3 个（无 MIXED）——结构异构由共模板
-  // 承接（member0 以 SIMD 发射），SK 兜底保留。
+  // The first index buffer is also read by Abs, so GatherApi cannot rewrite it in place.
+  // The common RegisterGather candidate and SK remain legal with mixed disabled.
   DualGatherGraphOptions options;
   options.first_index_illegal_consumer = true;
-  auto graph = BuildDualIndirectLoadGraph(options);
-  optimize::IndirectLoadScheduleCaseGenerator generator;
-  std::vector<af::AscGraph> graphs;
-  std::vector<std::string> score_functions;
-  ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
-  ASSERT_EQ(graphs.size(), 3UL);
-  // 候选序：共 SIMD（kDefault）→ 共 SIMD（kGatherApi）→ SK。
-  for (size_t index = 0UL; index < 2UL; ++index) {
-    const auto il0 = graphs[index].FindNode("dual_indirect_load0");
-    const auto il1 = graphs[index].FindNode("dual_indirect_load1");
-    ASSERT_NE(il0, nullptr);
-    ASSERT_NE(il1, nullptr);
-    EXPECT_EQ(ascir::GetTemplateIdOrDefault(*il0), ascir::TemplateId::kIndirectLoadSimd);
-    EXPECT_EQ(ascir::GetTemplateIdOrDefault(*il1), ascir::TemplateId::kIndirectLoadSimd);
+  const auto graphs = GenerateDualGatherCases(options);
+  ASSERT_EQ(graphs.size(), 2UL);
+  for (const auto *name : {"dual_indirect_load0", "dual_indirect_load1"}) {
+    const auto simd = graphs.front().FindNode(name);
+    const auto sk = graphs.back().FindNode(name);
+    ASSERT_NE(simd, nullptr);
+    ASSERT_NE(sk, nullptr);
+    EXPECT_EQ(ascir::GetTemplateIdOrDefault(*simd), ascir::TemplateId::kIndirectLoadSimd);
+    EXPECT_EQ(ascir::GetTemplateIdOrDefault(*sk), ascir::TemplateId::kIndirectLoadSK);
+    ascgen_utils::indirect_load::Implementation implementation;
+    ASSERT_EQ(ascgen_utils::indirect_load::GetImplementation(simd, implementation), af::SUCCESS);
+    EXPECT_EQ(implementation, ascgen_utils::indirect_load::Implementation::kDefault);
   }
-  const auto sk_il0 = graphs[2].FindNode("dual_indirect_load0");
-  ASSERT_NE(sk_il0, nullptr);
-  EXPECT_EQ(ascir::GetTemplateIdOrDefault(*sk_il0), ascir::TemplateId::kIndirectLoadSK);
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, SimtFusedRegisterDemandWidthAwareBoundaries) {

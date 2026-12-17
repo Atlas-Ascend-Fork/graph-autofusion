@@ -66,10 +66,11 @@ Status KernelModule::Load(const std::filesystem::path &path, const AbiSpec &abi)
     void *legacy = loader_->Symbol(handle_, abi.launch.c_str());
     if (legacy != nullptr &&
         ((abi.input_count == 1 && abi.output_count == 1) || (abi.input_count == 2 && abi.output_count == 1) ||
-         (abi.input_count == 3 && abi.output_count == 1))) {
+         (abi.input_count == 3 && abi.output_count == 1) || (abi.input_count == 2 && abi.output_count == 2))) {
       launch_legacy_1_1_ = reinterpret_cast<AutofuseLaunchLegacy1In1OutFunc>(legacy);
       launch_legacy_2_1_ = reinterpret_cast<AutofuseLaunchLegacy2In1OutFunc>(legacy);
       launch_legacy_3_1_ = reinterpret_cast<AutofuseLaunchLegacy3In1OutFunc>(legacy);
+      launch_legacy_2_2_ = reinterpret_cast<AutofuseLaunchLegacy2In2OutFunc>(legacy);
       legacy_input_count_ = abi.input_count;
       legacy_output_count_ = abi.output_count;
       launch_abi_ = LaunchAbiKind::kLegacy;
@@ -92,6 +93,7 @@ Status KernelModule::Unload() {
   launch_legacy_1_1_ = nullptr;
   launch_legacy_2_1_ = nullptr;
   launch_legacy_3_1_ = nullptr;
+  launch_legacy_2_2_ = nullptr;
   legacy_input_count_ = legacy_output_count_ = 0;
   launch_abi_ = LaunchAbiKind::kNone;
   return status;
@@ -121,7 +123,7 @@ Status KernelModule::Launch(AclRuntime *runtime, uint32_t block_dim, void *strea
 bool KernelModule::ValidLaunchRequest(AclRuntime *runtime, void *stream, void *tiling_data, int32_t input_count,
                                       int32_t output_count, void **inputs, void **outputs) const {
   if (launch_v2_ == nullptr && launch_legacy_1_1_ == nullptr && launch_legacy_2_1_ == nullptr &&
-      launch_legacy_3_1_ == nullptr)
+      launch_legacy_3_1_ == nullptr && launch_legacy_2_2_ == nullptr)
     return false;
   if (runtime == nullptr || !runtime->initialized() || stream == nullptr || stream != runtime->stream()) return false;
   if (tiling_data == nullptr || input_count < 0 || output_count < 0 || input_count > kMaxLaunchTensorCount ||
@@ -148,6 +150,9 @@ Status KernelModule::LaunchLegacy(uint32_t block_dim, void *stream, void **input
   int64_t result = 1;
   if (input_count == 1) {
     result = launch_legacy_1_1_(block_dim, stream, inputs[0], outputs[0], workspace, tiling_data);
+  } else if (input_count == 2 && output_count == 2) {
+    result =
+        launch_legacy_2_2_(block_dim, stream, inputs[0], inputs[1], outputs[0], outputs[1], workspace, tiling_data);
   } else if (input_count == 2) {
     result = launch_legacy_2_1_(block_dim, stream, inputs[0], inputs[1], outputs[0], workspace, tiling_data);
   } else if (input_count == 3) {

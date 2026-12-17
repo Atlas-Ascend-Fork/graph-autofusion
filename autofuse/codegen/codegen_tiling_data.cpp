@@ -916,7 +916,16 @@ void codegen::TilingData::AppendConstGenSceneBody(std::stringstream &global_pre_
   } else if (IsCubeFusedScheduled(fused_schedule_result)) {
     const_gen_ss << GenCVConstTilingData(tiling_data_struct_name, is_inductor_scene);
   } else {
-    const_gen_ss << "  auto ret = AutofuseTilingWithConfig(config_file, &" << tiling_data_struct_name;
+    // A dynamic-shape graph takes its frontend shape vars as leading uint32 parameters of
+    // AutofuseTilingWithConfig; the const tiling has no runtime sizes, so zeros keep the entry
+    // consistent with the signature (the runtime tiling carries the real sizes).
+    const_gen_ss << "  auto ret = AutofuseTilingWithConfig(config_file, ";
+    for (const auto &var : GetFrontendShapeVars(fused_schedule_result)) {
+      if (!var.IsConstExpr()) {
+        const_gen_ss << "0U, ";
+      }
+    }
+    const_gen_ss << "&" << tiling_data_struct_name;
     if (is_inductor_scene) {
       const_gen_ss << ", &workspace_size, &block_dim, nullptr);" << std::endl;
     } else {

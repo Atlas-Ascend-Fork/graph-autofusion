@@ -75,6 +75,8 @@ bool IsEmbeddingFastPathCapable(const TemplateCase &template_case,
                                 const ascgen_utils::indirect_load::IndirectLoadAccessInfo &access_info);
 
 bool LowersToStridedSimdFacade(const af::AscNodePtr &candidate_node);
+bool IsStridedSimdCandidateLegal(const af::AscNodePtr &indirect_load);
+bool IsGatherApiCandidateLegal(const af::AscNodePtr &indirect_load);
 
 std::string GenerateGroupScoreFunc(const GroupCandidateForm form, const TemplateCase &template_case,
                                    const GroupAccessStats &stats, const af::AscNodePtr &candidate_node,

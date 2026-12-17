@@ -19,6 +19,7 @@
 #include "high_perf_tiling_code_gen_impl.h"
 #include "tiling_code_gen_impl.h"
 #include "cache/operator_level_cache_gen.h"
+#include "generator/solver_pass_gen/solver_pass_manager.h"
 #undef private
 #undef protected
 #include "generator_utils/tilingdata_gen_utils.h"
@@ -105,6 +106,42 @@ class MockTilingCodeGenerator : public TilingCodeGenerator {
 };
 
 class GeneratorUT : public testing::Test {};
+
+TEST(GeneratorUT, UnsupportedIndirectLoadKeepsCoreSearchDisabled) {
+  auto model = CreateModelInfo();
+  model.has_indirect_load = true;
+  model.supports_model_tuning = false;
+  // Unsupported node semantics retain the legacy solver gate.
+  SolverPassManager manager(ArgsManager(model), {0U, ""}, "TilingData");
+  manager.SetHighPerfTiling(true);
+  const auto code = manager.GenAxesReorderFunc("", true).first;
+  const std::string args = ", true, false, false))";
+  EXPECT_NE(code.find(args), std::string::npos);
+}
+
+TEST(GeneratorUT, ScheduleSelectionDoesNotUseExperimentalIndirectLoadComparison) {
+  TilingCodeGenConfig config{};
+  config.type = TilingImplType::AXES_REORDER;
+  config.high_precision = true;
+  config.force_schedule_result = -1;
+  auto simt = CreateModelInfo();
+  simt.schedule_group_ident = {0U, 0U, 0U};
+  simt.objects[PipeType::AIV_VEC] = CreateExpr(100);
+  simt.perf_breakdowns.push_back({"IndirectLoad SIMT identity gather", {}});
+  auto simd = simt;
+  simd.schedule_group_ident.impl_graph_id = 1U;
+  simd.perf_breakdowns.clear();
+  TilingModelInfo models{simt, simd};
+  ScoreFuncs scores;
+  scores[kModelInfoLevel::K_SCHEDULE_RESULT_LEVEL][0U][0U] = "score";
+  MockHighPerfTilingCodeGenImpl gen_impl("test", config, models, scores, false);
+  std::map<size_t, std::map<size_t, std::pair<std::string, std::string>>> groups{{0U, {{0U, {"group0", "group0"}}}},
+                                                                                 {1U, {{0U, {"group1", "group1"}}}}};
+  ASSERT_EQ(gen_impl.GenGetAllSchedulesResults(groups, true), af::SUCCESS);
+  const auto code = gen_impl.tiling_func_.GetOutputStr();
+  EXPECT_NE(code.find("kScheduleResultFunctions[index]"), std::string::npos);
+  EXPECT_EQ(code.find("model_probe_seed"), std::string::npos);
+}
 
 TEST(GeneratorUT, RejectsFailedSourceAndHeaderStreams) {
   TilingModelInfo models(1);
