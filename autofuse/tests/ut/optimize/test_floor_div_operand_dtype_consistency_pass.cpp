@@ -13,8 +13,12 @@
 #include <string>
 
 #include "asc_graph_builder.h"
+#include "ascendc_ir.h"
+#include "graph/ascendc_ir/ascendc_ir_core/improve_precision_cast.h"
 #include "common/platform_context.h"
+#include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "optimize/graph_pass/floor_div_operand_dtype_consistency_pass.h"
+#include "optimize/pre_process/improve_precision.h"
 
 using namespace ge;
 using namespace af::testing;
@@ -368,5 +372,110 @@ TEST_F(TestFloorDivOperandDtypeConsistencyPass, UpcastCastNamedAfterOtherNodeIsN
   ExpectSingleDataEdge(graph, "Cast_load1_7", "abs0");
   ExpectUnaryNodeDtype(graph, "exp0", DT_FLOAT, DT_FLOAT);
   EXPECT_EQ(graph.FindNode(kUpcastNodeName), nullptr);
+}
+TEST_F(TestFloorDivOperandDtypeConsistencyPass, MarkedCastIsRewritten) {
+  // 带 IR 属性标记的 Cast 一定是精度提升流程插入的，与节点名无关
+  auto graph = AscGraphBuilder("marked_upcast")
+                   .Loops({Sym(4), Sym(8)})
+                   .Data("data0", 0, DT_FLOAT16)
+                   .Load("load0", "data0")
+                   .Cast("upcast_marked/Cast_0", "load0", DT_FLOAT)
+                   .Abs("abs0", "upcast_marked/Cast_0")
+                   .Exp("exp0", "abs0")
+                   .Data("scalar", 1, {kOne, kOne}, {kZero, kZero}, DT_FLOAT16)
+                   .Load("load1", "scalar", {kOne, kOne}, {kZero, kZero})
+                   .Cast("cast1", "load1", DT_FLOAT)
+                   .Broadcast("brc0", "cast1", {0, 1})
+                   .FloorDiv("floordiv0", "brc0", "exp0")
+                   .Store("store0", "floordiv0")
+                   .Output("output0", "store0", 0, DT_FLOAT)
+                   .Build();
+  af::MarkImprovePrecisionCast(graph.FindNode("upcast_marked/Cast_0"));
+
+  ASSERT_EQ(RunPass(graph), SUCCESS);
+
+  EXPECT_EQ(graph.FindNode("upcast_marked/Cast_0"), nullptr);
+  ExpectSingleDataEdge(graph, "load0", "abs0");
+  ExpectSingleDataEdge(graph, "exp0", kUpcastNodeName);
+  ExpectUnaryNodeDtype(graph, "exp0", DT_FLOAT16, DT_FLOAT16);
+}
+
+TEST_F(TestFloorDivOperandDtypeConsistencyPass, MarkerSurvivesGraphSerialization) {
+  // GE 前端插入的 Cast 经 AscGraph 序列化后交给 AF，标记需要随图保留
+  auto graph = AscGraphBuilder("marked_roundtrip")
+                   .Loops({Sym(4), Sym(8)})
+                   .Data("data0", 0, DT_FLOAT16)
+                   .Load("load0", "data0")
+                   .Cast("cast_marked", "load0", DT_FLOAT)
+                   .Data("data1", 1, DT_FLOAT16)
+                   .Load("load1", "data1")
+                   .Cast("cast_plain", "load1", DT_FLOAT)
+                   .FloorDiv("floordiv0", "cast_marked", "cast_plain")
+                   .Store("store0", "floordiv0")
+                   .Output("output0", "store0", 0, DT_FLOAT)
+                   .Build();
+  af::MarkImprovePrecisionCast(graph.FindNode("cast_marked"));
+  std::string serialized;
+  ASSERT_EQ(af::AscGraphUtils::SerializeToReadable(graph, serialized), af::SUCCESS);
+  AscGraph deserialized("marked_roundtrip_copy");
+  ASSERT_EQ(af::AscGraphUtils::DeserializeFromReadable(serialized, deserialized), af::SUCCESS);
+
+  EXPECT_TRUE(af::IsImprovePrecisionCast(deserialized.FindNode("cast_marked")));
+  EXPECT_FALSE(af::IsImprovePrecisionCast(deserialized.FindNode("cast_plain")));
+}
+
+TEST_F(TestFloorDivOperandDtypeConsistencyPass, ImprovePrecisionMarksInsertedCast) {
+  auto graph = AscGraphBuilder("improve_precision_marks_cast")
+                   .Loops({Sym(4), Sym(8)})
+                   .Data("data0", 0, DT_FLOAT16)
+                   .Load("load0", "data0")
+                   .Abs("abs0", "load0")
+                   .Exp("exp0", "abs0")
+                   .Store("store0", "exp0")
+                   .Output("output0", "store0", 0, DT_FLOAT16)
+                   .Build();
+
+  ASSERT_EQ(af::pre_process::ImprovePrecisionForAscGraph(graph), af::SUCCESS);
+
+  size_t cast_count = 0U;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (node->GetType() != "Cast") {
+      continue;
+    }
+    cast_count++;
+    EXPECT_TRUE(af::IsImprovePrecisionCast(node)) << node->GetName();
+  }
+  EXPECT_GT(cast_count, 0U);
+}
+TEST_F(TestFloorDivOperandDtypeConsistencyPass, ChainWithoutUpcastCastIsNotRewritten) {
+  // 计算链上没有升精度 Cast：Broadcast 直接把 fp16 的 Load 结果标成 fp32，链上没有可识别的升精度 Cast
+  auto graph = AscGraphBuilder("chain_without_upcast")
+                   .Loops({Sym(4), Sym(8)})
+                   .Data("data0", 0, {kOne, Sym(8)}, {kZero, kOne}, DT_FLOAT16)
+                   .Load("load0", "data0", {kOne, Sym(8)}, {kZero, kOne})
+                   .Broadcast("brc1", "load0", {0})
+                   .Abs("abs0", "brc1")
+                   .Data("scalar", 1, {kOne, kOne}, {kZero, kZero}, DT_FLOAT16)
+                   .Load("load1", "scalar", {kOne, kOne}, {kZero, kZero})
+                   .Cast("cast1", "load1", DT_FLOAT)
+                   .Broadcast("brc0", "cast1", {0, 1})
+                   .FloorDiv("floordiv0", "brc0", "abs0")
+                   .Store("store0", "floordiv0")
+                   .Output("output0", "store0", 0, DT_FLOAT)
+                   .Build();
+  graph.FindNode("brc1")->outputs[0].attr.dtype = DT_FLOAT;
+  graph.FindNode("abs0")->outputs[0].attr.dtype = DT_FLOAT;
+
+  ASSERT_EQ(RunPass(graph), SUCCESS);
+
+  ExpectSingleDataEdge(graph, "load0", "brc1");
+  ExpectSingleDataEdge(graph, "brc1", "abs0");
+  ExpectUnaryNodeDtype(graph, "abs0", DT_FLOAT, DT_FLOAT);
+  EXPECT_EQ(graph.FindNode(kUpcastNodeName), nullptr);
+}
+
+TEST_F(TestFloorDivOperandDtypeConsistencyPass, MarkerHelpersTolerateNullNode) {
+  ASSERT_NO_FATAL_FAILURE(af::MarkImprovePrecisionCast(nullptr));
+  EXPECT_FALSE(af::IsImprovePrecisionCast(nullptr));
 }
 }  // namespace af

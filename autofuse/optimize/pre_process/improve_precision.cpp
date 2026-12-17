@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "graph/ascendc_ir/ascendc_ir_core/improve_precision_cast.h"
 #include "ascir_ops.h"
 #include "schedule_utils.h"
 #include "graph_properties_cache.h"
@@ -482,7 +483,10 @@ NodePtr BuildCastNode(AscGraph &asc_graph, const NodePtr &ref_node) {
   cast_op_desc->AppendIrOutput("y", af::kIrOutputRequired);
   auto op = std::make_shared<af::Operator>(OpDescUtils::CreateOperatorFromOpDesc(cast_op_desc));
   GE_ASSERT_NOTNULL(op);
-  return asc_graph.AddNode(*op);
+  const auto cast_node = std::dynamic_pointer_cast<af::AscNode>(asc_graph.AddNode(*op));
+  GE_ASSERT_NOTNULL(cast_node);
+  MarkImprovePrecisionCast(cast_node);
+  return cast_node;
 }
 
 Status WireCastBeforeInput(AscGraph &asc_graph, const NodePtr &target, NodePtr &cast_node, int32_t input_idx) {

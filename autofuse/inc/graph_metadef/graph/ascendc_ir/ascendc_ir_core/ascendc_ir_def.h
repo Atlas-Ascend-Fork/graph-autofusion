@@ -282,6 +282,15 @@ class AscIrAttrDefBase {
     return af::GRAPH_SUCCESS;
   }
   template <typename T>
+  graphStatus SetAttrValue(const std::string &attr_name, const T &attr_value) {
+    auto *const v = attr_store_.GetOrCreateAnyValue(attr_name);
+    if (v == nullptr) {
+      GELOGW("Attr %s create failed.", attr_name.c_str());
+      return af::GRAPH_FAILED;
+    }
+    return v->SetValue(attr_value);
+  }
+  template <typename T>
   T *DownCastTo() {
     // 子类没有成员，所以可以这样搞
     static_assert(std::is_base_of<AscIrAttrDefBase, T>::value, "Template parameter must be derived from IrAttrDefBase");
