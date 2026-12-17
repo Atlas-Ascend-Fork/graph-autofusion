@@ -733,7 +733,7 @@ param_base[{dynamic_extra_param_offset + 1}], param_base[{dynamic_extra_param_of
         if result.returncode != 0:
             CommonUtility.print_compile_log(
                 "",
-                f"The binary {binary_file} of {self.kernel_name} decode .text Error: {result.stderr}",
+                f"Failed to read section headers from {binary_file} for kernel {self.kernel_name}: {result.stderr}",
                 AscendCLogLevel.LOG_WARNING,
             )
             return 0
