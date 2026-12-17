@@ -28,6 +28,7 @@
 #include <fstream>
 #include <utility>
 #include <cstring>
+#include <cstdio>
 
 #include "sk_node.h"
 #include "sk_log.h"
@@ -1646,8 +1647,73 @@ Json SuperKernelDefaultNodeToJson(const SuperKernelDefaultNode *node) {
 // Kernel Binary Dump Functions
 // ============================================================================
 
+namespace {
+constexpr size_t K_MAX_DUMP_FILE_NAME_BYTES = 255;
+std::string HashDumpName(const std::string &name) {
+  constexpr uint64_t fnvOffsetBasis = 14695981039346656037ULL;
+  constexpr uint64_t fnvPrime = 1099511628211ULL;
+  uint64_t hash = fnvOffsetBasis;
+  for (unsigned char byte : name) {
+    hash ^= byte;
+    hash *= fnvPrime;
+  }
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string result(16, '0');
+  for (size_t position = result.size(); position > 0; --position) {
+    result[position - 1] = digits[hash & 0xfU];
+    hash >>= 4U;
+  }
+  return result;
+}
+
+std::string EscapeDumpMappingName(const std::string &name) {
+  std::string escaped;
+  for (char ch : name) {
+    switch (ch) {
+      case '\\':
+        escaped += "\\\\";
+        break;
+      case '\t':
+        escaped += "\\t";
+        break;
+      case '\n':
+        escaped += "\\n";
+        break;
+      case '\r':
+        escaped += "\\r";
+        break;
+      default:
+        escaped += ch;
+        break;
+    }
+  }
+  return escaped;
+}
+
+bool WriteDumpMapping(const std::string &kernelBinsDir, const std::map<std::string, std::string> &entries) {
+  const std::string path = kernelBinsDir + "/bin_map.txt";
+  const std::string temporaryPath = path + ".tmp";
+  std::ofstream outFile(temporaryPath, std::ios::trunc);
+  if (!outFile.is_open()) {
+    SK_LOGW("Failed to open kernel name mapping: %s", temporaryPath.c_str());
+    return false;
+  }
+  for (const auto &entry : entries) {
+    outFile << entry.first << '\t' << EscapeDumpMappingName(entry.second) << '\n';
+  }
+  outFile.close();
+  if (outFile.fail() || std::rename(temporaryPath.c_str(), path.c_str()) != 0) {
+    SK_LOGW("Failed to write kernel name mapping: %s", path.c_str());
+    (void)std::remove(temporaryPath.c_str());
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
 // Forward declarations
-static uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir);
+static bool DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir,
+                                    uint32_t &kernelCount);
 static uint32_t DumpSkEntryBinary(const std::string &kernelBinsDir);
 
 bool DumpKernelBinaries(const SuperKernelGraph &graph, const std::string &binPath) {
@@ -1667,7 +1733,11 @@ bool DumpKernelBinaries(const SuperKernelGraph &graph, const std::string &binPat
   }
 
   // Dump kernel binaries and SK entry binary
-  uint32_t kernelCount = DumpKernelBinariesToDir(graph, kernelBinsDir);
+  uint32_t kernelCount = 0;
+  if (!DumpKernelBinariesToDir(graph, kernelBinsDir, kernelCount)) {
+    SK_LOGE("Failed to dump kernel binaries or write mapping in directory: %s", kernelBinsDir.c_str());
+    return false;
+  }
   kernelCount += DumpSkEntryBinary(kernelBinsDir);
 
   SK_LOGI("Successfully dumped %u kernel binaries to directory: %s", kernelCount, kernelBinsDir.c_str());
@@ -1680,7 +1750,8 @@ bool DumpKernelBinaries(const SuperKernelGraph &graph, const std::string &binPat
  * @param kernelBinsDir Output directory path
  * @return true if dumped successfully, false otherwise
  */
-bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &kernelBinsDir) {
+bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &kernelBinsDir,
+                            std::map<std::string, std::string> &mappingEntries) {
   // Get binary buffer from runtime
   void *binHostAddr = nullptr;
   uint32_t binHostSize = 0;
@@ -1705,7 +1776,20 @@ bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &ke
   std::string kernelName = SanitizePathComponent(kernelInfo.funcName);
   std::ostringstream addrOss;
   addrOss << "0x" << std::hex << std::uppercase << codeSegmentAddr;
-  std::string oFilePath = kernelBinsDir + "/" + kernelName + "_" + addrOss.str() + ".o";
+  std::string fileName = kernelName + "_" + addrOss.str() + ".o";
+  std::string originalFileName;
+  std::string mappingKey;
+  if (fileName.size() > K_MAX_DUMP_FILE_NAME_BYTES) {
+    originalFileName = kernelInfo.funcName + "_" + addrOss.str() + ".o";
+    mappingKey = HashDumpName(originalFileName);
+    const auto existing = mappingEntries.find(mappingKey);
+    if (existing != mappingEntries.end() && existing->second != originalFileName) {
+      SK_LOGW("Kernel binary dump hash collision for %s", mappingKey.c_str());
+      return false;
+    }
+    fileName = mappingKey + ".o";
+  }
+  std::string oFilePath = kernelBinsDir + "/" + fileName;
 
   // Write binary to file
   std::ofstream outFile(oFilePath, std::ios::binary);
@@ -1721,14 +1805,19 @@ bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &ke
     return false;
   }
 
+  if (!mappingKey.empty()) {
+    mappingEntries.emplace(mappingKey, originalFileName);
+  }
   SK_LOGI("Dumped kernel binary: %s, size=%u bytes, codeSegAddr=%lu", oFilePath.c_str(), binHostSize, codeSegmentAddr);
   return true;
 }
 
-uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir) {
+static bool DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir,
+                                    uint32_t &kernelCount) {
   // Track unique binaries (deduplicate by binHdl address)
   std::unordered_set<uint64_t> seenBinHdls;
-  uint32_t kernelCount = 0;
+  std::map<std::string, std::string> mappingEntries;
+  bool allDumpsSucceeded = true;
 
   std::vector<uint64_t> sortedNodeIds = graph.GetSortedNodeIds();
   for (uint64_t nodeId : sortedNodeIds) {
@@ -1753,11 +1842,13 @@ uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::strin
     }
     seenBinHdls.insert(binHdl);
 
-    if (DumpSingleKernelBinary(kernelInfo, kernelBinsDir)) {
+    if (DumpSingleKernelBinary(kernelInfo, kernelBinsDir, mappingEntries)) {
       kernelCount++;
+    } else {
+      allDumpsSucceeded = false;
     }
   }
-  return kernelCount;
+  return WriteDumpMapping(kernelBinsDir, mappingEntries) && allDumpsSucceeded;
 }
 
 uint32_t DumpSkEntryBinary(const std::string &kernelBinsDir) {

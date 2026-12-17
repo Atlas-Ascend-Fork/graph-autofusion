@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -670,6 +671,8 @@ class SuperKernelDefaultNode : public SuperKernelBaseNode {
 // Kernel binary dump function
 class SuperKernelGraph;
 bool DumpKernelBinaries(const SuperKernelGraph &graph, const std::string &binPath);
+bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &kernelBinsDir,
+                            std::map<std::string, std::string> &mappingEntries);
 
 // Get bind map for a binary handle
 const SkBindMap &GetSkBindMap(aclrtBinHandle binHdl);

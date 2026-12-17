@@ -13,6 +13,9 @@
 #include <memory>
 #include <cstring>
 #include <cstdio>
+#include <cerrno>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <tuple>
@@ -80,7 +83,6 @@ struct JudgeTaskKernelInfo {
 };
 
 extern bool GetScopeKernelInfo(aclmdlRIKernelTaskParams params, const void *devArgs, JudgeTaskKernelInfo *info);
-extern bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &kernelBinsDir);
 aclError FakeAclrtGetFunctionNameFailure(aclrtFuncHandle funcHandle, uint32_t maxLen, char *name);
 
 TEST_F(SkNodeTest, GetScopeKernelInfo_GetFunctionName_Failed) {
@@ -337,6 +339,12 @@ aclError FakeAclrtBinaryGetDevAddressForNodeDump(aclrtBinHandle binHdl, void **d
     return ACL_ERROR_INVALID_PARAM;
   }
   *devAddr = reinterpret_cast<void *>(0xABC000);
+  *devSize = 0x1000;
+  return ACL_SUCCESS;
+}
+
+aclError FakeAclrtBinaryGetDevAddressFromHandleForNodeDump(aclrtBinHandle binHdl, void **devAddr, size_t *devSize) {
+  *devAddr = reinterpret_cast<void *>(binHdl);
   *devSize = 0x1000;
   return ACL_SUCCESS;
 }
@@ -1129,20 +1137,22 @@ TEST_F(SkNodeTest, DumpSingleKernelBinary_CoversSuccessAndFailurePaths) {
   KernelInfos kernelInfo;
   kernelInfo.binHdl = reinterpret_cast<aclrtBinHandle>(0x7000);
   kernelInfo.funcName = "kernel/name:with*chars";
+  std::map<std::string, std::string> mappingEntries;
 
   MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferFailureForNodeDump));
-  EXPECT_FALSE(DumpSingleKernelBinary(kernelInfo, MakeTmpDir("bin_fail")));
+  EXPECT_FALSE(DumpSingleKernelBinary(kernelInfo, MakeTmpDir("bin_fail"), mappingEntries));
   GlobalMockObject::verify();
 
   MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForNodeDump));
   MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressFailureForNodeDump));
-  EXPECT_FALSE(DumpSingleKernelBinary(kernelInfo, MakeTmpDir("dev_fail")));
+  EXPECT_FALSE(DumpSingleKernelBinary(kernelInfo, MakeTmpDir("dev_fail"), mappingEntries));
   GlobalMockObject::verify();
 
   std::string outDir = MakeTmpDir("bin_success");
   MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForNodeDump));
   MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressForNodeDump));
-  EXPECT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir));
+  EXPECT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
+  EXPECT_TRUE(mappingEntries.empty());
 }
 
 TEST_F(SkNodeTest, DumpKernelBinaries_EnabledDumpsKernelAndEntryBinary) {
@@ -1159,6 +1169,114 @@ TEST_F(SkNodeTest, DumpKernelBinaries_EnabledDumpsKernelAndEntryBinary) {
   MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressForNodeDump));
 
   EXPECT_TRUE(DumpKernelBinaries(graph, MakeTmpDir("dump_graph")));
+}
+
+TEST_F(SkNodeTest, DumpKernelBinaries_LongNamesUseStableHashesAndMapping) {
+  SuperKernelGraph graph;
+  const std::string longNameA(250, 'a');
+  const std::string longNameB(250, 'b');
+  auto addNode = [&graph](uint64_t nodeId, uintptr_t binHandle, const std::string &name) {
+    auto node = std::make_unique<SuperKernelKernelNode>(nullptr, ACL_MODEL_RI_TASK_KERNEL, 0, 0, 0, INVALID_TASK_ID);
+    node->SetNodeId(nodeId);
+    node->SetNodeType(SkNodeType::NODE_KERNEL);
+    node->nodeInfos.kernelInfos.binHdl = reinterpret_cast<aclrtBinHandle>(binHandle);
+    node->nodeInfos.kernelInfos.funcName = name;
+    graph.graphMap[nodeId] = std::move(node);
+  };
+  addNode(30, 0x8002, longNameB);
+  addNode(10, 0x8000, "short_kernel");
+  addNode(20, 0x8001, longNameA);
+  addNode(40, 0x8001, "duplicate_binary");
+
+  sk::logger::FileLogger::Instance().SetEnabled(true);
+  MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForNodeDump));
+  MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressForNodeDump));
+
+  const std::string firstDir = MakeTmpDir("long_names_first");
+  ASSERT_TRUE(DumpKernelBinaries(graph, firstDir));
+  const std::string binDir = firstDir + "/bin_files/";
+  EXPECT_EQ(access((binDir + "short_kernel_0xABC000.o").c_str(), F_OK), 0);
+  EXPECT_EQ(access((binDir + "4441a8ebcefac777.o").c_str(), F_OK), 0);
+  EXPECT_EQ(access((binDir + "020800408825aee5.o").c_str(), F_OK), 0);
+  EXPECT_NE(access((binDir + "0000.o").c_str(), F_OK), 0);
+  std::ifstream binary(binDir + "4441a8ebcefac777.o", std::ios::binary);
+  ASSERT_TRUE(binary.is_open());
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(binary), std::istreambuf_iterator<char>()),
+            std::string("node-binary", sizeof("node-binary")));
+  std::ifstream mapping(binDir + "bin_map.txt");
+  ASSERT_TRUE(mapping.is_open());
+  std::string line;
+  ASSERT_TRUE(static_cast<bool>(std::getline(mapping, line)));
+  EXPECT_EQ(line, "020800408825aee5\t" + longNameB + "_0xABC000.o");
+  ASSERT_TRUE(static_cast<bool>(std::getline(mapping, line)));
+  EXPECT_EQ(line, "4441a8ebcefac777\t" + longNameA + "_0xABC000.o");
+  EXPECT_FALSE(static_cast<bool>(std::getline(mapping, line)));
+
+  const std::string secondDir = MakeTmpDir("long_names_second");
+  graph.graphMap[20]->nodeInfos.kernelInfos.funcName = longNameB;
+  graph.graphMap[30]->nodeInfos.kernelInfos.funcName = longNameA;
+  ASSERT_TRUE(DumpKernelBinaries(graph, secondDir));
+  EXPECT_EQ(access((secondDir + "/bin_files/4441a8ebcefac777.o").c_str(), F_OK), 0);
+  EXPECT_EQ(access((secondDir + "/bin_files/020800408825aee5.o").c_str(), F_OK), 0);
+}
+
+TEST_F(SkNodeTest, DumpSingleKernelBinary_FileNameBoundariesAndHashCollision) {
+  KernelInfos kernelInfo;
+  kernelInfo.binHdl = reinterpret_cast<aclrtBinHandle>(0x7001);
+  std::map<std::string, std::string> mappingEntries;
+  const std::string outDir = MakeTmpDir("dump_boundaries");
+
+  MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForNodeDump));
+  MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressForNodeDump));
+
+  kernelInfo.funcName = std::string(255 - std::string("_0xABC000.o").size(), 's');
+  ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
+  EXPECT_TRUE(mappingEntries.empty());
+  EXPECT_EQ(access((outDir + "/" + kernelInfo.funcName + "_0xABC000.o").c_str(), F_OK), 0);
+
+  kernelInfo.funcName.push_back('s');
+  const std::string mappingKey = "4823892f4859053f";
+  ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
+  EXPECT_EQ(access((outDir + "/" + mappingKey + ".o").c_str(), F_OK), 0);
+  EXPECT_EQ(mappingEntries.at(mappingKey), kernelInfo.funcName + "_0xABC000.o");
+  ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
+  EXPECT_EQ(mappingEntries.size(), 1U);
+
+  mappingEntries[mappingKey] = "another_kernel_0xABC000.o";
+  const std::string collisionDir = MakeTmpDir("hash_collision");
+  EXPECT_FALSE(DumpSingleKernelBinary(kernelInfo, collisionDir, mappingEntries));
+  EXPECT_NE(access((collisionDir + "/" + mappingKey + ".o").c_str(), F_OK), 0);
+  EXPECT_EQ(mappingEntries.at(mappingKey), "another_kernel_0xABC000.o");
+}
+
+TEST_F(SkNodeTest, DumpSingleKernelBinary_SameNameDifferentAddressesUseDifferentHashes) {
+  KernelInfos kernelInfo;
+  kernelInfo.funcName = std::string(250, 'a');
+  kernelInfo.binHdl = reinterpret_cast<aclrtBinHandle>(0xABC000);
+  std::map<std::string, std::string> mappingEntries;
+  const std::string outDir = MakeTmpDir("hash_addresses");
+  MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForNodeDump));
+  MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressFromHandleForNodeDump));
+
+  ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
+  kernelInfo.binHdl = reinterpret_cast<aclrtBinHandle>(0xABC001);
+  ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
+  EXPECT_EQ(mappingEntries.size(), 2U);
+  EXPECT_EQ(mappingEntries.at("4441a8ebcefac777"), kernelInfo.funcName + "_0xABC000.o");
+  EXPECT_EQ(mappingEntries.at("4cddf1ebd3d7e6d0"), kernelInfo.funcName + "_0xABC001.o");
+  EXPECT_EQ(access((outDir + "/4441a8ebcefac777.o").c_str(), F_OK), 0);
+  EXPECT_EQ(access((outDir + "/4cddf1ebd3d7e6d0.o").c_str(), F_OK), 0);
+}
+
+TEST_F(SkNodeTest, DumpKernelBinaries_MappingWriteFailureIsReported) {
+  SuperKernelGraph graph;
+  sk::logger::FileLogger::Instance().SetEnabled(true);
+  const std::string outDir = MakeTmpDir("mapping_failure");
+  const std::string binDir = outDir + "/bin_files";
+  ASSERT_TRUE(mkdir(binDir.c_str(), 0755) == 0 || errno == EEXIST);
+  ASSERT_TRUE(mkdir((binDir + "/bin_map.txt.tmp").c_str(), 0755) == 0 || errno == EEXIST);
+
+  EXPECT_FALSE(DumpKernelBinaries(graph, outDir));
 }
 
 TEST_F(SkNodeTest, MemoryNodeInitNode_NullOriginTask_ReturnsFalse) {
@@ -2735,7 +2853,9 @@ TEST_F(SkNodeTest, DumpSingleKernelBinaryReportsBufferedWriteFailure) {
   MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressForNodeDump));
   KernelInfos info;
   info.funcName = "write_full";
-  EXPECT_FALSE(DumpSingleKernelBinary(info, dir));
+  std::map<std::string, std::string> mappingEntries;
+  EXPECT_FALSE(DumpSingleKernelBinary(info, dir, mappingEntries));
+  EXPECT_TRUE(mappingEntries.empty());
   unlink(path.c_str());
   rmdir(dir.c_str());
 }
