@@ -4182,6 +4182,41 @@ TEST_F(TestOptimizerV2, AutofuseBackendSpecTest) {
   EXPECT_FALSE(spec_5102->is_default_enabled);
 }
 
+TEST_F(TestOptimizerV2, PlatformV2LocalMemorySizeFollowsPlatformUbSize) {
+  ge::PlatformInfo platform_info{"9201", 64, 385024, 0};
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  PlatformV2 platform(false);
+  auto spec = platform.GetBackendSpec();
+  ASSERT_NE(spec, nullptr);
+  EXPECT_EQ(spec->set_local_memory_size, 344064U);
+
+  platform_info = ge::PlatformInfo{"3510", 48, 253952, 0};
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  spec = platform.GetBackendSpec();
+  ASSERT_NE(spec, nullptr);
+  EXPECT_EQ(spec->set_local_memory_size, 212992U);
+}
+
+TEST_F(TestOptimizerV2, PlatformV2LocalMemorySizeFollowsUbSizeOverride) {
+  ge::PlatformContext::GetInstance().SetUbSizeOverride(262144);
+  PlatformV2 platform(false);
+  auto spec = platform.GetBackendSpec();
+  ASSERT_NE(spec, nullptr);
+  EXPECT_EQ(spec->set_local_memory_size, 221184U);
+
+  ge::PlatformContext::GetInstance().SetUbSizeOverride(2048);
+  spec = platform.GetBackendSpec();
+  ASSERT_NE(spec, nullptr);
+  EXPECT_EQ(spec->set_local_memory_size, 212992U);
+}
+
+TEST_F(TestOptimizerV2, PlatformV2LocalMemorySizeFallsBackToLegacyA5) {
+  PlatformV2 platform(false);
+  auto spec = platform.GetBackendSpec();
+  ASSERT_NE(spec, nullptr);
+  EXPECT_EQ(spec->set_local_memory_size, 212992U);
+}
+
 TEST_F(TestOptimizerV2, TestNddmaReAlignVectorizedStrides) {
   af::AscGraph graph("test");
   auto s0 = graph.CreateSizeVar(128);
