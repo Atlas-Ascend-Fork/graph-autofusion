@@ -604,8 +604,8 @@ bool InitKernelResolvedFuncs(KernelInfos &kernelInfos) {
     return false;
   }
   if (aicItor != bindMap.end() && aivItor != bindMap.end() && aicItor->second.cap != aivItor->second.cap) {
-    SK_LOGW("Invalid sk bind map for kernel %s, cap is inconsistent: AIC=%lu, AIV=%lu",
-            kernelInfos.funcName.c_str(), aicItor->second.cap, aivItor->second.cap);
+    SK_LOGW("Invalid sk bind map for kernel %s, cap is inconsistent: AIC=%lu, AIV=%lu", kernelInfos.funcName.c_str(),
+            aicItor->second.cap, aivItor->second.cap);
     kernelInfos.bindmapFailReason = BindmapFailReason::BINDMAP_CAP_INCONSISTENT;
     return false;
   }

@@ -529,8 +529,10 @@ bool SkTaskBuilder::ExtractSyncRelationsFromGraph(const std::vector<SkTaskDesc> 
 bool SkTaskBuilder::ValidateGraphRelations(const std::vector<SkTaskDesc> &tasks, const SkTaskContext &context,
                                            bool allowExternalDependencies) const {
   if (context.nodeIdToIndex.size() != tasks.size() || context.indexToNodeId.size() != tasks.size()) {
-    SK_LOGE("ValidateGraphRelations failed: task index is not built for taskCount=%zu, nodeIdToIndexSize=%zu, "
-            "indexToNodeIdSize=%zu", tasks.size(), context.nodeIdToIndex.size(), context.indexToNodeId.size());
+    SK_LOGE(
+        "ValidateGraphRelations failed: task index is not built for taskCount=%zu, nodeIdToIndexSize=%zu, "
+        "indexToNodeIdSize=%zu",
+        tasks.size(), context.nodeIdToIndex.size(), context.indexToNodeId.size());
     return false;
   }
   for (size_t sourceIndex = 0; sourceIndex < tasks.size(); ++sourceIndex) {
@@ -1390,9 +1392,11 @@ bool SkTaskBuilder::AddFuncTask(SkTask &task, const SkKernelDesc &kernel, const 
     return false;
   }
   if (taskIndex > std::numeric_limits<uint32_t>::max() || numBlocks > std::numeric_limits<uint8_t>::max()) {
-    SK_LOGE("AddFuncTask failed: task index or block count overflow, taskIndex=%zu, numBlocks=%u, "
-            "maxTaskIndex=%u, maxNumBlocks=%u", taskIndex, numBlocks, std::numeric_limits<uint32_t>::max(),
-            static_cast<unsigned>(std::numeric_limits<uint8_t>::max()));
+    SK_LOGE(
+        "AddFuncTask failed: task index or block count overflow, taskIndex=%zu, numBlocks=%u, "
+        "maxTaskIndex=%u, maxNumBlocks=%u",
+        taskIndex, numBlocks, std::numeric_limits<uint32_t>::max(),
+        static_cast<unsigned>(std::numeric_limits<uint8_t>::max()));
     return false;
   }
   TaskInfo &info = queue->taskInfos[queue->taskCnt];
@@ -1456,10 +1460,12 @@ bool SkTaskBuilder::DispatchFuncTask(SkTask &skTaskCube, SkTask &skTaskVec, cons
   const auto queueType = task.queueType;
   const auto binCount = input.config.splitBinCount;
   if (task.kind != SkTaskKind::KERNEL || kernel == nullptr) {
-    SK_LOGE("DispatchFuncTask failed: invalid FUNC/PRELOAD task, nodeIndex=%zu, kind=%s(%u), "
-            "taskType=%s(%u), kernelIsNull=%d, reason=%s", nodeIndex, to_string(task.kind),
-            static_cast<unsigned>(task.kind), to_string(taskType), static_cast<unsigned>(taskType), kernel == nullptr,
-            task.kind != SkTaskKind::KERNEL ? "unsupported kind" : "kernel is null");
+    SK_LOGE(
+        "DispatchFuncTask failed: invalid FUNC/PRELOAD task, nodeIndex=%zu, kind=%s(%u), "
+        "taskType=%s(%u), kernelIsNull=%d, reason=%s",
+        nodeIndex, to_string(task.kind), static_cast<unsigned>(task.kind), to_string(taskType),
+        static_cast<unsigned>(taskType), kernel == nullptr,
+        task.kind != SkTaskKind::KERNEL ? "unsupported kind" : "kernel is null");
     return false;
   }
   const uint32_t cubeNum = UsesAic(queueType) ? GetTaskNumBlocks(*kernel, SkQueueType::AIC, input.coreSpec) : 0;
