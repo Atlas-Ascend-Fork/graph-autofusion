@@ -562,16 +562,32 @@ def modify_json_file(json_file, host_so, is_cross_compile_flag=False):
     lib.GetTilingDataSize.restype = ctypes.c_size_t
 
     # 调用函数
-    data["opParaSize"] = int(lib.GetTilingDataSize())
-    CommonUtility.print_compile_log(
-        "",
-        f"{kernenl_file_name} tiling size: {data['opParaSize']} bytes",
-        AscendCLogLevel.LOG_INFO,
-    )
+    tiling_data_size = int(lib.GetTilingDataSize())
     # 自动融合 workspace 默认只有一个
-    data["workspace"]["num"] = int(1)
+    workspace_num = 1
+    data["workspace"]["num"] = workspace_num
     data["workspace"]["size"] = list([-1])
     data["workspace"]["type"] = list([0])
+    # GE 开启 memcheck（如 op_debug_config=oom）时会在 tiling 数据按 8 字节对齐后
+    # 追加每个输入/输出/workspace 对应的 int64 大小信息（DFX info），以及
+    # dfx(atomicIndex) 槽位。kernel JSON 的 parameters 已按 input/output/workspace 排布
+    # （末尾含 workspace 占位），与 GE ConstructDfxInfo 追加的 args_size_vec 数量一致，
+    # 不能再额外加 workspace_num。opParaSize 作为 tiling+DFX 缓冲区容量，需要预留
+    # 对齐 padding、atomicIndex 槽位和 DFX 参数大小空间，与 asc_op_compile_base 的
+    # opParaSize 公式保持一致；非 oom 场景仅需为 atomicIndex 预留 8 字节。
+    aligned_tiling_size = (tiling_data_size + 8 - 1) // 8 * 8
+    dfx_arg_count = len(data.get("parameters") or [])
+    op_debug_config = get_current_build_config("tir.op_debug_config") or ""
+    if "oom" in op_debug_config:
+        data["opParaSize"] = aligned_tiling_size + 8 + dfx_arg_count * 8
+    else:
+        data["opParaSize"] = tiling_data_size + 8
+    CommonUtility.print_compile_log(
+        "",
+        f"{kernenl_file_name} tiling size: {tiling_data_size} bytes, "
+        f"opParaSize: {data['opParaSize']} bytes",
+        AscendCLogLevel.LOG_INFO,
+    )
     with open(json_file, "w") as f:
         json.dump(data, f, indent=4)
 

@@ -163,7 +163,7 @@ def _stub_asc_common_modules(original_modules):
     _stub_module(
         original_modules,
         "asc_op_compile_base.common.buildcfg",
-        get_current_build_config=lambda: {},
+        get_current_build_config=lambda *args, **kwargs: {},
     )
     _stub_module(original_modules, "asc_op_compile_base.common.utils")
     _stub_module(
