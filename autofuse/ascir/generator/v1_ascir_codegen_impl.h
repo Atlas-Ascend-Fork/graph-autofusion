@@ -1966,6 +1966,9 @@ class PowAscIrCodegenImpl : public AscIrCodegen {
   std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "adv_api/math/power.h",
+        "basic_api/kernel_operator_common_intf.h",
+        "basic_api/kernel_operator_vec_binary_intf.h",
+        "basic_api/kernel_operator_vec_cmpsel_intf.h",
         "basic_api/kernel_operator_vec_duplicate_intf.h",
     };
   }
