@@ -178,7 +178,8 @@ target_include_directories({kernel_name} PRIVATE
     {extra_includes}
 )
 target_link_libraries({kernel_name}
-    c_sec ascendalog platform error_manager tiling_api graph_base register
+    # tiling_api 是静态库， 须先于 platform 等共享库， 避免 --as-needed 丢弃platform
+    tiling_api c_sec ascendalog platform error_manager graph_base register
     {extra_links}
 )
 """

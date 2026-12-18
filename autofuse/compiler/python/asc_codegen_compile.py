@@ -370,8 +370,8 @@ def generate_cmake_lists(host_ctx, cross_info=None, slim_export=None):
     # 非交叉编译场景保持link graph_base不变
     graph_lib = "graph" if is_cross_compile_flag else "graph_base"
     source += (
-        f"target_link_libraries({kernel_name} PRIVATE c_sec ascendalog platform error_manager"
-        f" tiling_api {graph_lib} register)\n"
+        f"target_link_libraries({kernel_name} PRIVATE tiling_api c_sec ascendalog platform "
+        f"error_manager {graph_lib} register)\n"
     )
     if not is_static_shape and is_cube:
         source += f"target_link_libraries({kernel_name} PRIVATE opp_registry)\n"
