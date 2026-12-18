@@ -13,7 +13,6 @@
 #include "pre_process/scalar_broadcast_insert.h"
 #include "ascgen_log.h"
 #include "ascir_ops.h"
-#include "graph/utils/graph_utils.h"
 #include "optimize/graph_pass/pass_utils.h"
 
 namespace af {
@@ -72,8 +71,9 @@ bool IsReluEpilogueStore(const AscNodePtr &node) {
   return output != nullptr && output->GetType() == Output::Type;
 }
 
-bool MatchReluEpilogue(const AscNodePtr &cube, size_t cast_count, AscNodePtr &relu, std::vector<AscNodePtr> &casts) {
+bool MatchReluEpilogue(const AscNodePtr &cube, size_t cast_count) {
   using namespace af::ascir_op;
+  bool has_relu = false;
   const af::DataType cube_dtype = cube->outputs[0].attr.dtype;
   auto current_dtype = cube_dtype;
   auto node = GetSingleConsumer(cube);
@@ -83,33 +83,22 @@ bool MatchReluEpilogue(const AscNodePtr &cube, size_t cast_count, AscNodePtr &re
     if (!IsReluEpilogueNode(cube, node)) {
       return false;
     }
-    if (type == Relu::Type && relu == nullptr && dtype == current_dtype) {
-      relu = node;
+    if (type == Relu::Type && !has_relu && dtype == current_dtype) {
+      has_relu = true;
     } else if (type == Cast::Type && cast_count > 0U) {
-      if (!IsReluEpilogueCast(current_dtype, dtype, cube_dtype, relu != nullptr)) {
+      if (!IsReluEpilogueCast(current_dtype, dtype, cube_dtype, has_relu)) {
         return false;
       }
       current_dtype = dtype;
-      casts.emplace_back(node);
       --cast_count;
     } else {
       return false;
     }
   }
-  if (node == nullptr || relu == nullptr || cast_count != 0U || current_dtype != cube_dtype ||
-      !HasSameLayout(cube, node)) {
+  if (node == nullptr || !has_relu || cast_count != 0U || current_dtype != cube_dtype || !HasSameLayout(cube, node)) {
     return false;
   }
   return IsReluEpilogueStore(node);
-}
-
-Status UpdateInputDesc(const AscNodePtr &node) {
-  const auto src = node->GetInDataAnchor(0)->GetPeerOutAnchor();
-  GE_ASSERT_NOTNULL(src);
-  const auto src_node = src->GetOwnerNode();
-  GE_ASSERT_NOTNULL(src_node);
-  GE_ASSERT_GRAPH_SUCCESS(node->GetOpDesc()->UpdateInputDesc(0, src_node->GetOpDesc()->GetOutputDesc(src->GetIdx())));
-  return af::SUCCESS;
 }
 
 bool FindReluEpilogueCube(AscGraph &graph, AscNodePtr &cube, size_t &cast_count) {
@@ -138,12 +127,10 @@ Status OptimizeMatMulReluFixpipe(AscGraph &graph) {
   using namespace af::ascir_op;
   AscNodePtr cube;
   size_t cast_count = 0;
-  AscNodePtr relu;
-  std::vector<AscNodePtr> casts;
-  if (!FindReluEpilogueCube(graph, cube, cast_count) || !MatchReluEpilogue(cube, cast_count, relu, casts)) {
+  if (!FindReluEpilogueCube(graph, cube, cast_count) || !MatchReluEpilogue(cube, cast_count)) {
     return af::SUCCESS;
   }
-  // Keep the vector ReLU for tilings that do not support native Fixpipe activation.
+  // Keep ReLU and its casts for the vector fallback until the native tiling key is known.
   if (!(MarkRelu<MatMul, MatMul::AscMatMulIrAttrDef>(cube) ||
         MarkRelu<MatMulBias, MatMulBias::AscMatMulBiasIrAttrDef>(cube) ||
         MarkRelu<BatchMatMul, BatchMatMul::AscBatchMatMulIrAttrDef>(cube) ||
@@ -151,20 +138,6 @@ Status OptimizeMatMulReluFixpipe(AscGraph &graph) {
     return af::SUCCESS;
   }
   GE_ASSERT_TRUE(af::AttrUtils::SetBool(cube->GetOpDesc(), kInductorFixpipeReluAttr, true));
-  const DataType cube_dtype = cube->outputs[0].attr.dtype;
-  // The Vector ReLU fallback supports FP16 and FP32. Keep the conversion for BF16.
-  if (cube_dtype != ge::DT_FLOAT16 && cube_dtype != ge::DT_FLOAT) {
-    return af::SUCCESS;
-  }
-  for (const auto &cast : casts) {
-    GE_ASSERT_GRAPH_SUCCESS(GraphUtils::IsolateNodeOneIO(cast));
-    GE_ASSERT_GRAPH_SUCCESS(GraphUtils::RemoveNodeWithoutRelink(cast->GetOwnerComputeGraph(), cast));
-  }
-  relu->outputs[0].attr.dtype = cube_dtype;
-  GE_ASSERT_SUCCESS(UpdateInputDesc(relu));
-  GE_ASSERT_SUCCESS(UpdateInputDesc(GetSingleConsumer(relu)));
-  GELOGI("Inductor graph %s marked MatMul ReLU for Fixpipe and removed %zu casts.", graph.GetName().c_str(),
-         casts.size());
   return af::SUCCESS;
 }
 }  // namespace
@@ -175,13 +148,8 @@ af::Status PreProcess::Run(af::AscGraph &asc_graph) {
 
   GE_CHK_STATUS_RET(ImprovePrecisionForAscGraph(asc_graph), "Failed to improve precision in graph %s",
                     asc_graph.GetName().c_str());
-  // Schedule runs before the launch path is selected. Keep the casts for the rtLaunch vector fallback
-  // until codegen_bin can emit the Fixpipe ReLU kernel and tiling branches.
-  constexpr bool kEnableInductorFixpipeRelu = false;
-  if (kEnableInductorFixpipeRelu) {
-    GE_CHK_STATUS_RET(OptimizeMatMulReluFixpipe(asc_graph), "Failed to optimize MatMul ReLU in graph %s",
-                      asc_graph.GetName().c_str());
-  }
+  GE_CHK_STATUS_RET(OptimizeMatMulReluFixpipe(asc_graph), "Failed to optimize MatMul ReLU in graph %s",
+                    asc_graph.GetName().c_str());
 
   GE_CHK_STATUS_RET(InsertBroadcastAfterScalarForAscGraph(asc_graph), "Insert broadcast after scalar failed");
   // 后续预处理步骤在此追加

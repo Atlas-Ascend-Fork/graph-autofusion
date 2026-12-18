@@ -498,7 +498,8 @@ std::string Codegen::GenerateTilingData(const ascir::FusedScheduledResult &fused
   const auto io_num = fused_schedule_result.input_nodes.size() + fused_schedule_result.output_nodes.size();
   if (!is_inductor && io_num < kMaxUnfoldedIoNum && FindFixpipeReluCube(fused_schedule_result, false).impl != nullptr) {
     ss << "#define GE_CV_FIXPIPE_GRAPH 1\n";
-    if (CvBasicMatMulNeedsVectorRelu(fused_schedule_result)) {
+    bool is_batch = false;
+    if (CvBasicMatMulNeedsVectorRelu(fused_schedule_result, is_batch)) {
       ss << "#define GE_CV_BASIC_MM_VECTOR_RELU 1\n";
     }
   }
@@ -607,11 +608,7 @@ Status Codegen::GenerateKernel(const ascir::FusedScheduledResult &fused_schedule
          fused_schedule_result.input_nodes.size(), fused_schedule_result.output_nodes.size(),
          static_cast<int32_t>(use_list_tensor));
   std::stringstream ss;
-  std::string kernel_task_type = GetKernelTaskType(fused_schedule_result);
-  if (is_inductor && FindBmmInputView(fused_schedule_result) != nullptr) {
-    // A native BMM may need the existing AIV input materialization prologue.
-    kernel_task_type = kKernelTaskTypeMixAICOneTwo;
-  }
+  std::string kernel_task_type = GetKernelTaskType(fused_schedule_result, is_inductor);
   ss << Kernel::IncludeAndDefines(fused_schedule_result, kernel_task_type, use_list_tensor, is_inductor);
   GE_CHK_STATUS_RET(
       Kernel::GenKernelFuncByTilingKey(fused_schedule_result, ss, use_list_tensor, config, kernel_task_type),

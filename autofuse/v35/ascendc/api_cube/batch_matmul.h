@@ -157,6 +157,11 @@ __global__ __aicore__ void batch_mat_mul_v3(
 {
   __gm__ uint8_t *user = GetUserWorkspace(workspaceGM);
 
+#ifdef CV_RELU_FIXPIP_MODE
+  constexpr uint64_t activation = OP_TYPE_RELU_VALUE;
+#else
+  constexpr uint64_t activation = 0;
+#endif
   constexpr bool aTran = (BATCH_A_TRANS == 1);
   constexpr bool bTran = (BATCH_B_TRANS == 1);
 
@@ -193,7 +198,7 @@ __global__ __aicore__ void batch_mat_mul_v3(
                        BATCH_ITER_MODEL == MAT_MUL_FOR_BATCH) {
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3BasicTilingData, tilingData, tilingGM);
     MatmulV3Advanced::MatMulActKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor, 0,
-                                      OP_TYPE_RELU_VALUE>(
+                                      !AscendC::Std::is_same_v<DTYPE_X1, float> ? OP_TYPE_RELU_VALUE : 0>(
 #ifdef CV_UB_FUSION
         aGM, bGM, biasGM, cGM, workspaceGM, tilingData.matMulTilingData, param, tilingData.batchDimAll);
 #else
@@ -221,12 +226,15 @@ __global__ __aicore__ void batch_mat_mul_v3(
 #else
         aGM, bGM, biasGM, cGM, workspaceGM, tilingData.matMulTilingData, tilingData.batchDimAll);
 #endif
-  } else if constexpr (BATCH_API_LEVEL == MAT_MUL_BASIC_LEVEL && BMODEL == MAT_MUL_BASIC &&
-                       BATCH_FULL_LOAD == MAT_MUL_NO_FULL_LOAD && BATCH_L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY &&
+  } else if constexpr ((BATCH_API_LEVEL == MAT_MUL_BASIC_LEVEL ||
+                        (activation != 0 && BATCH_API_LEVEL == MAT_MUL_TENSOR_LEVEL)) &&
+                       BMODEL == MAT_MUL_BASIC && BATCH_FULL_LOAD == MAT_MUL_NO_FULL_LOAD &&
+                       BATCH_L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY &&
                        BATCH_ITER_MODEL == MAT_MUL_ITER_BATCH_SINGLE_BIAS) {
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3IterBatchBasicTilingData, tilingData, tilingGM);
-    BatchMatMulActIterBatchKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor>(
-        aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
+    BatchMatMulActIterBatchKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
+                                  MatMulL0C2Out::ON_THE_FLY, activation>(aGM, bGM, biasGM, cGM, workspaceGM,
+                                                                         tilingData);
   } else if constexpr (BATCH_API_LEVEL == MAT_MUL_BASIC_LEVEL && BMODEL == MAT_MUL_STREAM_K &&
                        BATCH_FULL_LOAD == MAT_MUL_NO_FULL_LOAD && BATCH_L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY &&
                        BATCH_ITER_MODEL == MAT_MUL_FOR_BATCH) {
@@ -258,8 +266,8 @@ __global__ __aicore__ void batch_mat_mul_v3(
                        BATCH_FULL_LOAD == MAT_MUL_NO_FULL_LOAD && BATCH_L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY &&
                        BATCH_ITER_MODEL == MAT_MUL_MERGE_BATCH) {
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3MergeBatchBasicTilingData, tilingData, tilingGM);
-    BatchMatMulActMergeBatchKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor>(
-        aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
+    BatchMatMulActMergeBatchKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, aLayout, bLayout, layout::RowMajor,
+                                   activation>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData);
   } else if constexpr (BATCH_API_LEVEL == MAT_MUL_BASIC_LEVEL && BMODEL == MAT_MUL_BASIC &&
                        BATCH_FULL_LOAD == MAT_MUL_NO_FULL_LOAD && BATCH_L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY &&
                        BATCH_ITER_MODEL == MAT_MUL_BATCH_MATMUL_TO_MUL && IsSameType<DTYPE_X1, DTYPE_Y>::value) {
@@ -306,14 +314,9 @@ __global__ __aicore__ void batch_mat_mul_v3(
     } else
 #endif
     {
-#ifdef CV_RELU_FIXPIP_MODE
-      constexpr uint64_t tensor_relu = OP_TYPE_RELU_VALUE;
-#else
-      constexpr uint64_t tensor_relu = 0;
-#endif
       MatmulV3Advanced::BatchMatMulTensorCommonKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
                                                       layoutC, BMODEL, BATCH_FULL_LOAD, BATCH_L0C2OUT_MODEL,
-                                                      tensor_relu>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData, 0);
+                                                      activation>(aGM, bGM, biasGM, cGM, workspaceGM, tilingData, 0);
     }
 #endif
   }

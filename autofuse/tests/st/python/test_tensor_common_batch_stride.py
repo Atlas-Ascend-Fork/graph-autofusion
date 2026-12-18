@@ -163,7 +163,7 @@ template <int FullLoad> void Run(int kind, uint64_t stride) {
         using DTYPE_X1 = float; using DTYPE_X2 = float; using DTYPE_Y = float; using DTYPE_BIAS = float;
         using layoutA = int; using layoutB = int; using layoutC = int;
         constexpr int BMODEL = 0, BATCH_FULL_LOAD = FullLoad, BATCH_L0C2OUT_MODEL = 0;
-        constexpr uint64_t tensor_relu = 0, OP_TYPE_RELU_VALUE = 0;
+        constexpr uint64_t activation = 0, OP_TYPE_RELU_VALUE = 0;
         GM_ADDR aGM = nullptr, bGM = nullptr, biasGM = nullptr, cGM = nullptr, workspaceGM = nullptr;
         auto &tilingData = t;
         BMM_ENTRY

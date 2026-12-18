@@ -125,7 +125,9 @@ def test_non_mixed_compile_keeps_original_limits(module, monkeypatch, is_cube):
         lambda *args, **kwargs: received.append(kwargs["params"]),
     )
     module.asc_graph_compile(temp_dir="unused", params=params)
-    assert received == [params]
+    assert len(received) == 1
+    assert received[0]["schedule_results"] is params["schedule_results"]
+    assert received[0].get("cv_requires_mixed", False) is False
     assert received[0]["vector_core_num"] == 7
 
 
@@ -196,6 +198,52 @@ def test_native_selection_keeps_independent_limits(module, aic, aiv, expected):
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("common_only", [False, True])
+def test_dynamic_compile_selects_available_kernel_entry(
+    module, monkeypatch, tmp_path, common_only
+):
+    class Schedule:
+        get_name = staticmethod(lambda: "dynamic_mm")
+        get_input_num = staticmethod(lambda: 2)
+        get_output_num = staticmethod(lambda: 1)
+        is_cube_type = staticmethod(lambda: True)
+        is_conv_type = staticmethod(lambda: False)
+        get_cube_attributes = staticmethod(lambda: None)
+
+    device = tmp_path / "device" / "cv_common"
+    device.mkdir(parents=True)
+    (device / "dynamic_mm_op_kernel.cpp").write_text("common entry")
+    monkeypatch.setattr(module, "CodeGen", lambda: object())
+    monkeypatch.setattr(module, "is_cross_compile", lambda _: False)
+    monkeypatch.setattr(
+        module,
+        "generate_device_and_host_code",
+        lambda **_: ("" if common_only else "ub entry", {}),
+    )
+    monkeypatch.setattr(module, "is_static_compile", lambda *_: False)
+    monkeypatch.setattr(
+        module, "ascbc_matmul_kernel_dynamic_tiling_pro", lambda *a, **k: None
+    )
+    monkeypatch.setattr(module, "dynamic_shape_compile", lambda *a, **k: None)
+    monkeypatch.setattr(module, "asc_graph_compile_post", lambda *a, **k: None)
+    monkeypatch.setattr(module, "replace_kernel", lambda **k: None)
+    monkeypatch.setattr(module, "timestamp_set", lambda *a, **k: None)
+    captured = []
+    monkeypatch.setattr(
+        module,
+        "ascbc_kernel_compile",
+        lambda *a, **k: (
+            captured.append(k["temp_build_dir"]) or ("kernel.o", "kernel.json")
+        ),
+    )
+    module._asc_graph_compile_impl(
+        ("kernel0",),
+        temp_dir=str(tmp_path),
+        params={"schedule_results": Schedule, "vector_core_num": 7},
+    )
+    assert captured == [str(device if common_only else device.parent)]
 
 
 @pytest.mark.parametrize(

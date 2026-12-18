@@ -1183,7 +1183,7 @@ std::string TilingLib::TilingFuncDefForInductor(const ascir::FusedScheduledResul
   }
   ss << this->GenGetWorkspaceSizeFunc(tiling_data_name, elemwise_schedule_result) << std::endl;
   ss << this->GenTilingFuncForInductor(fused_schedule_result, elemwise_schedule_result, tiling_func_name,
-                                       tiling_data_name, launch_decouple)
+                                       tiling_data_name)
      << std::endl;
   ss << kTilingHeadCceKtTestGuard << std::endl;
   ss << this->ExternFunctionDeclare(elemwise_schedule_result, tiling_data_name) << std::endl;
@@ -1612,9 +1612,9 @@ void TilingLib::AppendCvInductorTailReturnCode(std::stringstream &ss) const {
 }
 
 namespace {
-void AppendInductorFixpipeReluSelection(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
-                                        bool launch_decouple) {
-  const auto fixpipe_cube = launch_decouple ? FixpipeReluCube{} : FindInductorFixpipeReluCube(fused_schedule_result);
+void AppendInductorFixpipeReluSelection(std::stringstream &ss,
+                                        const ascir::FusedScheduledResult &fused_schedule_result) {
+  const auto fixpipe_cube = FindInductorFixpipeReluCube(fused_schedule_result);
   if (fixpipe_cube.impl != nullptr) {
     ss << "  if (is_cv_fixpipe_relu_key(cube_tiling_key)) {\n"
           "    tiling->cv_tiling_data = {};\n"
@@ -1700,7 +1700,7 @@ std::string TilingLib::GenInductorPolicyReserveDeduct(const ascir::FusedSchedule
 
 std::string TilingLib::GenCubeFusionTilingBodyInductor(const ascir::FusedScheduledResult &fused_schedule_result,
                                                        const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                                       const std::string &shape_dim_param, bool launch_decouple) const {
+                                                       const std::string &shape_dim_param) const {
   std::stringstream ss;
   MatMulCubeInfo cube_info;
   uint64_t count = 0U;
@@ -1711,7 +1711,7 @@ std::string TilingLib::GenCubeFusionTilingBodyInductor(const ascir::FusedSchedul
   if (ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
     return ss.str();
   }
-  AppendInductorFixpipeReluSelection(ss, fused_schedule_result, launch_decouple);
+  AppendInductorFixpipeReluSelection(ss, fused_schedule_result);
   ss << GenBmmInputPackSemanticLog(fused_schedule_result);
   AppendInductorCubeVectorInitialization(ss, cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));
 
@@ -1777,11 +1777,12 @@ std::string TilingLib::GenCallCubeTilingForInductor(const ascir::FusedScheduledR
   ss << "using namespace ge::autofuse;" << std::endl;
   AppendCvBaseAlignHelperDefs(ss);
   AppendCvSafetyMixModeHelperDefs(ss, cube_info.is_batch);
-  AppendCvCoreLimitHelperDefs(ss, fused_schedule_result);
+  AppendCvCoreLimitHelperDefs(ss, fused_schedule_result, true);
   AppendCvUbSupportedKeyHelperDef(ss, (!cube_info.is_batch && cube_info.type_size == sizeof(float)) ? "true" : "false",
                                   false, cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));
 
   if (FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr) {
+    ss << "extern \"C\" bool HasCvAicOnlyEntry() { return true; }\n";
     ss << "constexpr bool is_cv_fixpipe_relu_key(int64_t key) { return "
        << GenCvFixpipeReluKeyExpr(fused_schedule_result) << "; }\n";
   }
@@ -1901,8 +1902,7 @@ std::string TilingLib::GenPlainInductorTilingTail(const ascir::FusedScheduledRes
 
 std::string TilingLib::GenTilingFuncForInductor(const ascir::FusedScheduledResult &fused_schedule_result,
                                                 const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                                const std::string func, const std::string tiling,
-                                                bool launch_decouple) const {
+                                                const std::string func, const std::string tiling) const {
   std::stringstream ss;
   codegen::PgoShapeStringStream pgo_shape_dim;
   std::vector<std::string> dynamic_shape_vars;
@@ -1945,7 +1945,7 @@ std::string TilingLib::GenTilingFuncForInductor(const ascir::FusedScheduledResul
 
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
     const auto cube_body = GenCubeFusionTilingBodyInductor(fused_schedule_result, elemwise_schedule_result,
-                                                           pgo_shape_dim.shape_dim_use.str(), launch_decouple);
+                                                           pgo_shape_dim.shape_dim_use.str());
     if (cube_body.empty()) {
       throw TilingArtifactError("Cube tiling body generation failed");
     }

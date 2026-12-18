@@ -4544,6 +4544,11 @@ TEST_F(TestCodegenTiling, InductorFixpipBmmViewMaterializesBeforeNativeCall) {
   ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
   ASSERT_TRUE(ascgen_utils::IsJustCubeFixpip(fused));
   ASSERT_NE(codegen::FindBmmInputView(fused), nullptr);
+  EXPECT_EQ(codegen::GetKernelTaskType(fused), ascgen_utils::kKernelTaskTypeAICOnly);
+  EXPECT_EQ(codegen::GetKernelTaskType(fused, true), ascgen_utils::kKernelTaskTypeMixAICOneTwo);
+  std::stringstream budget_helpers;
+  codegen::AppendCvCoreLimitHelperDefs(budget_helpers, fused, true);
+  EXPECT_NE(budget_helpers.str().find("aiv_limit / kCvTaskRatio"), std::string::npos);
   codegen::Codegen generator(codegen::CodegenOptions{});
   codegen::CodegenResult result;
   ASSERT_EQ(generator.GenerateForInductor(fused, result), af::SUCCESS);
@@ -8685,6 +8690,10 @@ void SetScheduledMatmulHasRelu(const std::vector<ascir::ScheduleGroup> &groups) 
           auto attr = node->attr.ir_attr->DownCastTo<af::ascir_op::MatMul::AscMatMulIrAttrDef>();
           ASSERT_NE(attr, nullptr);
           ASSERT_EQ(attr->SetHas_relu(1), af::SUCCESS);
+        } else if (node->GetType() == af::ascir_op::BatchMatMul::Type) {
+          auto attr = node->attr.ir_attr->DownCastTo<af::ascir_op::BatchMatMul::AscBatchMatMulIrAttrDef>();
+          ASSERT_NE(attr, nullptr);
+          ASSERT_EQ(attr->SetHas_relu(1), af::SUCCESS);
         }
       }
     }
@@ -8789,6 +8798,7 @@ TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallba
   codegen::CodegenResult unmarked;
   ASSERT_EQ(codegen.GenerateForInductor(fused, unmarked), af::SUCCESS);
   EXPECT_EQ(unmarked.tiling.find("is_cv_fixpipe_relu_key"), std::string::npos);
+  EXPECT_NE(unmarked.tiling.find("return false; }(result.tiling_key)"), std::string::npos);
 
   // Emulate the marker in the scheduled Common graph to test the codegen contract.
   for (auto &result : fused.node_idx_to_scheduled_results.front()) {
@@ -8802,36 +8812,59 @@ TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallba
 
   codegen::CodegenResult marked;
   ASSERT_EQ(codegen.GenerateForInductor(fused, marked), af::SUCCESS);
+  EXPECT_NE(marked.tiling.find("return " + codegen::GenCvFixpipeReluKeyExpr(fused) + "; }(result.tiling_key)"),
+            std::string::npos);
+  EXPECT_NE(marked.tiling.find("if (!native_aic_only && !is_cv_safety_aiv_only_mode(result.tiling_key))"),
+            std::string::npos);
   EXPECT_NE(marked.tiling.find("if (is_cv_fixpipe_relu_key(cube_tiling_key))"), std::string::npos);
   EXPECT_NE(marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
+  EXPECT_NE(marked.tiling.find("HasCvAicOnlyEntry"), std::string::npos);
+  const auto entries = codegen::Kernel::GenCvDispatchEntryForInductor(fused, codegen::GetKernelTaskType(fused), false);
+  EXPECT_NE(entries.find("_cube("), std::string::npos);
+  EXPECT_NE(entries.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);"), std::string::npos);
   EXPECT_NE(marked.kernel.find("if constexpr (FUSION_MODE == 2)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("if constexpr (MIX_MODE == 2)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("_DISPATCH_MATMUL(2, 1, 0, 0, MatMulV3BasicTilingData);"), std::string::npos);
   ASSERT_NO_FATAL_FAILURE(ExpectFixpipeSemanticRecord(marked, selected_cube));
+  codegen::CodegenResult rt_marked;
+  ASSERT_EQ(codegen.GenerateForInductor(fused, rt_marked, true), af::SUCCESS);
+  EXPECT_NE(rt_marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("if (t.cv_tiling_data.fusion_mode == 2)"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("mat_mul_v3<CVAutofuseTilingData"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("_cube("), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, GeDynamicFixpipeKeepsTheSameNativeKeyOnHostAndDevice) {
-  auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
-  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
-  ascir::FusedScheduledResult fused;
-  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
-  const auto &groups = fused.node_idx_to_scheduled_results.front();
-  for (const auto &result : groups) {
-    if (result.cube_type != ascir::CubeTemplateType::kCommon) {
-      continue;
+  for (const bool is_batch : {false, true}) {
+    SCOPED_TRACE(is_batch);
+    auto graph = is_batch ? ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(true)
+                          : ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+    ascir::FusedScheduledResult fused;
+    ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+    const auto &groups = fused.node_idx_to_scheduled_results.front();
+    for (const auto &result : groups) {
+      if (result.cube_type != ascir::CubeTemplateType::kCommon) {
+        continue;
+      }
+      SetScheduledMatmulHasRelu(result.schedule_groups);
     }
-    SetScheduledMatmulHasRelu(result.schedule_groups);
+    ASSERT_NE(codegen::FindFixpipeReluCube(fused, false).impl, nullptr);
+    const std::string host = GenCubeFusionTilingBody(fused, fused, "");
+    std::string device;
+    const codegen::Codegen codegen(codegen::CodegenOptions{});
+    ASSERT_EQ(codegen.GenerateKernel(fused, device), af::SUCCESS);
+    EXPECT_NE(host.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
+    EXPECT_NE(host.find("context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));"), std::string::npos);
+    EXPECT_NE(device.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
+    EXPECT_NE(device.find("if constexpr (const int64_t key = cv_cube_tiling_key;"), std::string::npos);
+    for (const auto key : {257, 258, 769}) {
+      const auto expr = "(key & ~0x50LL) == " + std::to_string(key);
+      EXPECT_EQ(host.find(expr) != std::string::npos, is_batch);
+      EXPECT_EQ(device.find(expr) != std::string::npos, is_batch);
+    }
   }
-  ASSERT_NE(codegen::FindFixpipeReluCube(fused, false).impl, nullptr);
-  const std::string host = GenCubeFusionTilingBody(fused, fused, "");
-  std::string device;
-  const codegen::Codegen codegen(codegen::CodegenOptions{});
-  ASSERT_EQ(codegen.GenerateKernel(fused, device), af::SUCCESS);
-  EXPECT_NE(host.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
-  EXPECT_NE(host.find("context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));"), std::string::npos);
-  EXPECT_NE(device.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
-  EXPECT_NE(device.find("if constexpr (const int64_t key = cv_cube_tiling_key;"), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, InductorBatchMatmulDispatchShouldKeepReachableBasicFallbacks) {
@@ -10456,7 +10489,19 @@ TEST_F(TestCodegenTiling, CvCoreLimitRatioMatchesTheGeneratedKernelType) {
   codegen::AppendCvCoreLimitHelperDefs(cube_only, fused);
   EXPECT_EQ(codegen::GetKernelTaskType(fused), "KERNEL_TYPE_AIC_ONLY");
   EXPECT_EQ(cube_only.str().find("aiv_limit / kCvTaskRatio"), std::string::npos);
-  EXPECT_EQ(cube_only.str().find("extern \"C\" bool GetCvCoreLimits"), std::string::npos);
+  const std::string prefix =
+      "#include <algorithm>\n#include <cstdint>\n#define CV_COMPILED_AIC_LIMIT 8U\n"
+      "#define CV_COMPILED_AIV_LIMIT 0U\n";
+  const std::string check = R"(
+int main() {
+  uint32_t c = 32, v = 0, ratio = 0;
+  if (!GetCvCoreLimits(&c, &v, &ratio) || c != 8 || v != 0) { return 1; }
+  c = 4;
+  if (!GetCvCoreLimits(&c, &v, &ratio) || c != 4 || v != 0) { return 2; }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(prefix + cube_only.str() + check));
 }
 
 TEST_F(TestCodegenTiling, InductorCvTilingPassesCoreLimitsBeforeAssigningWorkAndKeysTheCache) {

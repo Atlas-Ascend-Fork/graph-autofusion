@@ -2149,13 +2149,17 @@ def _process_tiling_info(
 
 def is_matmul_relu_fixpip(tiling_info, cube_info):
     key = tiling_info.tiling_key
-    # ON_THE_FLY Basic model, for-batch iteration, with no/A/B full load.
+    # ON_THE_FLY Basic model, including BMM IterBatch and MergeBatch.
     # Keep in sync with GenCvFixpipeReluKeyExpr in codegen_tiling_utils.cpp.
-    if not cube_info[1] and (key & ~0x50) == 1:
+    if not cube_info[4]:
+        return False
+    if cube_info[1] and (key & ~0x50) in (257, 258, 769):
+        return True
+    if (key & ~0x50) == 1:
         origin_inputs = cube_info[5] if len(cube_info) > 5 else ()
         if not origin_inputs or origin_inputs[-1].get("dtype") in (None, "float32"):
             return False
-    return cube_info[4] and (key & 0x30000) != 0x30000 and (key & ~0x30050) in (1, 2)
+    return (key & 0x30000) != 0x30000 and (key & ~0x30050) in (1, 2)
 
 
 MATMUL_HF32_ENABLE_BIT = 0x40
@@ -3068,7 +3072,7 @@ def ascbc_matmul_kernel_tiling_pro(
         cube_block_dim,
         use_cv_common,
         has_relu,
-        _origin_inputs_,
+        _inputs_,
         _origin_outputs_,
         output_broadcast,
     ]
@@ -3141,7 +3145,7 @@ def ascbc_matmul_kernel_dynamic_tiling_pro(
     }
 
     mm_input_num = cube_attributes.get("input_num", 0)
-    _origin_inputs_, _origin_outputs_, _ = _build_mm_args(
+    _, _origin_outputs_, _inputs_ = _build_mm_args(
         args_list, input_num=mm_input_num, mm_attr1=mm_attr1, mm_attr2=mm_attr2
     )
 
@@ -3152,7 +3156,7 @@ def ascbc_matmul_kernel_dynamic_tiling_pro(
         is_batch,
         use_cv_common,
         has_relu,
-        _origin_inputs_,
+        _inputs_,
         _origin_outputs_,
     ]
     a_trans = 1 if cube_attributes.get("transpose_x1", False) else 0
@@ -3314,7 +3318,14 @@ def _asc_graph_compile_impl(*args, temp_dir, params):
     static_compile_flag = is_static_compile(params, tiling_func_srcs)
     use_list_tensor_desc = op_kernel_src.find("kernel_operator_list_tensor_intf.h") > 0
     enable_parallel_compile = op_kernel_src.rfind("void fake_tiling_ids()") > 0
-    use_cv_common = [False]
+    # Some schedules only generate a safety/common kernel. Dynamic K cannot
+    # infer that choice from a concrete native key, so follow the available entry.
+    common_kernel = os.path.join(
+        temp_dir, "device", "cv_common", f"{graph_name}_op_kernel.cpp"
+    )
+    use_cv_common = [
+        is_cube and not op_kernel_src.strip() and os.path.isfile(common_kernel)
+    ]
     vector_core_num = params.get("vector_core_num")
     replace_root = get_replace_kernel_root()
 

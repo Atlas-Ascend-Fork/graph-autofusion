@@ -5335,14 +5335,15 @@ Status Kernel::GenCvKernelScheduledResult(CvKernelContext &ctx, size_t graph_id,
 
 namespace {
 void AppendCvFixpipeReluBranch(std::stringstream &ss, const std::string &native_call, bool ge_fixpipe,
-                               const ascir::FusedScheduledResult &fused) {
+                               const ascir::FusedScheduledResult &fused, bool fusion_mode_runtime) {
   if (ge_fixpipe) {
     ss << "#ifdef GE_CV_DYNAMIC_FIXPIPE\n"
           "if constexpr (const int64_t key = cv_cube_tiling_key; "
        << GenCvFixpipeReluKeyExpr(fused) << ") {\n";
     ss << native_call << "} else {\n#endif\n";
   } else {
-    ss << "if constexpr (FUSION_MODE == 2) {\n" << native_call << "} else ";
+    ss << (fusion_mode_runtime ? "if (t.cv_tiling_data.fusion_mode == 2) {\n" : "if constexpr (FUSION_MODE == 2) {\n")
+       << native_call << "} else ";
   }
 }
 }  // namespace
@@ -5361,7 +5362,7 @@ Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fu
     return GenInductorFixpipKernel(ctx, b_view != nullptr);
   }
   const bool ge_fixpipe = ctx.specialize_ge_matmul && !use_list_tensor;
-  const bool allow_fixpipe = ge_fixpipe || (config.is_inductor && !config.launch_decouple);
+  const bool allow_fixpipe = ge_fixpipe || config.is_inductor;
   const auto cube = allow_fixpipe ? FindFixpipeReluCube(fused_schedule_result, config.is_inductor) : FixpipeReluCube{};
   if (cube.impl != nullptr) {
     const auto &graph = *cube.impl;
@@ -5369,8 +5370,9 @@ Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fu
     Kernel kernel(graph.GetName());
     GE_ASSERT_SUCCESS(Kernel::ParseGraph(graph, fused_schedule_result, kernel));
     const auto output = GenValidName(fused_schedule_result.output_nodes.front()->GetName());
-    const auto native_call = kernel.GenCubeCommonTilingSingleFuncCall(graph, output, ge_fixpipe, false, true);
-    AppendCvFixpipeReluBranch(ss1, native_call, ge_fixpipe, fused_schedule_result);
+    const auto native_call =
+        kernel.GenCubeCommonTilingSingleFuncCall(graph, output, ge_fixpipe, ctx.launch_decouple_enabled, true);
+    AppendCvFixpipeReluBranch(ss1, native_call, ge_fixpipe, fused_schedule_result, ctx.fusion_mode_runtime);
   }
   GE_ASSERT_SUCCESS(AppendCvKernelFusionBranch(ctx));
   for (size_t graph_id = 0; graph_id < fused_schedule_result.node_idx_to_scheduled_results.size(); ++graph_id) {
@@ -8029,6 +8031,17 @@ std::string Kernel::GenCvDispatchEntryForInductor(const ascir::FusedScheduledRes
   AppendCvEntryLaunchMacros(ss, graph_name, io_args, is_batch, is_static, launch_single_name);
   AppendCvEntryDispatchMacro(ss, is_batch, dispatch_name, launch_single_name);
   AppendCvEntryModeChain(ss, is_batch, avoid_tensor_api, is_static, dispatch_name, launch_single_name);
+  if (!is_aiv_entry && FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr) {
+    // The generic entry has MIX metadata even when tiling selects native
+    // Fixpipe. Publish an AIC-only entry in the same binary for that branch.
+    AppendCvEntrySignature(ss, graph_name + "_cube", io_params, kKernelTaskTypeAICOnly, false, is_batch);
+    ss << "#ifdef INDUCTOR_CONST_TILING_DATA\n"
+          "  if constexpr (cv_tiling.extern_tiling_data.cv_tiling_data.fusion_mode != 2) { return; }\n"
+          "#else\n  if (cv_tiling.cv_tiling_data.fusion_mode != 2) { return; }\n#endif\n";
+    AppendCvEntryLaunchMacros(ss, graph_name, io_args, is_batch, is_static, launch_single_name);
+    AppendCvEntryDispatchMacro(ss, is_batch, dispatch_name, launch_single_name);
+    AppendCvEntryModeChain(ss, is_batch, avoid_tensor_api, is_static, dispatch_name, launch_single_name);
+  }
   return ss.str();
 }
 
