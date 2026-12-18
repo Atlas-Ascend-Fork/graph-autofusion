@@ -60,7 +60,8 @@ bool CopyStrings(const char *const *data, uint64_t count, const std::string &fie
 
 // 把一个 SK feature 的 kernelNames 转成多条 KernelOptionRule
 bool AppendKernelFeatureRules(const aclmdlRISpecSKFeature &feature, const std::string &field,
-                              const std::vector<std::string> &arguments, std::vector<KernelOptionRule> &output) {
+                              const std::vector<std::string> &arguments, std::vector<KernelOptionRule> &output,
+                              bool skipEarlyStart = false) {
   std::vector<std::string> patterns;
   if (!CopyStrings(feature.kernelNames, feature.kernelNameCount, field + ".kernelNames", patterns)) {
     return false;
@@ -72,14 +73,33 @@ bool AppendKernelFeatureRules(const aclmdlRISpecSKFeature &feature, const std::s
       return Invalid(field + ".kernelNames[" + std::to_string(i) + "]", "invalid SuperKernel name pattern");
     }
     rule.compileArguments = arguments;
+    rule.skipEarlyStart = skipEarlyStart;
     output.push_back(std::move(rule));
   }
   return true;
 }
 
+bool ConvertDebugSyncAll(const aclmdlRISpecSKFeature &feature, const std::string &field, const aclmdlRISpecOptions &,
+                         std::vector<KernelOptionRule> &output) {
+  return AppendKernelFeatureRules(feature, field, {}, output, true);
+}
+
 bool ConvertDebugPerOpMaxCoreNum(const aclmdlRISpecSKFeature &feature, const std::string &field,
                                  const aclmdlRISpecOptions &, std::vector<KernelOptionRule> &output) {
   return AppendKernelFeatureRules(feature, field, {"-D__ASCENDC_SUPER_KERNEL_DEBUG__"}, output);
+}
+
+bool IsEarlyStartArgument(const std::string &argument) {
+  return argument == "-D__ASCENDC_SUPERKERNEL_EARLY_START_V3" || argument == "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START" ||
+         argument == "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END";
+}
+
+bool ConvertEarlyStart(const aclmdlRISpecSKFeature &feature, const std::string &field, const aclmdlRISpecOptions &,
+                       std::vector<KernelOptionRule> &output) {
+  return AppendKernelFeatureRules(feature, field,
+                                  {"-D__ASCENDC_SUPERKERNEL_EARLY_START_V3", "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START",
+                                   "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END"},
+                                  output);
 }
 
 bool ConvertDcciDisableOnKernel(const aclmdlRISpecSKFeature &currentFeature, const std::string &,
@@ -121,7 +141,7 @@ constexpr SkConverter SK_OPTIONS[] = {
     {"SPLIT_MODE", nullptr},
     {"STREAM_FUSION", nullptr},
     {"DCCI_DISABLE_ON_KERNEL", ConvertDcciDisableOnKernel},
-    {"DEBUG_SYNC_ALL", nullptr},
+    {"DEBUG_SYNC_ALL", ConvertDebugSyncAll},
     {"KERNEL_MAP", nullptr},
     {"AUTO_OP_PARALLEL", nullptr},
     {"DCCI_BEFORE_KERNEL_START", nullptr},
@@ -132,7 +152,7 @@ constexpr SkConverter SK_OPTIONS[] = {
     {"DCCI_AFTER_KERNEL_END", nullptr},
     {"AGGRESSIVE_OPT_STRATEGIES", nullptr},
     {"UBUF_LOCK_IGNORE_KERNEL", nullptr},
-    {"EARLY_START", nullptr},
+    {"EARLY_START", ConvertEarlyStart},
     {"DEBUG_PER_OP_MAX_CORE_NUM", ConvertDebugPerOpMaxCoreNum},
 };
 
@@ -236,6 +256,11 @@ std::vector<std::string> CompileOptionFeature::Get(CompileOptionType type, std::
     return result;
   }
   const std::string kernelName(entry);
+  const bool skipEarlyStart =
+      type == CompileOptionType::SK &&
+      std::any_of(rules->second.begin(), rules->second.end(), [&](const KernelOptionRule &rule) {
+        return rule.skipEarlyStart && string_pattern::MatchPattern(rule.kernelPattern, kernelName).matched;
+      });
   for (const auto &rule : rules->second) {
     const auto match = string_pattern::MatchPattern(rule.kernelPattern, kernelName);
     if (match.status != string_pattern::PatternStatus::Valid) {
@@ -244,6 +269,9 @@ std::vector<std::string> CompileOptionFeature::Get(CompileOptionType type, std::
     }
     if (match.matched) {
       for (const auto &argument : rule.compileArguments) {
+        if (skipEarlyStart && IsEarlyStartArgument(argument)) {
+          continue;
+        }
         if (type == CompileOptionType::BASIC) {
           result.push_back(argument);
           continue;

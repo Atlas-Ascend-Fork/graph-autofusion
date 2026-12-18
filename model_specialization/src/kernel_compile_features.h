@@ -24,6 +24,7 @@ enum class CompileOptionType { BASIC, SK };
 struct KernelOptionRule {
   std::string kernelPattern;  // Owned, normalized SuperKernel name pattern.
   std::vector<std::string> compileArguments;
+  bool skipEarlyStart = false;
 };
 
 // Internal objects are initialized on a fresh temporary manager, never on the active configuration.
