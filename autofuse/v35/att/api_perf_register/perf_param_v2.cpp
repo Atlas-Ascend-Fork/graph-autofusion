@@ -11,6 +11,7 @@
 #include "perf_param_v2.h"
 #include <algorithm>
 #include "base/att_const_values.h"
+#include "common_utils.h"
 #include "optimize/pre_process/pre_process_config.h"
 
 namespace att {
@@ -26,7 +27,8 @@ Expr PerfParamTableV2::GetMTE2PipeHead(const std::vector<NodeInfo> &node_infos,
   Expr mte2_pipe_head;
   Expr max_blk = af::sym::kSymbolZero;
   for (const auto &node : node_infos) {
-    if (node.node_type.find(kLoad) == std::string::npos) {
+    if (node.node_type.find(kLoad) == std::string::npos ||
+        node.node_type == ascgen_utils::template_semantic::kIndirectLoad || node.inputs.empty()) {
       continue;
     }
     auto dims = node.inputs[0]->repeat;

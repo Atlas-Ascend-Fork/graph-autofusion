@@ -19,6 +19,10 @@
 #include "codegen_kernel.h"
 #include "indirect_load_utils.h"
 
+namespace ascir_param {
+struct IndirectLoadCall;
+}
+
 namespace codegen {
 struct SimtOutputChain {
   std::vector<af::AscNodePtr> nodes;
@@ -161,13 +165,13 @@ class IndirectLoadRegApiCall final : public ApiCall {
                                    const SimtVectorTailPlan &plan, size_t index) const;
   Status GenerateSimtInvocation(const TPipe &tpipe, const std::string &input_dtype, const std::string &outer_tb_var,
                                 const ascgen_utils::indirect_load::SimtIndexPrepassPlan *prepass_plan,
-                                std::stringstream &ss) const;
+                                ascir_param::IndirectLoadCall &call, std::stringstream &ss) const;
   // SIMT 值表输入张量（inputs[值表] 在 tpipe 中的注册项）；Generate 与 GenerateHoistedPreamble 共用。
   const Tensor *SimtInputTensor(const TPipe &tpipe) const;
   // hoisted_policy：fused UB 中转形态的 policy 区前导段（kernel 作用域文本，非中转时为空），
   // 不并入 result——由 GenerateHoistedPreamble 取走、经 Loop 在循环嵌套之外发射。
   Status GenerateSimt(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &input,
-                      std::string &result, std::string &hoisted_policy) const;
+                      std::string &result, std::string &hoisted_policy, bool record_emitted_call) const;
 
   int64_t axis_ = 0;
   ascir::AxisId outer_axis_ = af::kIdNone;

@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "reuse_group_utils.h"
+#include <algorithm>
 #include <vector>
 #include <memory>
 #include <map>
@@ -187,6 +188,21 @@ af::Status ReuseGroupUtils::MergeEqualReusableGroups(
     auto model_group_to = GetGroupModelInfosByIdent(out_fused_schedule_result, group_to->reuse_group_ident);
     GE_ASSERT_NOTNULL(model_group_from);
     GE_ASSERT_NOTNULL(model_group_to);
+    bool has_indirect_load = false;
+    const size_t model_group_size = std::min(model_group_from->size(), model_group_to->size());
+    for (size_t i = 0U; i < model_group_size; ++i) {
+      const auto &from = model_group_from->at(i);
+      const auto &to = model_group_to->at(i);
+      has_indirect_load = has_indirect_load || from.has_indirect_load || to.has_indirect_load;
+      // The emitted semantic identity distinguishes implementations with equivalent tensor constraints but different
+      // stage costs.
+      if ((from.has_indirect_load || to.has_indirect_load) && from.semantic_name != to.semantic_name) {
+        return af::SUCCESS;
+      }
+    }
+    if (has_indirect_load && model_group_from->size() != model_group_to->size()) {
+      return af::SUCCESS;
+    }
     GE_ASSERT_SUCCESS(MergeScheduleReuseGroups(model_group_from, model_group_to));
   }
   return af::SUCCESS;

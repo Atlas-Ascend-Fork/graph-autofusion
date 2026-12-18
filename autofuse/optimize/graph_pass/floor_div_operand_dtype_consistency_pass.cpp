@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "graph/ascendc_ir/ascendc_ir_core/improve_precision_cast.h"
 #include "ascir_ops.h"
 #include "ascir_ops_utils.h"
 #include "graph/utils/graph_utils.h"
@@ -90,8 +91,9 @@ struct ComputedChain {
   std::vector<AscNodePtr> retypes;  // Cast 之后（fp32 侧）的 Abs、Exp、Broadcast，需要改为 fp16
 };
 
-// 精度提升流程在 Load 后插入升精度 Cast 时，命名为 "Cast_" + Load 节点名 + "_" + 序号，GE 前端和 AF 的
-// ImprovePrecision 使用同一格式。模型里显式写的 Cast 不符合该格式，据此只改写精度提升流程插入的 Cast。
+// 精度提升流程插入的 Cast 带有 IR 属性标记（见 MarkImprovePrecisionCast）。GE 前端尚未写入标记的版本，
+// 这些 Cast 的节点名为 "Cast_" + Load 节点名 + "_" + 序号，与 AF 的 ImprovePrecision 使用同一格式，
+// 据此回退识别。模型里显式写的 Cast 既没有标记，也不符合该命名。
 bool IsPrecisionUpcastCastName(const AscNodePtr &cast_node, const AscNodePtr &load_node) {
   const std::string prefix = "Cast_" + load_node->GetName() + "_";
   const std::string &name = cast_node->GetName();
@@ -170,8 +172,9 @@ OperandKind TraceOperand(const AscNodePtr &floor_div, int32_t input_idx, Compute
   if ((node == nullptr) || (static_cast<ge::DataType>(node->outputs[0].attr.dtype) != ge::DT_FLOAT16)) {
     return OperandKind::kOther;
   }
-  // 计算链上的升精度 Cast 不是精度提升流程插入的（模型里显式写的 Cast）时，保持 fp32 计算。
-  if ((compute_num > 0U) && !IsPrecisionUpcastCastName(chain.casts.front(), node)) {
+  // 计算链上没有升精度 Cast，或升精度 Cast 不是精度提升流程插入的（模型里显式写的 Cast）时，保持 fp32 计算。
+  if ((compute_num > 0U) && (chain.casts.empty() || (!IsImprovePrecisionCast(chain.casts.front()) &&
+                                                     !IsPrecisionUpcastCastName(chain.casts.front(), node)))) {
     return OperandKind::kOther;
   }
   return ClassifyOperand(node, passed_upcast, compute_num);

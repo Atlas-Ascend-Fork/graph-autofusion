@@ -1,0 +1,7 @@
+id,family,split,template,result,tiling_case,rows,columns,index_rows,index_columns,axis,dtype,index_dtype,seed,distribution,aiv_budget,source_dims,index_dims,graph_mode,source_pitch
+embedding_hot_holdout_95_64_c4,embedding_holdout_95_64,holdout,default,,,2048,64,95,1,0,float32,int32,95,hot,4,,,embedding_rank2,
+embedding_hot_holdout_95_64_c8,embedding_holdout_95_64,holdout,default,,,2048,64,95,1,0,float32,int32,95,hot,8,,,embedding_rank2,
+embedding_hot_holdout_257_64_c4,embedding_holdout_257_64,holdout,default,,,2048,64,257,1,0,float32,int32,257,hot,4,,,embedding_rank2,
+embedding_hot_holdout_257_64_c8,embedding_holdout_257_64,holdout,default,,,2048,64,257,1,0,float32,int32,257,hot,8,,,embedding_rank2,
+embedding_hot_holdout_1541_64_c4,embedding_holdout_1541_64,holdout,default,,,2048,64,1541,1,0,float32,int32,1541,hot,4,,,embedding_rank2,
+embedding_hot_holdout_1541_64_c8,embedding_holdout_1541_64,holdout,default,,,2048,64,1541,1,0,float32,int32,1541,hot,8,,,embedding_rank2,

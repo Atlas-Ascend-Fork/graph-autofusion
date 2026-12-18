@@ -80,6 +80,7 @@ struct PerfOutputInfo {
   TernaryOpMap ternary_ops;
   std::vector<PerfBreakdownGroup> perf_breakdowns;
   vector<CacheLineConfig> *cache_line_config{nullptr};
+  bool supports_model_tuning{true};  // False for placeholder or unavailable API estimates.
   std::string ToString() {
     std::string res;
     auto replace_vars = ConcursiveReplaceVars(ternary_ops);

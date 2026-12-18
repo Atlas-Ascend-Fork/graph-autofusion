@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "codegen_api_param/codegen_api_param.h"
+#include "indirect_load_utils.h"
+#include "schedule_result.h"
 
 namespace ascir_param {
 enum class CacheGuardKind { kNone, kOriginBroadcast, kFusedBroadcast };
@@ -178,6 +180,64 @@ struct TransposeNodeParams {
   std::vector<ge::Expression> input_strides;
   std::vector<ge::Expression> output_strides;
 };
+
+// One entry per successfully emitted call. Tensor views keep their original axis bindings.
+struct IndirectLoadCall {
+  enum class SizeKind { kTensorActualSize, kBlockInnerExtent, kEmbeddingRows, kGroupedElements, kUnknown };
+  using View = ascgen_utils::indirect_load::LogicalTensorView;
+
+  ascir::TemplateId template_id{ascir::TemplateId::kDefault};
+  ascgen_utils::indirect_load::SimdLoweringMetadata simd;
+  ascgen_utils::indirect_load::SimtPolicyMetadata simt;
+  ascir::AxisId outer_axis{af::kIdNone};
+  int64_t axis{-1};
+  ascgen_utils::indirect_load::Implementation implementation{ascgen_utils::indirect_load::Implementation::kDefault};
+  bool negative_index_support{false};
+  int64_t tile_group_elements{0};
+  View input;
+  View index;
+  View output;
+  SizeKind size_kind{SizeKind::kTensorActualSize};
+  // Full-tile operand before Codegen substitutes the runtime tail.
+  ge::Expression full_size;
+  ge::Expression input_full_size;
+  ge::Expression output_offset;
+  af::DataType input_dtype{af::DT_UNDEFINED};
+  af::DataType index_dtype{af::DT_UNDEFINED};
+  ge::Expression index_prepass_inner_size;
+  bool has_index_prepass{false};
+  bool uses_dual_offset{false};
+  bool writes_ub{false};
+  // Exactly matches the emitted Body's kSimtOutputIdentity predicate.
+  bool is_simt_identity_gather{false};
+  bool simt_embedding_mte_body_eligible{false};
+  // Scalar gather with linear GM stores; split-axis stores need not be MTE identity outputs.
+  bool is_simt_linear_gather{false};
+  // GM stores at the output index and unary pointwise chains fanned out from one gathered value.
+  uint32_t simt_gm_store_count{0U};
+  uint32_t simt_pointwise_chain_count{0U};
+  uint32_t max_thread_tier{0U};
+  struct FusedMember {
+    std::string name;
+    int64_t axis;
+    ascgen_utils::indirect_load::SimtPolicyMetadata policy;
+    ascgen_utils::indirect_load::TemplateLogicalView view;
+    size_t index_operations;
+  };
+  std::vector<FusedMember> fused_members;
+  std::vector<af::AxisId> window_iter_axes;
+  ge::Expression window_outer_count;
+  CacheExecutionParams execution;
+};
+
+struct IndirectLoadNodeParams {
+  std::vector<IndirectLoadCall> calls;
+  std::string owner;
+};
+
+using IndirectLoadNodeParamsPtr = std::shared_ptr<IndirectLoadNodeParams>;
+IndirectLoadNodeParamsPtr GetIndirectLoadNodeParams(const af::AscNodePtr &node);
+af::Status ResetIndirectLoadNodeParams(const af::AscNodePtr &node);
 
 using AnySpecificParams = std::variant<std::monostate, ReduceNodeParams, VectorFuncNodeParams, CastNodeParams,
                                        BroadcastNodeParams, CompareNodeParams, WhereNodeParams,

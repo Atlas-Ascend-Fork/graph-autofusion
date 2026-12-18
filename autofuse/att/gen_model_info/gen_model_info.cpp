@@ -71,8 +71,7 @@ bool HasGatherNode(const std::vector<std::vector<af::AscGraph>> &schedule_groups
   return false;
 }
 
-// 判断图中是否存在 IndirectLoad 节点。ATT 解析器会跳过 direct-GM（SIMT）形态的 IndirectLoad
-// 并丢弃其 NodeInfo，因此门控必须按图节点判定，不能只看 tuning_space->node_infos。
+// 判断候选图中是否存在 IndirectLoad 节点。
 bool GraphContainsIndirectLoad(const af::AscGraph &graph) {
   for (const auto &node : graph.GetAllNodes()) {
     if (node != nullptr && node->GetType() == ascgen_utils::template_semantic::kIndirectLoad) {
@@ -258,6 +257,7 @@ static af::Status GenerateSingleModelInfoWithContext(const af::AscGraph &graph, 
   // step2: get basic expr constraint
   att::GenerateTilingExpr tiling_expr(tuning_space);
   GE_ASSERT_SUCCESS(tiling_expr.Generate(model_info), "Get basic expr constraint failed.");
+  model_info.supports_model_tuning = tuning_space->supports_model_tuning;
   GE_ASSERT_SUCCESS(RefreshCommonUbExprContext(graph, model_info, is_cv_ub_fusion), "Refresh common UB expr failed.");
   GELOGI("[DFX]End to generate model info for graph %s of tiling case id %u", graph.GetName().c_str(), tiling_case_id);
   return af::SUCCESS;

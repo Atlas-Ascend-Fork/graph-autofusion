@@ -25,6 +25,8 @@ using AutofuseLaunchV2Func = uint32_t (*)(uint32_t, void *, void **, int32_t, vo
 using AutofuseLaunchLegacy1In1OutFunc = int64_t (*)(uint32_t, void *, void *, void *, void *, void *);
 using AutofuseLaunchLegacy2In1OutFunc = int64_t (*)(uint32_t, void *, void *, void *, void *, void *, void *);
 using AutofuseLaunchLegacy3In1OutFunc = int64_t (*)(uint32_t, void *, void *, void *, void *, void *, void *, void *);
+// blockDim, stream, input0, input1, output0, output1, workspace, tiling (fanout graphs).
+using AutofuseLaunchLegacy2In2OutFunc = int64_t (*)(uint32_t, void *, void *, void *, void *, void *, void *, void *);
 
 enum class LaunchAbiKind { kNone, kV2, kLegacy };
 
@@ -86,6 +88,7 @@ class KernelModule {
   AutofuseLaunchLegacy1In1OutFunc launch_legacy_1_1_ = nullptr;
   AutofuseLaunchLegacy2In1OutFunc launch_legacy_2_1_ = nullptr;
   AutofuseLaunchLegacy3In1OutFunc launch_legacy_3_1_ = nullptr;
+  AutofuseLaunchLegacy2In2OutFunc launch_legacy_2_2_ = nullptr;
   int32_t legacy_input_count_ = 0;
   int32_t legacy_output_count_ = 0;
   LaunchAbiKind launch_abi_ = LaunchAbiKind::kNone;

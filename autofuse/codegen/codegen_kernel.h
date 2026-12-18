@@ -308,10 +308,13 @@ class Tiler : public Code {
   std::string ActualSize(const ascir::SizeExpr &size, bool using_int_tiling_data = false) const;
   std::string Offset(const std::vector<ascir::AxisId> &current_axis, const std::vector<ascir::AxisId> &axis,
                      const std::vector<ascir::SizeExpr> &strides) const;
+  std::string Offset(const std::vector<ascir::AxisId> &current_axis, const std::vector<ascir::AxisId> &axis,
+                     const std::vector<ascir::SizeExpr> &strides, af::Expression *offset) const;
   std::string TensorVectorizedOffset(const std::vector<ascir::AxisId> &current_axis, const Tensor &tensor) const;
   std::string TensorVectorizedSize(const Tensor &tensor) const;
   std::string ShareTensorVectorizedSize(const Tensor &tensor) const;
   std::string TensorActualSize(const Tensor &tensor) const;
+  std::string TensorActualSize(const Tensor &tensor, af::Expression *full_size) const;
   const Axis &GetAxis(const ascir::AxisId id) const;
   std::string AxisSize(const ascir::AxisId id) const;
   std::string AxisSize(const Axis &axis) const;

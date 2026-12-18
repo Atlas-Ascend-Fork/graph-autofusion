@@ -1091,6 +1091,10 @@ Status IndirectLoadScheduleCaseGenerator::Generate(ascir::HintGraph &graph, std:
   bool simd_lowers_to_strided = false;
   for (const TemplateCase &template_case : cases) {
     const ascir::TemplateId template_id = template_case.template_id;
+    if (template_case.implementation == ascgen_utils::indirect_load::Implementation::kGatherApi &&
+        !indirect_load_detail::IsGatherApiCandidateLegal(indirect_load)) {
+      continue;
+    }
     if (HasReduceBeforeGatherAxis(indirect_load) && template_id != ascir::TemplateId::kIndirectLoadSK) {
       GELOGI("[IndirectLoad] Skip non-SK candidate[%d] for R-before-gather-axis post-Reduce layout, node[%s].",
              static_cast<int32_t>(template_id), indirect_load->GetNamePtr());
@@ -1115,7 +1119,8 @@ Status IndirectLoadScheduleCaseGenerator::Generate(ascir::HintGraph &graph, std:
       GE_ASSERT_SUCCESS(RetryPlainSkAfterSegmentedRejection(
           graph, indirect_load_name, candidate_graph, candidate_indirect_load, !graphs.empty(), is_candidate_legal));
     }
-    if (!is_candidate_legal) {
+    if (!is_candidate_legal || (template_id == ascir::TemplateId::kIndirectLoadSimd &&
+                                !indirect_load_detail::IsStridedSimdCandidateLegal(candidate_indirect_load))) {
       GELOGW("[IndirectLoad] Skip illegal template candidate[%d] for node[%s].", static_cast<int32_t>(template_id),
              candidate_indirect_load->GetNamePtr());
       continue;

@@ -154,6 +154,9 @@ TensorView DecodeOutput(const std::string &dtype, const std::vector<int64_t> &sh
     DecodeSignedIntegers(view, count, bytes, element_size);
   } else if (dtype == "uint8" || dtype == "uint32" || dtype == "uint64" || dtype == "bool") {
     DecodeUnsignedIntegers(view, count, bytes, element_size);
+  } else if (dtype == "bfloat16") {
+    // The Python verifier compares bfloat16 as one uint16 bit pattern per element.
+    DecodeUnsignedIntegers(view, count, bytes, element_size);
   } else {
     view.raw_bits.resize(count);
     for (size_t i = 0; i < count; ++i) std::copy_n(bytes.data() + i * element_size, element_size, &view.raw_bits[i]);
@@ -435,7 +438,8 @@ BackendInfo AscendCBackend::GetCapabilities() const {
   return {profile_.real_device_backend,
           profile_.capabilities.soc,
           "AutofuseLaunchV2",
-          {true, true, true, true, true, false, false, true}};
+          // The backend allocates, launches and decodes every output of the request.
+          {true, true, true, true, true, false, true, true}};
 }
 
 Status AscendCBackend::Validate(const CaseConfig &config) const {

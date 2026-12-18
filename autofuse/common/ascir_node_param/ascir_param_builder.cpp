@@ -18,8 +18,11 @@
 #include <vector>
 
 #include "common/checker.h"
+#include "common_utils.h"
 #include "arg_reduce_utils.h"
 #include "common/ge_common/debug/log.h"
+#include "indirect_load_utils.h"
+#include "schedule_result.h"
 
 namespace ascir_param {
 namespace {
@@ -566,6 +569,9 @@ af::Status BuildAndRegisterAscirNodeParams(const AscirParamBuildContext &ctx) {
 
 af::Status EnrichAscirNodeParams(const AscirParamSourceContext &source) {
   GE_ASSERT_NOTNULL(source.node);
+  if (source.node->GetType() == ascgen_utils::template_semantic::kIndirectLoad) {
+    return ResetIndirectLoadNodeParams(source.node);
+  }
   const auto &type = source.node->GetType();
   if (ascgen_utils::IsArgReduceType(type)) {
     auto params = std::make_shared<AscirNodeParams>();
@@ -692,6 +698,12 @@ af::Status CollectCacheExecution(const CacheExecutionContext &context, const af:
       execution.guard = binding->second;
     }
   }
+  if (const auto indirect_load = GetIndirectLoadNodeParams(node); indirect_load != nullptr) {
+    if (!indirect_load->calls.empty() && indirect_load->calls.back().execution.mode == CacheExecutionMode::kUnknown) {
+      indirect_load->calls.back().execution = std::move(execution);
+    }
+    return af::SUCCESS;
+  }
   auto params = GetAscirNodeParams(node);
   if (params == nullptr) {
     params = GetOrCreateAscirNodeParams(node);
@@ -699,6 +711,7 @@ af::Status CollectCacheExecution(const CacheExecutionContext &context, const af:
     // 单独生成 kernel 时可能没有 API 专用载荷，执行记录与其构建状态独立。
     params->status = ParamBuildStatus::kSkipped;
   }
+
   RecordCacheExecution(*params, execution);
   return af::SUCCESS;
 }

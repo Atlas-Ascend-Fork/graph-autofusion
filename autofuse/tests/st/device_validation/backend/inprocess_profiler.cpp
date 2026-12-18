@@ -12,7 +12,9 @@
 
 #include "acl/acl_prof.h"
 
+#include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <string>
 
 namespace device_validation {
@@ -47,7 +49,11 @@ class CANNDeviceProfiler final : public DeviceProfiler {
     }
     initialized_ = true;
     uint32_t device_ids[1] = {static_cast<uint32_t>(device_id)};
-    config_ = aclprofCreateConfig(device_ids, 1, ACL_AICORE_NONE, nullptr, ACL_PROF_TASK_TIME);
+    const auto *metrics = std::getenv("DEVICE_VALIDATION_PROFILE_PIPE_UTILIZATION");
+    const bool collect_pipe = metrics != nullptr && std::string_view(metrics) == "1";
+    const auto metric = collect_pipe ? ACL_AICORE_PIPE_UTILIZATION : ACL_AICORE_NONE;
+    const uint64_t data_type = ACL_PROF_TASK_TIME | (collect_pipe ? ACL_PROF_AICORE_METRICS : 0U);
+    config_ = aclprofCreateConfig(device_ids, 1, metric, nullptr, data_type);
     if (config_ == nullptr) {
       error_ = "aclprofCreateConfig failed";
       Cleanup();

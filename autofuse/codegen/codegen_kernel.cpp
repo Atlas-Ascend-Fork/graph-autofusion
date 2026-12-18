@@ -1381,6 +1381,14 @@ Tiler::Tiler(const std::string &tiling_data_type, const std::string &tiling_data
 
 std::string Tiler::Offset(const std::vector<ascir::AxisId> &current_axis, const std::vector<ascir::AxisId> &axis,
                           const std::vector<ascir::SizeExpr> &strides) const {
+  return Offset(current_axis, axis, strides, nullptr);
+}
+
+std::string Tiler::Offset(const std::vector<ascir::AxisId> &current_axis, const std::vector<ascir::AxisId> &axis,
+                          const std::vector<ascir::SizeExpr> &strides, af::Expression *offset) const {
+  if (offset != nullptr) {
+    *offset = af::ops::Zero;
+  }
   std::stringstream ss;
   bool is_first = true;
 
@@ -1404,6 +1412,9 @@ std::string Tiler::Offset(const std::vector<ascir::AxisId> &current_axis, const 
     }
 
     auto stride = strides[iter - axis.begin()];
+    if (offset != nullptr && stride != 0) {
+      *offset = *offset + af::Symbol(this->GetAxis(*iter).ascir::Axis::name.c_str()) * stride;
+    }
     if (stride == 0) {
       ss << "0";
     } else if (stride == 1) {
@@ -1610,6 +1621,13 @@ std::string codegen::Tiler::ActualSize(const ascir::SizeExpr &size, bool using_i
 }
 
 std::string Tiler::TensorActualSize(const Tensor &tensor) const {
+  return TensorActualSize(tensor, nullptr);
+}
+
+std::string Tiler::TensorActualSize(const Tensor &tensor, af::Expression *full_size) const {
+  if (full_size != nullptr) {
+    *full_size = af::ops::One;
+  }
   if (tensor.vectorized_axis.size() == 0) {
     return "1";
   }
@@ -1630,7 +1648,12 @@ std::string Tiler::TensorActualSize(const Tensor &tensor) const {
     auto axis_pos = tensor.vectorized_axis_pos[i];
     auto axis_size = tensor.axis_size[axis_pos];
     bool size_equal = af::SymbolicUtils::StaticCheckEq(axis_size, axis.size_expr) == af::TriBool::kTrue;
-    if (axis.type == Axis::Type::kAxisTypeTileInner || size_equal) {
+    const bool use_actual_size = axis.type == Axis::Type::kAxisTypeTileInner || size_equal;
+    if (full_size != nullptr) {
+      const auto &extent = use_actual_size ? axis.size : axis_size;
+      *full_size = *full_size + (extent - af::ops::One) * stride;
+    }
+    if (use_actual_size) {
       ss << "(" + axis.actual_size.Str() + " - 1)";
     } else {
       ss << "(" + this->Size(axis_size) + " - 1)";

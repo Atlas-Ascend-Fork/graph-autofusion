@@ -159,6 +159,7 @@ class CodegenOptions:
     profile: str | None = None
     input_dtypes: list | None = None
     output_dtypes: list | None = None
+    tiling_sizes: list | None = None
 
 
 @dataclasses.dataclass
@@ -345,7 +346,7 @@ def _jit_graph_name(case_dir):
     return graph_name
 
 
-def _jit_module(artifact, shape, profile, case_dir):
+def _jit_module(artifact, shape, profile, case_dir, tiling_sizes=None):
     jit = os.environ.get("AUTOFUSE_DEVICE_JIT")
     if not jit:
         raise FileNotFoundError(
@@ -371,6 +372,7 @@ def _jit_module(artifact, shape, profile, case_dir):
             str(profile),
             "--graph-name",
             graph_name,
+            *(f"--tiling-size={item}" for item in (tiling_sizes or [])),
         ],
         300,
         artifact,
@@ -441,10 +443,12 @@ def _write_codegen(options):
         [
             sys.executable,
             str(script),
-            "--rows",
-            str(options.shape[0]),
-            "--cols",
-            str(options.shape[1]),
+            # Existing 2-D graph scripts take --rows/--cols; rank-N scripts take --dims.
+            *(
+                ["--rows", str(options.shape[0]), "--cols", str(options.shape[1])]
+                if len(options.shape) == 2
+                else ["--dims", *map(str, options.shape)]
+            ),
             "--profile",
             str(profile),
             "--output-dir",
@@ -458,7 +462,7 @@ def _write_codegen(options):
     if result.returncode != 0:
         raise RuntimeError(f"codegen failed with exit code {result.returncode}")
     destination = _jit_module(
-        options.artifact, options.shape, profile, options.case_dir
+        options.artifact, options.shape, profile, options.case_dir, options.tiling_sizes
     )
     _ensure_abi_metadata(options.artifact, options.input_dtypes, options.output_dtypes)
     return destination
@@ -946,6 +950,7 @@ def build_step_request(ctx, step, index):
             ctx.args.profile,
             [spec["dtype"] for spec in specs["input_specs"]],
             [spec["dtype"] for spec in specs["output_specs"]],
+            getattr(ctx.args, "tiling_size", None),
         )
     )
     return _build_step_bundle(ctx, index, specs, module)
@@ -1625,6 +1630,7 @@ def _run_fused(ctx):
             ctx.args.profile,
             [item["dtype"] for item in ctx.case["inputs"]],
             [item["dtype"] for item in ctx.case["outputs"]],
+            getattr(ctx.args, "tiling_size", None),
         )
     )
     payload, returncode = _invoke_fused(ctx, module)
@@ -2055,7 +2061,18 @@ def build_parser():
     )
     parser.add_argument("--output-dir", default="device_validation_artifacts")
     parser.add_argument("--profile")
-    parser.add_argument("--shape", nargs=2, type=int)
+    parser.add_argument(
+        "--shape",
+        nargs="+",
+        type=int,
+        help="index shape; 2-D cases receive --rows/--cols",
+    )
+    parser.add_argument(
+        "--tiling-size",
+        action="append",
+        default=[],
+        help="NAME=VALUE runtime size forwarded to a dynamic-shape tiling entry",
+    )
     return parser
 
 

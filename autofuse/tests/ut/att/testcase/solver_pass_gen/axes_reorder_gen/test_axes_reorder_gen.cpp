@@ -1094,6 +1094,27 @@ TEST_F(TestAxesReorderSolverGen, PreserveReduceStorePenaltyOnlyForDefaultThresho
   }
 }
 
+TEST_F(TestAxesReorderSolverGen, IndirectLoadPipeModelUsesNormalSolverConstruction) {
+  AxesReorderSolverGen solver("case_test", "TilingData");
+  const Expr tile = CreateExpr("tile");
+  solver.local_buffer_tiling_vars_ = {tile};
+  solver.hardware_use_map_[HardwareDef::CORENUM] = CreateExpr(6144) / tile;
+  solver.hardware_use_map_[HardwareDef::UB] = tile;
+  solver.pipe_2_obj_map_[PipeType::AIV_VEC] = CreateExpr(10) + tile + af::sym::Ceiling(CreateExpr(6144) / tile);
+  solver.SetGroupNum(1U);
+
+  const std::string code = solver.GenSolverFuncImpl();
+  const auto solver_init = code.find("solver(input)");
+  ASSERT_NE(solver_init, std::string::npos);
+  EXPECT_EQ(code.find("model_probe_seed"), std::string::npos);
+
+  solver.SetGroupNum(2U);
+  EXPECT_EQ(solver.GenSolverFuncImpl().find("model_probe_seed"), std::string::npos);
+  solver.SetGroupNum(1U);
+  solver.SetEnableAutofusePGO(true);
+  EXPECT_EQ(solver.GenSolverFuncImpl().find("model_probe_seed"), std::string::npos);
+}
+
 TEST_F(TestAxesReorderSolverGen, test_not_contain_heavy_op) {
   // Case 3: Normal case with UB and variables
   AxesReorderSolverGen solver("case_test", "TilingData");

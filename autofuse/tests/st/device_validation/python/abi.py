@@ -14,7 +14,8 @@ import json
 import re
 from pathlib import Path
 
-LEGACY_TENSOR_ARITIES = ((1, 1), (2, 1), (3, 1))
+# The legacy launcher supports one output for 1-3 inputs and the 2-input/2-output fanout form.
+LEGACY_TENSOR_ARITIES = ((1, 1), (2, 1), (3, 1), (2, 2))
 ABI_KINDS = ("AutofuseLaunch", "AutofuseLaunchV2")
 
 

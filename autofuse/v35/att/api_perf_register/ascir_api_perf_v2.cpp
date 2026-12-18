@@ -15,6 +15,8 @@
 #include "base/att_const_values.h"
 #include "v35/att/api_perf_register/ascir_reduce_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascir_rand_api_perf_v2.h"
+#include "v35/att/api_perf_register/indirect_load_perf.h"
+#include "att/gen_model_info/api_perf_register/soc_perf_config.h"
 #include "v35/att/api_perf_register/ascendc_api_perf/broadcast_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascendc_api_perf/data_move_api_perf_v2.h"
 #include "v35/att/api_perf_register/ascendc_regbase_perf.h"
@@ -1541,6 +1543,13 @@ constexpr double kCyclesPerElement = 0.22;
 af::Status IndirectLoadApi(const std::vector<TensorShapeInfo> &input_shapes,
                            const std::vector<TensorShapeInfo> &output_shapes, const NodeInfo &node,
                            PerfOutputInfo &perf_res) {
+  perf_res.supports_model_tuning = false;
+  SocPerfTarget target;
+  const auto *perf_params =
+      ReadSocPerfTarget(target) == af::SUCCESS ? FindIndirectLoadPerfParams(target.npu_arch) : nullptr;
+  if (perf_params == nullptr) {
+    return GetPerfFunc(kUnitVector)(input_shapes, output_shapes, node, perf_res);
+  }
   // 行搬运实现的代价随每次调用搬运的行数增长，且每次调用有固定开销（SIMT 子 kernel 发起与
   // 跨引擎同步）；单位代价会让求解器一味减少块数、增加每核串行轮数。
   namespace indirect_load = ascgen_utils::indirect_load;
@@ -1549,8 +1558,20 @@ af::Status IndirectLoadApi(const std::vector<TensorShapeInfo> &input_shapes,
   int64_t payload = 0L;
   int64_t tail = 0L;
   if (node.node_ptr == nullptr || indirect_load::GetImplementation(node.node_ptr, implementation) != af::SUCCESS ||
-      implementation != indirect_load::Implementation::kEmbeddingBagReduce ||
-      indirect_load::GetTemplateLogicalView(node.node_ptr, logical_view) != af::SUCCESS ||
+      implementation != indirect_load::Implementation::kEmbeddingBagReduce) {
+    if (perf_params != nullptr && IsIndirectLoadPerfSupported(node, *perf_params)) {
+      GE_ASSERT_SUCCESS(EvaluateIndirectLoad(output_shapes, node.indirect_load_node_params, perf_res, *perf_params));
+      if (!perf_res.pipe_res.empty()) {
+        perf_res.supports_model_tuning = true;
+        return af::SUCCESS;
+      }
+    }
+    if (node.exec_once_per_block) {
+      return af::SUCCESS;  // Preserve the legacy direct-GM fallback outside the modeled domain.
+    }
+    return GetPerfFunc(kUnitVector)(input_shapes, output_shapes, node, perf_res);
+  }
+  if (indirect_load::GetTemplateLogicalView(node.node_ptr, logical_view) != af::SUCCESS ||
       !logical_view.output.sizes[1].GetConstValue(payload) || !logical_view.output.sizes[2].GetConstValue(tail) ||
       output_shapes.size() != 1UL || output_shapes.front().dims.size() != 2UL) {
     return GetPerfFunc(kUnitVector)(input_shapes, output_shapes, node, perf_res);
@@ -2159,4 +2180,10 @@ ApiPerfRegister<ApiPerf> square_api_perf_v2(ApiPerfRegisterV2(kSquare, kSquare +
 ApiPerfRegister<ApiPerf> vector_func_api_perf(kVectorFunc, DefaultGetPerf, nullptr, &perf_param_table_v2,
                                               &tiling_schedule_config_table_v2);
 }  // namespace
+
+af::Status IndirectLoadPerf(const std::vector<TensorShapeInfo> &input_shapes,
+                            const std::vector<TensorShapeInfo> &output_shapes, const NodeInfo &node,
+                            PerfOutputInfo &perf) {
+  return ascir_v2::IndirectLoadApi(input_shapes, output_shapes, node, perf);
+}
 }  // namespace att

@@ -452,6 +452,7 @@ af::Status PipePerfExpr::GetNodePerf(const NodeInfo &node, std::map<PipeType, Ex
     }
     GELOGW("Perf func failed for node[%s, %s], perf_res may be incomplete.", node.name.c_str(), node.node_type.c_str());
   }
+  tuning_space_->supports_model_tuning &= perf_res.supports_model_tuning;
   GELOGD("node[%s, %s] perf res: {%s}", node.name.c_str(), node.node_type.c_str(), perf_res.ToString().c_str());
   GE_ASSERT_SUCCESS(UpdatePerfRes(node, perf_res, node_perf, ternary_ops, perf_breakdowns, tail_shape));
   return af::SUCCESS;
@@ -460,11 +461,14 @@ af::Status PipePerfExpr::GetNodePerf(const NodeInfo &node, std::map<PipeType, Ex
 af::Status PipePerfExpr::GetNodeExeTime(const NodeInfo &node, const ExeTimePassManager &exe_time_mgr,
                                         TernaryOp &cur_exe_time) const {
   Expr exe_time = CreateExpr(1U);
-  for (auto &loop_axis : node.loop_axes) {
-    exe_time = af::sym::Mul(exe_time, loop_axis->repeat);
+  if (!node.exec_once_per_block) {
+    for (auto &loop_axis : node.loop_axes) {
+      exe_time = af::sym::Mul(exe_time, loop_axis->repeat);
+    }
   }
   GE_ASSERT_TRUE(IsValid(exe_time), "Get node exe times expr failed.");
-  cur_exe_time = exe_time_mgr.UpdateNodeExeTime(node, exe_time);
+  cur_exe_time =
+      node.exec_once_per_block ? TernaryOp(af::sym::kSymbolOne) : exe_time_mgr.UpdateNodeExeTime(node, exe_time);
   std::string exe_time_name = att::SanitizeNodeName(node.name) + "_exe_time";
   cur_exe_time.SetVariable(CreateExpr(exe_time_name.c_str()));
   ArgListManager::GetInstance().SetArgExpr(exe_time_name, cur_exe_time.GetVariable());
@@ -550,10 +554,16 @@ af::Status PipePerfExpr::GetTailExeTime(const NodeInfo &node, const Expr &node_e
 
 af::Status PipePerfExpr::UpdatePipeHead(std::map<PipeType, Expr> &pipe_costs,
                                         std::map<Expr, TernaryOp, ExprCmp> &ternary_ops) const {
+  std::vector<NodeInfo> emitted_nodes;
+  for (const auto &node : tuning_space_->node_infos) {
+    if (!node.skips_api_emit) {
+      emitted_nodes.push_back(node);
+    }
+  }
   for (auto &pair : pipe_costs) {
     auto pipe_head_perf_func = GetPipeHeadPerfFunc(pair.first);
     GE_ASSERT_NOTNULL(pipe_head_perf_func);
-    Expr pipe_head = pipe_head_perf_func(tuning_space_->node_infos, ternary_ops);
+    Expr pipe_head = pipe_head_perf_func(emitted_nodes, ternary_ops);
     pair.second = af::sym::Add(pair.second, pipe_head);
   }
   return af::SUCCESS;
@@ -572,7 +582,7 @@ af::Status PipePerfExpr::GetPerfExpr(std::map<PipeType, Expr> &pipe_costs,
 
   std::unordered_set<std::string> skip_node_types = {kData, kWorkspace, kOutput, kTbufData, kScalar};
   for (const auto &node : tuning_space_->node_infos) {
-    if (skip_node_types.count(node.node_type) != 0U) {
+    if (node.skips_api_emit || skip_node_types.count(node.node_type) != 0U) {
       continue;
     }
 
@@ -650,7 +660,7 @@ af::Status PipePerfExpr::AddNodePerfToPipeCost(const NodeInfo &node, const Expr 
   NodeExprId node_expr_id = BuildNodeExprId(node);
   std::string expr_prefix = node_expr_id.GetExprVarPrefix();
   PerfAddContext ctx(node_perf, pipe_costs, ternary_ops, expr_prefix);
-  if (CheckSingleCut(node)) {
+  if (!node.exec_once_per_block && CheckSingleCut(node)) {
     GELOGD("Node with single cut, add tail perf.");
     Expr tail_exe_time;
     std::map<PipeType, Expr> node_tail_perf;

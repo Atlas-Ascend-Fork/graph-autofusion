@@ -43,10 +43,13 @@ struct IndirectLoadSimdIndexPolicy<int32_t> {
                                               MicroAPI::RegTensor<uint32_t> &index1, MicroAPI::MaskReg &valid_mask0,
                                               MicroAPI::MaskReg &valid_mask1, LoadState &state,
                                               uint32_t element_count) {
-    uint32_t count0 = element_count > kElementsPerLoad ? kElementsPerLoad : element_count;
-    uint32_t count1 = element_count - count0;
-    valid_mask0 = MicroAPI::UpdateMask<uint32_t>(count0);
-    valid_mask1 = MicroAPI::UpdateMask<uint32_t>(count1);
+    const uint32_t count0 = element_count > kElementsPerLoad ? kElementsPerLoad : element_count;
+    const uint32_t count1 = element_count - count0;
+    // UpdateMask consumes the remaining lane count. Keep the original counts for the loads.
+    uint32_t mask_count0 = count0;
+    uint32_t mask_count1 = count1;
+    valid_mask0 = MicroAPI::UpdateMask<uint32_t>(mask_count0);
+    valid_mask1 = MicroAPI::UpdateMask<uint32_t>(mask_count1);
     MicroAPI::DataCopyUnAlign<uint32_t, MicroAPI::PostLiteral::POST_MODE_UPDATE>(index0, state.unalign, state.address,
                                                                                  count0);
     if (count1 != 0U) {
