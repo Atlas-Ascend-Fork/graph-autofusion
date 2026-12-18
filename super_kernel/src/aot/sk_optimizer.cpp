@@ -62,10 +62,10 @@ void PrintTaskNodesDetail(const std::vector<SuperKernelBaseNode *> &nodes, const
   for (size_t i = 0; i < nodes.size(); ++i) {
     SuperKernelBaseNode *node = nodes[i];
     if (node == nullptr) {
-      SK_LOGI("  [%zu] nullptr", i);
+      SK_LOGD("  [%zu] nullptr", i);
       continue;
     }
-    SK_LOGI("  [%zu] %s", i, node->Format().c_str());
+    SK_LOGD("  [%zu] %s", i, node->Format().c_str());
   }
 }
 
@@ -80,13 +80,18 @@ bool GroupCustomEventsByOwner(
     const auto type = event->GetNodeType();
     const auto streamIdx = event->GetStreamIdxInGraph();
     if (type != SkNodeType::NODE_NOTIFY && type != SkNodeType::NODE_RESET) {
-      SK_LOGE("cannot schedule custom event: unsupported type=%d, eventId=%lu, streamIdx=%u", static_cast<int>(type),
-              event->GetNodeId(), streamIdx);
+      SK_LOGE(
+          "cannot schedule custom event: unsupported type=%d, expected NODE_NOTIFY or NODE_RESET, "
+          "eventId=%lu, streamIdx=%u",
+          static_cast<int>(type), event->GetNodeId(), streamIdx);
       return false;
     }
     const auto ownerNodeId = event->GetPreNodeId();
     if (ownerNodeId == INVALID_TASK_ID) {
-      SK_LOGE("cannot schedule custom event: invalid owner, eventId=%lu, streamIdx=%u", event->GetNodeId(), streamIdx);
+      SK_LOGE(
+          "cannot schedule custom event: ownerNodeId=%lu (INVALID_TASK_ID), expected a valid task ID, "
+          "eventId=%lu, streamIdx=%u",
+          ownerNodeId, event->GetNodeId(), streamIdx);
       return false;
     }
     tasksWithTrailingCustomEvents[ownerNodeId].push_back(event.get());
@@ -129,7 +134,11 @@ bool SuperKernelOptimizer::BuildScopeDependencies(const std::vector<SuperKernelB
 std::vector<SuperKernelBaseNode *> SuperKernelOptimizer::ReorderWaitNodesForTaskBuild(
     const std::vector<SuperKernelBaseNode *> &taskNodes) const {
   if (!ShouldReorderWaitNodesForTaskBuild()) {
-    SK_LOGI("task reorder disabled: auto_op_parallel is not CUSTOMIZE_QUEUE");
+    const auto *autoOpParallel = opts.GetOption(aclskOptionType::AUTO_OP_PARALLEL);
+    const std::string currentValue =
+        autoOpParallel == nullptr ? "unset" : std::to_string(autoOpParallel->GetIntValue());
+    SK_LOGI("task reorder disabled: auto_op_parallel=%s, expected CUSTOMIZE_QUEUE (%u)", currentValue.c_str(),
+            static_cast<uint32_t>(SkHeapType::CUSTOMIZE_QUEUE));
     return taskNodes;
   }
 
@@ -179,7 +188,7 @@ std::vector<SuperKernelBaseNode *> SuperKernelOptimizer::ReorderWaitNodesForTask
       if (finalIdx != pendingWaitNode.originalIdx) {
         ++moveCount;
       }
-      SK_LOGI(
+      SK_LOGD(
           "task reorder: place deferred wait node, waitNodeId=%lu, streamIdx=%u, originalIdx=%zu, finalIdx=%zu, "
           "targetKernelIdx=%zu",
           pendingWaitNode.node->GetNodeId(), pendingWaitNode.node->GetStreamIdxInGraph(), pendingWaitNode.originalIdx,
@@ -305,8 +314,8 @@ bool SuperKernelOptimizer::Update(SuperKernelScopeInfo &scopeInfo, SuperKernelGr
         customParams.size());
     size_t customParamSize = customParams.size();
     if (streamInfo.nodeSize < customParamSize) {
-      SK_LOGE("node size is less than custom params size: nodeSize=%lu, customParamSize=%zu", streamInfo.nodeSize,
-              customParamSize);
+      SK_LOGE("node size is less than custom params size: scopeId=%u, streamIdx=%u, nodeSize=%lu, customParamSize=%zu",
+              scopeInfo.GetScopeId(), streamInfo.streamIdx, streamInfo.nodeSize, customParamSize);
       return false;
     }
 
@@ -328,7 +337,7 @@ bool SuperKernelOptimizer::Update(SuperKernelScopeInfo &scopeInfo, SuperKernelGr
           skMainNodeUpdated = true;
           ctx.launchInfo = const_cast<SkLaunchInfo *>(&launchInfo);
         } else {
-          SK_LOGI("repeat find sk launch node, skip update kernel and set invalid node");
+          SK_LOGI("sk launch node found repeatedly, skip updating kernel and set node invalid");
         }
       }
 
@@ -404,16 +413,21 @@ bool SuperKernelOptimizer::Schedule(SuperKernelScopeInfo &scopeInfo, SuperKernel
   taskQueueJsons_[std::to_string(scopeInfo.GetScopeId())] = buildResult.taskQueueJson;
 
   if (!SkProfiling(scopeInfo, launchInfo, graph)) {
-    SK_LOGE("SkProfiling failed");
+    SK_LOGE("SkProfiling failed, scopeId=%u, skFuncName=%s", scopeInfo.GetScopeId(), skFuncName.c_str());
     return false;
   }
   if (!DumpProfilingDetail(tasks, launchInfo, scopeInfo, graph)) {
-    SK_LOGE("Dump sk time profiling detail failed");
+    SK_LOGE("Dump sk time profiling detail failed, scopeId=%u, skFuncName=%s", scopeInfo.GetScopeId(),
+            skFuncName.c_str());
     return false;
   }
 
   if (launchInfo.entryInfo.skEntryFunc == nullptr || launchInfo.devArgs.Get() == nullptr) {
-    SK_LOGE("schedule failed: build launch info failed");
+    SK_LOGE(
+        "schedule failed: build launch info failed, scopeId=%u, skFuncName=%s, entryType=%s, "
+        "entryFuncPresent=%d, devArgsPresent=%d",
+        scopeInfo.GetScopeId(), skFuncName.c_str(), to_string(launchInfo.entryInfo.entryType),
+        launchInfo.entryInfo.skEntryFunc != nullptr, launchInfo.devArgs.Get() != nullptr);
     return false;
   }
   PrintSKNodes(skFuncName, scopeInfo, launchInfo);
