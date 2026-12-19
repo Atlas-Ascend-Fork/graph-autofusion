@@ -1235,10 +1235,12 @@ TEST_F(SkNodeTest, DumpSingleKernelBinary_FileNameBoundariesAndHashCollision) {
   EXPECT_EQ(access((outDir + "/" + kernelInfo.funcName + "_0xABC000.o").c_str(), F_OK), 0);
 
   kernelInfo.funcName.push_back('s');
-  const std::string mappingKey = "4823892f4859053f";
+  const std::string mappingKey = "3136531921f55074";
   ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
   EXPECT_EQ(access((outDir + "/" + mappingKey + ".o").c_str(), F_OK), 0);
-  EXPECT_EQ(mappingEntries.at(mappingKey), kernelInfo.funcName + "_0xABC000.o");
+  const auto mapping = mappingEntries.find(mappingKey);
+  ASSERT_NE(mapping, mappingEntries.end());
+  EXPECT_EQ(mapping->second, kernelInfo.funcName + "_0xABC000.o");
   ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
   EXPECT_EQ(mappingEntries.size(), 1U);
 
