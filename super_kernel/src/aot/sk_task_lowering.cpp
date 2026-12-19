@@ -158,7 +158,8 @@ bool LowerPayload(const SuperKernelBaseNode &node, const SuperKernelOptionsManag
 
   const auto argsSize = node.GetNodeInfos().kernelInfos.devArgsSize;
   if (argsSize > std::numeric_limits<uint32_t>::max()) {
-    SK_LOGE("Lower failed: kernel args size overflow, nodeId=%lu, argsSize=%zu", node.GetNodeId(), argsSize);
+    SK_LOGE("Lower failed: kernel args size overflow, nodeId=%lu, argsSize=%zu, maxArgsSize=%u", node.GetNodeId(),
+            argsSize, std::numeric_limits<uint32_t>::max());
     return false;
   }
   const KernelInfos &kernelInfo = node.GetNodeInfos().kernelInfos;
