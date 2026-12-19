@@ -71,9 +71,15 @@ int rtBinaryGetMetaInfo(void *binHdl, int type_enum, size_t metaNum, void **data
 
 // rtGetBinBuffer - stub implementation for unit tests
 int rtGetBinBuffer(void *binHdl, int addrType, void **buffer, uint32_t *size) {
-  if (addrType == RT_BIN_HOST_ADDR && buffer != nullptr && size != nullptr &&
-      sk::test::ExceptionBinaryBuffer(binHdl, buffer, size)) {
-    return RT_SUCCESS;
+  if (addrType == RT_BIN_HOST_ADDR && buffer != nullptr && size != nullptr) {
+    if (sk::test::ExceptionBinaryBuffer(binHdl, buffer, size)) {
+      return RT_SUCCESS;
+    }
+    size_t codeSize = 0;
+    if (sk::test::BinaryAddress(binHdl, buffer, &codeSize)) {
+      *size = static_cast<uint32_t>(codeSize);
+      return RT_SUCCESS;
+    }
   }
   if (buffer != nullptr) {
     *buffer = nullptr;
