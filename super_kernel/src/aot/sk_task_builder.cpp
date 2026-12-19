@@ -1063,7 +1063,9 @@ bool SkTaskBuilder::ApplyEarlyStartSyncPass(const std::vector<SkTaskDesc> &tasks
     if (UsesAiv(tasks[i].queueType) && !ApplyEarlyStartForQueue(tasks, context, i, lastAiv, SkQueueType::AIV)) {
       return false;
     }
-    if (config.kernelArch == SkKernelArch::DAV_3510 && tasks[i].kind == SkTaskKind::KERNEL) {
+    if (tasks[i].kind == SkTaskKind::KERNEL &&
+        (config.kernelArch == SkKernelArch::DAV_3510 || config.kernelArch == SkKernelArch::DAV_9201 ||
+         config.kernelArch == SkKernelArch::DAV_9202)) {
       context.syncInfos[i].earlyStartInfo.ApplyFuncMask(SkEarlyStartMask::SPLIT_CORE_CTRL);
       SK_LOGI("early-start control: nodeId=%lu, set split-core ctrl mask", tasks[i].nodeId);
     }
