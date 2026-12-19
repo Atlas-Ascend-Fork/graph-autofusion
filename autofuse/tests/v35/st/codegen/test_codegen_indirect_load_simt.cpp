@@ -743,6 +743,9 @@ void AnnotateStSimtFusedEmbeddingTemplate(IndirectLoadSimtStGraph &g, const bool
     merge_info.merge_store_names = {"store"};
   }
   ASSERT_EQ(SetSimtFusedMergeInfo(primary, merge_info), af::SUCCESS);
+  // 融合组统一 UB 中转后 policy 区 TBuf 预留是发射契约（codegen 断言实配 ≤ 预留）：
+  // 夹具镜像调度侧 UpdateSimtFusedPolicyUbReserve 落定预留上界。
+  ASSERT_EQ(UpdateSimtFusedPolicyUbReserve(g.graph, primary), af::SUCCESS);
 }
 
 // fused 组发射的公共装配：Init / 输入输出 tensor 注册 / Generate，返回完整生成文本。
