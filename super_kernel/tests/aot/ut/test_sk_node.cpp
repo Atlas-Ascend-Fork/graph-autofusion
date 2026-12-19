@@ -1270,7 +1270,36 @@ TEST_F(SkNodeTest, DumpSingleKernelBinary_SameNameDifferentAddressesUseDifferent
   EXPECT_EQ(access((outDir + "/4cddf1ebd3d7e6d0.o").c_str(), F_OK), 0);
 }
 
-TEST_F(SkNodeTest, DumpKernelBinaries_MappingWriteFailureIsReported) {
+TEST_F(SkNodeTest, DumpKernelBinaries_ContinuesAfterSingleBinaryFailure) {
+  SuperKernelGraph graph;
+  sk::logger::FileLogger::Instance().SetEnabled(true);
+  for (uint64_t id : {1U, 2U}) {
+    auto node = std::make_unique<SuperKernelKernelNode>(nullptr, ACL_MODEL_RI_TASK_KERNEL, 0, 0, 0, INVALID_TASK_ID);
+    node->SetNodeId(id);
+    node->SetNodeType(SkNodeType::NODE_KERNEL);
+    node->nodeInfos.kernelInfos.binHdl = reinterpret_cast<aclrtBinHandle>(0x8000 + id);
+    node->nodeInfos.kernelInfos.funcName = "kernel_" + std::to_string(id);
+    graph.graphMap[id] = std::move(node);
+  }
+  MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForNodeDump));
+  MOCKER(aclrtBinaryGetDevAddress).stubs().will(invoke(FakeAclrtBinaryGetDevAddressForNodeDump));
+  const std::string outDir = MakeTmpDir("partial_dump");
+  const std::string binDir = outDir + "/bin_files";
+  ASSERT_TRUE(mkdir(binDir.c_str(), 0755) == 0 || errno == EEXIST);
+  ASSERT_TRUE(mkdir((binDir + "/kernel_1_0xABC000.o").c_str(), 0755) == 0 || errno == EEXIST);
+  EXPECT_TRUE(DumpKernelBinaries(graph, outDir));
+  EXPECT_EQ(access((binDir + "/kernel_2_0xABC000.o").c_str(), F_OK), 0);
+}
+
+TEST_F(SkNodeTest, DumpKernelBinaries_DirectoryCreationFailureIsFatal) {
+  SuperKernelGraph graph;
+  sk::logger::FileLogger::Instance().SetEnabled(true);
+  const std::string path = MakeTmpDir("blocked_dump") + "/file";
+  ASSERT_TRUE(std::ofstream(path).is_open());
+  EXPECT_FALSE(DumpKernelBinaries(graph, path));
+}
+
+TEST_F(SkNodeTest, DumpKernelBinaries_MappingWriteFailureIsNonFatal) {
   SuperKernelGraph graph;
   sk::logger::FileLogger::Instance().SetEnabled(true);
   const std::string outDir = MakeTmpDir("mapping_failure");
@@ -1278,7 +1307,8 @@ TEST_F(SkNodeTest, DumpKernelBinaries_MappingWriteFailureIsReported) {
   ASSERT_TRUE(mkdir(binDir.c_str(), 0755) == 0 || errno == EEXIST);
   ASSERT_TRUE(mkdir((binDir + "/bin_map.txt.tmp").c_str(), 0755) == 0 || errno == EEXIST);
 
-  EXPECT_FALSE(DumpKernelBinaries(graph, outDir));
+  EXPECT_TRUE(DumpKernelBinaries(graph, outDir));
+  EXPECT_NE(access((binDir + "/bin_map.txt").c_str(), F_OK), 0);
 }
 
 TEST_F(SkNodeTest, MemoryNodeInitNode_NullOriginTask_ReturnsFalse) {

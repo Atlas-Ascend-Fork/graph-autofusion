@@ -178,6 +178,7 @@ aclError aclskOptimize(aclmdlRI model, aclskOptions *options) {
   if (sk::logger::FileLogger::Instance().IsEnabled()) {
     std::string binPath = CreateSkMetaDirectory(graph.GetModelId());
     if (!DumpKernelBinaries(graph, binPath)) {
+      SK_LOGE("Failed to dump kernel binaries: %s/bin_files", binPath.c_str());
       return ACL_ERROR_FAILURE;
     }
   }

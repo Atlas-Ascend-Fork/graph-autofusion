@@ -1753,8 +1753,7 @@ bool WriteDumpMapping(const std::string &kernelBinsDir, const std::map<std::stri
 }  // namespace
 
 // Forward declarations
-static bool DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir,
-                                    uint32_t &kernelCount);
+static uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir);
 static uint32_t DumpSkEntryBinary(const std::string &kernelBinsDir);
 
 bool DumpKernelBinaries(const SuperKernelGraph &graph, const std::string &binPath) {
@@ -1774,10 +1773,7 @@ bool DumpKernelBinaries(const SuperKernelGraph &graph, const std::string &binPat
   }
 
   // Dump kernel binaries and SK entry binary
-  uint32_t kernelCount = 0;
-  if (!DumpKernelBinariesToDir(graph, kernelBinsDir, kernelCount)) {
-    return false;
-  }
+  uint32_t kernelCount = DumpKernelBinariesToDir(graph, kernelBinsDir);
   kernelCount += DumpSkEntryBinary(kernelBinsDir);
 
   SK_LOGI("Successfully dumped %u kernel binaries to directory: %s", kernelCount, kernelBinsDir.c_str());
@@ -1845,11 +1841,11 @@ bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &ke
   return true;
 }
 
-static bool DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir,
-                                    uint32_t &kernelCount) {
+uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::string &kernelBinsDir) {
   // Track unique binaries (deduplicate by binHdl address)
   std::unordered_set<uint64_t> seenBinHdls;
   std::map<std::string, std::string> mappingEntries;
+  uint32_t kernelCount = 0;
   size_t failedCount = 0;
 
   std::vector<uint64_t> sortedNodeIds = graph.GetSortedNodeIds();
@@ -1883,11 +1879,10 @@ static bool DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::st
   }
   const bool mappingWritten = WriteDumpMapping(kernelBinsDir, mappingEntries);
   if (failedCount != 0 || !mappingWritten) {
-    SK_LOGE("Kernel binary dump incomplete: directory=%s, succeeded=%u, failed=%zu, bin_map.txt=%s",
+    SK_LOGW("Kernel binary dump incomplete: directory=%s, succeeded=%u, failed=%zu, bin_map.txt=%s",
             kernelBinsDir.c_str(), kernelCount, failedCount, mappingWritten ? "written" : "failed");
-    return false;
   }
-  return true;
+  return kernelCount;
 }
 
 uint32_t DumpSkEntryBinary(const std::string &kernelBinsDir) {
