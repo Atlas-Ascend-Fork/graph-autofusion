@@ -155,6 +155,12 @@ class BlockEpilogueTensorCV {
 
 namespace MatmulV3Advanced {
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+inline constexpr bool kTensorCVSplitAcrossAivs = false;
+#else
+inline constexpr bool kTensorCVSplitAcrossAivs = true;
+#endif
+
 // Keep the native Tensor MMAD and scheduler, with batch coordinates shared by MMAD and CV epilogue.
 template <class ProblemShape, class BlockMmad, class BlockEpilogue, class BlockScheduler, bool DistributeScalar = false>
 class TensorCVKernel {
@@ -182,8 +188,8 @@ class TensorCVKernel {
 
   __aicore__ inline ~TensorCVKernel() {
     if ASCEND_IS_AIC {
-      Blaze::Gemm::Sync::WaitForVector<4, PIPE_FIX>(4, true);
-      Blaze::Gemm::Sync::WaitForVector<4, PIPE_FIX>(5, true);
+      Blaze::Gemm::Sync::WaitForVector<4, PIPE_FIX>(4, kTensorCVSplitAcrossAivs);
+      Blaze::Gemm::Sync::WaitForVector<4, PIPE_FIX>(5, kTensorCVSplitAcrossAivs);
     }
   }
 
@@ -336,8 +342,9 @@ __aicore__ inline void MatMulTensorCVKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR bi
   // CV consumes the MM result from UB even when native tiling selects on-the-fly GM output.
   // Native split-M copying is valid for FP32 output; converting outputs retain the Common fallback.
   constexpr uint64_t bFullCvOutMode =
-      L0C2OUT_MODEL == Blaze::Gemm::ON_THE_FLY && AscendC::Std::is_same_v<OutType, float> ? MAT_MUL_1V2_ND_ALIG_FIXPIPE
-                                                                                          : L0C2OUT_MODEL;
+      L0C2OUT_MODEL == Blaze::Gemm::ON_THE_FLY && AscendC::Std::is_same_v<OutType, float>
+          ? (kTensorCVSplitAcrossAivs ? MAT_MUL_1V2_ND_ALIG_FIXPIPE : MAT_MUL_1V1_ND_ALIG_FIXPIPE)
+          : L0C2OUT_MODEL;
   using DispatchPolicy = AscendC::Std::conditional_t<
       FULL_LOAD_MODE == Blaze::Gemm::B_FULL_LOAD_MODE,
       Blaze::Gemm::MatmulMultiBlockBFullLoad<bFullCvOutMode, 0, Blaze::Gemm::KernelMmadMultiBlockBFullLoad>,
@@ -356,7 +363,7 @@ __aicore__ inline void MatMulTensorCVKernel(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR bi
   Params params = {{tilingData.m, tilingData.n, tilingData.k, batch},
                    {aGM, bGM, cGM, biasGM, nullptr, nullptr, tilingData.k, tilingData.mL1, tilingData.nL1,
                     tilingData.kL1, tilingData.baseM, tilingData.baseN, tilingData.baseK, tilingData.l1BufferNum,
-                    tilingData.l0cDB, 1, 1, tilingData.rowStride},
+                    tilingData.l0cDB, kTensorCVSplitAcrossAivs, 1, tilingData.rowStride},
                    {cGM, *param, tilingData.mL1, tilingData.nL1},
                    {tilingData.mL1, tilingData.nL1, tilingData.kL1, tilingData.baseM, tilingData.baseN,
                     tilingData.baseK, tilingData.mTailCnt, tilingData.nTailCnt, tilingData.mBaseTailSplitCnt,

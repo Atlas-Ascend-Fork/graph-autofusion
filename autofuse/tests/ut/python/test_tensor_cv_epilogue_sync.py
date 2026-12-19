@@ -36,14 +36,18 @@ enum pipe_t { PIPE_V, PIPE_MTE3 };
 int subblock = 0, ratio = 2, ready_pipe = -1, ready_flag = -1;
 int acknowledgements = 0, stores = 0, vector_stages = 0;
 int stage_rows = 2;
+int64_t ub_slot_elements = 0, ub_offset = -1;
 bool store_dependency = false, pingpong = false;
 namespace AscendC {
-constexpr int TOTAL_UB_SIZE = 256 * 1024;
+#ifndef TEST_UB_SIZE
+#define TEST_UB_SIZE (248 * 1024)
+#endif
+constexpr int TOTAL_UB_SIZE = TEST_UB_SIZE;
 enum class TPosition { VECIN };
 template <typename T> struct LocalTensor {
   LocalTensor() = default;
   LocalTensor(TPosition, int, int) {}
-  LocalTensor operator[](int64_t) const { return {}; }
+  LocalTensor operator[](int64_t offset) const { ub_offset = offset; return {}; }
 };
 inline int64_t GetTaskRation() { return ratio; }
 inline int64_t GetSubBlockIdx() { return subblock; }
@@ -72,6 +76,9 @@ template <int Mode, pipe_t Pipe> void NotifyCube(int flag) {
   const int slot = pingpong ? (acknowledgements & 1) : 0;
   if (ready_flag != 6 + slot || flag != 4 + slot) {
     throw std::logic_error("wrong ping-pong synchronization slot");
+  }
+  if (ub_offset != slot * ub_slot_elements) {
+    throw std::logic_error("wrong UB slot offset for target capacity");
   }
   ready_pipe = -1;
   ++acknowledgements;
@@ -111,6 +118,8 @@ void Check(int64_t rows, int64_t cols, int64_t baseM, int64_t baseN, bool splitM
     ready_pipe = -1;
     acknowledgements = stores = vector_stages = 0;
     pingpong = db > 1;
+    ub_slot_elements = AscendC::TOTAL_UB_SIZE / sizeof(T) / 2;
+    ub_offset = -1;
     Op op;
     typename Op::ProblemShape problem{rows, cols, 32, 76};
     op.Init(typename Op::Params{}, problem);
@@ -142,6 +151,10 @@ int main() {
       Check<float, true>(1, 1, 16, 128, true, true, db);
       Check<float, false>(3, 513, 16, 128, true, false, db, 0);
     }
+  }
+  if (AscendC::TOTAL_UB_SIZE == 384 * 1024) {
+    ratio = 1;
+    Check<float, false>(256, 256, 256, 256, false, false, 1, 64);
   }
 }
 """
@@ -259,7 +272,7 @@ int main() {
           for (int64_t row = 0; row < m; row += 256) {
             for (int64_t col = 0; col < n; col += 256) {
               scheduler.coords.push_back({row, col, 0, b});
-              scheduler.shapes.push_back({std::min(m - row, 256L), std::min(n - col, 256L), 65, batch});
+              scheduler.shapes.push_back({std::min<int64_t>(m - row, 256), std::min<int64_t>(n - col, 256), 65, batch});
             }
           }
         }
@@ -325,26 +338,40 @@ class TestTensorCvEpilogueSync(unittest.TestCase):
         if compiler is None:
             self.skipTest("A host C++ compiler is required")
         header = HEADER.read_text()
-        # Compile the real class, excluding unrelated Tensor API MMAD/kernel
-        # definitions, whose dependencies require the device toolchain.
         start = header.index("namespace Blaze {")
         end = header.index("namespace MatmulV3Advanced {")
-        with tempfile.TemporaryDirectory(prefix="tensor-cv-epilogue-") as root:
-            source = Path(root) / "test.cpp"
-            binary = Path(root) / "test"
-            source.write_text(PROLOGUE + header[start:end] + EPILOGUE)
-            result = subprocess.run(
-                [compiler, "-std=c++17", "-O2", str(source), "-o", str(binary)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            result = subprocess.run(
-                [str(binary)], capture_output=True, text=True, timeout=10, check=False
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
+        for ub_size in (248 * 1024, 384 * 1024):
+            with (
+                self.subTest(ub_size=ub_size),
+                tempfile.TemporaryDirectory(prefix="tensor-cv-epilogue-") as root,
+            ):
+                source = Path(root) / "test.cpp"
+                binary = Path(root) / "test"
+                source.write_text(PROLOGUE + header[start:end] + EPILOGUE)
+                result = subprocess.run(
+                    [
+                        compiler,
+                        "-std=c++17",
+                        "-O2",
+                        f"-DTEST_UB_SIZE={ub_size}",
+                        str(source),
+                        "-o",
+                        str(binary),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result = subprocess.run(
+                    [str(binary)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

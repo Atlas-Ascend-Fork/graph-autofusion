@@ -288,9 +288,11 @@ __global__ __aicore__ void batch_mat_mul_v3(
     GET_TILING_DATA_WITH_STRUCT(BatchMatMulV3IterBatchBasicTilingData, tilingData, tilingGM);
 
 #ifdef CV_UB_FUSION
-    BatchMatMulV3Advanced::BatchMatMulIterBatchCVKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
-                                                        layoutC, AutoFusionVector>(aGM, bGM, biasGM, cGM, tilingData,
-                                                                                   param);
+    if constexpr (MatmulV3Advanced::kTensorCVSplitAcrossAivs) {
+      BatchMatMulV3Advanced::BatchMatMulIterBatchCVKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
+                                                          layoutC, AutoFusionVector>(aGM, bGM, biasGM, cGM, tilingData,
+                                                                                     param);
+    }
 #else
     BatchMatMulV3Advanced::BatchMatMulIterBatchKernel<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, layoutA, layoutB,
                                                       layoutC,

@@ -2269,10 +2269,12 @@ def _uses_native_iterbatch_cv(tiling_info, cube_info):
 
 
 def _should_use_safety_fusion(
-    tiling_key, cube_tiling_key_ub, tiling_info, cube_info, enable_hf32
+    tiling_key, cube_tiling_key_ub, tiling_info, cube_info, enable_hf32, task_ratio=2
 ):
     """判断是否需要走safety兜底模式"""
     if tiling_key == -1:
+        return True
+    if task_ratio == 1 and cube_tiling_key_ub not in (1, 2):
         return True
     tensor_bfull_ub = (
         cube_tiling_key_ub == 0x20002
@@ -2375,7 +2377,11 @@ def template_decider(
         target_machine=compile_context.target_machine,
     )
     tiling_key = static_shape_cv_compile(**compile_kwargs, cross_info=cross_info)
-    if _uses_native_iterbatch_cv(tiling_info, cube_info) and tiling_key > 0:
+    if (
+        compile_context.cv_task_ratio == 2
+        and _uses_native_iterbatch_cv(tiling_info, cube_info)
+        and tiling_key > 0
+    ):
         raise RuntimeError("Native IterBatch CV requires a non-DB Vector candidate")
     # Host dispatch must use the native Cube kernel entry key.
     host_tiling_content = f"#define CUBE_TILING_KEY {tiling_info.tiling_key}\n"
@@ -2388,7 +2394,12 @@ def template_decider(
         host_tiling_content += _apply_fixpip_fusion(tiling_info, cube_block_dim)
     # 分支2: safety兜底模式(非UB key/无UB模板/fp32大K)
     elif not is_conv and _should_use_safety_fusion(
-        tiling_key, cube_tiling_key_ub, tiling_info, cube_info, enable_hf32
+        tiling_key,
+        cube_tiling_key_ub,
+        tiling_info,
+        cube_info,
+        enable_hf32,
+        compile_context.cv_task_ratio,
     ):
         host_tiling_content += _apply_safety_fusion(
             SafetyFusionCtx(
@@ -2468,7 +2479,9 @@ def _write_matmul_device_tiling_files(compile_context, tiling_info, cube_info):
 #define DTYPE_Y {map_dtype_to_string(origin_outputs[-1]["dtype"])}
 #define DTYPE_BIAS {map_dtype_to_string(origin_outputs[-1]["dtype"])}
 """
-    if _uses_native_iterbatch_cv(tiling_info, cube_info):
+    if compile_context.cv_task_ratio == 2 and _uses_native_iterbatch_cv(
+        tiling_info, cube_info
+    ):
         tiling_info.file_content += "\n#define CV_NATIVE_ITERBATCH_FUSION 1\n"
     tiling_info_undef = create_matmul_tiling_undef_header()
     tiling_info.file_content += device_tiling_data
@@ -2493,7 +2506,9 @@ def create_matmul_tiling_data(
     )
     data_prefix = "tmpTilingData->matMulTilingData" if is_batch else "(*tmpTilingData)"
 
-    native_iterbatch = _uses_native_iterbatch_cv(tiling_info, cube_info)
+    native_iterbatch = compile_context.cv_task_ratio == 2 and _uses_native_iterbatch_cv(
+        tiling_info, cube_info
+    )
     if not is_batch and (tiling_info.tiling_key & ~0xF0) == 0x8002:
         struct_name = "MatMulEmuBf16x9TilingData"
     if native_iterbatch:
@@ -2525,7 +2540,10 @@ GET_TILING_DATA_PTR_WITH_STRUCT({struct_name}, tmpTilingData, tmpTilingGM);
             f"{data_prefix}.iterBatchL0 + 1) * basen_align;\n"
         )
     else:
-        class_body += f"const int32_t basen_basem_align = ({data_prefix}.baseM * basen_align) / 2 + basen_align;\n"
+        class_body += (
+            f"const int32_t basen_basem_align = ({data_prefix}.baseM * basen_align) "
+            f"/ {compile_context.cv_task_ratio} + basen_align;\n"
+        )
     if is_matmul_relu_fixpip(tiling_info, cube_info):
         class_body += "#define CV_RELU_FIXPIP_MODE 1\n"
 
@@ -3053,7 +3071,7 @@ def ascbc_matmul_kernel_tiling_pro(
         raw_aic = context.get_addition("_op_aicore_num")
         raw_aiv = vector_core_num
         effective_aic, effective_aiv = normalize_cv_core_limits(
-            raw_aic, raw_aiv, "KERNEL_TYPE_MIX_AIC_1_2"
+            raw_aic, raw_aiv, f"KERNEL_TYPE_MIX_AIC_1_{cv_task_ratio}"
         )
         if (effective_aic, effective_aiv) != (int(raw_aic), int(raw_aiv)):
             with cv_core_limit_context(context, effective_aic, effective_aiv):
@@ -3288,6 +3306,12 @@ def asc_graph_compile(*args, temp_dir, params):
         return _asc_graph_compile_impl(*args, temp_dir=temp_dir, params=params)
     kernel_type = CodeGen().get_kernel_task_type(schedule_results)
     if kernel_type not in _CV_TASK_RATIOS:
+        if kernel_type == "KERNEL_TYPE_AIC_ONLY" and str(get_soc_spec("NpuArch")) in (
+            "9201",
+            "9202",
+        ):
+            # A Fixpipe schedule can still select the mixed Common fallback.
+            params = {**params, "cv_task_ratio": 1}
         return _asc_graph_compile_impl(*args, temp_dir=temp_dir, params=params)
     cv_params = dict(params)
     cv_params["cv_task_ratio"] = _CV_TASK_RATIOS[kernel_type]

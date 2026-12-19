@@ -57,6 +57,7 @@ __attribute__((visibility("hidden"))) bool CanPackBmmInput(const ge::AscNodePtr 
 // Emit a fail-fast guard after the host ABI writes *blockDim. A zero value
 // would request zero cores at launch and is never a valid tiling result.
 void AppendTilingBlockDimExportGuard(std::stringstream &ss);
+std::string GetMixedCvKernelTaskType(bool is_conv);
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &result);
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &result, bool is_inductor);
 bool IsCvSafetyAivOnlyKey(int64_t tiling_key, bool is_batch);

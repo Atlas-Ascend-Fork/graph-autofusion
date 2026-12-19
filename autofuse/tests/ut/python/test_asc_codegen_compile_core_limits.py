@@ -19,7 +19,9 @@ def module(monkeypatch):
         monkeypatch.setattr(
             module,
             "get_soc_spec",
-            lambda key: {"cube_core_cnt": 28, "vector_core_cnt": 56}[key],
+            lambda key: {"cube_core_cnt": 28, "vector_core_cnt": 56, "NpuArch": "3510"}[
+                key
+            ],
         )
         yield module
 
@@ -134,6 +136,26 @@ def test_non_mixed_compile_keeps_original_limits(module, monkeypatch, is_cube):
     assert received[0]["schedule_results"] is params["schedule_results"]
     assert received[0].get("cv_requires_mixed", False) is False
     assert received[0]["vector_core_num"] == 7
+
+
+@pytest.mark.parametrize("arch", [9201, 9202])
+def test_aic_only_on_960_keeps_limits_and_sets_common_fallback_ratio(
+    module, monkeypatch, arch
+):
+    schedule = SimpleNamespace(is_cube_type=lambda: True)
+    params = {"schedule_results": schedule, "vector_core_num": 7}
+    monkeypatch.setattr(module, "get_soc_spec", lambda _: arch)
+    monkeypatch.setattr(
+        module,
+        "CodeGen",
+        lambda: SimpleNamespace(get_kernel_task_type=lambda _: "KERNEL_TYPE_AIC_ONLY"),
+    )
+    monkeypatch.setattr(
+        module, "_asc_graph_compile_impl", lambda *args, **kwargs: kwargs["params"]
+    )
+
+    actual = module.asc_graph_compile(temp_dir="unused", params=params)
+    assert actual == {**params, "cv_task_ratio": 1}
 
 
 def test_common_launch_uses_kernel_ratio_instead_of_fixed_two(module, monkeypatch):
@@ -252,17 +274,26 @@ def test_dynamic_compile_selects_available_kernel_entry(
 
 
 @pytest.mark.parametrize(
-    "aic,aiv,keys,expected_calls,expected_limits,regenerated",
+    "aic,aiv,keys,expected_calls,expected_limits,regenerated,ratio",
     [
-        (1, 56, [0x4001], [(1, 56)], (1, 56), False),
-        (1, 1, [0x4001], [(1, 1)], (1, 1), False),
-        (5, 7, [2, 2], [(5, 7), (3, 6)], (3, 6), True),
-        (5, 7, [2, 0x4001], [(5, 7), (3, 6)], (5, 7), False),
-        (5, None, [2], [(5, 0)], (5, None), False),
+        (1, 56, [0x4001], [(1, 56)], (1, 56), False, 2),
+        (1, 1, [0x4001], [(1, 1)], (1, 1), False, 2),
+        (5, 7, [2, 2], [(5, 7), (3, 6)], (3, 6), True, 2),
+        (5, 7, [2, 2], [(5, 7), (5, 5)], (5, 5), True, 1),
+        (5, 7, [2, 0x4001], [(5, 7), (3, 6)], (5, 7), False, 2),
+        (5, None, [2], [(5, 0)], (5, None), False, 2),
     ],
 )
 def test_native_key_controls_budget_retiling(
-    module, monkeypatch, aic, aiv, keys, expected_calls, expected_limits, regenerated
+    module,
+    monkeypatch,
+    aic,
+    aiv,
+    keys,
+    expected_calls,
+    expected_limits,
+    regenerated,
+    ratio,
 ):
     module.AscendCLogLevel.LOG_INFO = "info"
     context = OpContext(str(aic), str(aiv) if aiv is not None else None)
@@ -317,6 +348,7 @@ def test_native_key_controls_budget_retiling(
         tiling_key_list=[-1],
         vector_core_num=aiv,
         compile_params=params,
+        cv_task_ratio=ratio,
     )
     assert calls == expected_calls
     assert (params["ai_core_num"], params["vector_core_num"]) == expected_limits
@@ -346,3 +378,9 @@ def test_missing_cube_attributes_preserve_vector_limit(module, cube_attrs):
         )
         == 7
     )
+
+
+@pytest.mark.parametrize("key", [0x20001, 0x20002, 258])
+def test_single_aiv_uses_common_for_unsupported_ub_templates(module, key):
+    tiling = SimpleNamespace(tiling_key=key)
+    assert module._should_use_safety_fusion(0, key, tiling, None, False, task_ratio=1)

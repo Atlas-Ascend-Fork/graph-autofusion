@@ -916,7 +916,7 @@ void AppendInductorKernelTaskType(const ascir::FusedScheduledResult &fused_sched
     if (ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
       ss1 << "    } else if constexpr (MIX_MODE == 1) {\n"
              "      KERNEL_TASK_TYPE_DEFAULT("
-          << kKernelTaskTypeMixAICOneTwo << ");\n";
+          << GetMixedCvKernelTaskType(false) << ");\n";
     }
     ss1 << "    } else {" << std::endl;
     ss1 << "      KERNEL_TASK_TYPE_DEFAULT(" << kernel_task_type << ");" << std::endl;
@@ -4135,6 +4135,10 @@ std::string Kernel::IncludeAndDefines(const ascir::FusedScheduledResult &fused_s
                                       const std::string &kernel_task_type, bool use_tensor_desc, bool is_inductor) {
   std::stringstream ss;
 
+  if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) && !IsConv2DFusedScheduled(fused_schedule_result) &&
+      GetMixedCvKernelTaskType(false) == kKernelTaskTypeMixAICOneOne) {
+    ss << "#define AF_MATMUL_CV_SINGLE_AIV 1\n";
+  }
   ss << Kernel::GetIncludeApiHeaderFiles(fused_schedule_result, is_inductor);
   if (!is_inductor && ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) &&
       !IsConv2DFusedScheduled(fused_schedule_result) && !IsFrontendStaticSchedResult(fused_schedule_result)) {
@@ -6608,6 +6612,11 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
       result
           << "const int32_t basen_align = (tmpTilingData.baseN + ub_align_value - 1) / ub_align_value * ub_align_value;"
           << std::endl;
+      result << "#ifdef AF_MATMUL_CV_SINGLE_AIV\n"
+                "constexpr int64_t cv_task_ratio = 1;\n"
+                "#else\n"
+                "constexpr int64_t cv_task_ratio = 2;\n"
+                "#endif\n";
       result << "#ifdef CV_NATIVE_ITERBATCH_FUSION\n"
                 "const int32_t basen_basem_align = (tmpTilingData.baseM * tmpTilingData.iterBatchL0 + 1) * "
                 "basen_align * sizeof("
@@ -6615,7 +6624,7 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
              << ");\n"
                 "#else\n"
                 "const int32_t basen_basem_align = (tmpTilingData.baseM * basen_align * sizeof("
-             << dtype_name << ")) / 2 + basen_align * sizeof(" << dtype_name << ");\n#endif\n";
+             << dtype_name << ")) / cv_task_ratio + basen_align * sizeof(" << dtype_name << ");\n#endif\n";
       // 非inductor: ascbc静态流程在device头烧录kConstTilingData(求解器完整结果);
       // 动态shape时params携带cv_tiling_data指针读GM tiling; TF等前端在线GE编译的
       // 静态图两者皆无, 回退到autofuse_tiling_data.h中烧录的求解器结果
@@ -6634,10 +6643,11 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
                   "#else\n";
         if (tpipe.cv_n_batch && !tpipe.cv_batch_axes.empty()) {
           // Keep the static GE callback batch equal to the host solver capacity.
-          result << "stage_size_type = KernelUtils::Max(int64_t{1}, (static_cast<int64_t>(tmpTilingData.baseM) / 2 + "
+          result << "stage_size_type = KernelUtils::Max(int64_t{1}, (static_cast<int64_t>(tmpTilingData.baseM) / "
+                    "cv_task_ratio + "
                     "1) / 2);\n";
         } else {
-          result << "stage_size_type = static_cast<int64_t>(tmpTilingData.baseM) / 2 + 1;\n";
+          result << "stage_size_type = static_cast<int64_t>(tmpTilingData.baseM) / cv_task_ratio + 1;\n";
         }
         result << "#endif\n";
         // An untiled short N remains a logical width (e.g. 2). Each UB row

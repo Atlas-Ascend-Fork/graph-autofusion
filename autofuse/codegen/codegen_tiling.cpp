@@ -1574,7 +1574,7 @@ static void AppendInductorCubeVectorInitialization(std::stringstream &ss, bool n
   // queue tensor在任何dtype下都不超过求解器按STAGE_SIZE_NAME给出的UB元素预算
   ss << "  const int32_t ub_align_value = 32;" << std::endl;
   ss << "  const int32_t basen_align = (basen + ub_align_value - 1) / ub_align_value * ub_align_value;" << std::endl;
-  ss << "  int32_t basen_basem_align = (basem * basen_align) / 2 + basen_align;" << std::endl;
+  ss << "  int32_t basen_basem_align = (basem * basen_align) / kCvTaskRatio + basen_align;" << std::endl;
   if (native_iterbatch) {
     AppendCvIterBatchUbStageSize(ss, "tiling", "return -1");
   }
@@ -2275,7 +2275,7 @@ static void AppendCubeFusionInitCode(std::stringstream &ss, const std::string &s
   }
   ss << "  const int32_t ub_align_value = 32;" << std::endl;
   ss << "  const int32_t basen_align = (basen + ub_align_value - 1) / ub_align_value * ub_align_value;" << std::endl;
-  ss << "  int32_t basen_basem_align = (basem * basen_align) / 2 + basen_align;" << std::endl;
+  ss << "  int32_t basen_basem_align = (basem * basen_align) / kCvTaskRatio + basen_align;" << std::endl;
   if (native_iterbatch) {
     AppendCvIterBatchUbStageSize(ss, "tiling_data", "return ge::GRAPH_FAILED");
   }
@@ -2322,18 +2322,17 @@ static void AppendCubeFusionUbSelectionCode(std::stringstream &ss, const MatMulC
   } else {
     ss << "      set_g_basen_basem_align(non_db ? basen_basem_align : basen_align);\n";
   }
+  ss << "      const uint64_t cv_cube_reserve = static_cast<uint64_t>(basen_basem_align) * " << cube_info.type_size
+     << "U;\n";
+  ss << "      if (cv_cube_reserve + 256U >= limit->ub_size) {continue;}\n";
   if (reserve_cube_always) {
-    ss << "      const uint64_t cv_cube_reserve = static_cast<uint64_t>(basen_basem_align) * " << cube_info.type_size
-       << "U;\n";
-    ss << "      if (cv_cube_reserve + 256U >= limit->ub_size) {continue;}\n";
     if (batch_n_rows) {
       ss << "      tiling->tiling_data.set_ub_size((limit->ub_size - 256U - cv_cube_reserve) / cv_row_capacity);\n";
     } else {
       ss << "      tiling->tiling_data.set_ub_size(limit->ub_size - 256U - cv_cube_reserve);\n";
     }
   } else {
-    ss << "      tiling->tiling_data.set_ub_size(limit->ub_size - 256 - (non_db ? 0 : basen_basem_align * "
-       << cube_info.type_size << "));\n";
+    ss << "      tiling->tiling_data.set_ub_size(limit->ub_size - 256U - (non_db ? 0U : cv_cube_reserve));\n";
   }
   ss << "      if (!optiling::" << tiling_entry << "(tiling->tiling_data, ub_case)) {continue;}\n";
   if (batch_n_rows) {

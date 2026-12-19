@@ -223,6 +223,15 @@ bool CanPackBmmInput(const ge::AscNodePtr &view) {
 
 using namespace ascgen_utils;
 
+std::string GetMixedCvKernelTaskType(bool is_conv) {
+  std::string npu_arch;
+  ge::PlatformContext::GetInstance().GetCurrentPlatformString(npu_arch);
+  if (is_conv ? npu_arch == "5102" : (npu_arch == "9201" || npu_arch == "9202")) {
+    return kKernelTaskTypeMixAICOneOne;
+  }
+  return kKernelTaskTypeMixAICOneTwo;
+}
+
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &schedule_results) {
   return GetKernelTaskType(schedule_results, false);
 }
@@ -231,20 +240,11 @@ std::string GetKernelTaskType(const ascir::FusedScheduledResult &schedule_result
   if (ascgen_utils::IsJustCubeFixpip(schedule_results)) {
     // A non-contiguous B input needs an AIV materialization prologue even
     // when the epilogue itself consists only of the native Cube kernel.
-    return is_inductor && FindBmmInputView(schedule_results) != nullptr ? kKernelTaskTypeMixAICOneTwo
+    return is_inductor && FindBmmInputView(schedule_results) != nullptr ? GetMixedCvKernelTaskType(false)
                                                                         : kKernelTaskTypeAICOnly;
-  } else if (ascgen_utils::IsCubeFusedScheduled(schedule_results)) {
-    if (ascgen_utils::IsConv2DFusedScheduled(schedule_results)) {
-      std::string npu_arch;
-      GE_ASSERT_SUCCESS(ge::PlatformContext::GetInstance().GetCurrentPlatformString(npu_arch));
-      if (npu_arch == "5102") {
-        return kKernelTaskTypeMixAICOneOne;
-      } else {
-        return kKernelTaskTypeMixAICOneTwo;
-      }
-    } else {
-      return kKernelTaskTypeMixAICOneTwo;
-    }
+  }
+  if (ascgen_utils::IsCubeFusedScheduled(schedule_results)) {
+    return GetMixedCvKernelTaskType(ascgen_utils::IsConv2DFusedScheduled(schedule_results));
   }
   return schedule_results.workspace_nodes.size() != 0 ? kKernelTaskTypeMixAIVOneZero : kKernelTaskTypeAIVOnly;
 }
@@ -330,7 +330,8 @@ void AppendCvCoreLimitHelperDefs(std::stringstream &ss, const ascir::FusedSchedu
   const auto kernel_type = GetKernelTaskType(result, is_inductor);
   const bool aic_only = kernel_type == kKernelTaskTypeAICOnly;
   const bool is_conv = ascgen_utils::IsConv2DFusedScheduled(result);
-  const uint32_t task_ratio = kernel_type == kKernelTaskTypeMixAICOneOne ? 1U : 2U;
+  const auto mixed_kernel_type = aic_only ? GetMixedCvKernelTaskType(is_conv) : kernel_type;
+  const uint32_t task_ratio = mixed_kernel_type == kKernelTaskTypeMixAICOneOne ? 1U : 2U;
   ss << "#include <mutex>\n";
   ss << "constexpr uint32_t kCvTaskRatio = " << task_ratio << "U;\n";
   AppendCvCoreLimitNormalizer(ss, aic_only, is_conv);
@@ -490,12 +491,15 @@ bool IsCvSafetyAivOnlyKey(int64_t tiling_key, bool is_batch) {
 
 void AppendCvUbSupportedKeyHelperDef(std::stringstream &ss, const std::string &tensor_b_full_load, bool is_device,
                                      bool native_iterbatch) {
+  const bool single_aiv = GetMixedCvKernelTaskType(false) == kKernelTaskTypeMixAICOneOne;
   ss << "static inline " << (is_device ? "__aicore__ " : "")
      << "constexpr bool is_cv_ub_supported_key(int64_t tiling_key) {\n"
         "  const int64_t key = tiling_key & ~0xF0LL;\n"
-        "  return (key == 1) || (key == 2) || (key == 0x20001) || (("
-     << tensor_b_full_load << ") && (key == 0x20002))";
-  if (native_iterbatch) {
+        "  return (key == 1) || (key == 2)";
+  if (!single_aiv) {
+    ss << " || (key == 0x20001) || ((" << tensor_b_full_load << ") && (key == 0x20002))";
+  }
+  if (native_iterbatch && !single_aiv) {
     ss << " || (key == 258)";
   }
   ss << ";\n}\n";
@@ -503,7 +507,7 @@ void AppendCvUbSupportedKeyHelperDef(std::stringstream &ss, const std::string &t
 
 void AppendCvIterBatchUbStageSize(std::stringstream &ss, const std::string &tiling_pointer,
                                   const std::string &failure_return) {
-  ss << "  if ((cube_tiling_key & ~0xF0LL) == 258) {\n"
+  ss << "  if (kCvTaskRatio == 2U && (cube_tiling_key & ~0xF0LL) == 258) {\n"
         "    const auto *native = reinterpret_cast<const BatchMatMulV3IterBatchBasicTilingData *>("
      << tiling_pointer
      << "->matmul_tiling_data);\n"
