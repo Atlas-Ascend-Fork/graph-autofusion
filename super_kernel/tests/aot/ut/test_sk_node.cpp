@@ -14,9 +14,12 @@
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -474,9 +477,30 @@ aclError FakeAclrtGetFunctionAddrNotInBindMapForSkNode(aclrtFuncHandle funcHdl, 
 }
 
 std::string MakeTmpDir(const std::string &suffix) {
-  std::string dir = "/tmp/sk_node_ut_" + std::to_string(getpid()) + "_" + suffix;
-  mkdir(dir.c_str(), 0755);
+  std::string dir = "/tmp/sk_node_ut_" + suffix + "_XXXXXX";
+  EXPECT_NE(mkdtemp(dir.data()), nullptr);
   return dir;
+}
+
+void CheckMappedBinaries(const std::string &binDir, const std::set<std::string> &expectedNames) {
+  std::ifstream mapping(binDir + "bin_map.txt");
+  ASSERT_TRUE(mapping.is_open());
+  std::set<std::string> names;
+  std::string previousKey;
+  std::string line;
+  while (std::getline(mapping, line)) {
+    const auto separator = line.find('\t');
+    ASSERT_EQ(separator, 16U);
+    const auto key = line.substr(0, separator);
+    EXPECT_LT(previousKey, key);
+    previousKey = key;
+    EXPECT_TRUE(names.insert(line.substr(separator + 1)).second);
+    std::ifstream binary(binDir + key + ".o", std::ios::binary);
+    ASSERT_TRUE(binary.is_open());
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(binary), std::istreambuf_iterator<char>()),
+              std::string("node-binary", sizeof("node-binary")));
+  }
+  EXPECT_EQ(names, expectedNames);
 }
 
 }  // namespace
@@ -1199,28 +1223,18 @@ TEST_F(SkNodeTest, DumpKernelBinaries_LongNamesUseStableHashesAndMapping) {
   ASSERT_TRUE(DumpKernelBinaries(graph, firstDir));
   const std::string binDir = firstDir + "/bin_files/";
   EXPECT_EQ(access((binDir + "short_kernel_0xABC000.o").c_str(), F_OK), 0);
-  EXPECT_EQ(access((binDir + "4441a8ebcefac777.o").c_str(), F_OK), 0);
-  EXPECT_EQ(access((binDir + "020800408825aee5.o").c_str(), F_OK), 0);
-  EXPECT_NE(access((binDir + "0000.o").c_str(), F_OK), 0);
-  std::ifstream binary(binDir + "4441a8ebcefac777.o", std::ios::binary);
-  ASSERT_TRUE(binary.is_open());
-  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(binary), std::istreambuf_iterator<char>()),
-            std::string("node-binary", sizeof("node-binary")));
-  std::ifstream mapping(binDir + "bin_map.txt");
-  ASSERT_TRUE(mapping.is_open());
-  std::string line;
-  ASSERT_TRUE(static_cast<bool>(std::getline(mapping, line)));
-  EXPECT_EQ(line, "020800408825aee5\t" + longNameB + "_0xABC000.o");
-  ASSERT_TRUE(static_cast<bool>(std::getline(mapping, line)));
-  EXPECT_EQ(line, "4441a8ebcefac777\t" + longNameA + "_0xABC000.o");
-  EXPECT_FALSE(static_cast<bool>(std::getline(mapping, line)));
+  const std::set<std::string> expectedNames{longNameA + "_0xABC000.o", longNameB + "_0xABC000.o"};
+  CheckMappedBinaries(binDir, expectedNames);
 
   const std::string secondDir = MakeTmpDir("long_names_second");
   graph.graphMap[20]->nodeInfos.kernelInfos.funcName = longNameB;
   graph.graphMap[30]->nodeInfos.kernelInfos.funcName = longNameA;
   ASSERT_TRUE(DumpKernelBinaries(graph, secondDir));
-  EXPECT_EQ(access((secondDir + "/bin_files/4441a8ebcefac777.o").c_str(), F_OK), 0);
-  EXPECT_EQ(access((secondDir + "/bin_files/020800408825aee5.o").c_str(), F_OK), 0);
+  CheckMappedBinaries(secondDir + "/bin_files/", expectedNames);
+  std::ifstream firstMapping(binDir + "bin_map.txt");
+  std::ifstream secondMapping(secondDir + "/bin_files/bin_map.txt");
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(firstMapping), std::istreambuf_iterator<char>()),
+            std::string(std::istreambuf_iterator<char>(secondMapping), std::istreambuf_iterator<char>()));
 }
 
 TEST_F(SkNodeTest, DumpSingleKernelBinary_FileNameBoundariesAndHashCollision) {
@@ -1238,12 +1252,11 @@ TEST_F(SkNodeTest, DumpSingleKernelBinary_FileNameBoundariesAndHashCollision) {
   EXPECT_EQ(access((outDir + "/" + kernelInfo.funcName + "_0xABC000.o").c_str(), F_OK), 0);
 
   kernelInfo.funcName.push_back('s');
-  const std::string mappingKey = "3136531921f55074";
   ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
+  ASSERT_EQ(mappingEntries.size(), 1U);
+  const std::string mappingKey = mappingEntries.begin()->first;
   EXPECT_EQ(access((outDir + "/" + mappingKey + ".o").c_str(), F_OK), 0);
-  const auto mapping = mappingEntries.find(mappingKey);
-  ASSERT_NE(mapping, mappingEntries.end());
-  EXPECT_EQ(mapping->second, kernelInfo.funcName + "_0xABC000.o");
+  EXPECT_EQ(mappingEntries.begin()->second, kernelInfo.funcName + "_0xABC000.o");
   ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
   EXPECT_EQ(mappingEntries.size(), 1U);
 
@@ -1266,11 +1279,13 @@ TEST_F(SkNodeTest, DumpSingleKernelBinary_SameNameDifferentAddressesUseDifferent
   ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
   kernelInfo.binHdl = reinterpret_cast<aclrtBinHandle>(0xABC001);
   ASSERT_TRUE(DumpSingleKernelBinary(kernelInfo, outDir, mappingEntries));
-  EXPECT_EQ(mappingEntries.size(), 2U);
-  EXPECT_EQ(mappingEntries.at("4441a8ebcefac777"), kernelInfo.funcName + "_0xABC000.o");
-  EXPECT_EQ(mappingEntries.at("4cddf1ebd3d7e6d0"), kernelInfo.funcName + "_0xABC001.o");
-  EXPECT_EQ(access((outDir + "/4441a8ebcefac777.o").c_str(), F_OK), 0);
-  EXPECT_EQ(access((outDir + "/4cddf1ebd3d7e6d0.o").c_str(), F_OK), 0);
+  ASSERT_EQ(mappingEntries.size(), 2U);
+  std::set<std::string> names;
+  for (const auto &entry : mappingEntries) {
+    names.insert(entry.second);
+    EXPECT_GT(std::filesystem::file_size(outDir + "/" + entry.first + ".o"), 0U);
+  }
+  EXPECT_EQ(names, (std::set<std::string>{kernelInfo.funcName + "_0xABC000.o", kernelInfo.funcName + "_0xABC001.o"}));
 }
 
 TEST_F(SkNodeTest, DumpKernelBinaries_ContinuesAfterSingleBinaryFailure) {
@@ -1319,7 +1334,13 @@ TEST_F(SkNodeTest, DumpKernelBinaries_MappingWriteFailureIsNonFatal) {
   ASSERT_TRUE(mkdir((binDir + "/bin_map.txt.tmp").c_str(), 0755) == 0 || errno == EEXIST);
 
   EXPECT_TRUE(DumpKernelBinaries(graph, outDir));
-  EXPECT_EQ(access((binDir + "/4441a8ebcefac777.o").c_str(), F_OK), 0);
+  size_t mappedBinaries = 0;
+  for (const auto &file : std::filesystem::directory_iterator(binDir)) {
+    if (file.path().extension() == ".o" && file.path().stem().string().size() == 16U && file.file_size() > 0) {
+      ++mappedBinaries;
+    }
+  }
+  EXPECT_EQ(mappedBinaries, 1U);
   EXPECT_NE(access((binDir + "/bin_map.txt").c_str(), F_OK), 0);
 }
 

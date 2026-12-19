@@ -26,6 +26,8 @@
 #include <string>
 #include <sstream>
 #include <fstream>
+#include <functional>
+#include <iomanip>
 #include <utility>
 #include <cstring>
 #include <cstdio>
@@ -1651,20 +1653,9 @@ Json SuperKernelDefaultNodeToJson(const SuperKernelDefaultNode *node) {
 namespace {
 constexpr size_t K_MAX_DUMP_FILE_NAME_BYTES = 255;
 std::string HashDumpName(const std::string &name) {
-  constexpr uint64_t fnvOffsetBasis = 14695981039346656037ULL;
-  constexpr uint64_t fnvPrime = 1099511628211ULL;
-  uint64_t hash = fnvOffsetBasis;
-  for (unsigned char byte : name) {
-    hash ^= byte;
-    hash *= fnvPrime;
-  }
-  static constexpr char digits[] = "0123456789abcdef";
-  std::string result(16, '0');
-  for (size_t position = result.size(); position > 0; --position) {
-    result[position - 1] = digits[hash & 0xfU];
-    hash >>= 4U;
-  }
-  return result;
+  std::ostringstream result;
+  result << std::hex << std::setfill('0') << std::setw(16) << std::hash<std::string>{}(name);
+  return result.str();
 }
 
 std::string EscapeDumpMappingName(const std::string &name) {
