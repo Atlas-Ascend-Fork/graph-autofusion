@@ -1877,10 +1877,10 @@ uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::strin
       ++failedCount;
     }
   }
-  const bool mappingWritten = WriteDumpMapping(kernelBinsDir, mappingEntries);
-  if (failedCount != 0 || !mappingWritten) {
-    SK_LOGW("Kernel binary dump incomplete: directory=%s, succeeded=%u, failed=%zu, bin_map.txt=%s",
-            kernelBinsDir.c_str(), kernelCount, failedCount, mappingWritten ? "written" : "failed");
+  const bool mappingFailed = !mappingEntries.empty() && !WriteDumpMapping(kernelBinsDir, mappingEntries);
+  if (failedCount != 0 || mappingFailed) {
+    SK_LOGW("Kernel binary dump incomplete: directory=%s, succeeded=%u, failed=%zu, mappingFailed=%d",
+            kernelBinsDir.c_str(), kernelCount, failedCount, mappingFailed);
   }
   return kernelCount;
 }
