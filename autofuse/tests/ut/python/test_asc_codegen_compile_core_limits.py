@@ -51,6 +51,11 @@ def test_incomplete_or_negative_limits_are_not_treated_as_unlimited(module, aic,
         module.normalize_cv_core_limits(aic, aiv, "KERNEL_TYPE_MIX_AIC_1_2")
 
 
+def test_incomplete_group_reports_effective_limits(module):
+    with pytest.raises(ValueError, match="MIX_1_2.*Cube=28, Vector=1"):
+        module.normalize_cv_core_limits(100, 1, "KERNEL_TYPE_MIX_AIC_1_2")
+
+
 class OpContext:
     def __init__(self, aic, aiv):
         self.values = {"_op_aicore_num": aic, "_op_vectorcore_num": aiv}

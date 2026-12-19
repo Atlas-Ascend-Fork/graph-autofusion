@@ -268,10 +268,16 @@ inline bool NormalizeCvCoreLimit(uint32_t &aic_num, uint32_t &aiv_num,
   if (!mixed) {
     aic_num = aic_limit;
     aiv_num = aiv_limit;
-    return aic_num != 0U && aiv_num != 0U;
+    if (aic_num == 0U || aiv_num == 0U) {
+      OP_LOGE(OP_NAME, "Invalid AutoFuse CV tiling core limits, got Cube=%u, Vector=%u.", aic_num, aiv_num);
+      return false;
+    }
+    return true;
   }
   const uint32_t groups = std::min(aic_limit, aiv_limit / kCvTaskRatio);
   if (groups == 0U) {
+    OP_LOGE(OP_NAME, "AutoFuse MIX_1_%u requires Cube >= 1 and Vector >= %u, got Cube=%u, Vector=%u.",
+            kCvTaskRatio, kCvTaskRatio, aic_limit, aiv_limit);
     return false;
   }
   aic_num = groups;

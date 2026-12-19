@@ -2023,6 +2023,27 @@ TEST_F(TestCodegenTiling, OperatorCacheKeyUsesInt64ForDynamicShape) {
   EXPECT_EQ(generated.find("std::array<uint32_t, kInputShapeSize> input_shapes;"), std::string::npos);
 }
 
+namespace {
+constexpr char kInductorAivOnlyLaunchStubs[] = R"(
+#include <algorithm>
+#include <cstdint>
+#define OP_LOGE(...) ((void)0)
+struct VectorTiling {
+  uint32_t blocks;
+  uint32_t get_block_dim() const { return blocks; }
+};
+struct Tiling {
+  VectorTiling tiling_data;
+  struct {
+    uint32_t fusion_mode, ub_mode, mix_mode, cv_aic_num, cv_aiv_num;
+    uint64_t cv_vec_wss;
+  } cv_tiling_data;
+};
+bool GetWorkspaceSize(const VectorTiling &, uint64_t &size) { size = 0; return true; }
+bool CheckedWorkspaceAdd(uint64_t a, uint64_t b, uint64_t &sum) { sum = a + b; return true; }
+)";
+}  // namespace
+
 TEST_F(TestCodegenTiling, InductorAivOnlyLaunchCoversNativeAndEpilogueBlocks) {
   af::AscGraph graph("batch_matmul_relu");
   CreateBatchMatmulElemwiseFusedGraph(graph);
@@ -2045,23 +2066,6 @@ TEST_F(TestCodegenTiling, InductorAivOnlyLaunchCoversNativeAndEpilogueBlocks) {
   ASSERT_NE(helpers_begin, std::string::npos);
   ASSERT_NE(helpers_end, std::string::npos);
   const auto helpers = call_cube_tiling.substr(helpers_begin, helpers_end - helpers_begin);
-  const std::string stubs = R"(
-#include <algorithm>
-#include <cstdint>
-struct VectorTiling {
-  uint32_t blocks;
-  uint32_t get_block_dim() const { return blocks; }
-};
-struct Tiling {
-  VectorTiling tiling_data;
-  struct {
-    uint32_t fusion_mode, ub_mode, mix_mode, cv_aic_num, cv_aiv_num;
-    uint64_t cv_vec_wss;
-  } cv_tiling_data;
-};
-bool GetWorkspaceSize(const VectorTiling &, uint64_t &size) { size = 0; return true; }
-bool CheckedWorkspaceAdd(uint64_t a, uint64_t b, uint64_t &sum) { sum = a + b; return true; }
-)";
   const std::string signature = R"(
 int GetLaunchBlocks(int64_t cube_tiling_key, uint32_t cube_block_dim, Tiling *tiling, uint32_t *blockDim) {
   int64_t ws_size = 0;
@@ -2087,7 +2091,8 @@ int main() {
   return 0;
 }
 )";
-  EXPECT_TRUE(CompileAndRunCode(stubs + helpers + signature + body.substr(begin, end + 9U - begin) + main));
+  EXPECT_TRUE(CompileAndRunCode(kInductorAivOnlyLaunchStubs + helpers + signature +
+                                body.substr(begin, end + 9U - begin) + main));
 }
 
 TEST_F(TestCodegenTiling, PrepareMatMulAttrsShouldUseDefaultOpImplModeForMatMulV3) {
@@ -10483,6 +10488,14 @@ TEST_F(TestCodegenTiling, CvCoreLimitRatioMatchesTheGeneratedKernelType) {
     EXPECT_NE(source.str().find("constexpr uint32_t kCvTaskRatio = " + std::to_string(target.second) + "U;"),
               std::string::npos);
     EXPECT_EQ(codegen::GetKernelTaskType(fused), "KERNEL_TYPE_MIX_AIC_1_" + std::to_string(target.second));
+    const std::string check = R"(
+int main() {
+  uint32_t c = 8, v = 1;
+  return NormalizeCvCoreLimit(c, v, 8, 1) == (kCvTaskRatio == 1U) ? 0 : 1;
+}
+)";
+    const std::string prefix = "#include <algorithm>\n#include <cstdint>\n#define OP_LOGE(...) ((void)0)\n";
+    EXPECT_TRUE(CompileAndRunCode(prefix + source.str() + check));
   }
   fused.node_idx_to_scheduled_results[0][0].cube_type = ascir::CubeTemplateType::kFixpip;
   std::stringstream cube_only;
@@ -10965,11 +10978,14 @@ int main() {
   EXPECT_TRUE(CompileAndRunCode("#include <cstdint>\n#include <initializer_list>\n" + ss.str() + main));
 }
 
-TEST_F(TestCodegenTiling, CvNativeClassificationAndBudgetUseActualExecutionMode) {
+TEST_F(TestCodegenTiling, CvAivOnlyKeyDependsOnMatMulType) {
   EXPECT_TRUE(codegen::IsCvSafetyAivOnlyKey(0x4001, false));
   EXPECT_FALSE(codegen::IsCvSafetyAivOnlyKey(0x4001, true));
   EXPECT_TRUE(codegen::IsCvSafetyAivOnlyKey(513, true));
   EXPECT_FALSE(codegen::IsCvSafetyAivOnlyKey(2, false));
+}
+
+TEST_F(TestCodegenTiling, CvNativeBudgetUsesActualExecutionMode) {
   af::AscGraph graph("native_mode_budget");
   CreateBatchMatmulElemwiseFusedGraph(graph);
   optimize::Optimizer optimizer(optimize::OptimizerOptions{});
@@ -10977,7 +10993,14 @@ TEST_F(TestCodegenTiling, CvNativeClassificationAndBudgetUseActualExecutionMode)
   ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
   std::stringstream helpers;
   codegen::AppendCvCoreLimitHelperDefs(helpers, fused);
-  const std::string prefix = "#include <algorithm>\n#include <cstdint>\n";
+  const std::string prefix = R"(
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+char diagnostic[256] = {};
+#define OP_LOGE(name, ...) std::snprintf(diagnostic, sizeof(diagnostic), __VA_ARGS__)
+)";
   const std::string check = R"(
 int main() {
   uint32_t c = 1, v = 64;
@@ -10987,7 +11010,12 @@ int main() {
   c = 5; v = 7;
   if (!NormalizeCvCoreLimit(c, v, 32, 64, true) || c != 3 || v != 6) { return 3; }
   c = 1; v = 1;
-  if (NormalizeCvCoreLimit(c, v, 32, 64, true)) { return 4; }
+  if (diagnostic[0] != 0) { return 4; }
+  if (NormalizeCvCoreLimit(c, v, 32, 64, true) || std::strstr(diagnostic, "MIX_1_2") == nullptr) { return 5; }
+  if (NormalizeCvCoreLimit(c, v, 0, 2) || std::strstr(diagnostic, "Cube=0") == nullptr ||
+      std::strstr(diagnostic, "MIX") != nullptr) { return 6; }
+  if (NormalizeCvCoreLimit(c, v, 8, 0) || std::strstr(diagnostic, "Vector=0") == nullptr ||
+      std::strstr(diagnostic, "MIX") != nullptr) { return 7; }
   return 0;
 }
 )";

@@ -692,14 +692,17 @@ def normalize_cv_core_limits(aic_num, aiv_num, kernel_type, pair_mixed=True):
             )
         return min(value, available)
 
+    aic = resolve(aic_num, platform_aic)
+    aiv = resolve(aiv_num, platform_aiv)
     if not pair_mixed:
-        return resolve(aic_num, platform_aic), resolve(aiv_num, platform_aiv)
+        return aic, aiv
     ratio = _CV_TASK_RATIOS[kernel_type]
-    groups = min(
-        resolve(aic_num, platform_aic), resolve(aiv_num, platform_aiv) // ratio
-    )
+    groups = min(aic, aiv // ratio)
     if groups == 0:
-        raise ValueError("CV core limits do not provide a complete mixed task group")
+        raise ValueError(
+            f"AutoFuse MIX_1_{ratio} requires Cube >= 1 and Vector >= {ratio}, "
+            f"got Cube={aic}, Vector={aiv}."
+        )
     return groups, groups * ratio
 
 
