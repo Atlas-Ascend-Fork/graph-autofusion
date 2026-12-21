@@ -154,6 +154,17 @@ class TestPrepareBuildDir(unittest.TestCase):
                 os.path.isfile(os.path.join(tmp_dir, "autofuse_tiling_func_common.h"))
             )
             self.assertTrue(os.path.isfile(os.path.join(tmp_dir, "CMakeLists.txt")))
+            with open(os.path.join(tmp_dir, "CMakeLists.txt"), encoding="utf-8") as f:
+                cmake_content = f.read()
+            link_line = next(
+                line
+                for line in cmake_content.splitlines()
+                if line.strip().startswith("tiling_api")
+            )
+            self.assertLess(link_line.index("tiling_api"), link_line.index("platform"))
+            self.assertLess(
+                link_line.index("tiling_api"), link_line.index("error_manager")
+            )
             self.assertFalse(os.path.exists(os.path.join(source_dir, "CMakeLists.txt")))
 
 

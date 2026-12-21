@@ -11,6 +11,7 @@
 #include "platformv2.h"
 
 #include "attr_utils.h"
+#include "common/platform_context.h"
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "ascgraph_info_complete.h"
 #include "un_alignment_strategy.h"
@@ -84,8 +85,22 @@ std::unique_ptr<BackendSpec> PlatformV2::GetBackendSpec() const {
       ret->gather_spec.enable_gather_concat_fusion, ret->gather_spec.enable_gather_broadcast_fusion,
       ret->gather_spec.enable_gather_elementwise_forward_fusion, ret->max_load_num, ret->max_input_nums_after_fuse);
   ret->transpose_mode = static_cast<uint32_t>(TransposeMode::TRANSPOSE_MODE_UNNORMAL);
-  // 256*1024是UB size
-  ret->set_local_memory_size = 248 * 1024 - 8 * 1024 - 32 * 1024;
+  // 内核可用 UB 上界 = 平台 UB - SIMT dcache(32KiB) - API 临时区(8KiB)。该值会写入 tiling 的
+  // SetLocalMemorySize(dynUBufSize)，必须跟随实际平台 UB，不能写死 950 平台（248KiB）的值。
+  constexpr int64_t kReservedUbSize = 8 * 1024 + 32 * 1024;
+  constexpr int64_t kDefaultPlatformUbSize = 248 * 1024;
+  int64_t platform_ub_size = 0;
+  auto &platform_context = ge::PlatformContext::GetInstance();
+  if (!platform_context.TryGetUbSizeOverride(platform_ub_size) || platform_ub_size <= 0) {
+    ge::PlatformInfo platform_info;
+    if (platform_context.TryGetInitializedPlatformInfo(platform_info)) {
+      platform_ub_size = platform_info.ub_size;
+    }
+  }
+  if (platform_ub_size <= kReservedUbSize) {
+    platform_ub_size = kDefaultPlatformUbSize;
+  }
+  ret->set_local_memory_size = static_cast<uint32_t>(platform_ub_size - kReservedUbSize);
   ret->pgo_spec = {false};
   ret->is_default_enabled = config_.is_default_enabled;
   return ret;

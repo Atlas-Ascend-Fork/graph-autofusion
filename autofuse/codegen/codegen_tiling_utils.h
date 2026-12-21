@@ -30,7 +30,7 @@ __attribute__((visibility("hidden"))) std::vector<ge::Expression> GetCvBroadcast
 // Keep in sync with is_matmul_relu_fixpip in asc_codegen_compile.py.
 inline constexpr char kCvFixpipeReluKeyExpr[] =
     "((key & 0x30000LL) != 0x30000LL && ((key & ~0x30050LL) == 1 || (key & ~0x30050LL) == 2))";
-bool CvBasicMatMulNeedsVectorRelu(const ascir::FusedScheduledResult &fused);
+bool CvBasicMatMulNeedsVectorRelu(const ascir::FusedScheduledResult &fused, bool &is_batch);
 std::string GenCvFixpipeReluKeyExpr(const ascir::FusedScheduledResult &fused);
 
 struct FixpipeReluCube {
@@ -57,10 +57,13 @@ __attribute__((visibility("hidden"))) bool CanPackBmmInput(const ge::AscNodePtr 
 // Emit a fail-fast guard after the host ABI writes *blockDim. A zero value
 // would request zero cores at launch and is never a valid tiling result.
 void AppendTilingBlockDimExportGuard(std::stringstream &ss);
+std::string GetMixedCvKernelTaskType(bool is_conv);
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &result);
+std::string GetKernelTaskType(const ascir::FusedScheduledResult &result, bool is_inductor);
 bool IsCvSafetyAivOnlyKey(int64_t tiling_key, bool is_batch);
 __attribute__((visibility("hidden"))) void AppendCvCoreLimitHelperDefs(std::stringstream &ss,
-                                                                       const ascir::FusedScheduledResult &result);
+                                                                       const ascir::FusedScheduledResult &result,
+                                                                       bool is_inductor = false);
 
 __attribute__((visibility("hidden"))) void AppendCvBaseAlignHelperDefs(std::stringstream &ss);
 __attribute__((visibility("hidden"))) void AppendCvPlatformSelectionDefs(std::stringstream &ss,

@@ -13,6 +13,12 @@
 
 #include "cmct/block/block_mmad_builder.h"
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+#define AF_BASIC_CV_SINGLE_AIV 1
+#else
+#define AF_BASIC_CV_SINGLE_AIV 0
+#endif
+
 namespace MatmulV3Advanced {
 template <typename NativeMmad>
 class BasicCVPipelineMmad : public NativeMmad {
@@ -29,7 +35,7 @@ class BasicCVPipelineMmad : public NativeMmad {
                                     uint64_t blkK = 0, bool isFirstSplitK = false, bool isEndSplitK = false) {
     if (isAllLoc2Ub) {
       // FP32 Fixpipe can split the output between both AIVs while retaining the native K-load pipeline.
-      this->SetDualParam(true);
+      this->SetDualParam(!AF_BASIC_CV_SINGLE_AIV);
       // Reuse the native L1 transfer count; no transfer has occurred before the first tile.
       NativeMmad::template operator()<Tensor, LayoutB>(output, a, b, bias, shape, mOffset, nOffset,
                                                        this->abL1LoopCnt_ == 0, false, blkK, isFirstSplitK,
@@ -49,9 +55,12 @@ struct BasicCVPipelineBuilder : NativeBuilder {
 
 template <typename NativeBuilder, typename OutputType, uint64_t FullLoadMode>
 using BasicCVBlockMmadBuilder =
-    std::conditional_t<std::is_same_v<OutputType, float> && (FullLoadMode == Cmct::Gemm::NONE_FULL_LOAD_MODE) &&
-                           (NativeBuilder::formatB == CubeFormat::ND),
+    std::conditional_t<(FullLoadMode == Cmct::Gemm::NONE_FULL_LOAD_MODE) &&
+                           (AF_BASIC_CV_SINGLE_AIV ||
+                            (std::is_same_v<OutputType, float> && NativeBuilder::formatB == CubeFormat::ND)),
                        BasicCVPipelineBuilder<NativeBuilder>, NativeBuilder>;
+
 }  // namespace MatmulV3Advanced
 
+#undef AF_BASIC_CV_SINGLE_AIV
 #endif

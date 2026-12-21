@@ -54,7 +54,7 @@ add_custom<<<static_cast<uint32_t>(blocks), nullptr, aclStream>>>(...);
 
 本例走预编译扩展的 `<<<>>>` / `SK_BIND` 直调路径。现场只有扩展构建日志、`.so` 和运行 `.o`，缺少 ACLNN `.run` 或实际 `ts..._outputs` 内容不构成本次断图的原因；即使外层开启 `static_kernel_compile`、stdout 提示开始静态编译，也要按实际调用路径判断。
 
-调度模式和不允许 blockDim 扩展的绑定信息，与本次日志的精确核数约束一致。通用判定及跨版本边界见 [batch mode 核数约束冲突](../graph-break.md#3-batch-mode-核数约束冲突)；不把本例的 capability 数值或源码条件套用到其他版本。
+调度模式和不允许 blockDim 扩展的绑定信息，与本次日志的精确核数约束一致。通用判定及跨版本边界见 [batch mode 核数约束冲突](../graph-break.md#2-常见原因汇总)；不把本例的 capability 数值或源码条件套用到其他版本。
 
 ## 4. 已完成的单因素对照
 

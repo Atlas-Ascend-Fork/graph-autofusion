@@ -214,8 +214,7 @@ class TilingLib {
                             const std::string tiling, const std::string &core_num) const;
   std::string GenTilingFuncForInductor(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                        const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                       const std::string func, const std::string tiling,
-                                       bool launch_decouple = false) const;
+                                       const std::string func, const std::string tiling) const;
   std::string GenInductorTilingV2(const std::vector<std::string> &dynamic_shape_vars, const std::string &func,
                                   const std::string &tiling) const;
   void GenInductorShapeDim(const ::ascir::FusedScheduledResult &elemwise_schedule_result,
@@ -510,10 +509,12 @@ class TilingLib {
   void PrepareMatMulAttrs(const MatMulCubeInfo &cube_info, std::vector<AttrInfo> &attrs) const;
   void GenerateTensorListCode(std::stringstream &code_ss, const std::vector<TensorInfo> &inputs,
                               const std::vector<TensorInfo> &outputs) const;
-  void GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch, bool requires_mixed = true) const;
+  void GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch, bool requires_mixed = true,
+                              const std::string &aic_only_key_expr = "false") const;
   std::string GenerateMatMulTilingCode(const CompileInfo &compile_info, const std::vector<TensorInfo> &inputs,
                                        const std::vector<TensorInfo> &outputs, const std::vector<AttrInfo> &attrs,
-                                       bool is_batch, bool requires_mixed = true) const;
+                                       bool is_batch, bool requires_mixed = true,
+                                       const std::string &aic_only_key_expr = "false") const;
   std::string ProcessCubeKernelTilingFromFusedResult(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                                      bool enable_input_view = false) const;
   bool AppendCvInductorCubeTilingCall(const ::ascir::FusedScheduledResult &fused_schedule_result,
@@ -525,7 +526,7 @@ class TilingLib {
   void AppendCvInductorTailReturnCode(std::stringstream &ss) const;
   std::string GenCubeFusionTilingBodyInductor(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                               const ::ascir::FusedScheduledResult &elemwise_schedule_result,
-                                              const std::string &shape_dim_param, bool launch_decouple = false) const;
+                                              const std::string &shape_dim_param) const;
   std::string GenFp32LargeKCondition(const MatMulCubeInfo &cube_info) const;
   TilingLibCodegenFunc codegen_func_{nullptr};
   bool enable_autofuse_pgo_{false};

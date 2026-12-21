@@ -1179,6 +1179,26 @@ static void CreateBatchMatmulElemwiseFusedGraph(af::AscGraph &graph) {
   optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
 }
 
+static void CreateFixpipBmmViewGraph(af::AscGraph &graph) {
+  af::ascir_op::BatchMatMul matmul("batch_matmul");
+  CreateBatchMatmulFusedPrefix(graph, matmul);
+  af::ascir_op::Store store("store");
+  store.x = matmul.y;
+  store.attr.sched.axis = matmul.attr.sched.axis;
+  *store.y.axis = *matmul.y.axis;
+  *store.y.repeats = *matmul.y.repeats;
+  *store.y.strides = *matmul.y.strides;
+  store.y.dtype = ge::DT_FLOAT;
+  af::ascir_op::Output output("output");
+  output.x = store.y;
+  output.y.dtype = ge::DT_FLOAT;
+  output.ir_attr.SetIndex(0);
+  for (const auto &name : {"data1", "load1"}) {
+    graph.FindNode(name)->outputs[0].attr.strides = {af::Symbol(32), af::Symbol(64), af::Symbol(1)};
+  }
+  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+}
+
 static void VerifyDynamicShapeTiling(const std::map<std::string, std::string> &res) {
   auto pos = res.at("tiling_def_and_tiling_const").find("extern \"C\" int64_t FindBestTilingKey");
   ASSERT_NE(pos, std::string::npos);
@@ -2023,6 +2043,27 @@ TEST_F(TestCodegenTiling, OperatorCacheKeyUsesInt64ForDynamicShape) {
   EXPECT_EQ(generated.find("std::array<uint32_t, kInputShapeSize> input_shapes;"), std::string::npos);
 }
 
+namespace {
+constexpr char kInductorAivOnlyLaunchStubs[] = R"(
+#include <algorithm>
+#include <cstdint>
+#define OP_LOGE(...) ((void)0)
+struct VectorTiling {
+  uint32_t blocks;
+  uint32_t get_block_dim() const { return blocks; }
+};
+struct Tiling {
+  VectorTiling tiling_data;
+  struct {
+    uint32_t fusion_mode, ub_mode, mix_mode, cv_aic_num, cv_aiv_num;
+    uint64_t cv_vec_wss;
+  } cv_tiling_data;
+};
+bool GetWorkspaceSize(const VectorTiling &, uint64_t &size) { size = 0; return true; }
+bool CheckedWorkspaceAdd(uint64_t a, uint64_t b, uint64_t &sum) { sum = a + b; return true; }
+)";
+}  // namespace
+
 TEST_F(TestCodegenTiling, InductorAivOnlyLaunchCoversNativeAndEpilogueBlocks) {
   af::AscGraph graph("batch_matmul_relu");
   CreateBatchMatmulElemwiseFusedGraph(graph);
@@ -2045,23 +2086,6 @@ TEST_F(TestCodegenTiling, InductorAivOnlyLaunchCoversNativeAndEpilogueBlocks) {
   ASSERT_NE(helpers_begin, std::string::npos);
   ASSERT_NE(helpers_end, std::string::npos);
   const auto helpers = call_cube_tiling.substr(helpers_begin, helpers_end - helpers_begin);
-  const std::string stubs = R"(
-#include <algorithm>
-#include <cstdint>
-struct VectorTiling {
-  uint32_t blocks;
-  uint32_t get_block_dim() const { return blocks; }
-};
-struct Tiling {
-  VectorTiling tiling_data;
-  struct {
-    uint32_t fusion_mode, ub_mode, mix_mode, cv_aic_num, cv_aiv_num;
-    uint64_t cv_vec_wss;
-  } cv_tiling_data;
-};
-bool GetWorkspaceSize(const VectorTiling &, uint64_t &size) { size = 0; return true; }
-bool CheckedWorkspaceAdd(uint64_t a, uint64_t b, uint64_t &sum) { sum = a + b; return true; }
-)";
   const std::string signature = R"(
 int GetLaunchBlocks(int64_t cube_tiling_key, uint32_t cube_block_dim, Tiling *tiling, uint32_t *blockDim) {
   int64_t ws_size = 0;
@@ -2087,7 +2111,8 @@ int main() {
   return 0;
 }
 )";
-  EXPECT_TRUE(CompileAndRunCode(stubs + helpers + signature + body.substr(begin, end + 9U - begin) + main));
+  EXPECT_TRUE(CompileAndRunCode(kInductorAivOnlyLaunchStubs + helpers + signature +
+                                body.substr(begin, end + 9U - begin) + main));
 }
 
 TEST_F(TestCodegenTiling, PrepareMatMulAttrsShouldUseDefaultOpImplModeForMatMulV3) {
@@ -4522,28 +4547,17 @@ TEST_F(TestCodegenTiling, InductorFixpipShouldUseNativeCubeWithoutVectorCallback
 
 TEST_F(TestCodegenTiling, InductorFixpipBmmViewMaterializesBeforeNativeCall) {
   af::AscGraph graph("fixpip_bmm_view");
-  af::ascir_op::BatchMatMul matmul("batch_matmul");
-  CreateBatchMatmulFusedPrefix(graph, matmul);
-  af::ascir_op::Store store("store");
-  store.x = matmul.y;
-  store.attr.sched.axis = matmul.attr.sched.axis;
-  *store.y.axis = *matmul.y.axis;
-  *store.y.repeats = *matmul.y.repeats;
-  *store.y.strides = *matmul.y.strides;
-  store.y.dtype = ge::DT_FLOAT;
-  af::ascir_op::Output output("output");
-  output.x = store.y;
-  output.y.dtype = ge::DT_FLOAT;
-  output.ir_attr.SetIndex(0);
-  for (const auto &name : {"data1", "load1"}) {
-    graph.FindNode(name)->outputs[0].attr.strides = {af::Symbol(32), af::Symbol(64), af::Symbol(1)};
-  }
-  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
+  CreateFixpipBmmViewGraph(graph);
   optimize::Optimizer optimizer(optimize::OptimizerOptions{});
   ascir::FusedScheduledResult fused;
   ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
   ASSERT_TRUE(ascgen_utils::IsJustCubeFixpip(fused));
   ASSERT_NE(codegen::FindBmmInputView(fused), nullptr);
+  EXPECT_EQ(codegen::GetKernelTaskType(fused), ascgen_utils::kKernelTaskTypeAICOnly);
+  EXPECT_EQ(codegen::GetKernelTaskType(fused, true), ascgen_utils::kKernelTaskTypeMixAICOneTwo);
+  std::stringstream budget_helpers;
+  codegen::AppendCvCoreLimitHelperDefs(budget_helpers, fused, true);
+  EXPECT_NE(budget_helpers.str().find("aiv_limit / kCvTaskRatio"), std::string::npos);
   codegen::Codegen generator(codegen::CodegenOptions{});
   codegen::CodegenResult result;
   ASSERT_EQ(generator.GenerateForInductor(fused, result), af::SUCCESS);
@@ -4564,6 +4578,20 @@ TEST_F(TestCodegenTiling, InductorFixpipBmmViewMaterializesBeforeNativeCall) {
   ASSERT_NE(call, std::string::npos);
   EXPECT_LT(reset, call);
   EXPECT_EQ(entry.find("tiling->cv_tiling_data = {};", call), std::string::npos);
+
+  for (const auto *arch : {"9201", "9202"}) {
+    ASSERT_EQ(att::soc_perf_test::SetSocPerfTestPlatform(arch, att::soc_perf_test::kSocEmpty), af::SUCCESS);
+    for (const bool launch_decouple : {false, true}) {
+      SCOPED_TRACE(arch);
+      SCOPED_TRACE(launch_decouple);
+      codegen::CodegenResult single_aiv_result;
+      ASSERT_EQ(generator.GenerateForInductor(fused, single_aiv_result, launch_decouple), af::SUCCESS);
+      EXPECT_NE(single_aiv_result.kernel.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1)"), std::string::npos);
+      EXPECT_EQ(single_aiv_result.kernel.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)"), std::string::npos);
+      EXPECT_NE(single_aiv_result.kernel.find("CvMaterializeBmmInput<"), std::string::npos);
+      EXPECT_NE(single_aiv_result.tiling.find("constexpr uint32_t kCvTaskRatio = 1U;"), std::string::npos);
+    }
+  }
 }
 
 TEST_F(TestCodegenTiling, SplitHeaderApiTilingSourceShouldIncludeApiHeaders) {
@@ -8685,6 +8713,10 @@ void SetScheduledMatmulHasRelu(const std::vector<ascir::ScheduleGroup> &groups) 
           auto attr = node->attr.ir_attr->DownCastTo<af::ascir_op::MatMul::AscMatMulIrAttrDef>();
           ASSERT_NE(attr, nullptr);
           ASSERT_EQ(attr->SetHas_relu(1), af::SUCCESS);
+        } else if (node->GetType() == af::ascir_op::BatchMatMul::Type) {
+          auto attr = node->attr.ir_attr->DownCastTo<af::ascir_op::BatchMatMul::AscBatchMatMulIrAttrDef>();
+          ASSERT_NE(attr, nullptr);
+          ASSERT_EQ(attr->SetHas_relu(1), af::SUCCESS);
         }
       }
     }
@@ -8789,6 +8821,7 @@ TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallba
   codegen::CodegenResult unmarked;
   ASSERT_EQ(codegen.GenerateForInductor(fused, unmarked), af::SUCCESS);
   EXPECT_EQ(unmarked.tiling.find("is_cv_fixpipe_relu_key"), std::string::npos);
+  EXPECT_NE(unmarked.tiling.find("return false; }(result.tiling_key)"), std::string::npos);
 
   // Emulate the marker in the scheduled Common graph to test the codegen contract.
   for (auto &result : fused.node_idx_to_scheduled_results.front()) {
@@ -8802,36 +8835,59 @@ TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallba
 
   codegen::CodegenResult marked;
   ASSERT_EQ(codegen.GenerateForInductor(fused, marked), af::SUCCESS);
+  EXPECT_NE(marked.tiling.find("return " + codegen::GenCvFixpipeReluKeyExpr(fused) + "; }(result.tiling_key)"),
+            std::string::npos);
+  EXPECT_NE(marked.tiling.find("if (!native_aic_only && !is_cv_safety_aiv_only_mode(result.tiling_key))"),
+            std::string::npos);
   EXPECT_NE(marked.tiling.find("if (is_cv_fixpipe_relu_key(cube_tiling_key))"), std::string::npos);
   EXPECT_NE(marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
+  EXPECT_NE(marked.tiling.find("HasCvAicOnlyEntry"), std::string::npos);
+  const auto entries = codegen::Kernel::GenCvDispatchEntryForInductor(fused, codegen::GetKernelTaskType(fused), false);
+  EXPECT_NE(entries.find("_cube("), std::string::npos);
+  EXPECT_NE(entries.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);"), std::string::npos);
   EXPECT_NE(marked.kernel.find("if constexpr (FUSION_MODE == 2)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("if constexpr (MIX_MODE == 2)"), std::string::npos);
   EXPECT_NE(marked.kernel.find("_DISPATCH_MATMUL(2, 1, 0, 0, MatMulV3BasicTilingData);"), std::string::npos);
   ASSERT_NO_FATAL_FAILURE(ExpectFixpipeSemanticRecord(marked, selected_cube));
+  codegen::CodegenResult rt_marked;
+  ASSERT_EQ(codegen.GenerateForInductor(fused, rt_marked, true), af::SUCCESS);
+  EXPECT_NE(rt_marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("if (t.cv_tiling_data.fusion_mode == 2)"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("mat_mul_v3<CVAutofuseTilingData"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("_cube("), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, GeDynamicFixpipeKeepsTheSameNativeKeyOnHostAndDevice) {
-  auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
-  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
-  ascir::FusedScheduledResult fused;
-  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
-  const auto &groups = fused.node_idx_to_scheduled_results.front();
-  for (const auto &result : groups) {
-    if (result.cube_type != ascir::CubeTemplateType::kCommon) {
-      continue;
+  for (const bool is_batch : {false, true}) {
+    SCOPED_TRACE(is_batch);
+    auto graph = is_batch ? ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(true)
+                          : ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+    ascir::FusedScheduledResult fused;
+    ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+    const auto &groups = fused.node_idx_to_scheduled_results.front();
+    for (const auto &result : groups) {
+      if (result.cube_type != ascir::CubeTemplateType::kCommon) {
+        continue;
+      }
+      SetScheduledMatmulHasRelu(result.schedule_groups);
     }
-    SetScheduledMatmulHasRelu(result.schedule_groups);
+    ASSERT_NE(codegen::FindFixpipeReluCube(fused, false).impl, nullptr);
+    const std::string host = GenCubeFusionTilingBody(fused, fused, "");
+    std::string device;
+    const codegen::Codegen codegen(codegen::CodegenOptions{});
+    ASSERT_EQ(codegen.GenerateKernel(fused, device), af::SUCCESS);
+    EXPECT_NE(host.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
+    EXPECT_NE(host.find("context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));"), std::string::npos);
+    EXPECT_NE(device.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
+    EXPECT_NE(device.find("if constexpr (const int64_t key = cv_cube_tiling_key;"), std::string::npos);
+    for (const auto key : {257, 258, 769}) {
+      const auto expr = "(key & ~0x50LL) == " + std::to_string(key);
+      EXPECT_EQ(host.find(expr) != std::string::npos, is_batch);
+      EXPECT_EQ(device.find(expr) != std::string::npos, is_batch);
+    }
   }
-  ASSERT_NE(codegen::FindFixpipeReluCube(fused, false).impl, nullptr);
-  const std::string host = GenCubeFusionTilingBody(fused, fused, "");
-  std::string device;
-  const codegen::Codegen codegen(codegen::CodegenOptions{});
-  ASSERT_EQ(codegen.GenerateKernel(fused, device), af::SUCCESS);
-  EXPECT_NE(host.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
-  EXPECT_NE(host.find("context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));"), std::string::npos);
-  EXPECT_NE(device.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
-  EXPECT_NE(device.find("if constexpr (const int64_t key = cv_cube_tiling_key;"), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, InductorBatchMatmulDispatchShouldKeepReachableBasicFallbacks) {
@@ -10450,13 +10506,82 @@ TEST_F(TestCodegenTiling, CvCoreLimitRatioMatchesTheGeneratedKernelType) {
     EXPECT_NE(source.str().find("constexpr uint32_t kCvTaskRatio = " + std::to_string(target.second) + "U;"),
               std::string::npos);
     EXPECT_EQ(codegen::GetKernelTaskType(fused), "KERNEL_TYPE_MIX_AIC_1_" + std::to_string(target.second));
+    const std::string check = R"(
+int main() {
+  uint32_t c = 8, v = 1;
+  return NormalizeCvCoreLimit(c, v, 8, 1) == (kCvTaskRatio == 1U) ? 0 : 1;
+}
+)";
+    const std::string prefix = "#include <algorithm>\n#include <cstdint>\n#define OP_LOGE(...) ((void)0)\n";
+    EXPECT_TRUE(CompileAndRunCode(prefix + source.str() + check));
   }
   fused.node_idx_to_scheduled_results[0][0].cube_type = ascir::CubeTemplateType::kFixpip;
   std::stringstream cube_only;
   codegen::AppendCvCoreLimitHelperDefs(cube_only, fused);
   EXPECT_EQ(codegen::GetKernelTaskType(fused), "KERNEL_TYPE_AIC_ONLY");
   EXPECT_EQ(cube_only.str().find("aiv_limit / kCvTaskRatio"), std::string::npos);
-  EXPECT_EQ(cube_only.str().find("extern \"C\" bool GetCvCoreLimits"), std::string::npos);
+  const std::string prefix =
+      "#include <algorithm>\n#include <cstdint>\n#define CV_COMPILED_AIC_LIMIT 8U\n"
+      "#define CV_COMPILED_AIV_LIMIT 0U\n";
+  const std::string check = R"(
+int main() {
+  uint32_t c = 32, v = 0, ratio = 0;
+  if (!GetCvCoreLimits(&c, &v, &ratio) || c != 8 || v != 0) { return 1; }
+  c = 4;
+  if (!GetCvCoreLimits(&c, &v, &ratio) || c != 4 || v != 0) { return 2; }
+  return 0;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(prefix + cube_only.str() + check));
+}
+
+TEST_F(TestCodegenTiling, Native960CvEmitsTargetUbBudgetForGeAndPgo) {
+  ScopedSocPlatformState restore_platform;
+  auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  ASSERT_TRUE(ascgen_utils::IsCubeFusedScheduled(fused));
+  ASSERT_FALSE(ascgen_utils::IsJustCubeFixpip(fused));
+
+  auto &platform = ge::PlatformContext::GetInstance();
+  for (const auto *arch : {"9201", "9202"}) {
+    platform.SetPlatformInfo({arch, 64, 384 * 1024, 0});
+    const auto host = GenCubeFusionTilingBody(fused, fused, "");
+    EXPECT_NE(host.find("context->SetLocalMemorySize(352256);"), std::string::npos) << arch;
+    const auto pgo = GenerateForPgo(fused, "");
+    EXPECT_NE(pgo.find("local_memory_size_attr.value.dynUBufSize = 352256;"), std::string::npos) << arch;
+  }
+}
+
+TEST_F(TestCodegenTiling, Native960MatmulUsesOneAivAndExcludesTwoAivUbTemplates) {
+  ascir::ScheduledResult result;
+  result.cube_type = ascir::CubeTemplateType::kUBFuse;
+  ascir::FusedScheduledResult fused;
+  fused.node_idx_to_scheduled_results = {{result}};
+
+  for (const auto *arch : {"9201", "9202"}) {
+    ge::PlatformContext::GetInstance().SetPlatform(arch);
+    EXPECT_EQ(codegen::GetKernelTaskType(fused), "KERNEL_TYPE_MIX_AIC_1_1");
+    std::stringstream source;
+    codegen::AppendCvCoreLimitHelperDefs(source, fused);
+    EXPECT_NE(source.str().find("constexpr uint32_t kCvTaskRatio = 1U;"), std::string::npos);
+    std::stringstream keys;
+    codegen::AppendCvUbSupportedKeyHelperDef(keys, "true", false, true);
+    keys << R"(
+int main() {
+  static_assert(is_cv_ub_supported_key(1));
+  static_assert(is_cv_ub_supported_key(2));
+  static_assert(!is_cv_ub_supported_key(0x20001));
+  static_assert(!is_cv_ub_supported_key(0x20002));
+  static_assert(!is_cv_ub_supported_key(258));
+  return 0;
+}
+)";
+    ASSERT_TRUE(CompileAndRunCode("#include <cstdint>\n" + keys.str()));
+  }
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  EXPECT_EQ(codegen::GetKernelTaskType(fused), "KERNEL_TYPE_MIX_AIC_1_2");
 }
 
 TEST_F(TestCodegenTiling, InductorCvTilingPassesCoreLimitsBeforeAssigningWorkAndKeysTheCache) {
@@ -10496,6 +10621,7 @@ TEST_F(TestCodegenTiling, NativeIterBatchUbReserveAccountsForEveryBatchFrame) {
 #include <cstring>
 struct BatchMatMulV3IterBatchBasicTilingData { uint32_t baseM; uint32_t iterBatchL0; };
 struct CVAutofuseTilingData { alignas(8) uint8_t matmul_tiling_data[8]; };
+template <uint32_t kCvTaskRatio>
 int64_t Stage(CVAutofuseTilingData *tiling, int64_t cube_tiling_key, int32_t basen_align) {
   int32_t basen_basem_align = 9 * basen_align;
 )";
@@ -10506,14 +10632,15 @@ int main() {
   CVAutofuseTilingData tiling{};
   BatchMatMulV3IterBatchBasicTilingData native{16, 3};
   std::memcpy(tiling.matmul_tiling_data, &native, sizeof(native));
-  if (Stage(&tiling, 258, 32) != 49 * 32 || Stage(&tiling, 274, 32) != 49 * 32) { return 1; }
-  if (Stage(&tiling, 2, 32) != 9 * 32) { return 2; }
+  if (Stage<2U>(&tiling, 258, 32) != 49 * 32 || Stage<2U>(&tiling, 274, 32) != 49 * 32) { return 1; }
+  if (Stage<2U>(&tiling, 2, 32) != 9 * 32) { return 2; }
+  if (Stage<1U>(&tiling, 258, 32) != 9 * 32 || Stage<1U>(&tiling, 274, 32) != 9 * 32) { return 5; }
   native.iterBatchL0 = 0;
   std::memcpy(tiling.matmul_tiling_data, &native, sizeof(native));
-  if (Stage(&tiling, 258, 32) != -1) { return 3; }
+  if (Stage<2U>(&tiling, 258, 32) != -1) { return 3; }
   native = {UINT32_MAX, UINT32_MAX};
   std::memcpy(tiling.matmul_tiling_data, &native, sizeof(native));
-  if (Stage(&tiling, 258, 32) != -1) { return 4; }
+  if (Stage<2U>(&tiling, 258, 32) != -1) { return 4; }
   return 0;
 }
 )";
@@ -10573,6 +10700,9 @@ struct BatchMatMulV3IterBatchBasicTilingData {};
 struct FusionOp { struct Params {}; };
 #define GET_TILING_DATA_WITH_STRUCT(Type, name, address) Type name{}
 bool called = false;
+namespace MatmulV3Advanced {
+constexpr bool kTensorCVSplitAcrossAivs = kExpectIterBatchKernel;
+}
 namespace BatchMatMulV3Advanced {
 template<class A, class B, class C, class Bias, class LA, class LB, class LC, class Fusion>
 void BatchMatMulIterBatchCVKernel(void *, void *, void *, void *, const BatchMatMulV3IterBatchBasicTilingData &,
@@ -10584,7 +10714,12 @@ int main() {
   FusionOp::Params *param = &p;
   if constexpr (false) {
 )";
-  EXPECT_TRUE(CompileAndRunCode(fixture + branch + "\n}\nreturn called ? 0 : 1;\n}\n"));
+  const std::string check = "\n}\nreturn called == kExpectIterBatchKernel ? 0 : 1;\n}\n";
+  for (const bool split_across_aivs : {false, true}) {
+    const std::string config =
+        std::string("constexpr bool kExpectIterBatchKernel = ") + (split_across_aivs ? "true;\n" : "false;\n");
+    EXPECT_TRUE(CompileAndRunCode(config + fixture + branch + check)) << split_across_aivs;
+  }
 }
 
 namespace {
@@ -10920,11 +11055,14 @@ int main() {
   EXPECT_TRUE(CompileAndRunCode("#include <cstdint>\n#include <initializer_list>\n" + ss.str() + main));
 }
 
-TEST_F(TestCodegenTiling, CvNativeClassificationAndBudgetUseActualExecutionMode) {
+TEST_F(TestCodegenTiling, CvAivOnlyKeyDependsOnMatMulType) {
   EXPECT_TRUE(codegen::IsCvSafetyAivOnlyKey(0x4001, false));
   EXPECT_FALSE(codegen::IsCvSafetyAivOnlyKey(0x4001, true));
   EXPECT_TRUE(codegen::IsCvSafetyAivOnlyKey(513, true));
   EXPECT_FALSE(codegen::IsCvSafetyAivOnlyKey(2, false));
+}
+
+TEST_F(TestCodegenTiling, CvNativeBudgetUsesActualExecutionMode) {
   af::AscGraph graph("native_mode_budget");
   CreateBatchMatmulElemwiseFusedGraph(graph);
   optimize::Optimizer optimizer(optimize::OptimizerOptions{});
@@ -10932,7 +11070,14 @@ TEST_F(TestCodegenTiling, CvNativeClassificationAndBudgetUseActualExecutionMode)
   ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
   std::stringstream helpers;
   codegen::AppendCvCoreLimitHelperDefs(helpers, fused);
-  const std::string prefix = "#include <algorithm>\n#include <cstdint>\n";
+  const std::string prefix = R"(
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+char diagnostic[256] = {};
+#define OP_LOGE(name, ...) std::snprintf(diagnostic, sizeof(diagnostic), __VA_ARGS__)
+)";
   const std::string check = R"(
 int main() {
   uint32_t c = 1, v = 64;
@@ -10942,7 +11087,12 @@ int main() {
   c = 5; v = 7;
   if (!NormalizeCvCoreLimit(c, v, 32, 64, true) || c != 3 || v != 6) { return 3; }
   c = 1; v = 1;
-  if (NormalizeCvCoreLimit(c, v, 32, 64, true)) { return 4; }
+  if (diagnostic[0] != 0) { return 4; }
+  if (NormalizeCvCoreLimit(c, v, 32, 64, true) || std::strstr(diagnostic, "MIX_1_2") == nullptr) { return 5; }
+  if (NormalizeCvCoreLimit(c, v, 0, 2) || std::strstr(diagnostic, "Cube=0") == nullptr ||
+      std::strstr(diagnostic, "MIX") != nullptr) { return 6; }
+  if (NormalizeCvCoreLimit(c, v, 8, 0) || std::strstr(diagnostic, "Vector=0") == nullptr ||
+      std::strstr(diagnostic, "MIX") != nullptr) { return 7; }
   return 0;
 }
 )";

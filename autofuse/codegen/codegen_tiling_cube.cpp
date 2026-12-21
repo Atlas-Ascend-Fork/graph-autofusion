@@ -200,15 +200,16 @@ extern "C" int64_t GenCVFusionTilingKey(char* config_file, int aiv_num, int ub_s
   uint32_t block_dim;
   ResLimit limit;
   limit.aiv_num = aiv_num;
+  if (ub_size <= 256 || basen_basem_align <= 0 || cube_output_type_size <= 0) {return -1;}
+  const uint64_t cube_reserve = static_cast<uint64_t>(basen_basem_align) * cube_output_type_size;
+  if (cube_reserve >= static_cast<uint64_t>(ub_size - 256)) {return -1;}
   limit.ub_size = ub_size - 256;
   set_g_basen_basem_align(basen_basem_align);
   OP_LOGI(OP_NAME, "basen_basem_align=%d, basen_align=%d, set_g_basen_basem_align=%d",
           basen_basem_align, basen_align, get_g_basen_basem_align());
   auto ret = AutofuseTilingWithConfig(config_file, &TilingDataValue, &workspace_size, &block_dim, &limit, 0);
   if (ret == -1) {
-    uint32_t basen_basem_align_tmp = (uint32_t)basen_basem_align;
-    // ub_size必大于 basen_basem_align_tmp
-    limit.ub_size = limit.ub_size - basen_basem_align_tmp * cube_output_type_size; // 元素个数 * type_size
+    limit.ub_size = ub_size - 256 - cube_reserve;
     set_g_basen_basem_align(basen_align);
     OP_LOGI(OP_NAME, "set_g_basen_basem_align=%d, ub_size=%u", get_g_basen_basem_align(), ub_size);
     ret = AutofuseTilingWithConfig(config_file, &TilingDataValue, &workspace_size, &block_dim, &limit, 1);
@@ -639,13 +640,17 @@ void TilingLib::GenerateTensorListCode(std::stringstream &code_ss, const std::ve
 }
 
 namespace {
-void AppendNativeCvBudgetRetiling(std::stringstream &code_ss, bool is_batch) {
+void AppendNativeCvBudgetRetiling(std::stringstream &code_ss, bool is_batch, const std::string &aic_only_key_expr) {
+  // Reuse the exact device Fixpipe eligibility expression. A common schedule
+  // can select an AIC-only native ReLU branch after its tiling key is known.
+  code_ss << "const bool native_aic_only = [](int64_t key) { return " << aic_only_key_expr
+          << "; }(result.tiling_key);\n";
   code_ss << R"(
 // First select a native branch with the independent resource limits. Only
 // actual mixed execution requires complete C:V groups.
 const uint32_t requested_native_aic = cv_aic_num;
 const uint32_t requested_native_aiv = cv_aiv_num;
-if (!is_cv_safety_aiv_only_mode(result.tiling_key)) {
+if (!native_aic_only && !is_cv_safety_aiv_only_mode(result.tiling_key)) {
   if (!NormalizeCvCoreLimit(cv_aic_num, cv_aiv_num, requested_native_aic, requested_native_aiv, true)) {
     return false;
   }
@@ -670,7 +675,8 @@ if (!is_cv_safety_aiv_only_mode(result.tiling_key)) {
 }
 }  // namespace
 
-void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch, bool requires_mixed) const {
+void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch, bool requires_mixed,
+                                       const std::string &aic_only_key_expr) const {
   code_ss << "// Call DoMatMulTiling\n";
   code_ss << "CubeKernelTilingWrapper wrapper;\n";
   code_ss << "TilingResult result = wrapper.DoMatMulTiling(compile_info, inputs, outputs, attrs, "
@@ -680,7 +686,7 @@ void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch
   code_ss << "  return false;\n";
   code_ss << "}\n";
   if (requires_mixed) {
-    AppendNativeCvBudgetRetiling(code_ss, is_batch);
+    AppendNativeCvBudgetRetiling(code_ss, is_batch, aic_only_key_expr);
   }
   code_ss << "ws_size = result.workspace_size;\n";
   code_ss << "#ifdef CV_BMM_INPUT_VIEW\n";
@@ -711,8 +717,8 @@ void TilingLib::GenerateTilingCallCode(std::stringstream &code_ss, bool is_batch
 
 std::string TilingLib::GenerateMatMulTilingCode(const CompileInfo &compile_info, const std::vector<TensorInfo> &inputs,
                                                 const std::vector<TensorInfo> &outputs,
-                                                const std::vector<AttrInfo> &attrs, bool is_batch,
-                                                bool requires_mixed) const {
+                                                const std::vector<AttrInfo> &attrs, bool is_batch, bool requires_mixed,
+                                                const std::string &aic_only_key_expr) const {
   std::stringstream code_ss;
 
   // 注意：全局变量g_matmul_tiling_bytes已在CallCubeTiling函数外部单独定义
@@ -746,7 +752,7 @@ std::string TilingLib::GenerateMatMulTilingCode(const CompileInfo &compile_info,
   }
   code_ss << "\n";
 
-  GenerateTilingCallCode(code_ss, is_batch, requires_mixed);
+  GenerateTilingCallCode(code_ss, is_batch, requires_mixed, aic_only_key_expr);
   return code_ss.str();
 }
 
@@ -801,8 +807,12 @@ std::string TilingLib::ProcessCubeKernelTilingFromFusedResult(const ascir::Fused
   std::vector<AttrInfo> attrs;
   PrepareMatMulAttrs(cube_info, attrs);
 
+  const auto aic_only_key_expr = enable_input_view && FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr
+                                     ? GenCvFixpipeReluKeyExpr(fused_schedule_result)
+                                     : "false";
   return GenerateMatMulTilingCode(compile_info, inputs, outputs, attrs, cube_info.is_batch,
-                                  GetKernelTaskType(fused_schedule_result) != kKernelTaskTypeAICOnly);
+                                  GetKernelTaskType(fused_schedule_result, enable_input_view) != kKernelTaskTypeAICOnly,
+                                  aic_only_key_expr);
 }
 
 std::map<std::string, std::string> TilingLib::GenerateCVFusionStatic(

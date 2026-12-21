@@ -370,8 +370,8 @@ def generate_cmake_lists(host_ctx, cross_info=None, slim_export=None):
     # 非交叉编译场景保持link graph_base不变
     graph_lib = "graph" if is_cross_compile_flag else "graph_base"
     source += (
-        f"target_link_libraries({kernel_name} PRIVATE c_sec ascendalog platform error_manager"
-        f" tiling_api {graph_lib} register)\n"
+        f"target_link_libraries({kernel_name} PRIVATE tiling_api c_sec ascendalog platform "
+        f"error_manager {graph_lib} register)\n"
     )
     if not is_static_shape and is_cube:
         source += f"target_link_libraries({kernel_name} PRIVATE opp_registry)\n"
@@ -562,16 +562,32 @@ def modify_json_file(json_file, host_so, is_cross_compile_flag=False):
     lib.GetTilingDataSize.restype = ctypes.c_size_t
 
     # 调用函数
-    data["opParaSize"] = int(lib.GetTilingDataSize())
-    CommonUtility.print_compile_log(
-        "",
-        f"{kernenl_file_name} tiling size: {data['opParaSize']} bytes",
-        AscendCLogLevel.LOG_INFO,
-    )
+    tiling_data_size = int(lib.GetTilingDataSize())
     # 自动融合 workspace 默认只有一个
-    data["workspace"]["num"] = int(1)
+    workspace_num = 1
+    data["workspace"]["num"] = workspace_num
     data["workspace"]["size"] = list([-1])
     data["workspace"]["type"] = list([0])
+    # GE 开启 memcheck（如 op_debug_config=oom）时会在 tiling 数据按 8 字节对齐后
+    # 追加每个输入/输出/workspace 对应的 int64 大小信息（DFX info），以及
+    # dfx(atomicIndex) 槽位。kernel JSON 的 parameters 已按 input/output/workspace 排布
+    # （末尾含 workspace 占位），与 GE ConstructDfxInfo 追加的 args_size_vec 数量一致，
+    # 不能再额外加 workspace_num。opParaSize 作为 tiling+DFX 缓冲区容量，需要预留
+    # 对齐 padding、atomicIndex 槽位和 DFX 参数大小空间，与 asc_op_compile_base 的
+    # opParaSize 公式保持一致；非 oom 场景仅需为 atomicIndex 预留 8 字节。
+    aligned_tiling_size = (tiling_data_size + 8 - 1) // 8 * 8
+    dfx_arg_count = len(data.get("parameters") or [])
+    op_debug_config = get_current_build_config("tir.op_debug_config") or ""
+    if "oom" in op_debug_config:
+        data["opParaSize"] = aligned_tiling_size + 8 + dfx_arg_count * 8
+    else:
+        data["opParaSize"] = tiling_data_size + 8
+    CommonUtility.print_compile_log(
+        "",
+        f"{kernenl_file_name} tiling size: {tiling_data_size} bytes, "
+        f"opParaSize: {data['opParaSize']} bytes",
+        AscendCLogLevel.LOG_INFO,
+    )
     with open(json_file, "w") as f:
         json.dump(data, f, indent=4)
 
@@ -676,14 +692,17 @@ def normalize_cv_core_limits(aic_num, aiv_num, kernel_type, pair_mixed=True):
             )
         return min(value, available)
 
+    aic = resolve(aic_num, platform_aic)
+    aiv = resolve(aiv_num, platform_aiv)
     if not pair_mixed:
-        return resolve(aic_num, platform_aic), resolve(aiv_num, platform_aiv)
+        return aic, aiv
     ratio = _CV_TASK_RATIOS[kernel_type]
-    groups = min(
-        resolve(aic_num, platform_aic), resolve(aiv_num, platform_aiv) // ratio
-    )
+    groups = min(aic, aiv // ratio)
     if groups == 0:
-        raise ValueError("CV core limits do not provide a complete mixed task group")
+        raise ValueError(
+            f"AutoFuse MIX_1_{ratio} requires Cube >= 1 and Vector >= {ratio}, "
+            f"got Cube={aic}, Vector={aiv}."
+        )
     return groups, groups * ratio
 
 
@@ -2149,13 +2168,17 @@ def _process_tiling_info(
 
 def is_matmul_relu_fixpip(tiling_info, cube_info):
     key = tiling_info.tiling_key
-    # ON_THE_FLY Basic model, for-batch iteration, with no/A/B full load.
+    # ON_THE_FLY Basic model, including BMM IterBatch and MergeBatch.
     # Keep in sync with GenCvFixpipeReluKeyExpr in codegen_tiling_utils.cpp.
-    if not cube_info[1] and (key & ~0x50) == 1:
+    if not cube_info[4]:
+        return False
+    if cube_info[1] and (key & ~0x50) in (257, 258, 769):
+        return True
+    if (key & ~0x50) == 1:
         origin_inputs = cube_info[5] if len(cube_info) > 5 else ()
         if not origin_inputs or origin_inputs[-1].get("dtype") in (None, "float32"):
             return False
-    return cube_info[4] and (key & 0x30000) != 0x30000 and (key & ~0x30050) in (1, 2)
+    return (key & 0x30000) != 0x30000 and (key & ~0x30050) in (1, 2)
 
 
 MATMUL_HF32_ENABLE_BIT = 0x40
@@ -2246,10 +2269,12 @@ def _uses_native_iterbatch_cv(tiling_info, cube_info):
 
 
 def _should_use_safety_fusion(
-    tiling_key, cube_tiling_key_ub, tiling_info, cube_info, enable_hf32
+    tiling_key, cube_tiling_key_ub, tiling_info, cube_info, enable_hf32, task_ratio=2
 ):
     """判断是否需要走safety兜底模式"""
     if tiling_key == -1:
+        return True
+    if task_ratio == 1 and cube_tiling_key_ub not in (1, 2):
         return True
     tensor_bfull_ub = (
         cube_tiling_key_ub == 0x20002
@@ -2352,7 +2377,11 @@ def template_decider(
         target_machine=compile_context.target_machine,
     )
     tiling_key = static_shape_cv_compile(**compile_kwargs, cross_info=cross_info)
-    if _uses_native_iterbatch_cv(tiling_info, cube_info) and tiling_key > 0:
+    if (
+        compile_context.cv_task_ratio == 2
+        and _uses_native_iterbatch_cv(tiling_info, cube_info)
+        and tiling_key > 0
+    ):
         raise RuntimeError("Native IterBatch CV requires a non-DB Vector candidate")
     # Host dispatch must use the native Cube kernel entry key.
     host_tiling_content = f"#define CUBE_TILING_KEY {tiling_info.tiling_key}\n"
@@ -2365,7 +2394,12 @@ def template_decider(
         host_tiling_content += _apply_fixpip_fusion(tiling_info, cube_block_dim)
     # 分支2: safety兜底模式(非UB key/无UB模板/fp32大K)
     elif not is_conv and _should_use_safety_fusion(
-        tiling_key, cube_tiling_key_ub, tiling_info, cube_info, enable_hf32
+        tiling_key,
+        cube_tiling_key_ub,
+        tiling_info,
+        cube_info,
+        enable_hf32,
+        compile_context.cv_task_ratio,
     ):
         host_tiling_content += _apply_safety_fusion(
             SafetyFusionCtx(
@@ -2445,7 +2479,9 @@ def _write_matmul_device_tiling_files(compile_context, tiling_info, cube_info):
 #define DTYPE_Y {map_dtype_to_string(origin_outputs[-1]["dtype"])}
 #define DTYPE_BIAS {map_dtype_to_string(origin_outputs[-1]["dtype"])}
 """
-    if _uses_native_iterbatch_cv(tiling_info, cube_info):
+    if compile_context.cv_task_ratio == 2 and _uses_native_iterbatch_cv(
+        tiling_info, cube_info
+    ):
         tiling_info.file_content += "\n#define CV_NATIVE_ITERBATCH_FUSION 1\n"
     tiling_info_undef = create_matmul_tiling_undef_header()
     tiling_info.file_content += device_tiling_data
@@ -2470,7 +2506,9 @@ def create_matmul_tiling_data(
     )
     data_prefix = "tmpTilingData->matMulTilingData" if is_batch else "(*tmpTilingData)"
 
-    native_iterbatch = _uses_native_iterbatch_cv(tiling_info, cube_info)
+    native_iterbatch = compile_context.cv_task_ratio == 2 and _uses_native_iterbatch_cv(
+        tiling_info, cube_info
+    )
     if not is_batch and (tiling_info.tiling_key & ~0xF0) == 0x8002:
         struct_name = "MatMulEmuBf16x9TilingData"
     if native_iterbatch:
@@ -2502,7 +2540,10 @@ GET_TILING_DATA_PTR_WITH_STRUCT({struct_name}, tmpTilingData, tmpTilingGM);
             f"{data_prefix}.iterBatchL0 + 1) * basen_align;\n"
         )
     else:
-        class_body += f"const int32_t basen_basem_align = ({data_prefix}.baseM * basen_align) / 2 + basen_align;\n"
+        class_body += (
+            f"const int32_t basen_basem_align = ({data_prefix}.baseM * basen_align) "
+            f"/ {compile_context.cv_task_ratio} + basen_align;\n"
+        )
     if is_matmul_relu_fixpip(tiling_info, cube_info):
         class_body += "#define CV_RELU_FIXPIP_MODE 1\n"
 
@@ -3030,7 +3071,7 @@ def ascbc_matmul_kernel_tiling_pro(
         raw_aic = context.get_addition("_op_aicore_num")
         raw_aiv = vector_core_num
         effective_aic, effective_aiv = normalize_cv_core_limits(
-            raw_aic, raw_aiv, "KERNEL_TYPE_MIX_AIC_1_2"
+            raw_aic, raw_aiv, f"KERNEL_TYPE_MIX_AIC_1_{cv_task_ratio}"
         )
         if (effective_aic, effective_aiv) != (int(raw_aic), int(raw_aiv)):
             with cv_core_limit_context(context, effective_aic, effective_aiv):
@@ -3068,7 +3109,7 @@ def ascbc_matmul_kernel_tiling_pro(
         cube_block_dim,
         use_cv_common,
         has_relu,
-        _origin_inputs_,
+        _inputs_,
         _origin_outputs_,
         output_broadcast,
     ]
@@ -3141,7 +3182,7 @@ def ascbc_matmul_kernel_dynamic_tiling_pro(
     }
 
     mm_input_num = cube_attributes.get("input_num", 0)
-    _origin_inputs_, _origin_outputs_, _ = _build_mm_args(
+    _, _origin_outputs_, _inputs_ = _build_mm_args(
         args_list, input_num=mm_input_num, mm_attr1=mm_attr1, mm_attr2=mm_attr2
     )
 
@@ -3152,7 +3193,7 @@ def ascbc_matmul_kernel_dynamic_tiling_pro(
         is_batch,
         use_cv_common,
         has_relu,
-        _origin_inputs_,
+        _inputs_,
         _origin_outputs_,
     ]
     a_trans = 1 if cube_attributes.get("transpose_x1", False) else 0
@@ -3265,6 +3306,12 @@ def asc_graph_compile(*args, temp_dir, params):
         return _asc_graph_compile_impl(*args, temp_dir=temp_dir, params=params)
     kernel_type = CodeGen().get_kernel_task_type(schedule_results)
     if kernel_type not in _CV_TASK_RATIOS:
+        if kernel_type == "KERNEL_TYPE_AIC_ONLY" and str(get_soc_spec("NpuArch")) in (
+            "9201",
+            "9202",
+        ):
+            # A Fixpipe schedule can still select the mixed Common fallback.
+            params = {**params, "cv_task_ratio": 1}
         return _asc_graph_compile_impl(*args, temp_dir=temp_dir, params=params)
     cv_params = dict(params)
     cv_params["cv_task_ratio"] = _CV_TASK_RATIOS[kernel_type]
@@ -3314,7 +3361,14 @@ def _asc_graph_compile_impl(*args, temp_dir, params):
     static_compile_flag = is_static_compile(params, tiling_func_srcs)
     use_list_tensor_desc = op_kernel_src.find("kernel_operator_list_tensor_intf.h") > 0
     enable_parallel_compile = op_kernel_src.rfind("void fake_tiling_ids()") > 0
-    use_cv_common = [False]
+    # Some schedules only generate a safety/common kernel. Dynamic K cannot
+    # infer that choice from a concrete native key, so follow the available entry.
+    common_kernel = os.path.join(
+        temp_dir, "device", "cv_common", f"{graph_name}_op_kernel.cpp"
+    )
+    use_cv_common = [
+        is_cube and not op_kernel_src.strip() and os.path.isfile(common_kernel)
+    ]
     vector_core_num = params.get("vector_core_num")
     replace_root = get_replace_kernel_root()
 

@@ -19,7 +19,9 @@ def module(monkeypatch):
         monkeypatch.setattr(
             module,
             "get_soc_spec",
-            lambda key: {"cube_core_cnt": 28, "vector_core_cnt": 56}[key],
+            lambda key: {"cube_core_cnt": 28, "vector_core_cnt": 56, "NpuArch": "3510"}[
+                key
+            ],
         )
         yield module
 
@@ -49,6 +51,11 @@ def test_limits_choose_largest_complete_task_group(module, aic, aiv, ratio, expe
 def test_incomplete_or_negative_limits_are_not_treated_as_unlimited(module, aic, aiv):
     with pytest.raises(ValueError):
         module.normalize_cv_core_limits(aic, aiv, "KERNEL_TYPE_MIX_AIC_1_2")
+
+
+def test_incomplete_group_reports_effective_limits(module):
+    with pytest.raises(ValueError, match="MIX_1_2.*Cube=28, Vector=1"):
+        module.normalize_cv_core_limits(100, 1, "KERNEL_TYPE_MIX_AIC_1_2")
 
 
 class OpContext:
@@ -125,8 +132,30 @@ def test_non_mixed_compile_keeps_original_limits(module, monkeypatch, is_cube):
         lambda *args, **kwargs: received.append(kwargs["params"]),
     )
     module.asc_graph_compile(temp_dir="unused", params=params)
-    assert received == [params]
+    assert len(received) == 1
+    assert received[0]["schedule_results"] is params["schedule_results"]
+    assert received[0].get("cv_requires_mixed", False) is False
     assert received[0]["vector_core_num"] == 7
+
+
+@pytest.mark.parametrize("arch", [9201, 9202])
+def test_aic_only_on_960_keeps_limits_and_sets_common_fallback_ratio(
+    module, monkeypatch, arch
+):
+    schedule = SimpleNamespace(is_cube_type=lambda: True)
+    params = {"schedule_results": schedule, "vector_core_num": 7}
+    monkeypatch.setattr(module, "get_soc_spec", lambda _: arch)
+    monkeypatch.setattr(
+        module,
+        "CodeGen",
+        lambda: SimpleNamespace(get_kernel_task_type=lambda _: "KERNEL_TYPE_AIC_ONLY"),
+    )
+    monkeypatch.setattr(
+        module, "_asc_graph_compile_impl", lambda *args, **kwargs: kwargs["params"]
+    )
+
+    actual = module.asc_graph_compile(temp_dir="unused", params=params)
+    assert actual == {**params, "cv_task_ratio": 1}
 
 
 def test_common_launch_uses_kernel_ratio_instead_of_fixed_two(module, monkeypatch):
@@ -198,18 +227,73 @@ def test_native_selection_keeps_independent_limits(module, aic, aiv, expected):
     )
 
 
+@pytest.mark.parametrize("common_only", [False, True])
+def test_dynamic_compile_selects_available_kernel_entry(
+    module, monkeypatch, tmp_path, common_only
+):
+    class Schedule:
+        get_name = staticmethod(lambda: "dynamic_mm")
+        get_input_num = staticmethod(lambda: 2)
+        get_output_num = staticmethod(lambda: 1)
+        is_cube_type = staticmethod(lambda: True)
+        is_conv_type = staticmethod(lambda: False)
+        get_cube_attributes = staticmethod(lambda: None)
+
+    device = tmp_path / "device" / "cv_common"
+    device.mkdir(parents=True)
+    (device / "dynamic_mm_op_kernel.cpp").write_text("common entry")
+    monkeypatch.setattr(module, "CodeGen", lambda: object())
+    monkeypatch.setattr(module, "is_cross_compile", lambda _: False)
+    monkeypatch.setattr(
+        module,
+        "generate_device_and_host_code",
+        lambda **_: ("" if common_only else "ub entry", {}),
+    )
+    monkeypatch.setattr(module, "is_static_compile", lambda *_: False)
+    monkeypatch.setattr(
+        module, "ascbc_matmul_kernel_dynamic_tiling_pro", lambda *a, **k: None
+    )
+    monkeypatch.setattr(module, "dynamic_shape_compile", lambda *a, **k: None)
+    monkeypatch.setattr(module, "asc_graph_compile_post", lambda *a, **k: None)
+    monkeypatch.setattr(module, "replace_kernel", lambda **k: None)
+    monkeypatch.setattr(module, "timestamp_set", lambda *a, **k: None)
+    captured = []
+    monkeypatch.setattr(
+        module,
+        "ascbc_kernel_compile",
+        lambda *a, **k: (
+            captured.append(k["temp_build_dir"]) or ("kernel.o", "kernel.json")
+        ),
+    )
+    module._asc_graph_compile_impl(
+        ("kernel0",),
+        temp_dir=str(tmp_path),
+        params={"schedule_results": Schedule, "vector_core_num": 7},
+    )
+    assert captured == [str(device if common_only else device.parent)]
+
+
 @pytest.mark.parametrize(
-    "aic,aiv,keys,expected_calls,expected_limits,regenerated",
+    "aic,aiv,keys,expected_calls,expected_limits,regenerated,ratio",
     [
-        (1, 56, [0x4001], [(1, 56)], (1, 56), False),
-        (1, 1, [0x4001], [(1, 1)], (1, 1), False),
-        (5, 7, [2, 2], [(5, 7), (3, 6)], (3, 6), True),
-        (5, 7, [2, 0x4001], [(5, 7), (3, 6)], (5, 7), False),
-        (5, None, [2], [(5, 0)], (5, None), False),
+        (1, 56, [0x4001], [(1, 56)], (1, 56), False, 2),
+        (1, 1, [0x4001], [(1, 1)], (1, 1), False, 2),
+        (5, 7, [2, 2], [(5, 7), (3, 6)], (3, 6), True, 2),
+        (5, 7, [2, 2], [(5, 7), (5, 5)], (5, 5), True, 1),
+        (5, 7, [2, 0x4001], [(5, 7), (3, 6)], (5, 7), False, 2),
+        (5, None, [2], [(5, 0)], (5, None), False, 2),
     ],
 )
 def test_native_key_controls_budget_retiling(
-    module, monkeypatch, aic, aiv, keys, expected_calls, expected_limits, regenerated
+    module,
+    monkeypatch,
+    aic,
+    aiv,
+    keys,
+    expected_calls,
+    expected_limits,
+    regenerated,
+    ratio,
 ):
     module.AscendCLogLevel.LOG_INFO = "info"
     context = OpContext(str(aic), str(aiv) if aiv is not None else None)
@@ -264,6 +348,7 @@ def test_native_key_controls_budget_retiling(
         tiling_key_list=[-1],
         vector_core_num=aiv,
         compile_params=params,
+        cv_task_ratio=ratio,
     )
     assert calls == expected_calls
     assert (params["ai_core_num"], params["vector_core_num"]) == expected_limits
@@ -293,3 +378,9 @@ def test_missing_cube_attributes_preserve_vector_limit(module, cube_attrs):
         )
         == 7
     )
+
+
+@pytest.mark.parametrize("key", [0x20001, 0x20002, 258])
+def test_single_aiv_uses_common_for_unsupported_ub_templates(module, key):
+    tiling = SimpleNamespace(tiling_key=key)
+    assert module._should_use_safety_fusion(0, key, tiling, None, False, task_ratio=1)

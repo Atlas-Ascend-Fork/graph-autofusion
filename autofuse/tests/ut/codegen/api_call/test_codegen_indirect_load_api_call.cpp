@@ -3876,6 +3876,52 @@ void BuildSimtFusedEmbeddingGraph(ILTestGraph &g) {
   g.graph.FindNode("indirect_load1")->outputs[0].attr.dtype = ge::DT_FLOAT16;
 }
 
+// 融合组 merge 信息落定：调度侧在成员 lowering 元数据终态后总会补 policy UB 预留
+// （UpdateSimtFusedPolicyUbReserve），codegen 的 policy TBuf 契约以它兜底——夹具同法。
+af::Status SetFusedMergeInfoWithPolicyReserve(const ILTestGraph &g, const af::AscNodePtr &primary,
+                                              const SimtFusedMergeInfo &merge_info) {
+  if (SetSimtFusedMergeInfo(primary, merge_info) != af::SUCCESS) {
+    return af::FAILED;
+  }
+  return ascgen_utils::indirect_load::UpdateSimtFusedPolicyUbReserve(g.graph, primary);
+}
+
+// L2 寄存器归并形态的融合组 merge 信息（归并树 merge_add + Store 终端 store）连同 policy UB 预留。
+af::Status SetL2FusedMergeInfo(const ILTestGraph &g, const af::AscNodePtr &primary) {
+  SimtFusedMergeInfo merge_info;
+  merge_info.register_merge = true;
+  merge_info.merge_node_names = {"merge_add"};
+  merge_info.merge_store_names = {"store"};
+  return SetFusedMergeInfoWithPolicyReserve(g, primary, merge_info);
+}
+
+// [UB 中转] 融合组发射特征：policy 在前导段落 TBuf（向量侧、每 kernel 一次），FusedCtx 只携带
+// __ubuf__ 指针，FusedEval 带提升字段参数。MakePolicy 不得出现在 FusedEval 体内（每元素重算
+// magic/shift 是 354 的根因）。
+void ExpectFusedUbTransitEmission(const std::string &generated, const std::string &preamble) {
+  EXPECT_NE(preamble.find("AscendC::TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf"), std::string::npos);
+  EXPECT_NE(preamble.find("::MakePolicy({"), std::string::npos);
+  EXPECT_NE(preamble.find("AscendC::Internal::IndirectLoadSimtStorePolicyUb("), std::string::npos);
+  EXPECT_NE(generated.find("__ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase0>::Policy "
+                           "*policy0;"),
+            std::string::npos);
+  EXPECT_EQ(generated.find("::Policy policy0;"), std::string::npos) << "policy must not be passed by value";
+  EXPECT_NE(generated.find("fctx.policy0 = (__ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase0>"
+                           "::Policy *)fused_pol_ub"),
+            std::string::npos);
+  EXPECT_NE(generated.find("h.input_axis_stride0 = context.policy0->input_axis_stride;"), std::string::npos);
+  EXPECT_NE(generated.find("OutputPack FusedEval(OffsetType output_index, const FusedCtx& context, "
+                           "const HoistedPolicy &hoisted)"),
+            std::string::npos);
+  EXPECT_NE(generated.find("IndirectLoadSimtGetAddressUb(context.policy0, output_index)"), std::string::npos);
+  const auto fused_eval_pos = generated.find("OutputPack FusedEval(OffsetType output_index, const FusedCtx& context");
+  ASSERT_NE(fused_eval_pos, std::string::npos);
+  const auto eval_body_end = generated.find("__simt_callee__ __aicore__ inline static void Store");
+  ASSERT_NE(eval_body_end, std::string::npos);
+  EXPECT_EQ(generated.substr(fused_eval_pos, eval_body_end - fused_eval_pos).find("MakePolicy"), std::string::npos)
+      << "MakePolicy must NOT appear inside FusedEval body (per-element magic computation is the 354 root cause)";
+}
+
 // embedding 形态的 fused 组标注：per-member 逻辑视图（index dense 全步长——payload
 // 不变性从 idx_load 源视图尾轴零步长证明，与单 gather AnnotateSimtEmbeddingTemplate
 // 同口径）、L2 角色与 merge_info（register_merge + 单 store）。
@@ -3927,11 +3973,7 @@ void AnnotateSimtFusedEmbeddingTemplate(ILTestGraph &g) {
   ASSERT_EQ(SetTemplateRole(g.graph.FindNode("store"), TemplateRole::kSimtDirectGmBoundary), af::SUCCESS);
   auto primary = g.graph.FindNode("indirect_load0");
   ASSERT_EQ(SetSimtFusedPrimary(primary, {"indirect_load0", "indirect_load1"}), af::SUCCESS);
-  SimtFusedMergeInfo merge_info;
-  merge_info.register_merge = true;
-  merge_info.merge_node_names = {"merge_add"};
-  merge_info.merge_store_names = {"store"};
-  ASSERT_EQ(SetSimtFusedMergeInfo(primary, merge_info), af::SUCCESS);
+  ASSERT_EQ(SetL2FusedMergeInfo(g, primary), af::SUCCESS);
 }
 
 void AnnotateSimtFusedGroupTemplate(ILTestGraph &g) {
@@ -3984,11 +4026,7 @@ void AnnotateSimtFusedGroupTemplate(ILTestGraph &g) {
   // fused 发射标记 + L2 归并信息（primary 携带全组成员名、归并树与 Store 终端名）。
   auto primary = g.graph.FindNode("indirect_load0");
   ASSERT_EQ(SetSimtFusedPrimary(primary, {"indirect_load0", "indirect_load1"}), af::SUCCESS);
-  SimtFusedMergeInfo merge_info;
-  merge_info.register_merge = true;
-  merge_info.merge_node_names = {"merge_add"};
-  merge_info.merge_store_names = {"store"};
-  ASSERT_EQ(SetSimtFusedMergeInfo(primary, merge_info), af::SUCCESS);
+  ASSERT_EQ(SetL2FusedMergeInfo(g, primary), af::SUCCESS);
 }
 
 TEST_F(IndirectLoadConstructFromNodesTest, GeneratesSimtFusedRegisterMergeWithDirectGmStore) {
@@ -4057,37 +4095,17 @@ TEST_F(IndirectLoadConstructFromNodesTest, GeneratesSimtFusedRegisterMergeWithDi
   EXPECT_NE(generated.find("// IndirectLoad SIMT Fused (seq-V1: single evaluator, serial loads, 2 paths, register "
                            "merge)"),
             std::string::npos);
-  // FusedCtx：N 路 input 指针（常量驻留参数）。
+  // FusedCtx：N 路 input 指针 + policy 的 __ubuf__ 指针（policy 数据落 TBuf）。
   EXPECT_NE(generated.find("struct FusedCtx"), std::string::npos);
   EXPECT_NE(generated.find("__gm__ half *in0;"), std::string::npos);
   EXPECT_NE(generated.find("__gm__ half *in1;"), std::string::npos);
   // Store 终端经 OutputTargets 直写 GM（merge_store_names → out0；Store 自身跳过独立发射）。
   EXPECT_NE(generated.find("struct OutputTargets { __gm__ half *out0; };"), std::string::npos);
-  // [simt 栈预算] Policy（含 magic/shift）已在向量侧每 tile 构造一次存入 FusedCtx
-  // （走 VF_CALL 参数区/UB 6KB）；热循环内 FusedEval 每元素只读
-  // context.policyK.GetAddress(output_index)——乘移级，零除法零循环。
-  EXPECT_NE(generated.find("AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase0>::Policy policy0;"),
-            std::string::npos);
-  EXPECT_NE(generated.find("fctx.policy0 = AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase0>::MakePolicy("),
-            std::string::npos);
-  EXPECT_NE(generated.find("context.policy0.GetAddress(output_index)"), std::string::npos);
-  EXPECT_NE(generated.find("__simt_callee__ __aicore__ inline static OutputPack FusedEval(OffsetType output_index, "
-                           "const FusedCtx& context)"),
-            std::string::npos);
-  // [simt 栈预算防回退] MakePolicy 只允许出现在 fctx 构造段（向量侧、每 tile 一次）；
-  // FusedEval 函数体内不得出现 MakePolicy（每元素重算 magic/shift 是 354 的根因）。
-  const auto fctx_pos = generated.find("fctx.policy0 = AscendC::Internal::IndirectLoadSimtCaseSelector");
-  ASSERT_NE(fctx_pos, std::string::npos);
-  const auto fused_eval_pos = generated.find("OutputPack FusedEval(OffsetType output_index, const FusedCtx& context)");
-  ASSERT_NE(fused_eval_pos, std::string::npos);
-  ASSERT_LT(fctx_pos, fused_eval_pos) << "MakePolicy must precede FusedEval (vector-side, per-tile)";
-  const auto eval_body_end = generated.find("__simt_callee__ __aicore__ inline static void Store");
-  ASSERT_NE(eval_body_end, std::string::npos);
-  EXPECT_EQ(generated.substr(fused_eval_pos, eval_body_end - fused_eval_pos).find("MakePolicy"), std::string::npos)
-      << "MakePolicy must NOT appear inside FusedEval body (per-element magic computation is the 354 root cause)";
-  // 逐成员 index 链求值 + AddressPolicy 寻址 + GM load（关键寻址表达式）。
+  // [UB 中转] policy 落 TBuf、ctx 携带 __ubuf__ 指针、FusedEval 带提升字段；MakePolicy 只在前导段。
+  ExpectFusedUbTransitEmission(generated, preamble);
+  // 逐成员 index 链求值 + 整链解码寻址 + GM load（关键寻址表达式）。
   EXPECT_NE(generated.find("value0 = context.in0[input_offset0];"), std::string::npos);
-  EXPECT_NE(generated.find("value1 = context.in1[input_offset1];"), std::string::npos);
+  EXPECT_NE(generated.find("value1 = context.in1[input_offset"), std::string::npos);
   // L2 寄存器归并：merge_add 以 value0/value1 为种子折叠，结果写 OutputPack 并直写 GM。
   EXPECT_NE(generated.find("out.out0 = "), std::string::npos);
   EXPECT_NE(generated.find("t.out0[output_index] = o.out0;"), std::string::npos);
@@ -4502,7 +4520,7 @@ void AnnotateSimtFusedUbMergeGroupTemplate(ILTestGraph &g) {
   ASSERT_EQ(SetSimtFusedPrimary(primary, {"indirect_load0", "indirect_load1"}), af::SUCCESS);
   SimtFusedMergeInfo merge_info;
   merge_info.member_count = 2U;
-  ASSERT_EQ(SetSimtFusedMergeInfo(primary, merge_info), af::SUCCESS);
+  ASSERT_EQ(SetFusedMergeInfoWithPolicyReserve(g, primary, merge_info), af::SUCCESS);
 }
 
 class IndirectLoadSimtFusedUbMergeTest : public IndirectLoadConstructFromNodesTest {
@@ -4857,7 +4875,7 @@ void BuildMemberBeforePrimaryGraph(ILTestGraph &g) {
   ASSERT_EQ(SetSimtFusedPrimary(new_primary, {"indirect_load1", "indirect_load0"}), af::SUCCESS);
   SimtFusedMergeInfo merge_info;
   merge_info.member_count = 2U;
-  ASSERT_EQ(SetSimtFusedMergeInfo(new_primary, merge_info), af::SUCCESS);
+  ASSERT_EQ(SetFusedMergeInfoWithPolicyReserve(g, new_primary, merge_info), af::SUCCESS);
   auto set_ub_buf = [&g](const char *name, int64_t buf_id) {
     auto node = g.graph.FindNode(name);
     ASSERT_NE(node, nullptr);

@@ -916,7 +916,7 @@ void AppendInductorKernelTaskType(const ascir::FusedScheduledResult &fused_sched
     if (ascgen_utils::IsJustCubeFixpip(fused_schedule_result)) {
       ss1 << "    } else if constexpr (MIX_MODE == 1) {\n"
              "      KERNEL_TASK_TYPE_DEFAULT("
-          << kKernelTaskTypeMixAICOneTwo << ");\n";
+          << GetMixedCvKernelTaskType(false) << ");\n";
     }
     ss1 << "    } else {" << std::endl;
     ss1 << "      KERNEL_TASK_TYPE_DEFAULT(" << kernel_task_type << ");" << std::endl;
@@ -4135,6 +4135,10 @@ std::string Kernel::IncludeAndDefines(const ascir::FusedScheduledResult &fused_s
                                       const std::string &kernel_task_type, bool use_tensor_desc, bool is_inductor) {
   std::stringstream ss;
 
+  if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) && !IsConv2DFusedScheduled(fused_schedule_result) &&
+      GetMixedCvKernelTaskType(false) == kKernelTaskTypeMixAICOneOne) {
+    ss << "#define AF_MATMUL_CV_SINGLE_AIV 1\n";
+  }
   ss << Kernel::GetIncludeApiHeaderFiles(fused_schedule_result, is_inductor);
   if (!is_inductor && ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) &&
       !IsConv2DFusedScheduled(fused_schedule_result) && !IsFrontendStaticSchedResult(fused_schedule_result)) {
@@ -5335,14 +5339,15 @@ Status Kernel::GenCvKernelScheduledResult(CvKernelContext &ctx, size_t graph_id,
 
 namespace {
 void AppendCvFixpipeReluBranch(std::stringstream &ss, const std::string &native_call, bool ge_fixpipe,
-                               const ascir::FusedScheduledResult &fused) {
+                               const ascir::FusedScheduledResult &fused, bool fusion_mode_runtime) {
   if (ge_fixpipe) {
     ss << "#ifdef GE_CV_DYNAMIC_FIXPIPE\n"
           "if constexpr (const int64_t key = cv_cube_tiling_key; "
        << GenCvFixpipeReluKeyExpr(fused) << ") {\n";
     ss << native_call << "} else {\n#endif\n";
   } else {
-    ss << "if constexpr (FUSION_MODE == 2) {\n" << native_call << "} else ";
+    ss << (fusion_mode_runtime ? "if (t.cv_tiling_data.fusion_mode == 2) {\n" : "if constexpr (FUSION_MODE == 2) {\n")
+       << native_call << "} else ";
   }
 }
 }  // namespace
@@ -5361,7 +5366,7 @@ Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fu
     return GenInductorFixpipKernel(ctx, b_view != nullptr);
   }
   const bool ge_fixpipe = ctx.specialize_ge_matmul && !use_list_tensor;
-  const bool allow_fixpipe = ge_fixpipe || (config.is_inductor && !config.launch_decouple);
+  const bool allow_fixpipe = ge_fixpipe || config.is_inductor;
   const auto cube = allow_fixpipe ? FindFixpipeReluCube(fused_schedule_result, config.is_inductor) : FixpipeReluCube{};
   if (cube.impl != nullptr) {
     const auto &graph = *cube.impl;
@@ -5369,8 +5374,9 @@ Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fu
     Kernel kernel(graph.GetName());
     GE_ASSERT_SUCCESS(Kernel::ParseGraph(graph, fused_schedule_result, kernel));
     const auto output = GenValidName(fused_schedule_result.output_nodes.front()->GetName());
-    const auto native_call = kernel.GenCubeCommonTilingSingleFuncCall(graph, output, ge_fixpipe, false, true);
-    AppendCvFixpipeReluBranch(ss1, native_call, ge_fixpipe, fused_schedule_result);
+    const auto native_call =
+        kernel.GenCubeCommonTilingSingleFuncCall(graph, output, ge_fixpipe, ctx.launch_decouple_enabled, true);
+    AppendCvFixpipeReluBranch(ss1, native_call, ge_fixpipe, fused_schedule_result, ctx.fusion_mode_runtime);
   }
   GE_ASSERT_SUCCESS(AppendCvKernelFusionBranch(ctx));
   for (size_t graph_id = 0; graph_id < fused_schedule_result.node_idx_to_scheduled_results.size(); ++graph_id) {
@@ -6606,6 +6612,11 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
       result
           << "const int32_t basen_align = (tmpTilingData.baseN + ub_align_value - 1) / ub_align_value * ub_align_value;"
           << std::endl;
+      result << "#ifdef AF_MATMUL_CV_SINGLE_AIV\n"
+                "constexpr int64_t cv_task_ratio = 1;\n"
+                "#else\n"
+                "constexpr int64_t cv_task_ratio = 2;\n"
+                "#endif\n";
       result << "#ifdef CV_NATIVE_ITERBATCH_FUSION\n"
                 "const int32_t basen_basem_align = (tmpTilingData.baseM * tmpTilingData.iterBatchL0 + 1) * "
                 "basen_align * sizeof("
@@ -6613,7 +6624,7 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
              << ");\n"
                 "#else\n"
                 "const int32_t basen_basem_align = (tmpTilingData.baseM * basen_align * sizeof("
-             << dtype_name << ")) / 2 + basen_align * sizeof(" << dtype_name << ");\n#endif\n";
+             << dtype_name << ")) / cv_task_ratio + basen_align * sizeof(" << dtype_name << ");\n#endif\n";
       // 非inductor: ascbc静态流程在device头烧录kConstTilingData(求解器完整结果);
       // 动态shape时params携带cv_tiling_data指针读GM tiling; TF等前端在线GE编译的
       // 静态图两者皆无, 回退到autofuse_tiling_data.h中烧录的求解器结果
@@ -6632,10 +6643,11 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
                   "#else\n";
         if (tpipe.cv_n_batch && !tpipe.cv_batch_axes.empty()) {
           // Keep the static GE callback batch equal to the host solver capacity.
-          result << "stage_size_type = KernelUtils::Max(int64_t{1}, (static_cast<int64_t>(tmpTilingData.baseM) / 2 + "
+          result << "stage_size_type = KernelUtils::Max(int64_t{1}, (static_cast<int64_t>(tmpTilingData.baseM) / "
+                    "cv_task_ratio + "
                     "1) / 2);\n";
         } else {
-          result << "stage_size_type = static_cast<int64_t>(tmpTilingData.baseM) / 2 + 1;\n";
+          result << "stage_size_type = static_cast<int64_t>(tmpTilingData.baseM) / cv_task_ratio + 1;\n";
         }
         result << "#endif\n";
         // An untiled short N remains a logical width (e.g. 2). Each UB row
@@ -8029,6 +8041,17 @@ std::string Kernel::GenCvDispatchEntryForInductor(const ascir::FusedScheduledRes
   AppendCvEntryLaunchMacros(ss, graph_name, io_args, is_batch, is_static, launch_single_name);
   AppendCvEntryDispatchMacro(ss, is_batch, dispatch_name, launch_single_name);
   AppendCvEntryModeChain(ss, is_batch, avoid_tensor_api, is_static, dispatch_name, launch_single_name);
+  if (!is_aiv_entry && FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr) {
+    // The generic entry has MIX metadata even when tiling selects native
+    // Fixpipe. Publish an AIC-only entry in the same binary for that branch.
+    AppendCvEntrySignature(ss, graph_name + "_cube", io_params, kKernelTaskTypeAICOnly, false, is_batch);
+    ss << "#ifdef INDUCTOR_CONST_TILING_DATA\n"
+          "  if constexpr (cv_tiling.extern_tiling_data.cv_tiling_data.fusion_mode != 2) { return; }\n"
+          "#else\n  if (cv_tiling.cv_tiling_data.fusion_mode != 2) { return; }\n#endif\n";
+    AppendCvEntryLaunchMacros(ss, graph_name, io_args, is_batch, is_static, launch_single_name);
+    AppendCvEntryDispatchMacro(ss, is_batch, dispatch_name, launch_single_name);
+    AppendCvEntryModeChain(ss, is_batch, avoid_tensor_api, is_static, dispatch_name, launch_single_name);
+  }
   return ss.str();
 }
 

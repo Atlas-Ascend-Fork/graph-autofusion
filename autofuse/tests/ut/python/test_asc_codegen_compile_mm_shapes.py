@@ -389,10 +389,11 @@ def test_native_iterbatch_ub_is_scoped_to_bmm_output_broadcast(
 
 
 @pytest.mark.parametrize(
-    "key,output_broadcast", [(258, True), (274, True), (258, False), (770, True)]
+    "key,output_broadcast,cv_task_ratio",
+    [(258, True, 2), (274, True, 2), (258, False, 2), (770, True, 2), (258, True, 1)],
 )
 def test_native_iterbatch_static_headers_keep_typed_payload_and_full_batch_reserve(
-    compiler, monkeypatch, key, output_broadcast
+    compiler, monkeypatch, key, output_broadcast, cv_task_ratio
 ):
     files = {}
     monkeypatch.setattr(
@@ -401,7 +402,7 @@ def test_native_iterbatch_static_headers_keep_typed_payload_and_full_batch_reser
         lambda path, name, content: files.update({path.rstrip("/"): content}),
     )
     monkeypatch.setattr(compiler, "_write_matmul_host_tiling_files", lambda *args: None)
-    context = SimpleNamespace(temp_dir="tmp")
+    context = SimpleNamespace(temp_dir="tmp", cv_task_ratio=cv_task_ratio)
     info = SimpleNamespace(
         tiling_key=key, file_content="// native payload\n", static_workspace_size=0
     )
@@ -418,7 +419,7 @@ def test_native_iterbatch_static_headers_keep_typed_payload_and_full_batch_reser
     compiler.create_matmul_tiling_data(
         context, info, cube_info, native_core_limits=(1, 64)
     )
-    native = output_broadcast and (key & ~0xF0) == 258
+    native = cv_task_ratio == 2 and output_broadcast and (key & ~0xF0) == 258
     host, device = files["tmp/host"], files["tmp/device"]
     assert "#define CV_COMPILED_AIC_LIMIT 1U" in host
     assert "#define CV_COMPILED_AIV_LIMIT 64U" in host

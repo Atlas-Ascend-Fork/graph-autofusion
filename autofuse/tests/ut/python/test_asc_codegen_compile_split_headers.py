@@ -220,6 +220,14 @@ def test_cv_host_dependencies_only_apply_to_dynamic_cube(
     module.generate_cmake_lists(context, cross_info=cross_info)
 
     cmake = tmpdir.join("CMakeLists.txt").read()
+    link_line = next(
+        line
+        for line in cmake.splitlines()
+        if line.startswith("target_link_libraries(kernel PRIVATE")
+    )
+    assert link_line.index("tiling_api") < link_line.index("platform")
+    assert link_line.index("tiling_api") < link_line.index("c_sec")
+    assert link_line.index("tiling_api") < link_line.index("error_manager")
     expected = not is_static_shape and is_cube
     for dependency in (
         "_GLIBCXX_USE_CXX11_ABI=0",

@@ -966,41 +966,6 @@ std::string GetSimtPolicyParams(const ascgen_utils::indirect_load::SimtPolicyMet
   return ss.str();
 }
 
-// [seq-V2] 按值 FusedCtx 栈预算：默认每线程 SIMT 通用栈 1152B 的 95% = 1094B。
-// 超出即改发射 UB 中转形态（policy 落 UB、ctx 携带 __ubuf__ 指针字段）。
-// 阈值只做"按值 ctx 是否过大"的路由判定，不模拟帧：SASS 板级归因已证（dy_097
-// 消融矩阵）帧由编译器 spill 的解码工作集驱动、与 ctx 字节数无直接换算，且
-// ctx 本体走 launch 参数区（S2 基址）不占每线程栈——编译器不会把整个 FusedCtx
-// 提升到栈上。栈治理由共享解码（同 shape 单次地址分解）承担后，85% 余量
-// （979B）过度保守：把仅略超预算的组推向中转徒增 TBuf/StorePolicy 开销。
-// 95%（1094B）：6 路 kStrided R2 u64（≈1112B）仍中转，5 路（≈1000B）维持
-// 按值（5 路解码工作集 ≈ 95×8B + 底噪 ≈ 850B < 1152 安全）。
-// 六个 case 全支持（GetAddressUb/StorePolicyUb 全 case 覆盖），无 case 资格约束——
-// 纯按预算路由。未超预算的形态（单路、静态小 Policy）维持按值路径逐字节不变。
-constexpr size_t kSimtFusedCtxByValueBudget = 1152U * 95U / 100U;
-
-// [seq-V2] 按值 FusedCtx 字节数（字段和，不含 padding；padding 只会放大 sizeof，方向
-// 保守——宁可多切 UB）。逐成员：in 指针 8B + params + policy（逐 case 布局，见
-// SimtFusedPolicyBytes/SimtFusedParamsBytes）+ 负索引回绕尺寸 8B（negative_index_support
-// 成员的尾字段 input_axis_sizeK）；另计 context 张量（上界 8B/个）、rt 三元组（size/magic/
-// shift 恒 uint64）与 u32 变体的 rt magic32/shift32 附加对（4B×2/项）。
-size_t EstimateFusedCtxBytes(const std::vector<ascgen_utils::indirect_load::SimtFusedMemberPolicy> &member_policies,
-                             size_t negative_index_member_count, size_t context_tensor_count, size_t runtime_size_count,
-                             size_t offset_size) {
-  size_t bytes = 0UL;
-  for (const auto &member : member_policies) {
-    bytes += 8UL + SimtFusedParamsBytes(member.policy, member.rank, offset_size) +
-             SimtFusedPolicyBytes(member.policy, member.rank, offset_size);
-  }
-  bytes += 8UL * negative_index_member_count;
-  bytes += 8UL * context_tensor_count;
-  bytes += 24UL * runtime_size_count;
-  if (offset_size == 4UL) {
-    bytes += 8UL * runtime_size_count;
-  }
-  return bytes;
-}
-
 const Axis *FindCurrentAxis(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, Axis::Type axis_type,
                             ascir::AxisId ancestor_axis_id) {
   for (ascir::AxisId axis_id : current_axis) {
@@ -2724,7 +2689,7 @@ Status IndirectLoadRegApiCall::GenerateHoistedPreamble(const TPipe &tpipe,
       !ascgen_utils::indirect_load::IsSimtFusedPrimary(node)) {
     return af::SUCCESS;
   }
-  // 只有 fused primary 的 UB 中转形态带前导段（policy 区）；单路 / 成员 / 按值形态返回空。
+  // 只有 fused primary 带前导段（policy 区）；单路 / 成员形态返回空。
   // 调用体（含 fused 调用）仍由 Generate 在调用点发射——两处同跑 GenerateSimt（纯函数，无共享
   // 状态），policy 区名字带 primary 节点标签，供调用体跨作用域引用。
   const Tensor *input_tensor = SimtInputTensor(tpipe);
@@ -3778,6 +3743,62 @@ const Tensor *ResolveFusedMemberInputTensor(const TPipe &tpipe, const af::AscNod
   return nullptr;
 }
 
+namespace {
+
+// [分层共享·嵌套发射] 成员块发射序（全组号序列）。分层形态按 坐标共享组 → index 共享组 → 全组 的
+// 嵌套序排列：层1（坐标分解——最贵的 FastDiv 链，只依赖 output 视图）与层2（index_offset——只
+// 依赖 index 视图）变量只在所属子树内存活，同时存活的解码临时量只有当前分支的 coords +
+// index_offset，不随 L1/L2 组数累加（全部前置声明时随之线性增长）。计算量不变（每 L1/L2 组
+// 各算一次）；单 L1 单 L2 组的嵌套序即全组号升序，产物与全部前置形态逐字节一致。非分层
+// 形态沿用全组号序，文本不变。
+std::vector<size_t> BuildFusedEvalOrder(bool staged_decode, const std::vector<size_t> &l1_leaders,
+                                        const std::vector<size_t> &l2_leaders, const std::vector<size_t> &group_leaders,
+                                        const std::vector<size_t> &l1_of, const std::vector<size_t> &l2_of) {
+  std::vector<size_t> order;
+  if (!staged_decode) {
+    for (size_t u = 0UL; u < group_leaders.size(); ++u) {
+      order.push_back(u);
+    }
+    return order;
+  }
+  for (size_t g1 = 0UL; g1 < l1_leaders.size(); ++g1) {
+    for (size_t g2 = 0UL; g2 < l2_leaders.size(); ++g2) {
+      if (l1_of[l2_leaders[g2]] != g1) {
+        continue;
+      }
+      for (size_t u = 0UL; u < group_leaders.size(); ++u) {
+        if (l2_of[group_leaders[u]] == g2) {
+          order.push_back(u);
+        }
+      }
+    }
+  }
+  return order;
+}
+
+// [分层共享·嵌套发射] 层1/层2 变量懒声明：全组 k（组首成员）首次进入所属 L1/L2 子树时各发射一次
+// （调用方须按 BuildFusedEvalOrder 的嵌套序遍历全组）。
+void EmitFusedStagedDecodeDecls(std::ostream &ss, size_t k, const std::string &offset_type,
+                                const std::vector<size_t> &l1_leaders, const std::vector<size_t> &l2_leaders,
+                                const std::vector<size_t> &l1_of, const std::vector<size_t> &l2_of,
+                                std::vector<bool> &l1_emitted, std::vector<bool> &l2_emitted) {
+  const size_t g1 = l1_of[k];
+  if (!l1_emitted[g1]) {
+    ss << "      const auto coords" << g1 << " = AscendC::Internal::IndirectLoadSimtDecomposeCoordsUb(context.policy"
+       << l1_leaders[g1] << ", output_index);\n";
+    l1_emitted[g1] = true;
+  }
+  const size_t g2 = l2_of[k];
+  if (!l2_emitted[g2]) {
+    ss << "      const " << offset_type << " index_offset" << g2
+       << " = AscendC::Internal::IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy" << l2_leaders[g2] << ", coords"
+       << g1 << ");\n";
+    l2_emitted[g2] = true;
+  }
+}
+
+}  // namespace
+
 Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                                             const Tensor &input, std::string &result, std::string &hoisted_policy,
                                             bool record_emitted_call) const {
@@ -4176,7 +4197,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     }
     const std::string fused_offset_type = all_offset_uint32 ? "uint32_t" : "uint64_t";
     // [组路径·fused 双发] 动态 shape（任一成员 u64）下 fused 全链路恒 u64 寻址：
-    // FusedEval 每元素经 context.policyK.GetAddress(output_index)——policy 按 CaseTag
+    // FusedEval 每元素经 policy 的地址分解（UB 指针上的自由函数）——policy 按 CaseTag
     // 的 OffsetT 模板化，宽度必须随 body 成套，否则 u64 算术滞留热循环。对齐单 gather
     // 双发的门控（SimtSupportsDualOffsetBody 的 kEmbedding 分支）：全部成员 kEmbedding
     // rank2/axis0。input 的 padded 行距由真偏移上界 guard 现场判定（见调用点
@@ -4184,17 +4205,11 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
     // 跨度，见调用点）。L2/L3 之外的成员策略（strided/recursive）混入时不放行，
     // 维持 u64 单体。判据取 SimtFusedEmitsDualOffsetBody（与调度侧 policy UB 预留同源；
     // 仅 fused 组发射使用，区别于单 gather 的 SimtSupportsDualOffsetBody）。
-    // [seq-V2] 逐成员策略布局同时是按值 FusedCtx 预算估算的输入（六个 case 全支持，无
-    // case 资格约束——GetAddressUb/StorePolicyUb 全 case 覆盖，纯按预算路由）。
     std::vector<ascgen_utils::indirect_load::SimtFusedMemberPolicy> fused_member_policies;
-    size_t fused_negative_index_count = 0UL;
     fused_member_policies.reserve(member_count);
     for (const FusedMemberData &member : members) {
       fused_member_policies.push_back(
           {member.policy.policy, member.policy.offset_width, static_cast<uint32_t>(member.rank), member.axis});
-      if (member.negative_index_support) {
-        ++fused_negative_index_count;
-      }
     }
     const bool fused_dual_eligible = ascgen_utils::indirect_load::SimtFusedEmitsDualOffsetBody(fused_member_policies);
     // [strided GM 目标寻址] 目标视图元数据的空/秩一致性在 merge_chains 构建处已显式
@@ -4237,13 +4252,8 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       const std::string &body_offset_type = fused_variant.first;
       const std::string &body_suffix = fused_variant.second;
       fused_runtime_sizes.SetMagic32(body_offset_type == "uint32_t");
-      // [seq-V2] 按值 FusedCtx 栈预算判定（逐变体：u32/u64 宽度不同、估算独立）。
       const size_t fused_offset_size = (body_offset_type == "uint32_t") ? 4UL : 8UL;
-      const size_t fused_ctx_bytes =
-          EstimateFusedCtxBytes(fused_member_policies, fused_negative_index_count, context_tensors.size(),
-                                fused_runtime_sizes.Entries().size(), fused_offset_size);
-      const bool fused_ub_transit = fused_ctx_bytes > kSimtFusedCtxByValueBudget;
-      // [共享解码分组] UB 中转时按"视图几何相同"分组：case 标签（Rank/Axis/掩码——
+      // [共享解码分组] 按"视图几何相同"分组：case 标签（Rank/Axis/掩码——
       // 决定 Policy 类型与解码形态）+ 策略参数串（kStrided shape[12] = output 尺寸 +
       // input strides + index strides，即全部视图几何）+ 负索引开关一致的成员归为一
       // 组。不要求同一 index 张量：~19 个提升字段/成员的主体（magic/shift + output/
@@ -4283,7 +4293,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       // 参数串切片：kStrided 参数序 = dims[R] + input_strides[R] + index_strides[R]
       // （ShapeLayout 布局序，GetSimtPolicyParams 按序序列化）。非 kStrided / 参数
       // 形态防御失败 → 回退整链共享（GetAddressUb），行为与既有形态一致。
-      bool fused_staged_decode = fused_ub_transit;
+      bool fused_staged_decode = true;
       std::vector<std::vector<std::string>> fused_param_tokens(member_count);
       std::vector<size_t> fused_l1_of(member_count, 0UL);
       std::vector<size_t> fused_l2_of(member_count, 0UL);
@@ -4365,13 +4375,6 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       ss << "  struct FusedCtx" << body_suffix << " {\n";
       for (size_t k = 0UL; k < member_count; ++k) {
         ss << "    __gm__ " << members[k].dtype_name << " *in" << k << ";\n";
-        // [seq-V2 params 剥离] UB 中转时 params 不进 FusedCtx（VF 侧死重）：
-        // params 仅向量侧 MakePolicy 用（每 tile 一次），改为局部变量传入；
-        // VF 热循环只需要 policy 指针（TBuf 上）+ GM 指针 + 标量——去掉后 ctx
-        // 从 ~928B 缩到 ~160B，transit 搬运量骤减，寄存器物化压力大幅降低。
-        if (!fused_ub_transit) {
-          ss << "    AscendC::IndirectLoadSimtParams<FusedCase" << body_suffix << k << "> params" << k << ";\n";
-        }
       }
       for (const auto &gm_tensor : context_tensors) {
         std::string dtype;
@@ -4410,16 +4413,10 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         }
       }
       // Policy 对象存入 FusedCtx（向量侧每 tile 构造一次，热循环内只读）。
-      // [seq-V2] UB 中转：改存 __ubuf__ 指针字段（policy 数据落 UB，ctx 缩小到
-      // 指针/标量级，按值传递不再压每线程栈）。
+      // ctx 只带 __ubuf__ 指针字段：policy 数据落 UB，ctx 缩小到指针/标量级。
       for (size_t k = 0UL; k < member_count; ++k) {
-        if (fused_ub_transit) {
-          ss << "    __ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k
-             << ">::Policy *policy" << k << ";\n";
-        } else {
-          ss << "    AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k
-             << ">::Policy policy" << k << ";\n";
-        }
+        ss << "    __ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k
+           << ">::Policy *policy" << k << ";\n";
       }
       // [负索引支持] 每成员一份回绕尺寸：成员开关独立，仅开启的成员发射字段（尾部字段，
       // 聚合初始化不覆盖，下方逐字段赋值，与 policy 同法）。
@@ -4436,9 +4433,6 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         // 与单 gather 路径同形：( __gm__ T *)X.GetPhyAddr() + off —— 开头一个 "(" 转型，不在整体外加括号
         ss << "    (__gm__ " << members[k].dtype_name << " *)" << members[k].input_tensor->name << ".GetPhyAddr()"
            << (members[k].input_offset_expr.empty() ? "" : " + " + members[k].input_offset_expr) << ",\n";
-        if (!fused_ub_transit) {
-          ss << "    {" << GetSimtPolicyParams(members[k].policy, tpipe, body_offset_type) << "},\n";
-        }
       }
       for (const auto &gm_tensor : context_tensors) {
         std::string dtype;
@@ -4490,7 +4484,7 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         }
       }
       // Policy 构造一次，热循环内 FusedEval 只读。
-      // [seq-V2] UB 中转：MakePolicy 先在向量侧局部对象上算好（与按值路径同式），
+      // MakePolicy 先在向量侧局部对象上算好，
       // 经 StorePolicyUb（u32 粒度，规避 u32 变体下 u64 视图错位读）落入 TBuf
       // 管理的 UB 缓冲（结构体整体赋值在 __ubuf__ 指针上被编译器禁止），ctx 持其
       // __ubuf__ 指针。TBuf 走 TPipe 预算管理，替代裸 __ubuf__ 静态数组
@@ -4503,9 +4497,9 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
       // 只扣一份。前导段位于 kernel 作用域，名字带 primary 节点标签以免多组同名冲突。
       // [S→V 可见性] 写（向量侧标量通路）与读（VF 线程）跨通路，不补显式
       // SetFlag/WaitFlag<HardEvent::S_V>：SASS 实测 async_invoke 对每次 VF 发射固定
-      // 伴随 DSB（3/3 发射点前置），按值路径传参中转区（scalar 写 UB→VF 线程读）
-      // 同机制生产验证，本写在全部发射之前、同被覆盖。若出现 UB 中转组静默精度错值优先复查此处。
-      if (fused_ub_transit) {
+      // 伴随 DSB（3/3 发射点前置），VF 传参中转区（scalar 写 UB→VF 线程读）
+      // 同机制生产验证，本写在全部发射之前、同被覆盖。若出现融合组静默精度错值优先复查此处。
+      {
         // [共享解码] 按组发射：一组一份 TBuf/MakePolicy/StorePolicyUb（类型与参数取
         // 组首成员的 CaseTag/参数串），名字以组号 g 区分——无共享时 g==k。
         // [TBuf 预算契约] 每 TBuf 恒 sizeof(Policy)（kernel 不读任何 tiling 字段做 TBuf 尺寸：
@@ -4553,12 +4547,6 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
           ss << "  fctx" << body_suffix << ".policy" << k
              << " = (__ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k
              << ">::Policy *)fused_pol_ub" << body_suffix << fused_group_of[k] << fused_policy_name_suffix << ";\n";
-        }
-      } else {
-        for (size_t k = 0UL; k < member_count; ++k) {
-          ss << "  fctx" << body_suffix << ".policy" << k
-             << " = AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase" << body_suffix << k
-             << ">::MakePolicy(fctx" << body_suffix << ".params" << k << ");\n";
         }
       }
       // [负索引支持] 成员回绕尺寸：恒取该成员输入张量 gather 轴逻辑 size（不能取 max 或
@@ -4626,8 +4614,8 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         }
         ss << " };\n";
       }
-      // [seq-V2 LICM] UB 中转时生成提升结构与方法：热字段在元素循环外读一次
-      if (fused_ub_transit) {
+      // [seq-V2 LICM] 生成提升结构与方法：热字段在元素循环外读一次
+      {
         ss << "    enum : bool { kHasHoistedPolicy = true };\n";
         ss << "    struct HoistedPolicy {\n";
         for (size_t k = 0; k < member_count; ++k) {
@@ -4649,54 +4637,36 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
         }
         ss << "      return h;\n";
         ss << "    }\n";
-      } else {
-        ss << "    enum : bool { kHasHoistedPolicy = false };\n";
       }
       ss << "    __simt_callee__ __aicore__ inline static OutputPack FusedEval(OffsetType output_index, "
             "const FusedCtx"
-         << body_suffix << "& context";
-      if (fused_ub_transit) {
-        ss << ", const HoistedPolicy &hoisted";
-      }
-      ss << ") {\n";
+         << body_suffix << "& context, const HoistedPolicy &hoisted) {\n";
       ss << "      OutputPack out;\n";
-      // [分层共享] kStrided 全员中转组：层1（坐标分解——最贵的 FastDiv 链，只依赖
-      // output 视图）与层2（index_offset——只依赖 index 视图）变量在成员块外声明、
-      // 跨全组复用；层3（input_base——只依赖 input 视图）逐全组一次，成员块内发射。
-      // liveness（8 路）：全共享 20 字段；共 index 异表 12+4+8×4=48；都异 12+8×8=76
-      // ——最坏 76 仍远离 152 的整链驻留（无档位封顶下的帧治理）。
-      if (fused_staged_decode) {
-        for (size_t g1 = 0UL; g1 < fused_l1_leaders.size(); ++g1) {
-          const size_t l1 = fused_l1_leaders[g1];
-          ss << "      const auto coords" << g1
-             << " = AscendC::Internal::IndirectLoadSimtDecomposeCoordsUb(context.policy" << l1 << ", output_index);\n";
-        }
-        for (size_t g2 = 0UL; g2 < fused_l2_leaders.size(); ++g2) {
-          const size_t l2 = fused_l2_leaders[g2];
-          ss << "      const " << body_offset_type << " index_offset" << g2
-             << " = AscendC::Internal::IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy" << l2 << ", coords"
-             << fused_l1_of[l2] << ");\n";
-        }
-      }
-      // [共享解码] transit 时按组求值：组首成员做地址分解（分层形态：层3 input_base +
+      // [分层共享·嵌套发射] kStrided 全员中转组：层1（坐标分解）与层2（index_offset）变量在
+      // 首次进入所属子树时声明、末次使用止于该子树末，成员块按嵌套序发射（见
+      // BuildFusedEvalOrder）；层3（input_base——只依赖 input 视图）逐全组一次，成员块内发射。
+      // 单 L1 单 L2 组（共 index 形态）产物与全部前置形态逐字节一致；非分层形态沿用原序。
+      const std::vector<size_t> fused_eval_order = BuildFusedEvalOrder(
+          fused_staged_decode, fused_l1_leaders, fused_l2_leaders, fused_group_leaders, fused_l1_of, fused_l2_of);
+      std::vector<bool> fused_l1_emitted(fused_l1_leaders.size(), false);
+      std::vector<bool> fused_l2_emitted(fused_l2_leaders.size(), false);
+      // [共享解码] 按组求值：组首成员做地址分解（分层形态：层3 input_base +
       // index 链 + 负索引回绕 + stride 乘加；整链形态：GetAddressUb + 全链），组内其余
-      // 成员仅按各自 in 基址复用组首 input_offset 取数。按值路径逐成员（文本与原形态
-      // 一致）。
-      const size_t fused_eval_units = fused_ub_transit ? fused_group_leaders.size() : member_count;
-      for (size_t u = 0UL; u < fused_eval_units; ++u) {
-        const size_t k = fused_ub_transit ? fused_group_leaders[u] : u;
-        if (fused_ub_transit) {
-          for (size_t m = 0UL; m < member_count; ++m) {
-            if (fused_group_of[m] == u) {
-              ss << "      " << members[m].dtype_name << " value" << m << ";\n";
-            }
+      // 成员仅按各自 in 基址复用组首 input_offset 取数。
+      for (const size_t u : fused_eval_order) {
+        const size_t k = fused_group_leaders[u];
+        if (fused_staged_decode) {
+          EmitFusedStagedDecodeDecls(ss, k, body_offset_type, fused_l1_leaders, fused_l2_leaders, fused_l1_of,
+                                     fused_l2_of, fused_l1_emitted, fused_l2_emitted);
+        }
+        for (size_t m = 0UL; m < member_count; ++m) {
+          if (fused_group_of[m] == u) {
+            ss << "      " << members[m].dtype_name << " value" << m << ";\n";
           }
-        } else {
-          ss << "      " << members[k].dtype_name << " value" << k << ";\n";
         }
         ss << "      {\n";
         // [分层共享] 分层形态下 index 链基址变量名 = 层2 共享变量（index_offset{g2}）；
-        // 整链/按值形态沿用块内局部 index_offset。
+        // 整链形态沿用块内局部 index_offset。
         std::string fused_index_offset_name = "index_offset";
         if (fused_staged_decode) {
           // 层3：input_base 逐全组一次（input 视图），共用层1/层2 变量。
@@ -4704,13 +4674,11 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
              << " = AscendC::Internal::IndirectLoadSimtInputBaseFromCoordsUb(context.policy" << k << ", coords"
              << fused_l1_of[k] << ");\n";
           fused_index_offset_name = "index_offset" + std::to_string(fused_l2_of[k]);
-        } else if (fused_ub_transit) {
-          // [seq-V2] UB 中转：地址分解走自由函数 + __ubuf__ self 指针（__ubuf__ 指针上
+        } else {
+          // 地址分解走自由函数 + __ubuf__ self 指针（__ubuf__ 指针上
           // 成员调用被禁），逻辑与成员版 GetAddress 逐行对齐。
           ss << "        const auto addr" << k << " = AscendC::Internal::IndirectLoadSimtGetAddressUb(context.policy"
              << k << ", output_index);\n";
-        } else {
-          ss << "        const auto addr" << k << " = context.policy" << k << ".GetAddress(output_index);\n";
         }
         if (!fused_staged_decode) {
           ss << "        const OffsetType index_offset = static_cast<OffsetType>(addr" << k << ".index_offset);\n";
@@ -4746,66 +4714,58 @@ Status IndirectLoadRegApiCall::GenerateSimt(const TPipe &tpipe, const std::vecto
           ss << "        OffsetType input_offset" << k << " = static_cast<OffsetType>(addr" << k << ".input_base);\n";
         }
         ss << "        if constexpr (uses_input_axis" << k << ") {\n";
-        if (fused_ub_transit) {
-          // [seq-V2 LICM] 使用提升后的局部标量（循环外读一次），消 UB 指针别名不确定性
-          ss << "          input_offset" << k << " += idx" << k
-             << " * static_cast<OffsetType>(hoisted.input_axis_stride" << k << ");\n";
-        } else {
-          ss << "          input_offset" << k << " += idx" << k << " * static_cast<OffsetType>(context.policy" << k
-             << ".input_axis_stride);\n";
-        }
+        // [seq-V2 LICM] 使用提升后的局部标量（循环外读一次），消 UB 指针别名不确定性
+        ss << "          input_offset" << k << " += idx" << k << " * static_cast<OffsetType>(hoisted.input_axis_stride"
+           << k << ");\n";
         ss << "        }\n";
         ss << "        value" << k << " = context.in" << k << "[input_offset" << k << "];\n";
         // [共享解码] 组内其余成员按 index 张量是否同源分两型：同张量——地址逐字节相同，
         // 直接复用组首 input_offset；异张量（同视图几何）——共用组首 index_offset 与
         // input_base/stride（提升字段的主体 = magic/shift + output/input 几何，与 index
         // 内容无关），各读各的 idx 值（per-element 单次 GM 读）后各乘共享 stride。
-        if (fused_ub_transit) {
-          for (size_t m = 0UL; m < member_count; ++m) {
-            if (m == k || fused_group_of[m] != u) {
-              continue;
-            }
-            if (members[m].index_result_tensor_id == members[k].index_result_tensor_id) {
-              ss << "        value" << m << " = context.in" << m << "[input_offset" << k << "];\n";
-              continue;
-            }
-            SimtLoadMetadataMap follow_load_map;
-            for (const auto &load : members[m].index_loads) {
-              follow_load_map.emplace(load.node_name, load);
-            }
-            std::map<ascir::TensorId, std::string> follow_index_values;
-            SimtLoadIndexOffsetExpressions follow_index_offsets;
-            GE_ASSERT_SUCCESS(BuildSimtPerLoadIndexOffsetExpressions(
-                members[m].logical_view, members[m].index_nodes, follow_load_map, tpipe, body_offset_type,
-                "output_index", fused_index_offset_name, false, -1L, fused_runtime_sizes, follow_index_offsets, ss));
-            GE_ASSERT_SUCCESS(EmitSimtEvaluatorNodes(members[m].index_nodes, follow_load_map, &follow_index_offsets,
-                                                     members[m].logical_view, fused_index_offset_name, "output_index",
-                                                     tpipe, fused_runtime_sizes, body_offset_type, follow_index_values,
-                                                     ss));
-            const auto follow_index_result = follow_index_values.find(members[m].index_result_tensor_id);
-            GE_ASSERT_TRUE(follow_index_result != follow_index_values.end(),
-                           "Fused member[%zu] index result tensor has no scalar value.", m);
-            if (members[m].negative_index_support) {
-              ss << "        const auto raw_idx" << m << " = static_cast<int64_t>(" << follow_index_result->second
-                 << ");\n";
-              ss << "        const OffsetType idx" << m << " = static_cast<OffsetType>(raw_idx" << m << " < 0 ? raw_idx"
-                 << m << " + static_cast<int64_t>(context.input_axis_size" << m << ") : raw_idx" << m << ");\n";
-            } else {
-              ss << "        const OffsetType idx" << m << " = static_cast<OffsetType>(" << follow_index_result->second
-                 << ");\n";
-            }
-            if (fused_staged_decode) {
-              ss << "        OffsetType input_offset" << m << " = input_base" << k << ";\n";
-            } else {
-              ss << "        OffsetType input_offset" << m << " = static_cast<OffsetType>(addr" << k
-                 << ".input_base);\n";
-            }
-            ss << "        if constexpr (uses_input_axis" << m << ") {\n";
-            ss << "          input_offset" << m << " += idx" << m
-               << " * static_cast<OffsetType>(hoisted.input_axis_stride" << m << ");\n";
-            ss << "        }\n";
-            ss << "        value" << m << " = context.in" << m << "[input_offset" << m << "];\n";
+        for (size_t m = 0UL; m < member_count; ++m) {
+          if (m == k || fused_group_of[m] != u) {
+            continue;
           }
+          if (members[m].index_result_tensor_id == members[k].index_result_tensor_id) {
+            ss << "        value" << m << " = context.in" << m << "[input_offset" << k << "];\n";
+            continue;
+          }
+          SimtLoadMetadataMap follow_load_map;
+          for (const auto &load : members[m].index_loads) {
+            follow_load_map.emplace(load.node_name, load);
+          }
+          std::map<ascir::TensorId, std::string> follow_index_values;
+          SimtLoadIndexOffsetExpressions follow_index_offsets;
+          GE_ASSERT_SUCCESS(BuildSimtPerLoadIndexOffsetExpressions(
+              members[m].logical_view, members[m].index_nodes, follow_load_map, tpipe, body_offset_type, "output_index",
+              fused_index_offset_name, false, -1L, fused_runtime_sizes, follow_index_offsets, ss));
+          GE_ASSERT_SUCCESS(EmitSimtEvaluatorNodes(members[m].index_nodes, follow_load_map, &follow_index_offsets,
+                                                   members[m].logical_view, fused_index_offset_name, "output_index",
+                                                   tpipe, fused_runtime_sizes, body_offset_type, follow_index_values,
+                                                   ss));
+          const auto follow_index_result = follow_index_values.find(members[m].index_result_tensor_id);
+          GE_ASSERT_TRUE(follow_index_result != follow_index_values.end(),
+                         "Fused member[%zu] index result tensor has no scalar value.", m);
+          if (members[m].negative_index_support) {
+            ss << "        const auto raw_idx" << m << " = static_cast<int64_t>(" << follow_index_result->second
+               << ");\n";
+            ss << "        const OffsetType idx" << m << " = static_cast<OffsetType>(raw_idx" << m << " < 0 ? raw_idx"
+               << m << " + static_cast<int64_t>(context.input_axis_size" << m << ") : raw_idx" << m << ");\n";
+          } else {
+            ss << "        const OffsetType idx" << m << " = static_cast<OffsetType>(" << follow_index_result->second
+               << ");\n";
+          }
+          if (fused_staged_decode) {
+            ss << "        OffsetType input_offset" << m << " = input_base" << k << ";\n";
+          } else {
+            ss << "        OffsetType input_offset" << m << " = static_cast<OffsetType>(addr" << k << ".input_base);\n";
+          }
+          ss << "        if constexpr (uses_input_axis" << m << ") {\n";
+          ss << "          input_offset" << m << " += idx" << m
+             << " * static_cast<OffsetType>(hoisted.input_axis_stride" << m << ");\n";
+          ss << "        }\n";
+          ss << "        value" << m << " = context.in" << m << "[input_offset" << m << "];\n";
         }
         ss << "      }\n";
       }

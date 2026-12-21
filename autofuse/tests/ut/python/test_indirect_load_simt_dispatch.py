@@ -59,7 +59,7 @@ void LaunchIndirectLoadSimt(X *, typename FusedBody::OutputTargets, Context, uin
                            typename AddressPolicy::OffsetType, AddressPolicy) {
   launched = Threads;
 }
-template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport, uint64_t>
 bool TryIndirectLoadSimtEmbeddingRows(X *, typename FusedBody::OutputTargets, Context, uint32_t,
                                      typename AddressPolicy::OffsetType, AddressPolicy) { return false; }
 template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
@@ -140,8 +140,11 @@ def test_embedding_rows_launch_guards(tmp_path):
 #define __aicore__
 #define __gm__
 static int launches;
+static unsigned threads;
+struct half {};
+struct bfloat16_t {};
 namespace Simt {
-struct Dim3 { explicit Dim3(unsigned) {} };
+struct Dim3 { explicit Dim3(unsigned n) { threads=n; } };
 template <auto Fn, typename... Args> void VF_CALL(Args...) { ++launches; }
 }
 template <uint32_t, typename, typename, typename, typename, bool>
@@ -157,8 +160,15 @@ struct Policy {
   uint32_t input_axis_stride=512;
 };
 """
+        + _definition(source, "IndirectLoadSimtRowThreads")
+        + _definition(source, "LaunchIndirectLoadSimtEmbeddingRows")
+        + _definition(source, "TryDynamicIndirectLoadSimtEmbeddingRows")
         + _definition(source, "TryIndirectLoadSimtEmbeddingRows")
         + r"""
+template <typename X, uint64_t Width>
+bool launch(Policy p) {
+  return TryIndirectLoadSimtEmbeddingRows<X,Body,int,Policy,true,Width>(nullptr,{},0,64*p.shape[1],0,p);
+}
 int main() {
  Policy p;
  auto run=[&](uint32_t size,uint32_t offset) {
@@ -176,7 +186,16 @@ int main() {
   p.shape[1]=width; p.input_axis_stride=width;
   if(!run(64*width,width))return 9;
  }
- return launches==6?0:10;
+ p.shape[1]=p.input_axis_stride=160;
+ if(!launch<float,160>(p)||threads!=2048)return 10;
+ if(!launch<half,160>(p)||threads!=1152)return 11;
+ if(!launch<bfloat16_t,160>(p)||threads!=1152)return 12;
+ if(launch<float,128>(p)||launch<int,160>(p)||launch<float,0>(p))return 13;
+ p.shape[1]=p.input_axis_stride=106;
+ if(launch<float,106>(p))return 14;
+ p.shape[1]=p.input_axis_stride=288;
+ if(launch<float,288>(p))return 15;
+ return launches==9?0:16;
 }
 """
     )
@@ -185,7 +204,9 @@ int main() {
     subprocess.run([str(binary)], check=True)
 
 
-@pytest.mark.parametrize("payload", [128, 256, 512, 1024])
+@pytest.mark.parametrize(
+    "payload", [96, 128, 160, 192, 224, 256, 320, 384, 512, 640, 1024]
+)
 def test_embedding_rows_kernel_coordinates(tmp_path, payload):
     compiler = shutil.which("g++")
     if compiler is None:
@@ -208,45 +229,49 @@ struct Context { const int64_t *indices; };
 struct Body {
  struct OutputTargets { float *output; };
  static int64_t Index(uint32_t oi,uint32_t row,Context c) {
-  assert(oi==row*512); return c.indices[row];
+  assert(oi==row*ROW_WIDTH); return c.indices[row];
  }
  static float Outputs(float v,uint32_t oi,uint32_t index,uint32_t axis,uint32_t prefix,Context) {
   assert(index==axis && axis==prefix);
-  uint32_t col=oi-prefix*512; assert(col<512);
+  uint32_t col=oi-prefix*ROW_WIDTH; assert(col<ROW_WIDTH);
   return v+float(col);
  }
  static void Store(OutputTargets t,uint32_t oi,uint32_t local,Context,float v) {
-  assert(oi-local==512);t.output[oi]=v;
+  assert(oi-local==ROW_WIDTH);t.output[oi]=v;
  }
 };
 """
         + "namespace Internal {\n"
         + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
         + "\n}  // namespace Internal\n"
+        + _definition(source, "IndirectLoadSimtRowThreads")
         + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
         + r"""
 int main() {
- std::vector<float> input(40*512),output(40*512,-1);
- std::vector<int64_t> indices(40);
- for(unsigned r=0;r<40;++r)indices[r]=39-r;
+ std::vector<float> input(100*ROW_WIDTH),output(100*ROW_WIDTH);
+ std::vector<int64_t> indices(100);
+ for(unsigned r=0;r<100;++r)indices[r]=99-r;
  for(unsigned i=0;i<input.size();++i)input[i]=float(i);
- blockDim.x=2048;
- for(threadIdx.x=0;threadIdx.x<2048;++threadIdx.x)
-  IndirectLoadSimtEmbeddingRowsKernel<512,float,Body,Context,Policy>(
-    input.data(),{output.data()},{indices.data()},32*512,512);
- for(unsigned r=1;r<33;++r)for(unsigned col=0;col<512;++col)
-  assert(output[r*512+col]==input[indices[r]*512+col]+float(col));
- assert(output[0]==-1 && output[33*512]==-1);
+ for(unsigned threads : {1152U,2048U}) {
+  output.assign(input.size(),-1);
+  blockDim.x=threads;
+  for(threadIdx.x=0;threadIdx.x<threads;++threadIdx.x)
+   IndirectLoadSimtEmbeddingRowsKernel<ROW_WIDTH,float,Body,Context,Policy>(
+     input.data(),{output.data()},{indices.data()},97*ROW_WIDTH,ROW_WIDTH);
+  for(unsigned r=1;r<98;++r)for(unsigned col=0;col<ROW_WIDTH;++col)
+   assert(output[r*ROW_WIDTH+col]==input[indices[r]*ROW_WIDTH+col]+float(col));
+  assert(output[0]==-1 && output[98*ROW_WIDTH]==-1);
+ }
 }
 """
     )
-    driver.write_text(driver_source.replace("512", str(payload)))
+    driver.write_text(f"constexpr unsigned ROW_WIDTH = {payload};\n" + driver_source)
     binary = tmp_path / "coordinates"
     subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 
 
-@pytest.mark.parametrize("payload", [128, 256, 512, 1024])
+@pytest.mark.parametrize("payload", [128, 160, 256, 320, 512, 640, 1024])
 def test_embedding_rows_kernel_negative_index(tmp_path, payload):
     compiler = shutil.which("g++")
     if compiler is None:
@@ -269,25 +294,26 @@ struct Context { const int64_t *indices; int64_t input_axis_size; };
 struct Body {
  struct OutputTargets { float *output; };
  static int64_t Index(uint32_t oi,uint32_t row,Context c) {
-  assert(oi==row*512); return c.indices[row];
+  assert(oi==row*ROW_WIDTH); return c.indices[row];
  }
  static float Outputs(float v,uint32_t oi,uint32_t index,uint32_t axis,uint32_t prefix,Context) {
   assert(index==axis && axis==prefix);
-  uint32_t col=oi-prefix*512; assert(col<512);
+  uint32_t col=oi-prefix*ROW_WIDTH; assert(col<ROW_WIDTH);
   return v+float(col);
  }
  static void Store(OutputTargets t,uint32_t oi,uint32_t local,Context,float v) {
-  assert(oi-local==512);t.output[oi]=v;
+  assert(oi-local==ROW_WIDTH);t.output[oi]=v;
  }
 };
 """
         + "namespace Internal {\n"
         + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
         + "\n}  // namespace Internal\n"
+        + _definition(source, "IndirectLoadSimtRowThreads")
         + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
         + r"""
 int main() {
- std::vector<float> input(40*512),output(40*512,-1);
+ std::vector<float> input(40*ROW_WIDTH),output(40*ROW_WIDTH,-1);
  std::vector<int64_t> indices(40);
  // negative_index_support=true: indices span -dim..-1, wrap must restore r.
  for(unsigned r=0;r<40;++r)indices[r]=int64_t(r)-40;
@@ -295,15 +321,15 @@ int main() {
  blockDim.x=2048;
  Context ctx{indices.data(),40};
  for(threadIdx.x=0;threadIdx.x<2048;++threadIdx.x)
-  IndirectLoadSimtEmbeddingRowsKernel<512,float,Body,Context,Policy,true>(
-    input.data(),{output.data()},ctx,32*512,512);
- for(unsigned r=1;r<33;++r)for(unsigned col=0;col<512;++col)
-  assert(output[r*512+col]==input[r*512+col]+float(col));
- assert(output[0]==-1 && output[33*512]==-1);
+  IndirectLoadSimtEmbeddingRowsKernel<ROW_WIDTH,float,Body,Context,Policy,true>(
+    input.data(),{output.data()},ctx,32*ROW_WIDTH,ROW_WIDTH);
+ for(unsigned r=1;r<33;++r)for(unsigned col=0;col<ROW_WIDTH;++col)
+  assert(output[r*ROW_WIDTH+col]==input[r*ROW_WIDTH+col]+float(col));
+ assert(output[0]==-1 && output[33*ROW_WIDTH]==-1);
 }
 """
     )
-    driver.write_text(driver_source.replace("512", str(payload)))
+    driver.write_text(f"constexpr unsigned ROW_WIDTH = {payload};\n" + driver_source)
     binary = tmp_path / "negative"
     subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
@@ -348,6 +374,7 @@ struct Body {
         + "namespace Internal {\n"
         + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
         + "\n}  // namespace Internal\n"
+        + _definition(source, "IndirectLoadSimtRowThreads")
         + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
         + r"""
 int main() {
