@@ -596,6 +596,7 @@ struct DenseLoadCalibration {
   const char *dtype{"float32"};
   int32_t element_bytes{kFloat32Bytes};
   bool require_streaming{false};
+  bool exclude_streaming{false};
 };
 
 constexpr DenseLoadCalibration kDenseLoad{"LoadAlignedDensePayload", kLoadAlignedDensePayload};
@@ -603,6 +604,16 @@ constexpr DenseLoadCalibration kDenseBulkLoad{"LoadAlignedDenseBulkPayload", kLo
                                               kLoadDenseBulkRows, kLoadDenseBulkWidth};
 constexpr DenseLoadCalibration kDenseWideLoad{"LoadAlignedDenseWidePayload", kLoadAlignedDenseWidePayload,
                                               kLoadDenseWideRows, kLoadDenseWideWidth};
+constexpr DenseLoadCalibration kDenseWideLowCoreLoad{
+    "LoadAlignedDenseWideLowCorePayload", kLoadAlignedDenseWideLowCorePayload, kLoadDenseWideRows, kLoadDenseWideWidth};
+constexpr DenseLoadCalibration kDenseWideInt64Load{"LoadAlignedDenseWideInt64Payload",
+                                                   kLoadAlignedDenseWideInt64Payload,
+                                                   kLoadDenseWideInt64Rows,
+                                                   kLoadDenseWideInt64Width,
+                                                   "int64",
+                                                   kDenseInt64Bytes,
+                                                   false,
+                                                   true};
 constexpr DenseLoadCalibration kDenseInt64Load{"LoadAlignedDenseInt64Payload",
                                                kDenseInt64PayloadDomain,
                                                kDenseInt64Rows,
@@ -622,13 +633,18 @@ std::vector<Expr> GetDenseLoadDims(const NodeDetail &node) {
   return dims;
 }
 
+bool ShouldSkipAlignedDenseLoad(const NodeDetail &node, const DenseLoadCalibration &calibration) {
+  return (calibration.require_streaming && (!node.streaming_input || !node.bypass_input_l2.has_value())) ||
+         (calibration.exclude_streaming && node.streaming_input);
+}
+
 af::Status SelectAlignedDenseLoad(const NodeDetail &node, Expr &cycles, PerfOutputInfo &perf,
                                   const DenseLoadCalibration &calibration) {
   if (node.input_dtype[0] != calibration.dtype || node.output_dtype[0] != calibration.dtype ||
       !node.vectorized_shape.empty()) {
     return af::SUCCESS;
   }
-  if (calibration.require_streaming && (!node.streaming_input || !node.bypass_input_l2.has_value())) {
+  if (ShouldSkipAlignedDenseLoad(node, calibration)) {
     return af::SUCCESS;
   }
   const std::vector<Expr> dims = GetDenseLoadDims(node);
@@ -688,10 +704,12 @@ static af::Status SelectCalibratedLoad(const NodeDetail &node, const Expr &block
   const auto &single_row = node.input_dims.size() == 1U ? kFlattenedSingleRowLoad : kSingleRowLoad;
   GE_ASSERT_SUCCESS(SelectAlignedSingleRowLoad(node, block_dim, multi_core_branch, perf, single_row));
   GE_ASSERT_SUCCESS(SelectAlignedSingleRowLoad(node, block_dim, multi_core_branch, perf, kSingleRowLowCoreLoad));
+  GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseWideLowCoreLoad));
   GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseWideLoad));
   GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseBulkLoad));
   GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseLoad));
   GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseInt64Load));
+  GE_ASSERT_SUCCESS(SelectAlignedDenseLoad(node, multi_core_branch, perf, kDenseWideInt64Load));
   return af::SUCCESS;
 }
 

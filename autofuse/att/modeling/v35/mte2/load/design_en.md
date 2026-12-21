@@ -11,6 +11,9 @@ The FP32 Load of v35 selects the estimate according to the actual transfer descr
 | AlignedSingleRow | Single row of a 2D descriptor, row width 512–30680 and aligned to 32 B, at least 24 active cores, and the single row does not advance stride. An equivalent 1D descriptor with zero strides requires a row width of 2112–16384 and at least 42 active cores | 253.290566 | 0 | 1310.182034 |
 | AlignedDensePayload | 1–2 dimensions after static unit axes are removed, no row gap in GM/UB, row width aligned to 32 B, 1024–4096 B, 16–56 cores | 394.947854 | 41.831205 | 1134.576300 |
 | AlignedDenseBulkPayload | 2 dimensions after static unit axes are removed, 512–2048 rows, row width 8–32 and aligned to 32 B, no row gap in GM/UB, 16384–65536 B, 16–56 active cores; hardware LoopMode excluded | 142.17870407217006 | 1.1266553015411542 | 1126.6553015411544 |
+| AlignedDenseWidePayload | 2 dimensions after static unit axes are removed, normal FP32 Load, 5–24 rows, row width 1024–4096 and aligned to 32 B, no row gap in GM/UB, 49152–122880 B, 6–56 active cores | 894.426736348055 | 1.4510486519501142 | 1451.0486519501142 |
+| AlignedDenseWideLowCorePayload | The same FP32 dense wide-row descriptor with 4–5 active cores | 0 | 52.880513868571825 | 0 |
+| AlignedDenseWideInt64Payload | 2 dimensions after static unit axes are removed, normal INT64 Load, 5–24 rows, row width 512–2048 elements and aligned to 32 B, no row gap in GM/UB, 49152–122880 B, 6–56 active cores | 14.352237925144 | 46.580164057773 | 69.694902329969 |
 | AlignedWideGap | 16 or 32 rows, row width 384–768 and aligned to 32 B, GM pitch 131072, no row gap in UB, 40–56 cores | 0 | 0 | 987.983765 |
 | WidePitch128B | 256–512 rows, row width 32, GM pitch a multiple of 4096 and within 4096–16384, no row gap in UB | 160 | 21.813945 | 6.4088 |
 | AlignedLoopPayload | One layer of hardware LoopMode, shape `[M,N,W]`, GM stride `[W,M*W,1]`, UB stride `[(N+p)*W,W,1]`, M=24–56, N=2–6, W=32–64 and aligned to the platform cache line, p=0 or 1, 16–56 cores | 294.009388 | 32.296047 | 252.871196 |
@@ -31,6 +34,10 @@ The narrow-row UT is `UTestAscirPerfV2.TestNarrowLoopLoadDescriptorDomain`. For 
 For on-board collection and reproduction, see [the DMA modeling collection project](../../../../../tools/modeling/v35/dma/README_en.md).
 
 Larger dense narrow-row normal Loads use the independently fitted `AlignedDenseBulkPayload` and reuse the same formula. For training, holdout, newly added holdout after freezing, and the comparison among normal Load/LoopMode/NDDMA, see [the report](results/dense-bulk-v1/report_en.md). Other dtypes, single rows, spans, and LoopMode keep the original model. In-domain, boundary, and fallback cases are covered by `TestAlignedDenseBulkLoadKeepsPhysicalDescriptorDomain`.
+
+Dense wide-row normal INT64 Loads use the independent `AlignedDenseWideInt64Payload` coefficients. They share the physical-descriptor guard and formula with the FP32 wide-row branch while keeping their own dtype parameters; data and boundaries are in [the cases](results/dense-wide-int64-v1/cases.csv), and in-domain, boundary, and fallback cases are covered by `TestAlignedDenseWideInt64LoadKeepsPhysicalDescriptorDomain`.
+
+FP32 dense wide-row Loads with 4–5 active cores are in a low-core parallelism regime that has not reached the high-core contention segment. Their per-call cost is fitted as bandwidth `B / 52.880514`, separately from the 6–56 core branch. The descriptor condition keeps 5–24 rows, width 1024–4096 aligned to 32 B, no GM/UB row gaps, and 49152–122880 B; out-of-domain core counts such as 3 or 6 fall back to the original branch chain. Training, holdout, known-candidate, and out-of-domain control data are in [the cases](results/dense-wide-lowcore-v1/cases.csv), and in-domain, boundary, and fallback cases are covered by `TestAlignedDenseWideLowCoreLoadKeepsPhysicalDescriptorDomain`.
 
 ## FP32 Compact Load working-set calibration
 

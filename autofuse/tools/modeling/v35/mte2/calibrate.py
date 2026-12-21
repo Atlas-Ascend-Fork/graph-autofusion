@@ -19,7 +19,12 @@ from operator import mul
 from pathlib import Path
 
 SMALL_LOAD = ("LoadSmallPayload", "LoadSmallPayloadCompact")
-DENSE_LOAD = ("LoadAlignedDenseBulkPayload", "LoadAlignedDenseWidePayload")
+DENSE_LOAD = (
+    "LoadAlignedDenseBulkPayload",
+    "LoadAlignedDenseWidePayload",
+    "LoadAlignedDenseWideLowCorePayload",
+    "LoadAlignedDenseWideInt64Payload",
+)
 PADDED_NG2 = "NG2 padded FP32"
 NARROW_NG2 = "NG2 narrow source FP32"
 
@@ -97,14 +102,21 @@ def fit(points, model):
     import numpy as np
     from scipy.optimize import linprog
 
-    if not points or any(point["dtype"] != "float32" for point in points):
-        raise ValueError("the fit requires FP32 data for one model and policy")
+    dtype_bytes = {"float32": 4, "int64": 8}
+    if not points or any(point["dtype"] != points[0]["dtype"] for point in points):
+        raise ValueError("the fit requires one dtype for one model and policy")
+    if points[0]["dtype"] not in dtype_bytes:
+        raise ValueError(f"unsupported fit dtype: {points[0]['dtype']!r}")
+    element_bytes = dtype_bytes[points[0]["dtype"]]
     train = np.array([point["role"] == "train" for point in points])
     if not train.any() or not any(point["role"] == "holdout" for point in points):
         raise ValueError("the fit requires separate training and holdout points")
     measured = np.array([point["measured"] for point in points])
     payload = np.array(
-        [4 * reduce(mul, map(int, point["dims"].split("x")), 1) for point in points]
+        [
+            element_bytes * reduce(mul, map(int, point["dims"].split("x")), 1)
+            for point in points
+        ]
     )
     cores = np.array([int(point["blocks"]) for point in points])
     if (payload <= 0).any() or (cores <= 0).any():
@@ -133,7 +145,9 @@ def fit(points, model):
             for point in points:
                 rows, width = map(int, point["dims"].split("x"))
                 gm_pitch, _ = map(int, point["gm_stride_elements"].split("x"))
-                gaps.append(min(max(4 * (gm_pitch - width), 0), 4096) * rows)
+                gaps.append(
+                    min(max(element_bytes * (gm_pitch - width), 0), 4096) * rows
+                )
             stride_features.append(np.array(gaps))
         best = None
         for ratio in np.r_[0.0, np.geomspace(0.001, 1000.0, 241)]:

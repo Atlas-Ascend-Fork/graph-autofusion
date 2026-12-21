@@ -184,3 +184,11 @@ The build is limited to `-j 8`; the already-built test targets are executable as
 ## Acceptance Criteria
 
 The symbolic/constant dispatch UTs above pass; the real default selects the fast template and passes the precision check; the related regressions show no execution-identity change, and any change requires supplementary on-device testing. This design does not claim that the absolute estimate errors of all Reduce paths are calibrated, and it does not refit the VF coefficients from candidate profiles.
+
+## INT64 prod AR over-VL Branch Calibration
+
+For `Prod` AR B64 Reduce, production `reduce_prod_3510_impl.h::ReduceProdARB64ReuseSourceCompute` differs from the generic dispatch: the aligned path (`ReduceARImpl` / `ReduceARB64OverVL`) requires the inner extent to be a multiple of one physical int64 vector (32 lanes, 256 B); otherwise an inner extent of at least 32 takes `ReduceAROverVLReuseSourceUnAlignedB64`. In addition, `ReduceProd<T, RegTraitNumTwo>` lowers to serial `DeInterleave`/`Mul` folds, while the former generic tree model only charged the outer multiplication tree and underestimated this path by roughly an order of magnitude.
+
+For reused AR B64 over-VL `Prod`, the model now uses the measured instruction-structure cost `const + rows·p_row + const_unaligned_load·load_unaligned + p_tree_mul·(tailMuls + inplaceIters + 7·mainUnits)·rows`, where `inplaceIters = ceil(tailR / 64)` and `mainUnits` is the sum of `loopRNum` over `mainTimes` rounds; aligned loads add no unaligned-load term. Constants were fitted from an isolated `ReduceProdExtend<int64_t, AR, true>` microbenchmark. The prod alignment guard uses `Mod(last, 32) == 0` rather than byte alignment; non-reuse and other dtypes keep the existing model.
+
+The microbenchmark covers `dimA=1/2/4/8/16/32/84` and inner extents 8–15336, with train mean relative error 3.9% (max 11.5%) and independent holdout mean 3.8% (max 5.6%) (see the private archive `vector/reduce/results/int64-prod-ar-b64-v1/report.md`). For 84×168 it predicts 11063.8 cycles versus 11376.1 measured; for 84×128 it predicts 9900.8 versus 9432.2. `prod_dy_0027` now selects result0 by default and passes at 43.7 us versus 65.8 us for no_af. UT coverage is `UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost`.

@@ -11,6 +11,9 @@ v35 的 FP32 Load 根据 Codegen 的实际搬运描述符选择估值。以下�
 | AlignedSingleRow | 2 维描述符的单行，行宽 512–30680 且 32 B 对齐，至少 24 个活跃核，单行不推进 stride。等价的一维零步长描述符行宽 2112–16384，至少 42 个活跃核 | 253.290566 | 0 | 1310.182034 |
 | AlignedDensePayload | 删除静态单位轴后为 1–2 维，GM/UB 无行间隙，行宽按 32 B 对齐，1024–4096 B，16–56 核 | 394.947854 | 41.831205 | 1134.576300 |
 | AlignedDenseBulkPayload | 删除静态单位轴后为 2 维，512–2048 行，行宽 8–32 且按 32 B 对齐，GM/UB 无行间隙，16384–65536 B，16–56 个活跃核；排除硬件 LoopMode | 142.17870407217006 | 1.1266553015411542 | 1126.6553015411544 |
+| AlignedDenseWidePayload | 删除静态单位轴后为 2 维，FP32 普通 Load，5–24 行，行宽 1024–4096 且按 32 B 对齐，GM/UB 无行间隙，49152–122880 B，6–56 个活跃核 | 894.426736348055 | 1.4510486519501142 | 1451.0486519501142 |
+| AlignedDenseWideLowCorePayload | 同一 FP32 稠密宽行描述符，4–5 个活跃核 | 0 | 52.880513868571825 | 0 |
+| AlignedDenseWideInt64Payload | 删除静态单位轴后为 2 维，INT64 普通 Load，5–24 行，行宽 512–2048 元素且 32 B 对齐，GM/UB 无行间隙，49152–122880 B，6–56 个活跃核 | 14.352237925144 | 46.580164057773 | 69.694902329969 |
 | AlignedWideGap | 16 或 32 行，行宽 384–768 且 32 B 对齐，GM pitch 131072，UB 无行间隙，40–56 核 | 0 | 0 | 987.983765 |
 | WidePitch128B | 256–512 行，行宽 32，GM pitch 为 4096 的倍数且在 4096–16384 内，UB 无行间隙 | 160 | 21.813945 | 6.4088 |
 | AlignedLoopPayload | 一层硬件 LoopMode，shape `[M,N,W]`，GM stride `[W,M*W,1]`，UB stride `[(N+p)*W,W,1]`，M=24–56、N=2–6、W=32–64 且按平台缓存行对齐，p=0 或 1，16–56 核 | 294.009388 | 32.296047 | 252.871196 |
@@ -31,6 +34,10 @@ UT 入口为 `UTestAscirPerfV2.TestSmallDmaCalibratedDomains`、`TestAlignedSing
 上板采集、实验映射及离线复算见 [Load 批跑入口](../../../../../tools/modeling/v35/load/README.md)。
 
 较大稠密窄行普通 Load 使用独立拟合的 `AlignedDenseBulkPayload`，沿用相同公式。训练、留出、冻结后新增留出及普通 Load／LoopMode／NDDMA 对照见[报告](results/dense-bulk-v1/report.md)。其他 dtype、单行、跨距和 LoopMode 保持原模型。域内、边界及回退由 `TestAlignedDenseBulkLoadKeepsPhysicalDescriptorDomain` 覆盖。
+
+INT64 稠密宽行普通 Load 使用独立的 `AlignedDenseWideInt64Payload` 系数，与 FP32 宽行分支共享物理描述符守卫和公式，但保留各自 dtype 参数；数据与边界见[用例](results/dense-wide-int64-v1/cases.csv)，域内、边界及回退由 `TestAlignedDenseWideInt64LoadKeepsPhysicalDescriptorDomain` 覆盖。
+
+FP32 稠密宽行低核区间（4–5 个活跃核）的并行度尚未进入高核竞争段，每次调用成本按带宽近似 `B / 52.880514`，与高核 6–56 核分支分开标定。描述符条件沿用 5–24 行、行宽 1024–4096 且 32 B 对齐、GM/UB 无行间隙和 49152–122880 B；核数为 3 或 6 等域外值回退原分支链。训练、留出、已知候选和域外控制见[用例](results/dense-wide-lowcore-v1/cases.csv)，域内、边界及回退由 `TestAlignedDenseWideLowCoreLoadKeepsPhysicalDescriptorDomain` 覆盖。
 
 ## FP32 Compact Load 工作集校准
 

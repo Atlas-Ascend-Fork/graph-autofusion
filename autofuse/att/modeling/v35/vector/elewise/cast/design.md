@@ -64,6 +64,7 @@
 | float32→bool | Load×rt(0) + Store×rt(1) + Duplicate×1(1) + And×rt + Adds×rt(2) + Or×rt + Not×rt + Vshrs×rt | 8 | (29+7·rt)·cc |
 | int64→float32（B64 收窄） | Load×rt(0) + Store×rt(1) + Cast×rt(2) + Duplicate×rt(1) + DeInterleave×rt(1) | 8 | (28+5·rt)·cc |
 | int64→float16（B64 transfer） | Load×rt(0) + Store×rt(1) + Duplicate×1(1) + MaskPack×rt（0，u32 无表项） + DeInterleave×rt(1) + Cast(in→fp32)×rt(2) + Cast(fp32→fp16)×rt(1) | 8 | (29+5·rt)·cc |
+| int64/uint64→bool（专用 b64 循环） | 实测生产 `CastExtendInt64Bool` VF，每 call 为 `14.90838431·rt + 78.530374338`；系数由 12 个 repeats×calls 微基准点拟合，最大误差 0.15% | - | `(14.90838431·rt + 78.530374338)·cc`（含公共 Load/Store 与 VF head） |
 | B4 / B8 特殊分支 | 见 `AddB4CastPerf` / `AddB8SpecificCastPerf` | - | 未覆盖 |
 
 ## MicroAPI 计数
@@ -97,3 +98,9 @@ perf.pipe_res[PipeType::AIV_VEC] = res;
 
 其中 `GetVFHeadCost() = 20`。`valid = false` 或参数缺失时 `repeat_time` 按输入元素总数推导，
 `call_count = 1`。
+
+## INT64/UINT64→BOOL 实测校准
+
+生产 `api_regbase/cast.h` 的 `CastExtendInt64Bool` 每轮只执行两次 `UpdateMask`、一次 `Compare/Select/Pack` 与一次 packed `DataCopy`，原按展开 b64 伪代码估算为 `26·rt + 37`，会把 `any/all(int64/uint64)` 的 Cast VEC 成本高估约 1.7 倍，导致动态 Shape 默认选到较慢的 RCore 方案。
+
+独立微基准覆盖 `outer=2..24`、`width=1024`、`calls=1/2/4`，共 12 组配置、每组 5 个有效采样（60 次 launch）；拟合 per-call 成本为 `14.908384310·rt + 78.530374338`，全点最大相对误差 0.149%。细节与复现见私仓归档 `results/int64-bool-v1/`。其他 Cast 分支保持原模型不变。

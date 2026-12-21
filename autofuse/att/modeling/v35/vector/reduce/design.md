@@ -192,3 +192,19 @@ flowchart TD
 
 上述符号/常量分派 UT 通过；真实默认选中快模板并通过精度；相关回归无执行身份变化，变化时必须补测。
 本设计没有声称全部 Reduce 绝对估值误差已校准，也没有用候选 profile 重新拟合 VF 系数。
+
+## INT64 prod AR over-VL 分支校准
+
+### 范围与源码依据
+
+针对 `Prod` 的 AR B64 Reduce，生产 `reduce_prod_3510_impl.h::ReduceProdARB64ReuseSourceCompute` 与通用 Reduce 的分派不同：
+
+- 仅当内轴是 32 个 int64 lane（256 B）的整数倍且复用源时走对齐路径 `ReduceARImpl` / `ReduceARB64OverVL`；
+- 否则内轴不小于 32 时走 `ReduceAROverVLReuseSourceUnAlignedB64`；
+- 并且末尾的 `ReduceProd<T, RegTraitNumTwo>` 会展开成串行的 `DeInterleave`/`Mul` 折叠，原通用树模型只计外层乘法树，导致默认选解高估快候选、低估该路径一个数量级。
+
+因此 `ReduceProduct` 复用路径下，AR B64 的 over-VL 估值改为按实际指令周期结构计算：`const + rows·p_row + const_unaligned_load·load_unaligned + p_tree_mul·(tailMuls + inplaceIters + 7·mainUnits)·rows`，其中 `inplaceIters = ceil(tailR / 64)`，`mainUnits` 为各 `mainTimes` 轮 `loopRNum` 之和；对齐路径不累加非对齐 load。常量来自独立微基准 `ReduceProdExtend<int64_t, AR, true>` 的采样拟合。对齐守卫对 prod 改为 `Mod(last, 32) == 0`（不是 32 B 对齐），非复用和其他 dtype 保持原模型。
+
+### 校准结果
+
+独立微基准覆盖 `dimA=1/2/4/8/16/32/84`、内轴 8–15336，训练集 mean relative error 3.9%（最大 11.5%），独立留出集 mean 3.8%（最大 5.6%），见私仓 `vector/reduce/results/int64-prod-ar-b64-v1/report.md`。对目标形状 84×168（非对齐路径）预测 11063.8 cycles，实测 11376.1；84×128（对齐）预测 9900.8 cycles，实测 9432.2；结果用例 `prod_dy_0027` 默认选解由较慢的 result1 切回 result0，上板 43.7us 对 no_af 65.8us。UT 见 `UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost`。

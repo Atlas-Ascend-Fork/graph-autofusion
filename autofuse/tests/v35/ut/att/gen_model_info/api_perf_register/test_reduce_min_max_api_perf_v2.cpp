@@ -429,6 +429,35 @@ TEST_F(UTestReduceMinMaxApiPerfV2, AscendCApiReduceProdSupportsIntegerDtypes) {
   }
 }
 
+TEST_F(UTestReduceMinMaxApiPerfV2, ReduceProdInt64ArB64UsesMeasuredTreeCost) {
+  const Expr inner = CreateExpr("prod_inner");
+
+  auto aligned_context = MakeArContext(kInt64, {CreateExpr(84), CreateExpr(128)});
+  auto unaligned_context = MakeArContext(kInt64, {CreateExpr(84), CreateExpr(168)});
+  auto symbolic_context = MakeArContext(kInt64, {CreateExpr(84), inner});
+
+  PerfOutputInfo aligned_perf;
+  PerfOutputInfo unaligned_perf;
+  PerfOutputInfo symbolic_perf;
+  ASSERT_EQ(ascendcapi_v2::ReduceProdPerf(aligned_context, aligned_perf), af::SUCCESS);
+  ASSERT_EQ(ascendcapi_v2::ReduceProdPerf(unaligned_context, unaligned_perf), af::SUCCESS);
+  ASSERT_EQ(ascendcapi_v2::ReduceProdPerf(symbolic_context, symbolic_perf), af::SUCCESS);
+
+  constexpr double kAlignedCycles = 9900.811870;
+  constexpr double kUnalignedCycles = 11063.799994;
+  EXPECT_NEAR(EvaluateReduceCycles(aligned_perf), kAlignedCycles, 0.01);
+  EXPECT_NEAR(EvaluateReduceCycles(unaligned_perf), kUnalignedCycles, 0.01);
+  EXPECT_NEAR(EvaluateReduceCycles(symbolic_perf, {{inner, CreateExpr(128)}}), kAlignedCycles, 0.01);
+  EXPECT_NEAR(EvaluateReduceCycles(symbolic_perf, {{inner, CreateExpr(168)}}), kUnalignedCycles, 0.01);
+
+  const Expr rows = CreateExpr("prod_rows");
+  auto symbolic_rows_context = MakeArContext(kInt64, {rows, CreateExpr(168)});
+  PerfOutputInfo symbolic_rows_perf;
+  ASSERT_EQ(ascendcapi_v2::ReduceProdPerf(symbolic_rows_context, symbolic_rows_perf), af::SUCCESS);
+  EXPECT_LT(EvaluateReduceCycles(symbolic_rows_perf, {{rows, CreateExpr(8)}}),
+            EvaluateReduceCycles(symbolic_rows_perf, {{rows, CreateExpr(84)}}));
+}
+
 TEST_F(UTestReduceMinMaxApiPerfV2, AscendCApiReduceSumSupportsAscendC3510Dtypes) {
   const std::vector<std::string> dtypes = {kInt32, kUInt32, kFloat32, kInt64, kUInt64};
 

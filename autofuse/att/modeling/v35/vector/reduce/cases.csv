@@ -69,3 +69,5 @@ ra_float16_0_65535,float16,0,64,65535,symbolic inner == constant inner,UTestRedu
 ra_float16_1_65535,float16,1,64,65535,symbolic inner == constant inner,UTestReduceMinMaxApiPerfV2.RaNormalSymbolicInnerAxisMatchesRuntimeBranches
 ra_bfloat16_0_65535,bfloat16,0,64,65535,symbolic inner == constant inner,UTestReduceMinMaxApiPerfV2.RaNormalSymbolicInnerAxisMatchesRuntimeBranches
 ra_bfloat16_1_65535,bfloat16,1,64,65535,symbolic inner == constant inner,UTestReduceMinMaxApiPerfV2.RaNormalSymbolicInnerAxisMatchesRuntimeBranches
+ar_prod_int64_84_128,int64,1,84,128,aligned vector-width AR prod cost 9900.8119,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost
+ar_prod_int64_84_168,int64,1,84,168,unaligned vector-width AR prod cost 11063.8000,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost
