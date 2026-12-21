@@ -28,9 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
-#include <initializer_list>
 #include <utility>
-#include <vector>
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
@@ -1654,7 +1652,6 @@ Json SuperKernelDefaultNodeToJson(const SuperKernelDefaultNode *node) {
 
 namespace {
 constexpr size_t K_MAX_DUMP_FILE_NAME_BYTES = 255;
-constexpr size_t K_MAX_DUMP_LOG_MESSAGE_BYTES = 1024;
 std::string HashDumpName(const std::string &name) {
   std::ostringstream result;
   result << std::hex << std::setfill('0') << std::setw(16) << std::hash<std::string>{}(name);
@@ -1685,76 +1682,23 @@ std::string EscapeDumpMappingName(const std::string &name) {
   return escaped;
 }
 
-void LogDumpField(const std::string &context, const char *label, const std::string &escaped) {
-  const std::string prefix = context + ", " + label;
-  if (prefix.size() + 1 + escaped.size() <= K_MAX_DUMP_LOG_MESSAGE_BYTES) {
-    SK_LOGW("%s=%s", prefix.c_str(), escaped.c_str());
-    return;
-  }
-  size_t part = 1;
-  for (size_t start = 0; start < escaped.size(); ++part) {
-    const std::string partPrefix = prefix + " part=" + std::to_string(part) + ": ";
-    const size_t limit = std::min(escaped.size() - start, K_MAX_DUMP_LOG_MESSAGE_BYTES - partPrefix.size()) + start;
-    size_t end = start;
-    while (end < limit) {
-      size_t next = end + 1;
-      if (escaped[end] == '\\') {
-        ++next;
-      } else {
-        while (next < escaped.size() && next - end < 4 &&
-               (static_cast<unsigned char>(escaped[next]) & 0xc0U) == 0x80U) {
-          ++next;
-        }
-      }
-      if (next > limit) {
-        break;
-      }
-      end = next;
-    }
-    SK_LOGW("%s%s", partPrefix.c_str(), escaped.substr(start, end - start).c_str());
-    start = end;
-  }
-}
-
-void LogDumpWarning(const std::string &context,
-                    std::initializer_list<std::pair<const char *, const std::string &>> fields,
-                    const std::string &hash = "") {
-  std::string message = context;
-  if (!hash.empty()) {
-    message += ", hash=" + hash;
-  }
-  std::vector<std::pair<const char *, std::string>> escapedFields;
-  for (const auto &field : fields) {
-    escapedFields.emplace_back(field.first, EscapeDumpMappingName(field.second));
-    message += std::string(", ") + field.first + "=" + escapedFields.back().second;
-  }
-  if (message.size() <= K_MAX_DUMP_LOG_MESSAGE_BYTES) {
-    SK_LOGW("%s", message.c_str());
-    return;
-  }
-  const std::string splitContext = context + ", hash=" + (hash.empty() ? HashDumpName(fields.begin()->second) : hash);
-  for (const auto &field : escapedFields) {
-    LogDumpField(splitContext, field.first, field.second);
-  }
-}
-
 bool WriteKernelBinary(const std::string &path, const std::string &kernelName, const std::string &deviceAddr,
                        const void *buffer, uint32_t size) {
   std::ofstream outFile(path, std::ios::binary);
   if (!outFile.is_open()) {
-    LogDumpWarning("Failed to open kernel binary for writing: deviceAddr=" + deviceAddr +
-                       ", streamState=" + std::to_string(static_cast<int>(outFile.rdstate())),
-                   {{"path", path}, {"kernel", kernelName}});
+    SK_LOGW("Failed to open kernel binary for writing: path=%s, kernel=%s, deviceAddr=%s, streamState=%d", path.c_str(),
+            EscapeDumpMappingName(kernelName).c_str(), deviceAddr.c_str(), static_cast<int>(outFile.rdstate()));
     return false;
   }
 
   outFile.write(static_cast<const char *>(buffer), size);
   outFile.close();
   if (outFile.fail()) {
-    LogDumpWarning("Failed to write or close kernel binary: deviceAddr=" + deviceAddr +
-                       ", expectedSize=" + std::to_string(size) +
-                       " bytes, streamState=" + std::to_string(static_cast<int>(outFile.rdstate())),
-                   {{"path", path}, {"kernel", kernelName}});
+    SK_LOGW(
+        "Failed to write or close kernel binary: path=%s, kernel=%s, deviceAddr=%s, expectedSize=%u bytes, "
+        "streamState=%d",
+        path.c_str(), EscapeDumpMappingName(kernelName).c_str(), deviceAddr.c_str(), size,
+        static_cast<int>(outFile.rdstate()));
     return false;
   }
   return true;
@@ -1831,10 +1775,8 @@ bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &ke
   uint32_t binHostSize = 0;
   rtError_t rtRet = rtGetBinBuffer(kernelInfo.binHdl, RT_BIN_HOST_ADDR, &binHostAddr, &binHostSize);
   if (rtRet != 0 || binHostAddr == nullptr || binHostSize == 0) {
-    std::ostringstream context;
-    context << "Failed to get binary buffer: rtRet=" << rtRet << ", hostAddr=" << binHostAddr
-            << ", size=" << binHostSize << " bytes";
-    LogDumpWarning(context.str(), {{"kernel", kernelInfo.funcName}});
+    SK_LOGW("Failed to get binary buffer: kernel=%s, rtRet=%d, hostAddr=%p, size=%u bytes",
+            EscapeDumpMappingName(kernelInfo.funcName).c_str(), rtRet, binHostAddr, binHostSize);
     return false;
   }
 
@@ -1843,8 +1785,8 @@ bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &ke
   size_t binDevSize = 0;
   const aclError aclRet = aclrtBinaryGetDevAddress(kernelInfo.binHdl, &binDevAddr, &binDevSize);
   if (aclRet != ACL_SUCCESS) {
-    LogDumpWarning("Failed to get binary device address: aclRet=" + std::to_string(aclRet),
-                   {{"kernel", kernelInfo.funcName}});
+    SK_LOGW("Failed to get binary device address: kernel=%s, aclRet=%d",
+            EscapeDumpMappingName(kernelInfo.funcName).c_str(), aclRet);
     return false;
   }
   uint64_t codeSegmentAddr = reinterpret_cast<uint64_t>(binDevAddr);
@@ -1862,10 +1804,9 @@ bool DumpSingleKernelBinary(const KernelInfos &kernelInfo, const std::string &ke
     fileName = mappingKey + ".o";
     const auto existing = mappingEntries.find(mappingKey);
     if (existing != mappingEntries.end() && existing->second != originalFileName) {
-      const std::string path = kernelBinsDir + "/" + fileName;
-      LogDumpWarning("Kernel binary dump hash collision",
-                     {{"path", path}, {"existingName", existing->second}, {"incomingName", originalFileName}},
-                     mappingKey);
+      SK_LOGW("Kernel binary dump hash collision: path=%s/%s, existingName=%s, incomingName=%s", kernelBinsDir.c_str(),
+              fileName.c_str(), EscapeDumpMappingName(existing->second).c_str(),
+              EscapeDumpMappingName(originalFileName).c_str());
       return false;
     }
   }
