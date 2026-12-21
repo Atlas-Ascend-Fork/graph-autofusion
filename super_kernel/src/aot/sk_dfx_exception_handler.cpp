@@ -177,7 +177,7 @@ bool SuperKernelExceptionHandler::ExtractSkDeviceEntryArgsPtr(aclrtExceptionInfo
   }
 
   if (skDeviceEntryArgsPtrLen < sizeof(SkHeaderInfo) || skDeviceEntryArgsDev == nullptr) {
-    SK_DLOGI("Missing or incomplete SK argument header, deviceArgsLen=%u", skDeviceEntryArgsPtrLen);
+    SK_DLOGE("Missing or incomplete SK argument header, deviceArgsLen=%u", skDeviceEntryArgsPtrLen);
     return false;
   }
   return true;
@@ -279,7 +279,8 @@ bool SuperKernelExceptionHandler::ExtractTaskQueue() {
     }
     // ValidateSkHeaderOffsets has checked that the declared queue fits in the copied buffer.
     if (offset < sizeof(SkHeaderInfo) || offset % alignof(TaskQue) != 0 || size < sizeof(TaskQue)) {
-      SK_LOGE("Invalid %s task queue header: offset=%u, size=%u", coreType, offset, size);
+      SK_LOGE("Invalid %s task queue header: offset=%u, minOffset=%zu, offsetAlignment=%zu, size=%u, minSize=%zu",
+              coreType, offset, sizeof(SkHeaderInfo), alignof(TaskQue), size, sizeof(TaskQue));
       return false;
     }
     const auto *queue = reinterpret_cast<const TaskQue *>(dataBase + offset);
@@ -635,8 +636,8 @@ void SuperKernelExceptionHandler::PrintFuncSymbolInfo(uint32_t coreId, rtCoreTyp
   std::string symbolBind;
   if (GetFuncSymbolInfo(binHdl, static_cast<const char *>(binHostAddr), binHostSize, funcOffset, symbolName, symbolSize,
                         symbolBind)) {
-    SK_LOGE("[Core %u] Bound SK symbol name: %s (bind=%s, size=0x%lx)", coreId, symbolName.c_str(), symbolBind.c_str(),
-            symbolSize);
+    SK_LOGE("[Core %u] Bound SK symbol name: %s (bind=%s, size=0x%lx bytes)", coreId, symbolName.c_str(),
+            symbolBind.c_str(), symbolSize);
   } else {
     SK_LOGE("[Core %u] Failed to get SK symbol name for node[%u] entry[%d], offset=0x%lx", coreId, nodeIdx, entryIdx,
             funcOffset);
@@ -1031,7 +1032,7 @@ bool SuperKernelExceptionHandler::PopulateSubKernelFields(Adx::ExceptionDumpInfo
     aclrtFuncHandle funcHandle = nullptr;
     aclError ret = aclrtGetFuncHandleFromExceptionInfo(exceptionInfo, &funcHandle);
     if (ret != ACL_SUCCESS || funcHandle == nullptr) {
-      SK_LOGE("Failed to get SK entry func handle, ret=%d", ret);
+      SK_LOGE("Failed to get SK entry func handle, ret=%d, funcHandleIsNull=%d", ret, funcHandle == nullptr);
       memset_s(dumpInfo.kernelName, sizeof(dumpInfo.kernelName), 0, sizeof(dumpInfo.kernelName));
       dumpInfo.bin = nullptr;
       dumpInfo.argAddr = nullptr;
@@ -1154,9 +1155,9 @@ bool SuperKernelExceptionHandler::GetSubKernelTaskArgs(uint32_t nodeIdx, uint64_
   }
   uint8_t *dataBase = reinterpret_cast<uint8_t *>(skDeviceEntryArgsHost);
 
-  auto GetTaskArgs = [&](uint32_t queOffset, uint32_t taskCnt) -> bool {
+  auto GetTaskArgs = [&](const char *coreType, uint32_t queOffset, uint32_t taskCnt) -> bool {
     if (queOffset == 0 || taskCnt == 0) {
-      SK_LOGI("queOffset or taskCnt is null, skip");
+      SK_LOGI("Skip %s task queue: queOffset=%u, taskCnt=%u", coreType, queOffset, taskCnt);
       return false;
     }
     TaskQue *taskQue = reinterpret_cast<TaskQue *>(dataBase + queOffset);
@@ -1172,10 +1173,10 @@ bool SuperKernelExceptionHandler::GetSubKernelTaskArgs(uint32_t nodeIdx, uint64_
     return false;
   };
 
-  if (GetTaskArgs(skHeaderInfoHost->aivQueOffset, aivTaskCnt)) {
+  if (GetTaskArgs("AIV", skHeaderInfoHost->aivQueOffset, aivTaskCnt)) {
     return true;
   }
-  if (GetTaskArgs(skHeaderInfoHost->aicQueOffset, aicTaskCnt)) {
+  if (GetTaskArgs("AIC", skHeaderInfoHost->aicQueOffset, aicTaskCnt)) {
     return true;
   }
   return false;
@@ -1352,7 +1353,10 @@ uint32_t ExceptionDumpInfoCallBack(void *exceptionInfo, Adx::ExceptionDumpInfo *
                                    uint32_t exceptionDumpSize, uint32_t *exceptionDumpRealSize,
                                    Adx::ExceptionDumpMode *mode) {
   if (exceptionInfo == nullptr || exceptionDumpInfo == nullptr || exceptionDumpRealSize == nullptr) {
-    SK_DLOGE("ExceptionDumpCallBack: invalid null params");
+    SK_DLOGE(
+        "ExceptionDumpCallBack: null params, exceptionInfoIsNull=%d, exceptionDumpInfoIsNull=%d, "
+        "exceptionDumpRealSizeIsNull=%d",
+        exceptionInfo == nullptr, exceptionDumpInfo == nullptr, exceptionDumpRealSize == nullptr);
     return ACL_ERROR_INVALID_PARAM;
   }
   if (IsValidCommonException(static_cast<aclrtExceptionInfo *>(exceptionInfo)->expandInfo.type)) {
