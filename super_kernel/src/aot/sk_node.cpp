@@ -1828,7 +1828,7 @@ uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::strin
   std::unordered_set<uint64_t> seenBinHdls;
   std::map<std::string, std::string> mappingEntries;
   uint32_t kernelCount = 0;
-  size_t failedCount = 0;
+  uint32_t failedCount = 0;
 
   std::vector<uint64_t> sortedNodeIds = graph.GetSortedNodeIds();
   for (uint64_t nodeId : sortedNodeIds) {
@@ -1854,14 +1854,14 @@ uint32_t DumpKernelBinariesToDir(const SuperKernelGraph &graph, const std::strin
     seenBinHdls.insert(binHdl);
 
     if (DumpSingleKernelBinary(kernelInfo, kernelBinsDir, mappingEntries)) {
-      kernelCount++;
+      ++kernelCount;
     } else {
       ++failedCount;
     }
   }
   const bool mappingFailed = !mappingEntries.empty() && !WriteDumpMapping(kernelBinsDir, mappingEntries);
   if (failedCount != 0 || mappingFailed) {
-    SK_LOGW("Kernel binary dump incomplete: directory=%s, succeeded=%u, failed=%zu, mappingFailed=%d",
+    SK_LOGW("Kernel binary dump incomplete: directory=%s, succeeded=%u, failed=%u, mappingFailed=%d",
             kernelBinsDir.c_str(), kernelCount, failedCount, mappingFailed);
   }
   return kernelCount;
