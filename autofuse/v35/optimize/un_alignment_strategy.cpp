@@ -858,9 +858,10 @@ Status UnAlignmentStrategy::CollectTransposePreNodes(const af::AscGraph &graph,
         if (visited.find(in_node) != visited.end()) {
           continue;
         }
-        // 遇到 Data/Scalar/ScalarData/Workspace 节点停止
+        // 遇到 Data/Scalar/ScalarData/Workspace/Output 节点停止
         if (af::ops::IsOps<af::ascir_op::Data>(in_node) || af::ops::IsOps<af::ascir_op::Scalar>(in_node) ||
-            af::ops::IsOps<af::ascir_op::ScalarData>(in_node) || af::ops::IsOps<af::ascir_op::Workspace>(in_node)) {
+            af::ops::IsOps<af::ascir_op::ScalarData>(in_node) || af::ops::IsOps<af::ascir_op::Workspace>(in_node) ||
+            af::ops::IsOps<af::ascir_op::Output>(in_node)) {
           continue;
         }
         visited.insert(in_node);
