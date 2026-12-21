@@ -109,11 +109,59 @@ bool IsConstantScalarInput(const TensorViewPtr &input) {
   return producer != nullptr && optimize::ScheduleUtils::IsScalarLikeNode(producer);
 }
 
+// 输入中未向量化的轴是否全部退化（repeats=1/strides=0）。已向量化的轴已被排除在
+// loop_axis候选之外，是否退化不影响结论，不参与判断；repeats为空视为满足
+bool AreNonVectorizedAxesDegenerate(const af::AscTensorAttr &attr,
+                                    const std::unordered_set<int64_t> &vectorized_axis_set) {
+  if (attr.axis.size() != attr.repeats.size() || attr.strides.size() != attr.repeats.size()) {
+    return false;
+  }
+  for (size_t i = 0UL; i < attr.repeats.size(); i++) {
+    if (vectorized_axis_set.count(attr.axis[i]) > 0UL) {
+      continue;
+    }
+    if ((af::SymbolicUtils::StaticCheckEq(attr.repeats[i], af::sym::kSymbolOne) != af::TriBool::kTrue) ||
+        (af::SymbolicUtils::StaticCheckEq(attr.strides[i], af::sym::kSymbolZero) != af::TriBool::kTrue)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 输入能否整体跳过归约塌缩过滤（其退化轴不记为非循环轴）。以下两类输入的退化轴都不是
+// "相对输入塌缩的归约轴"：
+// 1. 常量标量输入，见IsConstantScalarInput；
+// 2. 生产者为Load或缓冲类节点（图输入Data/ScalarData、Workspace、带数据消费者的Output等
+//    图内缓冲），且未向量化的轴全部退化。这类生产者的退化轴只可能是size为1的轴，不会是
+//    归约塌缩轴（后者只由Reduce产出）；其数据来自GM（图输入、搬运或图内缓冲），不能按
+//    常量处理。缓冲类节点不参与切分、轴id与向量化轴对不上，其视图与读它的Load输出一致，
+//    故改按消费节点自身的输出判断
+template <typename TensorViewPtr>
+bool CanSkipReduceAxisFilter(const ascir::NodeView &node, const TensorViewPtr &input,
+                             const std::unordered_set<int64_t> &vectorized_axis_set) {
+  if (IsConstantScalarInput(input)) {
+    return true;
+  }
+  const auto producer = std::dynamic_pointer_cast<af::AscNode>(input->anchor.GetOwnerNode());
+  if (producer == nullptr || node->outputs().empty()) {
+    return false;
+  }
+  if (optimize::ScheduleUtils::IsLoad(producer)) {
+    return AreNonVectorizedAxesDegenerate(input->attr, vectorized_axis_set);
+  }
+  if (optimize::ScheduleUtils::IsIOBuffer(producer) || af::ops::IsOps<af::ascir_op::Workspace>(producer)) {
+    return AreNonVectorizedAxesDegenerate(node->outputs[0].attr, vectorized_axis_set);
+  }
+  return false;
+}
+
 void FindNotLoopAxis(const ascir::NodeView &node, ascir::ImplGraph &impl_graph,
                      std::unordered_set<int64_t> &not_loop_axis_set, bool has_reduce, bool is_reduce_first_stage) {
+  std::unordered_set<int64_t> vectorized_axis_set;
   for (auto output : node->outputs()) {
-    not_loop_axis_set.insert(output->attr.vectorized_axis.begin(), output->attr.vectorized_axis.end());
+    vectorized_axis_set.insert(output->attr.vectorized_axis.begin(), output->attr.vectorized_axis.end());
   }
+  not_loop_axis_set.insert(vectorized_axis_set.begin(), vectorized_axis_set.end());
   if (!has_reduce) {
     return;
   }
@@ -130,9 +178,11 @@ void FindNotLoopAxis(const ascir::NodeView &node, ascir::ImplGraph &impl_graph,
     // 常量标量输入不作为归约轴来源：其所有轴repeats=1/strides=0是标量语义，
     // 而非"相对输入塌缩的归约轴"；若按归约轴过滤会误杀消费节点的全部循环轴候选
     // （如含reduce图中scalar->brc的loop_axis被整体过滤，仅剩Block轴等豁免路径幸存者）。
+    // 生产者为Load或缓冲类节点、且未向量化的轴全部退化的输入同理（如标量参数Load的输出
+    // 及其GM/workspace输入），只看未向量化的轴：已向量化的轴不会成为loop_axis候选。
     // 全轴规约的reduce输出同为全退化但不属于常量（IsConstantScalarInput按生产者区分），
     // 仍走原有归约塌缩过滤；部分退化输入（真·reduce下游消费）同样不受影响。
-    if (IsConstantScalarInput(input)) {
+    if (CanSkipReduceAxisFilter(node, input, vectorized_axis_set)) {
       continue;
     }
     for (size_t i = 0; i < input->attr.repeats.size(); i++) {
