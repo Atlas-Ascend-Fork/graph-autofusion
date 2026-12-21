@@ -101,6 +101,8 @@ const char *FusionFailReasonDetail(FusionFailReason reason) {
       return "Failed to get kernel attribute for SuperKernel fusion";
     case FusionFailReason::EXCEED_SCOPE_MAX:
       return "Exceeded maximum scope number limit for SuperKernel fusion";
+    case FusionFailReason::MIX12_UNSUPPORTED:
+      return "MIX 1:2 kernels must run outside SuperKernel on this architecture";
     default:
       return "UNKNOWN_REASON";
   }
@@ -1090,6 +1092,11 @@ bool SuperKernelKernelNode::InitNode(const SuperKernelOptionsManager *opts) {
   SK_LOGI("Kernel node %lu mix split flag initialized, funcName=%s, kernelType=%s, needMixKernelSplit=%d", nodeId,
           nodeInfos.kernelInfos.funcName.c_str(), to_string(nodeInfos.kernelInfos.kernelType),
           static_cast<int>(nodeInfos.kernelInfos.needMixKernelSplit));
+  if (!isScopeNode && IsUnsupportedSkMix12(kt)) {
+    isFusible = false;
+    SetFusionFailReason(FusionFailReason::MIX12_UNSUPPORTED);
+    return true;
+  }
   if (!isScopeNode && !nodeInfos.kernelInfos.funcName.empty() && nodeInfos.kernelInfos.binHdl != nullptr) {
     isFusible = InitKernelResolvedFuncs(nodeInfos.kernelInfos);
     if (!isFusible) {

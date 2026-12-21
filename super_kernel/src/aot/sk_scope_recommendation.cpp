@@ -309,7 +309,10 @@ AnalysisGraph BuildDependencyGraphAndSegments(const StreamNodes &streams, const 
       const auto *node = nodes[i];
       const auto type = node->GetNodeType();
       const bool synchronization = type == SkNodeType::NODE_NOTIFY || type == SkNodeType::NODE_WAIT;
-      const bool boundary = synchronization && sameStreamNodes.count(node->GetNodeId()) == 0;
+      // A compatibility kernel runs independently. Keep its resources out of both adjacent candidates.
+      const bool boundary =
+          (synchronization && sameStreamNodes.count(node->GetNodeId()) == 0) ||
+          (type == SkNodeType::NODE_KERNEL && !node->IsScopeNode() && IsUnsupportedSkMix12(node->GetKernelType()));
       if (i == 0 || boundary || previousBoundary) {
         const size_t vertex = result.vertices.size();
         result.vertices.emplace_back();

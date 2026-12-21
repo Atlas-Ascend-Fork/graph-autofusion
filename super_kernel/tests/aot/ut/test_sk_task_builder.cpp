@@ -963,3 +963,16 @@ TEST_F(SkTaskBuilderTest, ExpandsQueuesForDenseSynchronization) {
   EXPECT_GT(GetQueue(result, SkQueueType::AIC)->taskCnt, 20U);
   EXPECT_GT(GetQueue(result, SkQueueType::AIV)->taskCnt, 20U);
 }
+
+TEST_F(SkTaskBuilderTest, A6RejectsExplicitMix12EntryBeforeLaunch) {
+  for (auto arch : {SkKernelArch::DAV_9201, SkKernelArch::DAV_9202}) {
+    auto input = MakeInput(SkKernelType::MIX_AIC_1_2);
+    input.config.kernelArch = arch;
+    EXPECT_EQ(builder.Build(input).launchInfo.devArgs.Get(), nullptr);
+    input = MakeInput(SkKernelType::MIX_AIC_1_1);
+    input.config.kernelArch = arch;
+    EXPECT_NE(builder.Build(input).launchInfo.devArgs.Get(), nullptr);
+    input.tasks.front() = MakeKernelTask(42, SkKernelType::MIX_AIC_1_2);
+    EXPECT_EQ(builder.Build(input).launchInfo.devArgs.Get(), nullptr);
+  }
+}

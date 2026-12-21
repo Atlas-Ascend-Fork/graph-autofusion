@@ -79,6 +79,11 @@ struct SkRuntimeConfig {
 void InitSkRuntimeConfig();
 const SkRuntimeConfig &GetSkRuntimeConfig();
 SkKernelArch GetCurrentSkKernelArch();
+
+inline bool SupportsSkMix12(SkKernelArch arch) {
+  return arch != SkKernelArch::DAV_9201 && arch != SkKernelArch::DAV_9202;
+}
+
 const char *GetSkKernelArchSymbolSuffix(SkKernelArch arch);
 
 enum class SkNodeType : uint32_t {
@@ -123,6 +128,10 @@ enum class SkKernelType : uint8_t {
 };
 
 constexpr size_t SK_KERNEL_TYPE_COUNT = 6;
+
+inline bool IsUnsupportedSkMix12(SkKernelType type) {
+  return type == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(GetCurrentSkKernelArch());
+}
 
 inline const char *to_string(SkKernelType type) {
   switch (type) {

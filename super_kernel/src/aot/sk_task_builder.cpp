@@ -1790,6 +1790,10 @@ bool SkTaskBuilder::ValidateInput(const SkTaskIR &input) const {
     SK_LOGE("Build failed: no task to build for super kernel");
     return false;
   }
+  if (input.coreSpec.type == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(input.config.kernelArch)) {
+    SK_LOGE("Build failed: no MIX 1:2 entry for %s", to_string(input.config.kernelArch));
+    return false;
+  }
   if (!input.coreSpec.IsValid()) {
     SK_LOGE("Build failed: scope %u has no final SK core result", input.scopeId);
     return false;
@@ -1839,6 +1843,10 @@ bool SkTaskBuilder::ValidateInput(const SkTaskIR &input) const {
     if (kernelKind) {
       hasKernel = true;
       const auto &kernel = *GetKernel(task);
+      if (kernel.kernelType == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(input.config.kernelArch)) {
+        SK_LOGE("Build failed: MIX 1:2 kernel cannot be fused on %s", to_string(input.config.kernelArch));
+        return false;
+      }
       const bool doublesVectorBlocks =
           UsesAiv(task.queueType) && input.coreSpec.type == SkKernelType::MIX_AIC_1_2 &&
           (kernel.kernelType == SkKernelType::MIX_AIC_1_1 || kernel.kernelType == SkKernelType::MIX_AIC_1_2);

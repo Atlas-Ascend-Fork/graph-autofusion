@@ -5877,3 +5877,26 @@ TEST_F(SuperKernelScopeSplitterTest, ScopeSplitResultReporter_InheritedBreakPres
   EXPECT_EQ(inheritedBreakInfo.GetDetail(), sourceBreakInfo.GetDetail());
   EXPECT_EQ(inheritedBreakInfo.GetParentScopeId(), sourceBreakInfo.GetParentScopeId());
 }
+
+TEST_F(SuperKernelScopeSplitterTest, A6RejectsMix12AndUsesMix11ForVectorHeavyScopes) {
+  auto *cube = CreateKernelNodeWithCores(1, 0, 2, 3, SkKernelType::AIC_ONLY);
+  auto *vector = CreateKernelNodeWithCores(2, 0, 3, 6, SkKernelType::AIV_ONLY);
+  auto *mix12 = CreateKernelNodeWithCores(3, 0, INVALID_TASK_ID, 3, SkKernelType::MIX_AIC_1_2);
+  for (auto arch : {SkKernelArch::DAV_9201, SkKernelArch::DAV_9202}) {
+    MOCKER(GetCurrentSkKernelArch).stubs().will(returnValue(arch));
+    ScopeCoreInfoCalculator calculator(8, 8);
+    ScopeCoreInfo info;
+    ASSERT_TRUE(calculator.GetValidScopeCoreInfo({cube, vector}, info));
+    EXPECT_EQ(info.type, SkKernelType::MIX_AIC_1_1);
+    EXPECT_EQ(info.numBlocks, 6U);
+    EXPECT_FALSE(calculator.GetValidScopeCoreInfo({mix12}, info));
+    ASSERT_TRUE(calculator.UpdateScopeCoreInfo(*cube, info));
+    EXPECT_FALSE(calculator.UpdateScopeCoreInfo(*mix12, info));
+    ASSERT_TRUE(calculator.UpdateScopeCoreInfo(*vector, info));
+    EXPECT_EQ(info.type, SkKernelType::MIX_AIC_1_1);
+    cube->nodeInfos.kernelInfos.isScheModeOn = true;
+    EXPECT_FALSE(calculator.GetValidScopeCoreInfo({cube, vector}, info));
+    cube->nodeInfos.kernelInfos.isScheModeOn = false;
+    GlobalMockObject::verify();
+  }
+}
