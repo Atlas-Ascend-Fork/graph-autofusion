@@ -54,7 +54,8 @@ bool ValidateScopeVerifyNode(const aclskScopeVerifyNodeInfo &node) {
     return false;
   }
   if (!IsValidScopeVerifyNodeType(node.taskType)) {
-    SK_DLOGE("aclskScopeVerify invalid taskType: %d, taskId=%ld", static_cast<int32_t>(node.taskType), node.taskId);
+    SK_DLOGE("aclskScopeVerify invalid taskType: %d, taskId=%ld, expected WAIT, NOTIFY or COMPUTE",
+             static_cast<int32_t>(node.taskType), node.taskId);
     return false;
   }
   if ((node.taskType == ACLSK_SCOPE_VERIFY_NODE_WAIT || node.taskType == ACLSK_SCOPE_VERIFY_NODE_NOTIFY) &&
@@ -64,7 +65,8 @@ bool ValidateScopeVerifyNode(const aclskScopeVerifyNodeInfo &node) {
     return false;
   }
   if (IsScopeVerifyAiCoreOp(node) && !IsValidScopeVerifyKernelType(node.kernelType)) {
-    SK_DLOGE("aclskScopeVerify invalid kernelType: %d, taskId=%ld", static_cast<int32_t>(node.kernelType), node.taskId);
+    SK_DLOGE("aclskScopeVerify invalid kernelType: %d, taskId=%ld, expected CUBE, VECTOR or MIX",
+             static_cast<int32_t>(node.kernelType), node.taskId);
     return false;
   }
   if (node.extendType != 0 || node.extendInfo != nullptr) {
@@ -133,8 +135,10 @@ bool FillScopeVerifyKernelInfos(const aclskScopeVerifyNodeInfo &verifyNode, Kern
       } else if (cubeRatio == 1 && vecRatio == 2) {
         kernelInfos.kernelType = SkKernelType::MIX_AIC_1_2;
       } else {
-        SK_DLOGE("aclskScopeVerify invalid MIX taskRatio, taskId=%ld, ratio={%u,%u}", verifyNode.taskId, cubeRatio,
-                 vecRatio);
+        SK_DLOGE(
+            "aclskScopeVerify invalid MIX taskRatio, taskId=%ld, ratio={%u,%u}, "
+            "expected {0,1}, {1,0}, {1,1} or {1,2}",
+            verifyNode.taskId, cubeRatio, vecRatio);
         return false;
       }
       kernelInfos.cubeNum = verifyNode.numBlocks * cubeRatio;

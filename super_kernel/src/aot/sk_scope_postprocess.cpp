@@ -129,17 +129,17 @@ std::vector<SuperKernelBaseNode *> FilterCancelledNodes(const std::vector<SuperK
     // Notify and Reset is removable only when expected and observed waits are fully matched.
     if (nodeType == SkNodeType::NODE_NOTIFY && eventCounts[eventId] == 0) {
       if (ShouldCancelNotify(*curNode)) {
-        SK_LOGI("Event[0x%lx] cancelled in scope processing: NOTIFY node info: %s", eventId, curNode->Format().c_str());
+        SK_LOGD("Event[0x%lx] cancelled in scope processing: NOTIFY node info: %s", eventId, curNode->Format().c_str());
         continue;
       }
     } else if (nodeType == SkNodeType::NODE_RESET && eventCounts.count(eventId) && eventCounts[eventId] == 0) {
-      SK_LOGI("Event[0x%lx] cancelled in scope processing: RESET node info: %s", eventId, curNode->Format().c_str());
+      SK_LOGD("Event[0x%lx] cancelled in scope processing: RESET node info: %s", eventId, curNode->Format().c_str());
       continue;
       // WAIT is removable while the per-event balance remains non-negative.
       // Under the constraints above, a negative value means this scope has WAITs
       // for this event but no corresponding NOTIFY.
     } else if (nodeType == SkNodeType::NODE_WAIT && eventCounts[eventId] >= 0) {
-      SK_LOGI("Event[0x%lx] cancelled in scope processing: WAIT node info: %s", eventId, curNode->Format().c_str());
+      SK_LOGD("Event[0x%lx] cancelled in scope processing: WAIT node info: %s", eventId, curNode->Format().c_str());
       continue;
     }
     if (!curNode->IsScopeNode()) {
@@ -428,7 +428,10 @@ bool GetMainAndSubStreamOrder(SuperKernelGraph &graph, std::vector<StreamPostPla
   uint32_t entrySubStreamIdx = INVALID_STREAM_ID;
   if (!SelectMainAndEntryStream(plans, candidates, streamCount, mainStreamIdx, entrySubStreamIdx,
                                 extInfo.skMainNodeId)) {
-    SK_LOGI("unable to select main and entry streams due to insufficient stream task slots, skip update");
+    SK_LOGI(
+        "unable to select main and entry streams due to insufficient stream task slots, skip update: streamCount=%u, "
+        "mainCandidates=%zu, entryCandidates=%zu, subStreamCandidates=%zu",
+        streamCount, candidates.mainStream.size(), candidates.subStreamEntry.size(), candidates.subStream.size());
     extInfo.processStatus = ScopeProcessStatus::RESOURCE_INSUFFICIENT;
     return false;
   }
