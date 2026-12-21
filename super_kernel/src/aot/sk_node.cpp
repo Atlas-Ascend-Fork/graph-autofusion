@@ -355,7 +355,7 @@ SkBindMap InitSuperKernelBindMap(aclrtBinHandle binHdl) {
     SknlMapInfo localInfo;
     memcpy_s(&localInfo, sizeof(SknlMapInfo), &(payload->info), sizeof(SknlMapInfo));
 
-    SK_LOGI(
+    SK_LOGD(
         "[%zu] cap=%lu, globalFunc=0x%lx, skFunc[0]=0x%lx, skFunc[1]=0x%lx, "
         "skFunc[2]=0x%lx, skFunc[3]=0x%lx",
         i, localInfo.cap, (uint64_t)localInfo.globalFunc, (uint64_t)localInfo.sknlFunc[0],
@@ -399,15 +399,6 @@ constexpr int32_t ACL_FUNC_ATTR_KERNEL_SCHEMODE_PLACEHOLDER = 3;
 
 bool HasInvalidSkBindValue(const SkBindInfo &bindInfo) {
   return bindInfo.sknlFuncs[0] == INVALID_SK_BIND_VALUE;
-}
-
-bool UpdateKernelCap(const SkBindInfo &bindInfo, bool &hasCap, uint64_t &cap) {
-  if (!hasCap) {
-    cap = bindInfo.cap;
-    hasCap = true;
-    return true;
-  }
-  return cap == bindInfo.cap;
 }
 
 ScheModeState ParseScheModeState(int64_t rawValue) {
@@ -596,13 +587,13 @@ bool InitKernelResolvedFuncs(KernelInfos &kernelInfos) {
   auto aicItor = bindMap.find(aicOffset);
   auto aivItor = bindMap.find(aivOffset);
   if (aicItor != bindMap.end() && HasInvalidSkBindValue(aicItor->second)) {
-    SK_LOGI("Invalid sk bind map for globalFunc=0x%lx, kernel %s has duplicated entries with different values",
+    SK_LOGW("Invalid AIC sk bind map for globalFunc=0x%lx, kernel %s has duplicated entries with different values",
             aicItor->first, kernelInfos.funcName.c_str());
     kernelInfos.bindmapFailReason = BindmapFailReason::BINDMAP_ENTRY_CONFLICT;
     return false;
   }
   if (aivItor != bindMap.end() && HasInvalidSkBindValue(aivItor->second)) {
-    SK_LOGI("Invalid sk bind map for globalFunc=0x%lx, kernel %s has duplicated entries with different values",
+    SK_LOGW("Invalid AIV sk bind map for globalFunc=0x%lx, kernel %s has duplicated entries with different values",
             aivItor->first, kernelInfos.funcName.c_str());
     kernelInfos.bindmapFailReason = BindmapFailReason::BINDMAP_ENTRY_CONFLICT;
     return false;
@@ -612,19 +603,13 @@ bool InitKernelResolvedFuncs(KernelInfos &kernelInfos) {
     kernelInfos.bindmapFailReason = BindmapFailReason::FUNC_NOT_FOUND;
     return false;
   }
-  bool hasCap = false;
-  uint64_t cap = 0;
-  if (aicItor != bindMap.end() && !UpdateKernelCap(aicItor->second, hasCap, cap)) {
-    SK_LOGI("Invalid sk bind map for kernel %s, cap is inconsistent", kernelInfos.funcName.c_str());
+  if (aicItor != bindMap.end() && aivItor != bindMap.end() && aicItor->second.cap != aivItor->second.cap) {
+    SK_LOGW("Invalid sk bind map for kernel %s, cap is inconsistent: AIC=%lu, AIV=%lu", kernelInfos.funcName.c_str(),
+            aicItor->second.cap, aivItor->second.cap);
     kernelInfos.bindmapFailReason = BindmapFailReason::BINDMAP_CAP_INCONSISTENT;
     return false;
   }
-  if (aivItor != bindMap.end() && !UpdateKernelCap(aivItor->second, hasCap, cap)) {
-    SK_LOGI("Invalid sk bind map for kernel %s, cap is inconsistent", kernelInfos.funcName.c_str());
-    kernelInfos.bindmapFailReason = BindmapFailReason::BINDMAP_CAP_INCONSISTENT;
-    return false;
-  }
-  kernelInfos.cap = hasCap ? cap : 0;
+  kernelInfos.cap = aicItor != bindMap.end() ? aicItor->second.cap : aivItor->second.cap;
   const KernelCapBits capBits = ParseKernelCapBits(kernelInfos.cap);
   kernelInfos.capBits = capBits;
   SK_LOGI(
@@ -1005,7 +990,7 @@ bool SuperKernelKernelNode::InitNode(const SuperKernelOptionsManager *opts) {
     SK_LOGI("Kernel args and device copy: nodeId=%lu%s, copiedDevArgs=%p, copiedDevArgsSize=%zu", nodeId,
             argsLog.str().c_str(), copiedDevArgs, copiedDevArgsSize);
   } else {
-    SK_LOGE("Unsupported kernel argsType when logging kernel args: nodeId=%lu, argsType=%u", nodeId,
+    SK_LOGW("Unexpected kernel argsType when logging kernel args: nodeId=%lu, argsType=%u", nodeId,
             static_cast<uint32_t>(kernelParams.argsType));
   }
 

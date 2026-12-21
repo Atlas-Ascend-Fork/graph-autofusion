@@ -1450,7 +1450,7 @@ const SuperKernelScopeInfo *ScopeDeadlockDetector::CheckParallelScopeResources(
   std::function<bool(size_t)> check = [&](size_t index) {
     if (index == candidates.size()) {
       if (selected.size() >= 2) {
-        SK_LOGI("[ParallelResource] Checking scope combination: %s", FormatScopeIds(selected).c_str());
+        SK_LOGD("[ParallelResource] Checking scope combination: %s", FormatScopeIds(selected).c_str());
       }
       return CheckSelectedScopeResourceBranches(selected, ranges, riskWaitId, riskScope, conflictInfo);
     }
@@ -1484,7 +1484,7 @@ const SuperKernelScopeInfo *ScopeDeadlockDetector::CheckParallelScopeResources(
     const auto previousDemand = selectedDemand;
     selectedDemand = {candidateCube, candidateVec};
     selected.push_back(candidate);
-    SK_LOGI("[ParallelResource] Add scope %u to combination %s: cube=%lu, vec=%lu", candidate->GetScopeId(),
+    SK_LOGD("[ParallelResource] Add scope %u to combination %s: cube=%lu, vec=%lu", candidate->GetScopeId(),
             FormatScopeIds(selected).c_str(), candidateCube, candidateVec);
     const bool safe = check(index + 1);
     selected.pop_back();

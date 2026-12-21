@@ -439,7 +439,7 @@ void PrintNodeIdsInBatches(const std::vector<uint64_t> &nodeIds, const char *pre
     size_t estimatedLen = linePrefix.length() + currentBatch.length() + nodeIdStr.length() + suffix.length();
 
     if (estimatedLen > MAX_LINE_LEN && !currentBatch.empty()) {
-      SK_LOGI("%s%s%s", linePrefix.c_str(), currentBatch.c_str(), suffix.c_str());
+      SK_LOGD("%s%s%s", linePrefix.c_str(), currentBatch.c_str(), suffix.c_str());
       currentBatch.clear();
       linePrefix = "    continued: ";
     }
@@ -447,7 +447,7 @@ void PrintNodeIdsInBatches(const std::vector<uint64_t> &nodeIds, const char *pre
   }
 
   if (!currentBatch.empty()) {
-    SK_LOGI("%s%s%s", linePrefix.c_str(), currentBatch.c_str(), suffix.c_str());
+    SK_LOGD("%s%s%s", linePrefix.c_str(), currentBatch.c_str(), suffix.c_str());
   }
 }
 
@@ -702,10 +702,10 @@ void PrintFusedScopes(const SuperKernelGraph &graph, const std::vector<SuperKern
 
 void PrintOriginalScopes(const SuperKernelGraph &graph) {
   const auto &originalScopeInfos = graph.GetOriginalScopeInfos();
-  SK_LOGI("original scopes before fusion:");
+  SK_LOGD("original scopes before fusion:");
   for (const auto &origScope : originalScopeInfos) {
     std::string scopeNames = ScopeSplitPass::GetScopeNamesFromBitFlags(origScope.GetScopeBitFlags(), graph);
-    SK_LOGI("  scopeId=%u, scopeFlags=%s, scopeNames=[%s], totalNodes=%zu", origScope.scopeId,
+    SK_LOGD("  scopeId=%u, scopeFlags=%s, scopeNames=[%s], totalNodes=%zu", origScope.scopeId,
             graph.BitsetToString(origScope.GetScopeBitFlags()).c_str(), scopeNames.c_str(), origScope.nodeIds.size());
     PrintNodeIdsInBatches(origScope.nodeIds);
   }

@@ -6,6 +6,8 @@
 
 按 PID、模型和时间关联同一次运行，比较原始 scope、最终融合节点和更新后的图。优先检查 `sk_fusion_fail_reasons.log`、`sk_scope_split.log`、`sk_fused_nodes.log`，必要时结合 `super_kernel.log`、图 JSON 和 task queue。文件名及字段大小写可能随版本变化；找不到固定名称时，在当前产物中搜索 `breakReason`、`triggerNode`、`syncAllNodes` 等字段。
 
+查看原始 scope 明细时，设置 `ASCEND_OP_COMPILE_SAVE_KERNEL_META=1` 并读取 `sk_meta` 下的 `sk_fusion_fail_reasons.log`。若只采集 plog，需开启 DEBUG。
+
 区分以下情况：
 
 - 节点不可融合：检查具体节点的绑定解析、`isFusible` 和失败原因。
