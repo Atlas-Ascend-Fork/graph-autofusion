@@ -155,7 +155,7 @@ PKG_DIR="/mnt/workspace/env/torch_npu_pkg"
 根据版本、日期和 Python 版本生成下载地址：
 
 ```bash
-URL="https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/pta/Daily/v${TORCH_NPU_VERSION}/${DATE}.2/pytorch_v${TORCH_NPU_VERSION}_${PY_TAG}.tar.gz"
+URL="https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/pta/Daily/v${TORCH_NPU_VERSION}/${DATE}.1/pytorch_v${TORCH_NPU_VERSION}_${PY_TAG}.tar.gz"
 ```
 
 检查当天 Daily 包是否存在：

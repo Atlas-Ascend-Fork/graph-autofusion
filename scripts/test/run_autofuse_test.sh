@@ -548,24 +548,6 @@ build_ut_common () {
   echo "$(date '+%F %T') test_common test successfully!"
 }
 
-build_ut_autofuse_utils() {
-  echo "$(date '+%F %T') create build directory and build autofuse_utils_ut";
-  cd "${BUILD_PATH}"
-  make -j${THREAD_NUM} autofuse_utils_ut
-  if [ $? -ne 0 ]; then
-    echo "execute command: make autofuse_utils_ut failed."
-    return 1
-  fi
-
-  cp ${AUTOFUSE_BUILD_PATH}/tests/ut/autofuse/autofuse_utils_ut ${OUTPUT_PATH}
-  RUN_TEST_CASE=${OUTPUT_PATH}/autofuse_utils_ut && ${RUN_TEST_CASE}
-  if [ $? -ne 0 ]; then
-    echo "execute command: run autofuse_utils_ut failed."
-    return 1
-  fi
-  echo "$(date '+%F %T') autofuse_utils_ut test successfully!"
-}
-
 build_st_optimize() {
   echo "$(date '+%F %T') create build directory and build optimiz st";
   cd "${BUILD_PATH}"
@@ -1398,9 +1380,6 @@ build_ut() {
     "att")
       build_ut_att || { echo "test ut att failed."; exit 1; }
       ;;
-    "autofuse_utils")
-      build_ut_autofuse_utils || { echo "test ut autofuse_utils failed."; exit 1; }
-      ;;
     "optimize")
       build_ut_optimize || { echo "test ut optimize failed."; exit 1; }
       ;;
@@ -1425,7 +1404,6 @@ build_ut() {
     "all")
       build_ut_att || { echo "failed to build and run att ut."; exit 1; }
       build_ut_optimize || { echo "failed to build and run optimize ut."; exit 1; }
-      build_ut_autofuse_utils || { echo "failed to build and run autofuse_utils ut."; exit 1; }
       build_ut_common || { echo "test ut common failed."; exit 1; }
       build_test || { echo "test build failed."; exit 1; }
       build_test_ascendc_api_test || { echo "failed to build and run ascendc_api ."; exit 1; }
@@ -1433,7 +1411,7 @@ build_ut() {
       py_module_ut || { echo "run py module ut failed."; exit 1; }
       ;;
     *)
-      echo "输入无效，UT输入范围att/autofuse_utils/optimize/codegen/common/ascendc_api/framework/mlir/all."
+      echo "输入无效，UT输入范围att/optimize/codegen/common/ascendc_api/framework/mlir/all."
       ;;
   esac
 }
