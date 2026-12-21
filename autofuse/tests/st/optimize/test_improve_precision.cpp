@@ -376,7 +376,7 @@ TEST_F(TestImprovePrecisionST, PreProcessEntryPoint_Succeeds) {
 }
 
 namespace {
-AscGraph BuildMatMulReluCastGraph(bool return_matmul, DataType dtype = DT_FLOAT16) {
+AscGraph BuildMatMulReluCastGraph(bool return_matmul, DataType dtype = DT_FLOAT16, bool serial_relu = false) {
   auto builder = AscGraphBuilder("st_matmul_relu_cast");
   const std::vector<Expression> shape{Symbol(128), Symbol(128)};
   const std::vector<Expression> strides{Symbol(128), Symbol(1)};
@@ -387,8 +387,11 @@ AscGraph BuildMatMulReluCastGraph(bool return_matmul, DataType dtype = DT_FLOAT1
       .Load("load_b", "b", shape, strides)
       .Op<MatMul>("matmul", {"load_a", "load_b"}, shape, strides, dtype)
       .Cast("widen", "matmul", DT_FLOAT)
-      .Op<Relu>("relu", {"widen"}, shape, strides, DT_FLOAT)
-      .Cast("narrow", "relu", dtype)
+      .Op<Relu>("relu", {"widen"}, shape, strides, DT_FLOAT);
+  if (serial_relu) {
+    builder.Op<Relu>("relu2", {"relu"}, shape, strides, DT_FLOAT);
+  }
+  builder.Cast("narrow", serial_relu ? "relu2" : "relu", dtype)
       .Store("store_relu", "narrow", shape, strides, Symbol(0))
       .Output("output_relu", "store_relu", 0, dtype);
   if (return_matmul) {
@@ -427,6 +430,19 @@ TEST_F(TestImprovePrecisionST, MatMulRelu_KeepsVectorFallbackCasts) {
     ASSERT_TRUE(af::AttrUtils::GetBool(matmul->GetOpDesc(), kInductorFixpipeReluAttr, fixpipe));
     EXPECT_TRUE(fixpipe);
   }
+}
+
+TEST_F(TestImprovePrecisionST, MatMulSerialRelu_MarksFixpipeAndKeepsVectorFallback) {
+  auto graph = BuildMatMulReluCastGraph(false, DT_FLOAT16, true);
+  ASSERT_EQ(PreProcess::Run(graph), af::SUCCESS);
+
+  const auto matmul = graph.FindNode("matmul");
+  ASSERT_NE(matmul, nullptr);
+  bool fixpipe = false;
+  ASSERT_TRUE(af::AttrUtils::GetBool(matmul->GetOpDesc(), kInductorFixpipeReluAttr, fixpipe));
+  EXPECT_TRUE(fixpipe);
+  EXPECT_EQ(CountNodesByType(graph, Relu::Type), 2U);
+  EXPECT_EQ(CountNodesByType(graph, Cast::Type), 2U);
 }
 
 TEST_F(TestImprovePrecisionST, MatMulRelu_KeepsUnactivatedMatMulOutput) {
