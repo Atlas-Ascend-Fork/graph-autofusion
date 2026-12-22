@@ -4790,6 +4790,141 @@ TEST_F(TestOptimizerV2, LoadAlignmentInferFunc_multiple_axis_discontine) {
   EXPECT_EQ(load_to_nddma_graph_num, 2UL);
 }
 
+namespace {
+// 构造一路尾部带长度1、步长0轴的跨步读取: 行间距为s1*2(规则的步长2序列), 行内步长2
+void AddTrailingSingletonStrideLoad(af::AscGraph &graph, const char *data_name, const uint32_t input_index, Load &load,
+                                    const std::vector<af::AxisId> &axes, const af::Expression &s0,
+                                    const af::Expression &s1) {
+  Data data(data_name, graph);
+  data.y.dtype = af::DT_FLOAT;
+  data.ir_attr.SetIndex(input_index);
+
+  load.attr.sched.axis = axes;
+  load.x = data.y;
+  *load.y.axis = axes;
+  load.y.dtype = af::DT_FLOAT;
+  *load.y.repeats = {s0, s1, One};
+  *load.y.strides = {s1 * af::Symbol(2), af::Symbol(2), Zero};
+}
+
+void BuildSliceConcatTrailingSingletonGraph(af::AscGraph &graph) {
+  auto s0 = graph.CreateSizeVar(128);
+  auto s1 = graph.CreateSizeVar(32);
+  auto s2 = graph.CreateSizeVar(2);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  const std::vector<af::AxisId> axes = {z0.id, z1.id, z2.id};
+
+  Load load0("load0");
+  AddTrailingSingletonStrideLoad(graph, "data0", 0U, load0, axes, s0, s1);
+  Load load1("load1");
+  AddTrailingSingletonStrideLoad(graph, "data1", 1U, load1, axes, s0, s1);
+
+  // 沿尾轴z2拼接, 输出交错排列
+  af::ascir_op::Concat concat_op("concat");
+  concat_op.attr.sched.axis = axes;
+  concat_op.x = {load0.y, load1.y};
+  concat_op.y.dtype = af::DT_FLOAT;
+  *concat_op.y.axis = axes;
+  *concat_op.y.repeats = {s0, s1, s2};
+  *concat_op.y.strides = {s1 * s2, s2, One};
+
+  Store store_op("store");
+  store_op.attr.sched.axis = axes;
+  store_op.x = concat_op.y;
+  *store_op.y.axis = axes;
+  store_op.y.dtype = af::DT_FLOAT;
+  *store_op.y.repeats = {s0, s1, s2};
+  *store_op.y.strides = {s1 * s2, s2, One};
+
+  Output output_op("output");
+  output_op.x = store_op.y;
+  output_op.y.dtype = af::DT_FLOAT;
+  output_op.ir_attr.SetIndex(0);
+}
+}  // namespace
+
+// 跨步读取尾部带有长度为1、步长为0的轴(由concat/unsqueeze引入)时, IsTailAxisTranspose会将其误判为尾轴转置;
+// 修复后仅用IsTailAxisTransposeV2判定, 行内步长为2不连续, 两路读取均应转为Nddma
+TEST_F(TestOptimizerV2, SliceLoadWithTrailingSingletonAxisConvertsToNddma) {
+  af::AscGraph graph("slice_concat_trailing_singleton");
+  BuildSliceConcatTrailingSingletonGraph(graph);
+
+  ::ascir::FusedScheduledResult fused_scheduled_result;
+  EXPECT_EQ(optimizer.Optimize(graph, fused_scheduled_result), af::SUCCESS);
+  ASSERT_EQ(fused_scheduled_result.node_idx_to_scheduled_results.size(), 1UL);
+  // NddmaTemplate生成的图名形如<name>_nddma_S<x>G<y>C<z>, 需排除LoadToNddmaTemplate生成的load_to_nddma图
+  size_t slice_nddma_graph_num = 0UL;
+  for (const auto &schedule_group : fused_scheduled_result.node_idx_to_scheduled_results[0][0].schedule_groups) {
+    for (auto &impl_graph : schedule_group.impl_graphs) {
+      const std::string name = impl_graph.GetName();
+      if (name.find("_nddma") == std::string::npos || name.find("load_to_nddma") != std::string::npos) {
+        continue;
+      }
+      ++slice_nddma_graph_num;
+      for (const char *load_name : {"load0", "load1"}) {
+        const auto load_node = impl_graph.FindNode(load_name);
+        ASSERT_NE(load_node, nullptr) << name;
+        EXPECT_EQ(load_node->GetType(), "Nddma") << name << ", " << load_name;
+      }
+    }
+  }
+  EXPECT_GT(slice_nddma_graph_num, 0UL);
+}
+
+// 真正的尾轴转置: 最后一个承载数据的向量化轴z1之后还有承载数据的轴z2(未向量化), 尾部再附加长度1、步长0的轴z3;
+// 这种读取即使尾部带有长度为1的轴也不能转为Nddma, 应保持Load
+TEST_F(TestOptimizerV2, TailAxisTransposeWithTrailingSingletonAxisKeepsLoad) {
+  af::AscGraph graph("tail_transpose_trailing_singleton");
+  auto s0 = graph.CreateSizeVar(128);
+  auto s1 = graph.CreateSizeVar(64);
+  auto s2 = graph.CreateSizeVar(16);
+  auto s3 = graph.CreateSizeVar(1);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  auto z3 = graph.CreateAxis("z3", s3);
+
+  Data data0("data0", graph);
+  data0.y.dtype = af::DT_FLOAT;
+  data0.ir_attr.SetIndex(0);
+
+  Load load0("load0");
+  load0.attr.sched.axis = {z0.id, z1.id, z2.id, z3.id};
+  load0.x = data0.y;
+  *load0.y.axis = {z0.id, z1.id, z2.id, z3.id};
+  load0.y.dtype = af::DT_FLOAT;
+  *load0.y.repeats = {s0, s1, s2, One};
+  *load0.y.strides = {s1 * s2, s2, One, Zero};
+  // 最内层数据轴z2未向量化
+  *load0.y.vectorized_axis = {z0.id, z1.id, z3.id};
+  *load0.y.vectorized_strides = {s1 * s2, s2, Zero};
+
+  Store store_op("store");
+  store_op.attr.sched.axis = {z0.id, z1.id, z2.id, z3.id};
+  store_op.x = load0.y;
+  *store_op.y.axis = {z0.id, z1.id, z2.id, z3.id};
+  store_op.y.dtype = af::DT_FLOAT;
+  *store_op.y.repeats = {s0, s1, s2, One};
+  *store_op.y.strides = {s1 * s2, s2, One, Zero};
+
+  Output output_op("output");
+  output_op.x = store_op.y;
+  output_op.y.dtype = af::DT_FLOAT;
+  output_op.ir_attr.SetIndex(0);
+
+  const auto load_node = graph.FindNode("load0");
+  ASSERT_NE(load_node, nullptr);
+  // 前置条件: 确认该读取是IsTailAxisTransposeV2判定的尾轴转置
+  EXPECT_TRUE(IsTailAxisTransposeV2(load_node));
+
+  bool is_nddma_generated = false;
+  EXPECT_EQ(NddmaTemplate::ProcessSliceToNddma(load_node, is_nddma_generated, graph), af::SUCCESS);
+  EXPECT_FALSE(is_nddma_generated);
+  EXPECT_EQ(load_node->GetType(), "Load");
+}
+
 TEST_F(TestOptimizerV2, JustMutmul) {
   af::AscGraph graph("mutmul");
 
