@@ -59,6 +59,86 @@ TEST(CalibratedNddmaModelV2, DenseInt64NddmaMatchesHoldoutAndRejectsOtherLayouts
   }
   EXPECT_TRUE(found_guard);
 }
+
+TEST(CalibratedNddmaModelV2, Fp32DenseWideLowCoreMatchesHoldoutAndRejectsOtherLayouts) {
+  NddmaDescriptorInfo descriptor;
+  descriptor.output_dims = {CreateExpr(21), CreateExpr(1024)};
+  descriptor.input_strides = {CreateExpr(1024), CreateExpr(1)};
+  descriptor.output_strides = {CreateExpr(1024), CreateExpr(1)};
+  descriptor.vectorized_axis = {0, 1};
+  const char *model = "NDDMA_ND_MULTICORE_DENSE_WIDE_LOW_CORE_FP32_V1";
+  NddmaModelResult result;
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(4), result), af::SUCCESS);
+  ASSERT_TRUE(result.selected);
+  EXPECT_EQ(result.model_name, model);
+  constexpr double kKnownCycles = 86016.0 * 0.04402794363155419;
+  EXPECT_NEAR(GetNddmaConstCycles(result.cycles), kKnownCycles, 0.1);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(5), result), af::SUCCESS);
+  EXPECT_EQ(result.model_name, model);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(6), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, model);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "int32", CreateExpr(4), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, model);
+  descriptor.output_dims[0] = CreateExpr(25);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(4), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, model);
+  descriptor.output_dims[0] = CreateExpr(21);
+  descriptor.output_strides[0] = CreateExpr(1032);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(4), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, model);
+  descriptor.output_strides[0] = CreateExpr(1024);
+  descriptor.input_strides[0] = CreateExpr(1028);
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", CreateExpr(4), result), af::SUCCESS);
+  EXPECT_NE(result.model_name, model);
+  descriptor.input_strides[0] = CreateExpr(1024);
+}
+
+TEST(CalibratedNddmaModelV2, Fp32DenseWideLowCoreSymbolicGuardMatchesConcreteDomain) {
+  NddmaDescriptorInfo descriptor;
+  const auto rows = CreateExpr("dense_wide_rows");
+  const auto width = CreateExpr("dense_wide_width");
+  const auto source_pitch = CreateExpr("dense_wide_source_pitch");
+  const auto cores = CreateExpr("block_dim");
+  descriptor.output_dims = {rows, width};
+  descriptor.input_strides = {source_pitch, CreateExpr(1)};
+  descriptor.output_strides = {width, CreateExpr(1)};
+  descriptor.vectorized_axis = {0, 1};
+  NddmaModelResult result;
+  ASSERT_EQ(EvaluateNddmaModel(descriptor, "float32", cores, result), af::SUCCESS);
+  ASSERT_TRUE(result.selected);
+  bool found_guard = false;
+  for (const auto &entry : result.ternary_ops) {
+    if (std::string(entry.first.Str().get()).find("nddma_fp32_dense_wide_low_core") == std::string::npos) {
+      continue;
+    }
+    found_guard = true;
+    const auto guard = entry.second.DeepCopyIfCase();
+    struct Point {
+      int32_t rows;
+      int32_t width;
+      int32_t pitch;
+      int32_t cores;
+      bool inside;
+    };
+    const std::vector<Point> points = {
+        {21, 1024, 1024, 4, true},  {5, 4096, 4096, 5, true},   {24, 1280, 1280, 4, true},  {21, 1024, 1024, 3, false},
+        {21, 1024, 1024, 6, false}, {4, 1024, 1024, 4, false},  {25, 1024, 1024, 4, false}, {21, 1024, 2048, 4, false},
+        {21, 1028, 1028, 4, false}, {21, 1025, 1025, 4, false},
+    };
+    for (const auto &point : points) {
+      auto violation = guard->GetCondLeft().Replace({{rows, CreateExpr(point.rows)},
+                                                     {width, CreateExpr(point.width)},
+                                                     {source_pitch, CreateExpr(point.pitch)},
+                                                     {cores, CreateExpr(point.cores)}});
+      violation.Simplify();
+      int64_t value = 0;
+      ASSERT_TRUE(violation.GetConstValue(value));
+      EXPECT_EQ(value == 0, point.inside);
+    }
+  }
+  EXPECT_TRUE(found_guard);
+}
+
 TEST(CalibratedNddmaModelV2, SparseNg2SymbolicDomainMatchesConcreteDescriptors) {
   const Expr tile = CreateExpr("ng2_sparse_tile");
   for (const char *dtype : {"uint8", "float16", "float32", "int64"}) {

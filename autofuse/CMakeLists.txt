@@ -286,6 +286,12 @@ target_compile_options(aihac_codegen PRIVATE
     -Werror
 )
 
+# GCC 13+ may report a false-positive array-bounds warning from inlined
+# libstdc++ cow_string.h code in this target; keep other warnings as errors.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+    target_compile_options(aihac_codegen PRIVATE -Wno-error=array-bounds)
+endif()
+
 target_link_options(aihac_codegen PRIVATE
     -rdynamic
     -Wl,-Bsymbolic

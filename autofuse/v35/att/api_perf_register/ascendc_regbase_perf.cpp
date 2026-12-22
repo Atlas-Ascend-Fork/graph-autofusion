@@ -1746,25 +1746,16 @@ af::Status AddFloat32BoolCastPerf(const Expr &repeat_time, Expr &max_latency, Ex
 */
 af::Status AddInt64BoolCastPerf(const NodeDetail &node_info, const Expr &repeat_time, Expr &max_latency,
                                 Expr &all_vf_instruct_cost) {
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kPlaceholder, kUInt32, max_latency, all_vf_instruct_cost,
-                                                   kSymOne + repeat_time * kSymFive));
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kDuplicate, kUInt32, max_latency, all_vf_instruct_cost,
-                                                   kSymFour + repeat_time * (kSymTwo + kSymFive)));
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kInterleave, kUInt32, max_latency, all_vf_instruct_cost,
-                                                   kSymTwo + repeat_time * kSymTwo));
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kDeInterleave, kUInt32, max_latency, all_vf_instruct_cost,
-                                                   repeat_time * kSymFive));
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kMaskPack, kUInt8, max_latency, all_vf_instruct_cost,
-                                                   kSymTwo + repeat_time * kSymThree));
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kMaskUnPack, kUInt8, max_latency, all_vf_instruct_cost,
-                                                   kSymOne + repeat_time * kSymTwo));
-  GE_ASSERT_SUCCESS(
-      VfPerfUtils::AddVfInstructPerf(kUpdateMask, kInt32, max_latency, all_vf_instruct_cost, repeat_time * kSymTwo));
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kEq, kUInt32, max_latency, all_vf_instruct_cost, repeat_time));
-  const std::string high_dtype = node_info.input_dtype[0] == kInt64 ? kInt32 : kUInt32;
-  GE_ASSERT_SUCCESS(VfPerfUtils::AddVfInstructPerf(kEq, high_dtype, max_latency, all_vf_instruct_cost, repeat_time));
-  GE_ASSERT_SUCCESS(
-      VfPerfUtils::AddVfInstructPerf(kSelect, kUInt32, max_latency, all_vf_instruct_cost, repeat_time * kSymTwo));
+  (void)node_info;
+  // Production CastExtendInt64Bool uses the specialized b64 loop: two UpdateMask,
+  // one Compare/Select/Pack and a packed DataCopy store per repeat. Its measured
+  // VEC cost is kCyclesPerRepeat * repeat_time + kCallOverhead per call.
+  constexpr double kCyclesPerRepeat = 14.908384310;
+  constexpr double kCallOverhead = 78.530374338;
+  const Expr target = CreateExpr(kCyclesPerRepeat) * repeat_time + CreateExpr(kCallOverhead);
+  // Preserve the caller's VF head and any data-copy latency while replacing the
+  // former expanded-b64 estimate with the measured total API cost.
+  all_vf_instruct_cost = target - VfPerfUtils::GetVFHeadCost() - max_latency;
   return af::SUCCESS;
 }
 

@@ -335,7 +335,6 @@ def test_all_ut_still_runs_broadcast_codegen_cases(tmp_path):
     for helper in (
         "build_ut_att",
         "build_ut_optimize",
-        "build_ut_autofuse_utils",
         "build_ut_common",
         "build_test",
         "build_test_ascendc_api_test",

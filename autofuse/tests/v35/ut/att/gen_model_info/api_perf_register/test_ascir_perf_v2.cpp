@@ -468,8 +468,12 @@ TEST_F(UTestAscirPerfV2, CastUint32ToBoolPerfExpr) {
   EXPECT_EQ(GetCastV2PerfExpr(kUInt32, kBool), "(((4 * cast_repeat_time) + 30) * cast_call_count)");
 }
 
+TEST_F(UTestAscirPerfV2, CastInt64ToBoolPerfExpr) {
+  EXPECT_EQ(GetCastV2PerfExpr(kInt64, kBool), "(((14.90838431 * cast_repeat_time) + 78.530374338) * cast_call_count)");
+}
+
 TEST_F(UTestAscirPerfV2, CastUint64ToBoolPerfExpr) {
-  EXPECT_EQ(GetCastV2PerfExpr(kUInt64, kBool), "(((26 * cast_repeat_time) + 37) * cast_call_count)");
+  EXPECT_EQ(GetCastV2PerfExpr(kUInt64, kBool), "(((14.90838431 * cast_repeat_time) + 78.530374338) * cast_call_count)");
 }
 
 TEST_F(UTestAscirPerfV2, CastInt32ToUint8PerfExpr) {

@@ -83,7 +83,7 @@ bool MatchReluEpilogue(const AscNodePtr &cube, size_t cast_count) {
     if (!IsReluEpilogueNode(cube, node)) {
       return false;
     }
-    if (type == Relu::Type && !has_relu && dtype == current_dtype) {
+    if (type == Relu::Type && dtype == current_dtype) {
       has_relu = true;
     } else if (type == Cast::Type && cast_count > 0U) {
       if (!IsReluEpilogueCast(current_dtype, dtype, cube_dtype, has_relu)) {

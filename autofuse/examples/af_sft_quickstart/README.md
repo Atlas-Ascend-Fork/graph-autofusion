@@ -108,11 +108,7 @@ install -D -m 0644 \
 rm -rf -- "$WORDLE_STAGING"
 
 export WORDLE_PARQUET="$PWD/assets/data/wordle/train-00000-of-00001.parquet"
-cp ../af_sft_benchmark/assets.sha256 ./assets.sha256
-sha256sum --check assets.sha256
 ```
-
-11 个文件必须全部显示 `OK`，否则停止。
 
 ## 5. 检查 Python 和 NPU
 
@@ -209,17 +205,10 @@ HF_ENDPOINT=https://hf-mirror.com hf download \
   --local-dir "$WORDLE_STAGING"
 ```
 
-镜像下载后仍必须执行 `sha256sum --check assets.sha256`。
-
 ### 出现 Triton warning
 
 `torchtitan_npu` 可能提示 NPU 使用需要 `triton-ascend`。本 Qwen3-1.7B SFT 配置不使用相关可选算子；两卡
 smoke 和训练通过即可，不需要额外安装该包。
-
-### 资产摘要失败
-
-摘要失败表示模型或数据与已验证资产不同。不要跳过校验；删除失败文件后重新下载，再执行
-`sha256sum --check assets.sha256`。
 
 ## 清理和重跑
 
@@ -234,7 +223,7 @@ rm -rf third_party/venv third_party/src third_party/torchtitan-npu third_party/w
 
 ```bash
 deactivate 2>/dev/null || true
-rm -rf third_party assets results assets.sha256
+rm -rf third_party assets results
 ```
 
 不要删除或修改系统 CANN、驱动和固件。

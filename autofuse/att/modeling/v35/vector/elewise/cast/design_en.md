@@ -104,3 +104,7 @@ perf.pipe_res[PipeType::AIV_VEC] = res;
 
 where `GetVFHeadCost() = 20`. When `valid = false` or params are missing, `repeat_time` is
 derived from the total input element count and `call_count = 1`.
+
+## Measured INT64/UINT64→BOOL Calibration
+
+The production `CastExtendInt64Bool` loop has a specialized b64 implementation. Independent microbenchmark sampling (`outer=2..24`, `width=1024`, `calls=1/2/4`, 12 configurations, 5 samples each) gives a per-call VEC cost of `14.908384310·rt + 78.530374338` (max relative error 0.149%). This replaces the former expanded-b64 estimate (`26·rt + 37`) that overestimated int64/uint64 `any/all` Cast VEC cost and biased dynamic selection toward RCore. Other Cast branches remain unchanged.

@@ -210,14 +210,14 @@ const std::map<std::string, std::vector<VfInstructPerf>> &PerfParamTableV2::GetV
       {
           kMul,
           {
-              {VfInstructPerf{{kUInt16, kInt16, kUInt32, kInt32}, 5, 2}},
+              {VfInstructPerf{{kUInt16, kInt16, kUInt32, kInt32, kUInt64, kInt64}, 5, 2}},
               {VfInstructPerf{{kFloat16, kFloat32, kBfloat16}, 5, 1}},
           },
       },
       {
           kMuls,
           {
-              {VfInstructPerf{{kUInt16, kInt16, kUInt32, kInt32}, 5, 2}},
+              {VfInstructPerf{{kUInt16, kInt16, kUInt32, kInt32, kUInt64, kInt64}, 5, 2}},
               {VfInstructPerf{{kFloat16, kFloat32}, 5, 1}},
           },
       },
@@ -1037,6 +1037,19 @@ const std::string kParamV2Info = R"(
         "model_params": {
             "float32tofloat32": {"h": 894.426736348055, "a": 1.4510486519501142, "b": 1451.0486519501142,
                                  "hl": 0, "data_type_size": 4}
+        }
+    },
+    "LoadAlignedDenseWideLowCorePayload": {
+        "model_type": "LoadStoreFunc",
+        "model_params": {
+            "float32tofloat32": {"h": 0, "a": 52.880513868571825, "b": 0, "hl": 0, "data_type_size": 4}
+        }
+    },
+    "LoadAlignedDenseWideInt64Payload": {
+        "model_type": "LoadStoreFunc",
+        "model_params": {
+            "int64toint64": {"h": 14.352237925144, "a": 46.580164057773, "b": 69.694902329969,
+                             "hl": 0, "data_type_size": 8}
         }
     },
     "LoadAlignedDenseInt64Payload": {

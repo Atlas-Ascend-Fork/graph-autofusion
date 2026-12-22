@@ -43,8 +43,14 @@ inline constexpr Range kLoadDenseBulkRows{512, 2048};
 inline constexpr Range kLoadDenseBulkWidth{8, 32};
 // FP32 ordinary Pad Load with aligned wide rows and no GM/UB gap.
 inline constexpr PayloadDomain kLoadAlignedDenseWidePayload{{6, 56}, {49152, 122880}};
+// Low-core parallelism regime shares the same FP32 dense wide-row descriptor.
+inline constexpr PayloadDomain kLoadAlignedDenseWideLowCorePayload{{4, 5}, {49152, 122880}};
 inline constexpr Range kLoadDenseWideRows{5, 24};
 inline constexpr Range kLoadDenseWideWidth{1024, 4096};
+// INT64 ordinary Pad Load with aligned wide rows and no GM/UB gap.
+inline constexpr PayloadDomain kLoadAlignedDenseWideInt64Payload{{6, 56}, {49152, 122880}};
+inline constexpr Range kLoadDenseWideInt64Rows{5, 24};
+inline constexpr Range kLoadDenseWideInt64Width{512, 2048};
 // Load and NDDMA use the same packed int64 descriptor sweep with rotating GM addresses.
 // The measured domain is shared; each API has independently fitted coefficients.
 inline constexpr PayloadDomain kDenseInt64PayloadDomain{{48, 64}, {32768, 122880}};
@@ -55,6 +61,7 @@ inline constexpr int32_t kDenseInt64DmaBlockElements = 4;
 inline constexpr double kNddmaDenseInt64PayloadCycles = 0.0375777958;
 inline constexpr double kNddmaDenseInt64PayloadCoreCycles = 0.000652147507;
 inline constexpr double kNddmaDenseInt64StartupCycles = -156.353766;
+inline constexpr double kNddmaFp32DenseWideLowCoreCyclesPerByte = 0.04402794363155419;
 // FP32 aligned Normal/Compact Load with a dense UB and a wide GM row pitch.
 inline constexpr Range kLoadAlignedLargeRows{104, 184};
 inline constexpr Range kLoadAlignedLargeWidth{112, 168};

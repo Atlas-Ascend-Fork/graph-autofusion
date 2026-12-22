@@ -10,11 +10,11 @@ ATT 先核对 Codegen 描述符和 dtype size，再归一化物理轴。联合�
 | Packed rank 3 | 4 字节类型、连续批间 pitch、每批在 GM/UB 间交换平面内两轴，外轴实际大于 1、3–56 核。估值为 `177.398972 + 76.277101 * B/1024`。 |
 | Sparse rank 3 | 4 字节类型，`[W,32,2]`，W=192–256，GM pitch 65536 或 131072 元素、UB packed、40–56 核。保留带宽和启动项，将旧 stride 残差乘 0.017212331646550515。 |
 | Sparse rank 4 | 4 字节类型，W=512/1024，GM pitch 65536 元素，UB pitch 按生产描述符对齐。两个 tile 轴受 `tile1<=3`、`tile2<=4 或 tile2=8`、`tile1*tile2<=12`、`W*tile1<=2048` 限制。packed/padded 旧残差分别乘 0.016809401000806315 和 0.030215324807753154。 |
+| FP32 稠密宽行低核 | 有效 rank 2，5–24 行，行宽 1024–4096 且按 32 B 对齐，GM/UB stride 均等于行宽，49152–122880 B，4–5 个活跃核。估值为 `0.0440279436 * B`。 |
 
 B 是每核每调用 payload 字节数，C 是实际活跃核数。这里的核数界限来自各拟合域。通用的 NDDMA cacheline 补齐参数与 MTE2 的公共 head 分开计算。`NDDMA_RUNTIME_DISPATCH[match|else]` 描述生成期保留的模型分支。两侧可再包含 guard，求解时使用同一估值表达式。
 
 [用例清单](cases.csv)与[实测归档](results/pr2921-d68/report.md)保存各组已归档训练、留出、已知候选和域外对照。归一化、物理 1D、动态 packed/padded 守卫、rank 3/4 和 INT64 等价及回退用例见 `NddmaModelV2.*`。同一核数可能有不同 descriptor，不能将残差比例从表中的布局外推到其他转置。
-
 
 ## 窄连续源与长转置轴
 
@@ -34,3 +34,8 @@ UT 覆盖物理单位轴、其他 dtype、域外描述符和符号边界。
 [Direct Store 增补设计](results/direct-store-v1/design.md)在结构证据和物理描述符均命中时，
 为原 packed NG2 估值增加独立标定的读写并发成本。它不修改孤立 NDDMA 系数，不更改 Codegen 同步。
 训练、留出、适用域与当前默认验证状态见同目录 report.md。
+
+FP32 稠密宽行低核（4–5 个活跃核）沿用普通 Load 的物理描述符边界，按 payload 带宽拟合为
+`0.0440279436 * B`，域外和动态条件不满足时回退原 NDDMA 分支链。
+训练、留出、已知候选和域外对照见[用例](results/dense-wide-lowcore-v1/cases.csv)，
+域内、边界及回退由 `Fp32DenseWideLowCoreMatchesHoldoutAndRejectsOtherLayouts` 覆盖。

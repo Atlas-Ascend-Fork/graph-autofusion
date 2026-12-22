@@ -667,6 +667,52 @@ bool ApplyDenseInt64Nddma(const NddmaNormalizedDesc &desc, const Expr &block_dim
   return true;
 }
 
+// Packed FP32 dense wide-row descriptor in the low-core parallelism regime.
+// The per-call cost is bandwidth-dominated and proportional to payload bytes.
+bool ApplyFp32DenseWideLowCoreNddma(const NddmaNormalizedDesc &desc, const Expr &block_dim, Expr &high_core,
+                                    NddmaModelResult &result) {
+  using namespace dma_calibration_v2;
+  const auto &zero = af::sym::kSymbolZero;
+  const auto &one = af::sym::kSymbolOne;
+  if (desc.effective_rank != 2U || af::SymbolicUtils::StaticCheckEq(desc.input_strides[0], one) != af::TriBool::kTrue ||
+      af::SymbolicUtils::StaticCheckEq(desc.output_strides[0], one) != af::TriBool::kTrue) {
+    return false;
+  }
+  const auto &width = desc.output_dims[0];
+  const auto &rows = desc.output_dims[1];
+  const Expr bytes = rows * width * CreateExpr(kFloat32Bytes);
+  const auto &domain = kLoadAlignedDenseWideLowCorePayload;
+  Expr violation = zero;
+  for (const auto &part : {OutsideRange(rows, kLoadDenseWideRows.lower, kLoadDenseWideRows.upper),
+                           OutsideRange(width, kLoadDenseWideWidth.lower, kLoadDenseWideWidth.upper),
+                           OutsideRange(bytes, domain.bytes.lower, domain.bytes.upper),
+                           OutsideRange(block_dim, domain.cores.lower, domain.cores.upper),
+                           AbsExpr(af::sym::Mod(width, CreateExpr(kAlignedRowElements))),
+                           AbsExpr(desc.input_strides[1] - width), AbsExpr(desc.output_strides[1] - width)}) {
+    if (af::SymbolicUtils::StaticCheckGt(part, zero) == af::TriBool::kTrue) {
+      return false;
+    }
+    violation = violation + part;
+  }
+  const auto supported = af::SymbolicUtils::StaticCheckEq(violation, zero);
+  if (supported == af::TriBool::kFalse) {
+    return false;
+  }
+  const Expr fitted = bytes * CreateExpr(kNddmaFp32DenseWideLowCoreCyclesPerByte);
+  if (supported == af::TriBool::kTrue) {
+    high_core = fitted;
+    return true;
+  }
+  Expr guarded;
+  GetPerfVar("nddma_fp32_dense_wide_low_core", guarded, result.ternary_ops);
+  TernaryOp guard(CondType::K_EQ, violation, zero, std::make_shared<IfCase>(fitted),
+                  std::make_shared<IfCase>(high_core));
+  guard.SetVariable(guarded);
+  result.ternary_ops[guarded] = std::move(guard);
+  high_core = guarded;
+  return true;
+}
+
 bool ApplyFp32UnitBroadcastRowCost(const NddmaNormalizedDesc &desc, const Expr &block_dim, Expr &high_core,
                                    NddmaModelResult &result) {
   const auto &one = af::sym::kSymbolOne;
@@ -1942,6 +1988,8 @@ af::Status EvaluateNddmaModel(const NddmaDescriptorInfo &descriptor, const std::
     }
   }
   if (dtype == "float32") {
+    (void)track_fit("NDDMA_ND_MULTICORE_DENSE_WIDE_LOW_CORE_FP32_V1",
+                    [&] { return ApplyFp32DenseWideLowCoreNddma(normalized, block_dim, high_core, result); });
     (void)track_fit("NDDMA_ND_UNIT_BROADCAST_ROW_FP32_V1",
                     [&] { return ApplyFp32UnitBroadcastRowCost(normalized, block_dim, high_core, result); });
     (void)track_fit("NDDMA_ND_MULTICORE_SMALL_DENSE_PADDED_FP32_V1", [&] {

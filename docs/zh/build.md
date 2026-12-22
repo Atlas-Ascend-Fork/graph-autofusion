@@ -141,6 +141,7 @@ git clone https://gitcode.com/cann/graph-autofusion.git
   > - 如需切换到 gcc15/gcc16，请在编译前显式设置 `CC/CXX`，例如 `export CC=gcc-15 CXX=g++-15`。
   > - 也可以设置 `GCC_VERSION=15` 或 `GCC_VERSION=16`，由脚本生成对应的编译器命令。注意：`GCC_VERSION` 仅对测试脚本（如 `scripts/test/run_autofuse_test.sh`）和 CI 构建生效，`build.sh --pkg` 主构建不读取该变量，主构建切换编译器请显式设置 `CC/CXX`。
   > - 切换编译器后请清理 `build/` 再重新配置，避免 CMake 缓存沿用旧编译器。
+  > - gcc 13 及以上版本编译 `aihac_codegen` 时，libstdc++ 内联代码可能触发 `-Warray-bounds` 误报；项目已为该目标添加 `-Wno-error=array-bounds` 白名单。若自行覆盖编译选项后仍遇到该报错，请保留该选项并重新执行 CMake 配置。
 
 - lcov（含 genhtml），4.5 节的 UT 验证和覆盖率验证需要
 

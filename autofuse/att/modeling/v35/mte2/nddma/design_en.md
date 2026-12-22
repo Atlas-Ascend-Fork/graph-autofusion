@@ -14,6 +14,7 @@ proven applicable keep their original estimate paths.
 | Packed rank 3 | 4-byte types, contiguous batch-to-batch pitch, each batch swaps the two in-plane axes between GM and UB, actual outer extent > 1, 3-56 cores. Estimate: `177.398972 + 76.277101 * B/1024`. |
 | Sparse rank 3 | 4-byte types, `[W,32,2]`, W=192-256, GM pitch 65536 or 131072 elements, UB packed, 40-56 cores. Keeps the bandwidth and startup terms and scales the old stride residual by 0.017212331646550515. |
 | Sparse rank 4 | 4-byte types, W=512/1024, GM pitch 65536 elements, UB pitch aligned to the production descriptor. The two tile axes are bounded by `tile1<=3`, `tile2<=4 or tile2=8`, `tile1*tile2<=12`, and `W*tile1<=2048`. The packed/padded old residuals are scaled by 0.016809401000806315 and 0.030215324807753154, respectively. |
+| FP32 dense wide low-core | Effective rank 2, 5–24 rows, width 1024–4096 aligned to 32 B, GM/UB strides equal to the row width, 49152–122880 B, and 4–5 active cores. Estimate: `0.0440279436 * B`. |
 
 B is the payload bytes per core per call and C is the actual active core count. The core bounds here come from each
 fitted domain. The generic NDDMA cacheline-padding parameter is computed separately from the MTE2 shared head.
@@ -39,3 +40,11 @@ in dispatch. The active core count C is still provided by the current candidate.
 The correction targets the underestimated default narrow-read candidates 0120, 0134, and 0166. The sampled core
 counts are 24/32/40/48/56; real-device acceptance at higher core counts still requires the corresponding environment.
 UT covers the physical unit axis, other dtypes, out-of-domain descriptors, and symbolic boundaries.
+
+## FP32 Dense Wide Low-Core NDDMA
+
+FP32 dense wide-row descriptors (4–5 active cores) share the physical descriptor boundary of normal Load and are
+fitted as payload bandwidth `0.0440279436 * B`. Out-of-domain descriptors and unresolved dynamic conditions fall back
+to the original NDDMA branch chain. Training, holdout, known-candidate, and out-of-domain controls are in
+[the cases](results/dense-wide-lowcore-v1/cases.csv), and in-domain, boundary, and fallback cases are covered by
+`Fp32DenseWideLowCoreMatchesHoldoutAndRejectsOtherLayouts`.

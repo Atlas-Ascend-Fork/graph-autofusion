@@ -116,6 +116,74 @@ stages:
         with:
           check_type: 'md_check'
           image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
+      JOB_api_spec_check:
+        permissions:
+          repository: read
+          id-token: write
+        name: CodeCheck_api_spec_check
+        steps:
+          -
+            name: Checkout
+            identifier: process_checkout
+            uses: checkout
+            with:
+              ref: ${{ atomgit.event.pull_request.merge_commit_sha }}
+              allow-unsafe-pr-checkout: true
+          -
+            name: oidc_auth
+            uses: huaweicloud-oidc-auth
+            with:
+              audience: ${{ secrets.audience }}
+              agency_urn: ${{ secrets.agency_urn }}
+              provider_urn: ${{ secrets.provider_urn }}
+              region: cn-north-4
+              duration: 3600
+          -
+            name: base_checkout
+            identifier: base_checkout
+            uses: checkout
+            with:
+              ref: ${{ env.TARGET_BRANCH }}
+              path: base_branch
+          -
+            name: prepare
+            run: mkdir -p /tmp/api_spec_check
+          -
+            name: download
+            uses: obs-download
+            with:
+              endpoint: "https://obs.cn-north-4.myhuaweicloud.com"
+              bucket: "ascend-ci"
+              key: |
+                ${{ env.obs_path }}/pr_filelist_mod.txt
+                ${{ env.obs_path }}/update_file_detail.txt
+                ${{ env.obs_path }}/api_spec_check.py
+              path: /tmp/api_spec_check
+          -
+            name: api_spec_check
+            identifier: api_spec_check
+            run: |
+              test -d "${{ steps.base_checkout.outputs.path }}" || { echo "::error::目标分支 ${{ env.TARGET_BRANCH }} 检出失败, 4.1 头文件自包含检查需要它作为基线"; exit 1; }
+              python3 -I /tmp/api_spec_check/api_spec_check.py \
+                --repo-root ${{ steps.process_checkout.outputs.path }} \
+                --base-dir ${{ steps.base_checkout.outputs.path }} \
+                --repo-name graph-autofusion \
+                --diff-file /tmp/api_spec_check/update_file_detail.txt \
+                --mod-file /tmp/api_spec_check/pr_filelist_mod.txt \
+                --json /tmp/api_spec_check/ApiSpecCheck_${{ env.MERGE_ID }}.json
+          -
+            name: upload
+            if: ${{ always() }}
+            uses: obs-upload
+            with:
+              endpoint: "https://obs.cn-north-4.myhuaweicloud.com"
+              bucket: "ascend-ci"
+              artifact-path: "/tmp/api_spec_check/ApiSpecCheck_*.json"
+              object-prefix: ${{ env.obs_path }}/
+        if: "${{ default() }}"
+        runs-on: ['self-hosted', 'arch=x64', 'spec=small']
+        container:
+          image: swr.cn-north-4.myhuaweicloud.com/ci_cann/${{ jobs.JOB_image.outputs.codecheck }}
     pre:
     - type: auto
     fail-fast: false

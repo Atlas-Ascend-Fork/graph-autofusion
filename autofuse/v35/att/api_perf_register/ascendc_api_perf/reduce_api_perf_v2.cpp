@@ -25,9 +25,21 @@ namespace ascendcapi_v2 {
 namespace {
 constexpr int64_t kOneStride = 32768;
 constexpr int64_t kVectorBlockBytes = 256;
+constexpr int64_t kDmaAlignmentBytes = 32;
 constexpr int64_t kB64RegTraitNumTwoElements = 64;
+constexpr uint32_t kB64FoldElements = static_cast<uint32_t>(kB64RegTraitNumTwoElements);
 constexpr int64_t kReduceVfHeadCost = 64;
 constexpr uint32_t kReduceMaxMainRPower = 15U;
+constexpr int64_t kInt64ElementBytes = 8;
+// A physical vector block is 256 B, i.e. 32 int64 lanes.
+constexpr int64_t kInt64VectorLanes = kVectorBlockBytes / kInt64ElementBytes;
+// ReduceProdARLessThanVLVF adds one fold round for dtypes up to 2 bytes and one more up to 1 byte.
+constexpr int64_t kOneByteDtypeSize = 1;
+constexpr int64_t kTwoByteDtypeSize = 2;
+constexpr int64_t kProdArLessThanVlSingleElementDim = 1;
+constexpr uint32_t kProdArLessThanVlBaseFoldCount = 1U;
+constexpr uint32_t kProdArAlignedGroupCount = 1U;
+constexpr uint32_t kProdArUnalignedGroupCount = 2U;
 // ReduceRAImpl uses a 16-bit stride; wider inner axes take the concat path.
 constexpr int64_t kMaxNormalRaStride = std::numeric_limits<uint16_t>::max();
 
@@ -227,7 +239,7 @@ Expr GetVectorBlockEle(const std::string &dtype) {
 }
 
 Expr MakeAlignKey(const Expr &last, const Expr &dtype_size, bool treat_one_as_aligned) {
-  Expr mod_result = af::sym::Mod(last * dtype_size, CreateExpr(32));
+  Expr mod_result = af::sym::Mod(last * dtype_size, CreateExpr(kDmaAlignmentBytes));
   return treat_one_as_aligned ? mod_result * (last - CreateExpr(1)) : mod_result;
 }
 
@@ -495,8 +507,9 @@ Expr MakeBoolExpr(bool value) {
 }
 
 uint32_t CalculateMainRConst(uint32_t dim_r) {
+  const uint32_t max_main_r = 1U << kReduceMaxMainRPower;
   uint32_t main_r = 1U;
-  while (main_r <= (dim_r / 2U)) {
+  while (main_r < max_main_r && main_r <= (dim_r / 2U)) {
     main_r <<= 1U;
   }
   return main_r;
@@ -770,6 +783,68 @@ Expr GetArSegments(const NodeDetail &node_detail) {
              : CreateExpr(1);
 }
 
+// prod 的 AR 小 R 实现是逐行 Load + Select + 寄存器内 DeInterleave/Mul 折叠 + Store，
+// 折叠轮数与设备实现（ReduceProdARLessThanVLVF / ReduceProd<T, RegTraitNumTwo>）对齐：
+// b64 固定折叠 64 lane（6 轮）；普通类型按 ceil(log2(dimR))，2 字节及以下额外各多一轮。
+uint32_t CountNarrowDtypeExtraProdFolds(int64_t dtype_size) {
+  uint32_t extra_folds = 0U;
+  if (dtype_size <= kTwoByteDtypeSize) {
+    ++extra_folds;
+  }
+  if (dtype_size <= kOneByteDtypeSize) {
+    ++extra_folds;
+  }
+  return extra_folds;
+}
+
+uint32_t CalculateProdArLessThanVlFolds(const std::string &dtype, const Expr &dim_r, bool b64, uint32_t vl_elements) {
+  if (b64) {
+    return CalculateFoldsConst(kB64FoldElements);
+  }
+  uint32_t extra_folds = 0U;
+  const auto size_iter = kDataTypeSizeMap.find(dtype);
+  if (size_iter != kDataTypeSizeMap.end() && size_iter->second.IsConstExpr()) {
+    int64_t dtype_size = 0;
+    size_iter->second.GetConstValue(dtype_size);
+    extra_folds = CountNarrowDtypeExtraProdFolds(dtype_size);
+  }
+  if (!dim_r.IsConstExpr()) {
+    return extra_folds + CalculateFoldsConst(vl_elements);
+  }
+  int64_t dim_r_value = 0;
+  dim_r.GetConstValue(dim_r_value);
+  if (dim_r_value <= kProdArLessThanVlSingleElementDim) {
+    return extra_folds;
+  }
+  return extra_folds + CalculateFoldsConst(static_cast<uint32_t>(dim_r_value - kProdArLessThanVlSingleElementDim)) +
+         kProdArLessThanVlBaseFoldCount;
+}
+
+af::Status BuildProdArLessThanVlCost(const ReduceApiPerfContext &context, const ReduceOpCostModel &model, bool b64,
+                                     bool unaligned, const Expr &count, const Expr &repeat_ele, Expr &cost) {
+  const auto &nd = context.node_detail;
+  const std::string &dtype = nd.input_dtype[0];
+  Expr repeat_time = CreateExpr(0);
+  GE_ASSERT_SUCCESS(CeilDivByPositiveConstExpr(count, repeat_ele, "repeat_ele", repeat_time));
+  int64_t vl_elements = 0;
+  GE_ASSERT_SUCCESS(GetPositiveConstValue(repeat_ele, "repeat_ele", vl_elements));
+  const uint32_t folds =
+      CalculateProdArLessThanVlFolds(dtype, nd.input_dims[1], b64, static_cast<uint32_t>(vl_elements));
+  // b64 路径按 32 位寄存器组模拟，Select/Duplicate/DeInterleave 用 32 位表项查表
+  const std::string &vf_dtype = b64 ? kUInt32 : dtype;
+  const uint32_t load_count = unaligned ? kProdArUnalignedGroupCount : kProdArAlignedGroupCount;
+  const uint32_t store_count = load_count;
+  VfCostAccumulator acc;
+  GE_ASSERT_SUCCESS(AddVfInstructCost(kLoad, dtype, repeat_time, load_count, acc));
+  GE_ASSERT_SUCCESS(AddVfInstructCost(kDuplicate, vf_dtype, repeat_time, 1U, acc));
+  GE_ASSERT_SUCCESS(AddVfInstructCost(kSelect, vf_dtype, repeat_time, 1U, acc));
+  GE_ASSERT_SUCCESS(AddVfInstructCost(kDeInterleave, vf_dtype, repeat_time, folds, acc));
+  GE_ASSERT_SUCCESS(AddVfInstructCost(model.reduce_op, dtype, repeat_time, folds, acc));
+  GE_ASSERT_SUCCESS(AddVfInstructCost(kStore, dtype, repeat_time, store_count, acc));
+  cost = GetVfGroupCost(acc);
+  return af::SUCCESS;
+}
+
 af::Status BuildArLessThanVlCost(const ReduceApiPerfContext &context, const ReduceOpCostModel &model, bool b64,
                                  bool unaligned, Expr &cost) {
   const auto &nd = context.node_detail;
@@ -779,8 +854,12 @@ af::Status BuildArLessThanVlCost(const ReduceApiPerfContext &context, const Redu
   const Expr repeat_ele = b64 ? GetB64RepeatEle(dtype) : GetNormalVlSize(dtype);
   Expr count = CreateExpr(0);
   GE_ASSERT_SUCCESS(GetPerInnerAxisVfCount(first, nd.input_dims[1], repeat_ele, count));
-  const ReduceVfGroupCounts counts = unaligned ? ReduceVfGroupCounts{2U, 1U, 2U} : ReduceVfGroupCounts{1U, 1U, 1U};
-  GE_ASSERT_SUCCESS(BuildReduceVfGroupCost(model, dtype, count, repeat_ele, counts, cost));
+  if (IsProdReduce(model)) {
+    GE_ASSERT_SUCCESS(BuildProdArLessThanVlCost(context, model, b64, unaligned, count, repeat_ele, cost));
+  } else {
+    const ReduceVfGroupCounts counts = unaligned ? ReduceVfGroupCounts{2U, 1U, 2U} : ReduceVfGroupCounts{1U, 1U, 1U};
+    GE_ASSERT_SUCCESS(BuildReduceVfGroupCost(model, dtype, count, repeat_ele, counts, cost));
+  }
   cost = segments * cost;
   cost.Simplify();
   return af::SUCCESS;
@@ -861,9 +940,79 @@ af::Status CalculateArTreeReduceParams(const ReduceApiPerfContext &context, uint
   return af::SUCCESS;
 }
 
+// Metric/product AR B64 reuses the same tree skeleton but ReduceProd<T, RegTraitNumTwo>
+// expands the final row reduction into serial DeInterleave/Mul folds.  The generic
+// tree model only charges the outer binary tree and underestimates this path by an
+// order of magnitude.  Coefficients below were fitted to an isolated microbenchmark of
+// ReduceProdExtend<int64_t, AR, true> across aligned/unaligned inner widths and row
+// counts (train mean 3.9% / max 11.5%, holdout mean 3.8% / max 5.6%); the argument
+// counts mirror the emitted in-place merge, main folds and tail fold of
+// ReduceARB64OverVL and ReduceAROverVLReuseSourceUnAlignedB64.
+constexpr double kProdB64ConstCycles = 127.49428918467765;
+constexpr double kProdB64RowCycles = 111.35631999804394;
+constexpr double kProdB64UnalignedLoadCycles = 2.2130994770791514;
+constexpr double kProdB64TreeMulCycles = 4.992698815846519;
+constexpr uint32_t kProdB64FoldsPerRound = 3U;
+constexpr uint32_t kProdB64FoldGroupWidth = 1U << kProdB64FoldsPerRound;
+constexpr uint32_t kProdB64MulsPerGroup = kProdB64FoldGroupWidth - 1U;
+constexpr uint32_t kProdB64UnalignedInplaceLoads = 2U;
+// Indexed by the remaining fold count (0..kProdB64FoldsPerRound - 1).
+constexpr uint32_t kProdB64TailLoads[kProdB64FoldsPerRound] = {1U, 2U, 4U};
+constexpr uint32_t kProdB64TailMuls[kProdB64FoldsPerRound] = {0U, 1U, 3U};
+
+af::Status BuildProdB64OverVlCost(const ReduceApiPerfContext &context, bool unaligned, PerfOutputInfo &perf,
+                                  Expr &cost) {
+  const auto &nd = context.node_detail;
+  const Expr dim_r = nd.input_dims[1];
+  const Expr rows = GetArSegmentFirst(nd);
+  auto builder = [rows, unaligned](uint32_t main_r, const Expr &tail_r, Expr &case_cost) -> af::Status {
+    if (main_r < kB64FoldElements) {
+      case_cost = CreateExpr(0);
+      return af::SUCCESS;
+    }
+    const uint32_t base = main_r / kB64FoldElements;
+    const uint32_t folds = CalculateFoldsConst(base);
+    const uint32_t main_times = folds / kProdB64FoldsPerRound;
+    const uint32_t tail_folds = folds % kProdB64FoldsPerRound;
+    const uint32_t tail_loads = kProdB64TailLoads[tail_folds];
+    const uint32_t tail_muls = kProdB64TailMuls[tail_folds];
+    uint32_t main_units = 0U, loop_r_num = base;
+    for (uint32_t i = 0U; i < main_times; ++i) {
+      loop_r_num >>= kProdB64FoldsPerRound;
+      main_units += loop_r_num;
+    }
+    const Expr inplace_iters = af::sym::Ceiling(tail_r * af::sym::Rational(1, kB64RegTraitNumTwoElements));
+    const Expr mul_count =
+        rows * (inplace_iters + CreateExpr(static_cast<int64_t>(kProdB64MulsPerGroup * main_units + tail_muls)));
+    case_cost = CreateExpr(kProdB64ConstCycles) + CreateExpr(kProdB64RowCycles) * rows +
+                CreateExpr(kProdB64TreeMulCycles) * mul_count;
+    if (unaligned) {
+      const Expr load_count =
+          rows * (CreateExpr(kProdB64UnalignedInplaceLoads) * inplace_iters +
+                  CreateExpr(static_cast<int64_t>(kProdB64FoldGroupWidth * main_units + tail_loads)));
+      case_cost = case_cost + CreateExpr(kProdB64UnalignedLoadCycles) * load_count;
+    }
+    case_cost.Simplify();
+    return af::SUCCESS;
+  };
+  if (dim_r.IsConstExpr()) {
+    int64_t dim_r_value = 0;
+    dim_r.GetConstValue(dim_r_value);
+    GE_ASSERT_TRUE(dim_r_value > 0, "Reduce AR dimR[%ld] is invalid, must be positive.", dim_r_value);
+    const uint32_t main_r = CalculateMainRConst(static_cast<uint32_t>(dim_r_value));
+    return builder(main_r, dim_r - CreateExpr(static_cast<int64_t>(main_r)), cost);
+  }
+  const std::string var_name =
+      unaligned ? "reduce_ar_b64_prod_unaligned_tree_cost" : "reduce_ar_b64_prod_aligned_tree_cost";
+  return SelectSymbolicTreeCost(var_name, dim_r, builder, perf, cost, false);
+}
+
 af::Status BuildArOverVlCost(const ReduceApiPerfContext &context, const ReduceOpCostModel &model, bool b64,
                              bool unaligned, PerfOutputInfo &perf, Expr &cost) {
   const auto &nd = context.node_detail;
+  if (IsProdReduce(model) && b64 && context.is_reuse_source) {
+    return BuildProdB64OverVlCost(context, unaligned, perf, cost);
+  }
   const std::string &dtype = nd.input_dtype[0];
   const Expr repeat_ele = b64 ? GetB64RepeatEle(dtype) : GetNormalVlSize(dtype);
   const uint32_t avg_folds = b64 ? 3U : 4U;
@@ -959,9 +1108,15 @@ af::Status BuildArB64Cost(const ReduceApiPerfContext &context, const ReduceOpCos
   Expr unaligned_cost = CreateExpr(0);
   GE_ASSERT_SUCCESS(BuildArB64AlignedCost(context, model, perf, aligned_cost));
   GE_ASSERT_SUCCESS(BuildArB64UnalignedCost(context, model, perf, unaligned_cost));
-  GE_ASSERT_SUCCESS(SelectByAlignment("reduce_ar_b64_align_case", MakeAlignKey(last, dtype_size, false), aligned_cost,
-                                      unaligned_cost, perf, cost));
-  AddReduceBreakdown(perf, "reduce_ar_b64_align_perf", cost, "AR B64 32B alignment selected branch", 1U);
+  Expr align_key = MakeAlignKey(last, dtype_size, false);
+  if (IsProdReduce(model)) {
+    // ReduceProdARB64ReuseSourceCompute requires inner width to be a multiple of one
+    // physical vector (32 int64 lanes), not merely 32-byte aligned; otherwise it emits
+    // ReduceAROverVLReuseSourceUnAlignedB64.
+    align_key = af::sym::Mod(last, CreateExpr(kInt64VectorLanes));
+  }
+  GE_ASSERT_SUCCESS(SelectByAlignment("reduce_ar_b64_align_case", align_key, aligned_cost, unaligned_cost, perf, cost));
+  AddReduceBreakdown(perf, "reduce_ar_b64_align_perf", cost, "AR B64 alignment selected branch", 1U);
   return af::SUCCESS;
 }
 
