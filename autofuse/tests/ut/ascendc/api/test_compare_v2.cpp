@@ -474,6 +474,95 @@ class TestApiCompareV2UT : public testing::Test {
     AscendC::GmFree(param.src1);
   }
 
+  // src1 为单 block 标量源、last_axis 超过一个 block 可容纳元素数时，CompareNormal 会读取标量并用
+  // CompareScalar 完成比较。half 标量在 aicore 内不支持标量运算，NaN 判定必须限定在 NE 的 NaN 修正分支内。
+  template <CMPMODE mode>
+  static void CreateHalfScalarBroadcastInput(TensorCompareV2InputParam<uint8_t, half> &param, uint32_t first_axis,
+                                             uint32_t row_size) {
+    const uint32_t total_size = first_axis * row_size;
+    const uint32_t one_block_cnt = ONE_BLK_SIZE / sizeof(half);
+    param.y = static_cast<uint8_t *>(AscendC::GmAlloc(sizeof(uint8_t) * total_size));
+    param.exp = static_cast<bool *>(AscendC::GmAlloc(sizeof(bool) * total_size));
+    param.src0 = static_cast<half *>(AscendC::GmAlloc(sizeof(half) * total_size));
+    param.src1 = static_cast<half *>(AscendC::GmAlloc(sizeof(half) * one_block_cnt));
+
+    const half scalar = static_cast<half>(4.5);
+    for (uint32_t i = 0; i < one_block_cnt; i++) {
+      param.src1[i] = scalar;
+    }
+    for (uint32_t i = 0; i < total_size; i++) {
+      param.src0[i] = static_cast<half>(i % 10);
+      switch (mode) {
+        case CMPMODE::EQ:
+          param.exp[i] = static_cast<float>(param.src0[i]) == static_cast<float>(scalar);
+          break;
+        case CMPMODE::NE:
+          param.exp[i] = static_cast<float>(param.src0[i]) != static_cast<float>(scalar);
+          break;
+        case CMPMODE::GT:
+          param.exp[i] = static_cast<float>(param.src0[i]) > static_cast<float>(scalar);
+          break;
+        case CMPMODE::LE:
+          param.exp[i] = static_cast<float>(param.src0[i]) <= static_cast<float>(scalar);
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  template <CMPMODE mode>
+  static void InvokeHalfScalarBroadcastKernel(TensorCompareV2InputParam<uint8_t, half> &param, uint32_t first_axis,
+                                              uint32_t row_size, uint32_t out_stride) {
+    const uint32_t one_block_cnt = ONE_BLK_SIZE / sizeof(half);
+    auto kernel = [&param, first_axis, row_size, one_block_cnt, out_stride] {
+      TPipe tpipe;
+      TBuf<TPosition::VECCALC> x1buf, x2buf, ybuf, tmp;
+      const uint32_t input_stride = AlignUp(row_size, ONE_BLK_SIZE / sizeof(half));
+      tpipe.InitBuffer(x1buf, sizeof(half) * first_axis * input_stride);
+      tpipe.InitBuffer(x2buf, ONE_BLK_SIZE);
+      tpipe.InitBuffer(ybuf, sizeof(uint8_t) * first_axis * out_stride);
+      tpipe.InitBuffer(tmp, TMP_UB_SIZE);
+
+      LocalTensor<half> l_x1 = x1buf.Get<half>();
+      LocalTensor<half> l_x2 = x2buf.Get<half>();
+      LocalTensor<uint8_t> l_y = ybuf.Get<uint8_t>();
+      LocalTensor<uint8_t> l_tmp = tmp.Get<uint8_t>();
+
+      for (uint32_t row = 0; row < first_axis; row++) {
+        LocalTensor<half> l_x1_row = l_x1[row * input_stride];
+        GmToUb(l_x1_row, param.src0 + row * row_size, row_size);
+      }
+      GmToUb(l_x2, param.src1, one_block_cnt);
+      CompareExtend<half, mode>(l_y, l_x1, l_x2, first_axis, row_size, input_stride, out_stride, l_tmp, ONE_BLK_SIZE);
+      for (uint32_t i = 0; i < first_axis; i++) {
+        for (uint32_t j = 0; j < row_size; j++) {
+          param.y[i * row_size + j] = l_y.GetValue(i * out_stride + j);
+        }
+      }
+    };
+
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+  }
+
+  template <CMPMODE mode>
+  static void TensorCompareV2HalfScalarBroadcastTest(uint32_t first_axis, uint32_t row_size) {
+    TensorCompareV2InputParam<uint8_t, half> param{};
+    const uint32_t out_stride = AlignUp(row_size, ONE_BLK_SIZE / sizeof(uint8_t));
+    CreateHalfScalarBroadcastInput<mode>(param, first_axis, row_size);
+
+    InvokeHalfScalarBroadcastKernel<mode>(param, first_axis, row_size, out_stride);
+
+    // 验证结果
+    EXPECT_EQ(Valid(param.y, param.exp, first_axis * row_size), 0)
+        << "first_axis " << first_axis << " row_size " << row_size;
+    AscendC::GmFree(param.y);
+    AscendC::GmFree(param.exp);
+    AscendC::GmFree(param.src0);
+    AscendC::GmFree(param.src1);
+  }
+
   // src1 为单 block 数据源（有效存储恰为一个 block）且 last_axis 超过一个 block 可容纳的 int64 元素数（4 个）时，
   // 走尾块逐元素比较：src1 应始终取首个元素，不能随列下标前移读到 block 之外。
   template <CMPMODE mode>
@@ -890,6 +979,15 @@ TEST_F(TestApiCompareV2UT, CompareV2_Gt_input_broadcast_int32_output_uint8) {
 TEST_F(TestApiCompareV2UT, CompareV2_Ne_input_broadcast_half_output_uint8) {
   TensorCompareV2BroadcastTest<CMPMODE::NE, uint8_t, half>(2);
   TensorCompareV2BroadcastTest<CMPMODE::NE, uint8_t, half>(5);
+}
+
+// 场景7.1：half 单 block 标量源且 last_axis 超过一个 block 可容纳元素数（16），走 CompareNormal 标量分支，
+// 覆盖 EQ/GT/LE（不读取 NaN 修正位）与 NE（读取 NaN 修正位）四种模式
+TEST_F(TestApiCompareV2UT, CompareV2_EqGtLeNe_input_half_scalar_broadcast_output_uint8) {
+  TensorCompareV2HalfScalarBroadcastTest<CMPMODE::EQ>(2, 28);
+  TensorCompareV2HalfScalarBroadcastTest<CMPMODE::GT>(2, 28);
+  TensorCompareV2HalfScalarBroadcastTest<CMPMODE::LE>(2, 28);
+  TensorCompareV2HalfScalarBroadcastTest<CMPMODE::NE>(2, 28);
 }
 
 // 场景8：int64 单 block src1 且行宽超过一个 block 可容纳的元素数（4 个），覆盖 EQ/NE/LT/LE/GT/GE 的尾块逐元素比较
