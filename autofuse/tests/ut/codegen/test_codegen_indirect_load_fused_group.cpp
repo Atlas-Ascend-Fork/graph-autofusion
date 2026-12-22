@@ -327,10 +327,9 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_po
   return graph;
 }
 
-// [seq-V2 UB 中转] N 路共享 index 动态 gather（rank-2、成员全 kStrided 动态视图）：
-// 成员 0 与成员 1..N-1 顺序 Add 挂接。6 路 kStrided（R=2）按值 FusedCtx 估算
-// ≈ 6×176 + ctx 附加 ≈ 1112B > 1094B 阈值（1152B×95%），触发 UB 中转发射；2 路既有
-// 用例（≈ 560B）维持按值形态，构成阈值两侧的行为回归。
+// [UB 中转] N 路共享 index 动态 gather（rank-2、成员全 kStrided 动态视图）：
+// 成员 0 与成员 1..N-1 顺序 Add 挂接。融合组一律 UB 中转发射（policy 落 TBuf、ctx 携带
+// __ubuf__ 指针、热循环走三步分层解码）。
 // mixed_input_strides：成员 3.. 改用异 input strides（4×行距，非轴维差异）——同
 // output/index 视图、异 input 视图的 mixed 几何组（层1/2 共享、层3/全组拆分）。
 // mixed_axis_stride：成员 3.. 轴步长改 2（常量表达式 → case 标签静态携带
@@ -345,8 +344,7 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexMultiGatherGraph(const size_t memb
   const af::Expression rows = graph->CreateSizeVar(8L);
   const af::Expression width = graph->CreateSizeVar(16L);
   // [case 构造] 超大 input_width（2^33）强制偏移体 u64；table 行距取 2×input_width
-  // （非稠密视图）驱动策略选 kStrided——两者共同使按值 FusedCtx 估算逐成员
-  // 8B 指针 + 3R×8 params + (7R+1)×8 policy（R=2 u64 共 176B），6 路必超 1094B 阈值。
+  // （非稠密视图）驱动策略选 kStrided（三步分层解码的启用前提）。
   const af::Expression input_width = graph->CreateSizeVar(1LL << 33);
   const auto z0 = graph->CreateAxis("z0", rows);
   const auto z1 = graph->CreateAxis("z1", width);
@@ -629,17 +627,18 @@ TEST(IndirectLoadCodegenFusedGroupTest, GeneratesFusedSimtGroupKernel) {
   codegen::CodegenResult result;
   ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
   EXPECT_NE(result.kernel.find("// IndirectLoad SIMT Fused"), std::string::npos);
-  // [seq-V2 阈值低侧回归] 2 路 kStrided（R=2，估算 ≈560B < 1094B）必须维持按值形态：
-  // 成员版 GetAddress 调用 + 值字段读，且不得出现 UB 中转发射特征——与 10 路高侧用例
-  // （OverBudgetStridedGroupEmitsUbTransit）共同把估算模型从两侧钉死。注意判"无中转"
-  // 必须用发射特有形态（fused_pol_ub / 调用点形态）：中转函数定义随公共头内嵌进每个
-  // 生成内核（StorePolicyUb/GetAddressUb 字样恒存在），用函数名判 absence 必然误报。
-  EXPECT_NE(result.kernel.find("context.policy0.GetAddress(output_index)"), std::string::npos);
-  EXPECT_NE(result.kernel.find("context.policy0.input_axis_stride"), std::string::npos);
-  EXPECT_EQ(result.kernel.find("fused_pol_ub"), std::string::npos);
-  EXPECT_EQ(result.kernel.find("GetAddressUb(context.policy"), std::string::npos);
+  // [UB 中转统一] 2 路静态小 Policy（kStaticPowerOfTwo）同几何组不再走按值 FusedCtx：
+  // policy 落 TBuf、ctx 只携带 __ubuf__ 指针，热循环内走整链解码 GetAddressUb；同组成员
+  // 复用组首 input_offset。按值形态的特征文本（成员版 GetAddress 调用、值字段读）不得
+  // 出现。判"无按值"必须用发射特有形态：中转函数定义随公共头内嵌进每个生成内核，
+  // 用函数名判 absence 必然误报。
+  EXPECT_NE(result.kernel.find("fused_pol_ub"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtGetAddressUb(context.policy0, output_index)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("value1 = context.in1[input_offset0];"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("context.policy0.GetAddress(output_index)"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("context.policy0.input_axis_stride"), std::string::npos);
   EXPECT_EQ(result.kernel.find("kMaxThreadTier = 256U"), std::string::npos)
-      << "by-value group must keep the schedule-side tier (no transit cap).";
+      << "fused group must keep the schedule-side tier.";
 }
 
 // [负索引支持] fused 组成员开关独立：两成员开关不同时，仅开启成员发射 FusedCtx 回绕尺寸
@@ -1071,6 +1070,99 @@ void AddChainStoreOutput(af::AscGraph &graph, const std::vector<af::AxisId> &axe
   output_node.x = store.y;
   output_node.y.dtype = ge::DT_FLOAT16;
 }
+
+// ===== [嵌套发射·多 index 几何] 构图与生成辅助 =====
+// N 路 rank-2 动态 gather：偶数成员读 index A（稠密 [rows, width]），奇数成员读 index B（行距 2×width 的
+// padded 视图，形状同 A）——同 output 视图、异 index 视图 → 两个 index 共享组；值表行距逐成员互异 →
+// 每成员各自一个完全共享组。index 输入序：先 N 张值表，再 index A、index B（Data index = k / N / N+1）。
+constexpr size_t kNestedOrderMemberCount = 6UL;
+
+// 设置平台信息后经 kFusedAscBackend 管线生成（GE 入口）。
+bool GenerateWithPlatform(const char *host_name, const std::vector<af::DataType> &input_dtypes,
+                          const std::shared_ptr<af::AscGraph> &graph, codegen::CodegenResult &result) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  return GenerateFusedKernel(host_name, input_dtypes, graph, result);
+}
+
+// 子串出现次数（如层2 变量的声明条数）。
+size_t CountOccurrences(const std::string &text, const std::string &needle) {
+  size_t occurrences = 0UL;
+  for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) {
+    ++occurrences;
+  }
+  return occurrences;
+}
+
+// index 输入：Data + Load，形状同 output，strides 取稠密（A）或行距 2×width（B）。
+void AddNestedOrderIndexInput(af::AscGraph &graph, const std::vector<af::AxisId> &axes,
+                              const std::vector<af::Expression> &output,
+                              const std::vector<af::Expression> &index_strides, const size_t input_index,
+                              const std::string &suffix) {
+  af::ascir_op::Data indices(("p_indices_" + suffix).c_str(), graph);
+  indices.ir_attr.SetIndex(static_cast<int32_t>(input_index));
+  SetOpView(indices, ge::DT_INT64, axes, output, index_strides);
+  af::ascir_op::Load index_load(("p_index_load_" + suffix).c_str());
+  graph.AddNode(index_load);
+  index_load.x = indices.y;
+  SetOpView(index_load, ge::DT_INT64, axes, output, index_strides);
+}
+
+// 成员 k：值表 [rows, input_width]、行距 2×(k+1)×input_width（逐成员互异），index 取第 k % 2 个。
+void AddNestedOrderGatherMember(af::AscGraph &graph, const std::vector<af::AxisId> &axes,
+                                const std::vector<af::Expression> &output,
+                                const std::vector<af::Expression> &output_strides, const af::Expression &input_width,
+                                const size_t k) {
+  const std::string suffix = std::to_string(k);
+  const std::vector<af::Expression> table_sizes = {output[0], input_width};
+  const std::vector<af::Expression> table_strides = {
+      af::sym::Mul(input_width, af::Symbol(static_cast<int64_t>(2UL * (k + 1UL)))), af::ops::One};
+  af::ascir_op::Data input(("p_input" + suffix).c_str(), graph);
+  input.ir_attr.SetIndex(static_cast<int32_t>(k));
+  SetOpView(input, ge::DT_FLOAT16, axes, table_sizes, table_strides);
+  af::ascir_op::Load input_load(("p_input" + suffix + "_load").c_str());
+  graph.AddNode(input_load);
+  input_load.x = input.y;
+  SetOpView(input_load, ge::DT_FLOAT16, axes, table_sizes, table_strides);
+  af::Operator index_load = af::OpDescUtils::CreateOperatorFromNode(
+      graph.FindNode(("p_index_load_" + std::string(k % 2UL == 0UL ? "a" : "b")).c_str()));
+  af::ascir_op::IndirectLoad indirect_load(("p_indirect_load" + suffix).c_str());
+  graph.AddNode(indirect_load);
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = af::AscOpOutput(&index_load, 0U);
+  indirect_load.ir_attr.SetAxis(1);
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(input_width);
+  SetOpView(indirect_load, ge::DT_FLOAT16, axes, output, output_strides);
+}
+
+// 多 index 几何融合组：kNestedOrderMemberCount 路成员顺序 Add 挂接后 Store / Output。
+std::shared_ptr<af::AscGraph> BuildNestedOrderMultiGatherGraph() {
+  auto graph = std::make_shared<af::AscGraph>("fused_group_nested_order_ut_graph");
+  const af::Expression rows = graph->CreateSizeVar(8L);
+  const af::Expression width = graph->CreateSizeVar(16L);
+  // 值表宽度 2^33 强制 u64 偏移体；行距非稠密驱动 kStrided 策略。
+  const af::Expression input_width = graph->CreateSizeVar(1LL << 33);
+  const auto z0 = graph->CreateAxis("q0", rows);
+  const auto z1 = graph->CreateAxis("q1", width);
+  const std::vector<af::AxisId> axes = {z0.id, z1.id};
+  const std::vector<af::Expression> output = {rows, width};
+  const std::vector<af::Expression> output_strides = {width, af::ops::One};
+  const std::vector<af::Expression> padded_strides = {af::sym::Mul(width, af::Symbol(2)), af::ops::One};
+  AddNestedOrderIndexInput(*graph, axes, output, output_strides, kNestedOrderMemberCount, "a");
+  AddNestedOrderIndexInput(*graph, axes, output, padded_strides, kNestedOrderMemberCount + 1UL, "b");
+  for (size_t k = 0UL; k < kNestedOrderMemberCount; ++k) {
+    AddNestedOrderGatherMember(*graph, axes, output, output_strides, input_width, k);
+  }
+  AddChainStoreOutput(*graph, axes, output, output_strides, kNestedOrderMemberCount);
+  return graph;
+}
 }  // namespace
 
 TEST(IndirectLoadCodegenFusedGroupTest, HoistPrefersFusedPrimaryWhenMemberPrecedesPrimary) {
@@ -1109,17 +1201,14 @@ TEST(IndirectLoadCodegenFusedGroupTest, HoistPrefersFusedPrimaryWhenMemberPreced
 }
 
 TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetStridedGroupEmitsUbTransit) {
-  // [seq-V2] 按值 FusedCtx 栈预算治理：6 路 kStrided（R=2）动态共享 index 组，按值
-  // 上下文估算超 1094B 阈值（默认每线程 SIMT 通用栈 1152B 的 95%），发射切 UB 中转
-  // ——policy 走 TBuf（fused_pol_tbuf，逐 TBuf 恒 sizeof(Policy)；tiling 侧以内联
-  // 常量预留预算、不落 tiling data 字段）+ GetPhyAddr 转
-  // __ubuf__ 指针、ctx 携带 __ubuf__ 指针字段（params 不进 ctx，MakePolicy 用临时聚合
-  // 初始化）、FusedEval 走分层三件套（层1 坐标分解/层2 index_offset/层3 input_base，
-  // 按视图依赖分层去重）+ 裸字段读（->input_axis_stride，__ubuf__ 指针上成员调用被
-  // 编译器禁止）。2 路既有用例（估算 ≈ 560B）维持按值形态，构成阈值两侧的行为回归；
-  // 8 路动态板级形态的帧 1272B > 1152B 栈击穿（errcode 354）由共享解码从构造上规避
-  // ——分层共享使解码驻留集从 ~19x成员数 塌缩为 ~19x组数 个 u64（板级实测帧 8B），
-  // 且天然覆盖 mixed 几何组（共 index 异表：层1/2 共享，liveness 48 上界）。
+  // [UB 中转] 6 路 kStrided（R=2）动态共享 index 组：policy 走 TBuf（fused_pol_tbuf，
+  // 逐 TBuf 恒 sizeof(Policy)；tiling 侧以内联常量预留预算、不落 tiling data 字段）+
+  // GetPhyAddr 转 __ubuf__ 指针、ctx 携带 __ubuf__ 指针字段（params 不进 ctx，MakePolicy
+  // 用临时聚合初始化）、FusedEval 走分层三件套（层1 坐标分解/层2 index_offset/层3
+  // input_base，按视图依赖分层去重）+ 裸字段读（->input_axis_stride，__ubuf__ 指针上
+  // 成员调用被编译器禁止）。8 路动态板级形态的帧 1272B > 1152B 栈击穿（errcode 354）
+  // 由共享解码从构造上规避——分层共享使解码驻留集从 ~19x成员数 塌缩为 ~19x组数 个 u64
+  // （板级实测帧 8B），且天然覆盖 mixed 几何组（共 index 异表：层1/2 共享，liveness 48 上界）。
   PlatformContextReset platform_reset;
   ge::PlatformContext::GetInstance().Reset();
   ge::PlatformInfo platform_info;
@@ -1130,8 +1219,7 @@ TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetStridedGroupEmitsUbTransit) {
 
   const size_t member_count = 6UL;
   std::vector<af::DataType> input_dtypes(member_count, ge::DT_FLOAT16);
-  // [C3 修正] int64 索引 → u64 偏移体 → 6 路 kStrided R2 u64 估算 ≈1112B > 1094B
-  // （2^33 跨度 + 2x 行距强制非稠密驱动 kStrided；历史小宽度 case 估算不过阈值）
+  // int64 索引 → u64 偏移体（2^33 跨度 + 2x 行距强制非稠密驱动 kStrided）
   input_dtypes.push_back(ge::DT_INT64);
   AscBackendGraph backend("fused_group_ub_ut_host", input_dtypes, {ge::DT_FLOAT16});
   const auto graph = backend.Finalize(BuildSharedIndexMultiGatherGraph(member_count));
@@ -1312,6 +1400,69 @@ TEST(IndirectLoadCodegenFusedGroupTest, OverBudgetAxisStrideDiffStillSharesLayer
   EXPECT_NE(result.kernel.find("value4 = context.in4[input_offset3];"), std::string::npos);
   EXPECT_NE(result.kernel.find("h.input_axis_stride1 = h.input_axis_stride0;"), std::string::npos);
   EXPECT_NE(result.kernel.find("h.input_axis_stride4 = h.input_axis_stride3;"), std::string::npos);
+}
+
+// [嵌套发射·多个 index 共享组] 偶数成员读稠密 index A、奇数成员读行距 2×width 的 index B，值表行距逐成员
+// 互异：层1/层2 变量在首次进入所属子树时声明，成员块按嵌套序发射——index_offset1（index B）位于 index A
+// 子树最后一个成员块之后、index B 子树首个成员块之前。全部前置形态会把所有层2 变量提到首个成员块之前
+// （同时存活到求值末）；嵌套后同时存活的层2 变量只有当前子树的一份。计算量不变：各声明恰一次。
+TEST(IndirectLoadCodegenFusedGroupTest, StagedDecodeEmitsMemberBlocksInNestedLayerOrder) {
+  codegen::CodegenResult result;
+  std::vector<af::DataType> input_dtypes(kNestedOrderMemberCount, ge::DT_FLOAT16);
+  input_dtypes.push_back(ge::DT_INT64);
+  input_dtypes.push_back(ge::DT_INT64);
+  ASSERT_TRUE(GenerateWithPlatform("fused_group_nested_order_ut_host", input_dtypes, BuildNestedOrderMultiGatherGraph(),
+                                   result));
+  const std::string &kernel = result.kernel;
+  const auto find = [&kernel](const std::string &text) { return kernel.find(text); };
+  const auto input_base = [&find](const size_t k) {
+    return find("IndirectLoadSimtInputBaseFromCoordsUb(context.policy" + std::to_string(k) + ", coords0)");
+  };
+  // 形态锚点：UB 中转 + 三步分层；坐标共享组 1 个、index 共享组 2 个（组首成员 0 / 1）、完全共享组 6 个。
+  const std::string coords0 = "IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)";
+  const std::string index_offset0 = "IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy0, coords0)";
+  const std::string index_offset1 = "IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy1, coords0)";
+  ASSERT_NE(find(coords0), std::string::npos) << kernel;
+  ASSERT_NE(find(index_offset0), std::string::npos) << kernel;
+  ASSERT_NE(find(index_offset1), std::string::npos) << kernel;
+  for (size_t k = 0UL; k < kNestedOrderMemberCount; ++k) {
+    ASSERT_NE(input_base(k), std::string::npos) << "member " << k << '\n' << kernel;
+  }
+  EXPECT_EQ(find("coords1"), std::string::npos) << kernel;
+  EXPECT_EQ(find("GetAddressUb(context.policy"), std::string::npos) << kernel;
+  EXPECT_EQ(PolicyTbufDeclPositions(kernel).size(), kNestedOrderMemberCount) << kernel;
+  // 嵌套序：coords0 → index_offset0 → index A 子树（成员 0/2/4）→ index_offset1 → index B 子树（成员 1/3/5）。
+  EXPECT_LT(find(coords0), find(index_offset0));
+  EXPECT_LT(find(index_offset0), input_base(0));
+  EXPECT_LT(input_base(0), input_base(2));
+  EXPECT_LT(input_base(2), input_base(4));
+  EXPECT_LT(input_base(4), find(index_offset1));
+  EXPECT_LT(find(index_offset1), input_base(1));
+  EXPECT_LT(input_base(1), input_base(3));
+  EXPECT_LT(input_base(3), input_base(5));
+  EXPECT_EQ(CountOccurrences(kernel, "const uint64_t index_offset0 = "), 1UL) << kernel;
+  EXPECT_EQ(CountOccurrences(kernel, "const uint64_t index_offset1 = "), 1UL) << kernel;
+}
+
+// [嵌套发射·单个 index 共享组] 共 index 形态（层1/层2 各一组）嵌套序即全组号升序：coords0 / index_offset0
+// 仍先于首个成员块声明、各恰一次，位于各完全共享组的层3 input_base 之前——生成文本不因嵌套发射而变化。
+TEST(IndirectLoadCodegenFusedGroupTest, StagedDecodeKeepsLayer12UpfrontForSingleIndexGroup) {
+  codegen::CodegenResult result;
+  std::vector<af::DataType> input_dtypes(6UL, ge::DT_FLOAT16);
+  input_dtypes.push_back(ge::DT_INT64);
+  ASSERT_TRUE(GenerateWithPlatform("fused_group_nested_shared_ut_host", input_dtypes,
+                                   BuildSharedIndexMultiGatherGraph(6UL, true), result));
+  const std::string &kernel = result.kernel;
+  const auto find = [&kernel](const std::string &text) { return kernel.find(text); };
+  const std::string coords0 = "IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)";
+  const std::string index_offset0 = "IndirectLoadSimtIndexOffsetFromCoordsUb(context.policy0, coords0)";
+  const std::string input_base0 = "IndirectLoadSimtInputBaseFromCoordsUb(context.policy0, coords0)";
+  const std::string input_base3 = "IndirectLoadSimtInputBaseFromCoordsUb(context.policy3, coords0)";
+  ASSERT_NE(find(input_base3), std::string::npos) << kernel;
+  EXPECT_LT(find(coords0), find(index_offset0));
+  EXPECT_LT(find(index_offset0), find(input_base0));
+  EXPECT_LT(find(input_base0), find(input_base3));
+  EXPECT_EQ(CountOccurrences(kernel, "const uint64_t index_offset0 = "), 1UL) << kernel;
 }
 
 namespace {
