@@ -672,12 +672,11 @@ REG_ASC_IR(MaskedFill)
                             {{"T1", TensorType{DT_UINT8}}, {"T2", TensorType{DT_FLOAT16, DT_FLOAT}}}});
 
 // Ub2ub是在sched阶段添加的，不需要在py构图中对外体现
-// todo:Ub2ub DT_INT64 后面根据需要放开
 REG_ASC_IR(Ub2ub).Input("x", "T").Output("y", "T").Impl(
     v1_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::Ub2ubAscIrAttImpl>(),
                       af::ascir::AscIrImplCreator<af::ascir::Ub2ubAscIrCodegenImpl>(),
-                      {{"T", TensorType{DT_INT8, DT_UINT8, DT_INT16, DT_UINT16, DT_INT32, DT_UINT32, DT_UINT64,
-                                        DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
+                      {{"T", TensorType{DT_INT8, DT_UINT8, DT_INT16, DT_UINT16, DT_INT32, DT_UINT32, DT_INT64,
+                                        DT_UINT64, DT_FLOAT16, DT_FLOAT, DT_BF16}}}});
 
 REG_ASC_IR(LeakyRelu)
     .Input("x", "T")
