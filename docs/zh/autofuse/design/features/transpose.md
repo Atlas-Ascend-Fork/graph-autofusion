@@ -57,7 +57,7 @@ Transpose 节点上**没有显式的 perm/axes 属性**。转置语义通过"输
 
 - **V1（ConfusionTranspose）**：仅支持 7 种固定 permute 模式（ND2ND_ONLY、102、0213、2103、021、210、0321），permute 向量查 `kPermutationTable` 命中后才可生成，未命中报 `TRANSPOSE_INVALID` 编译失败；
 - **V2（TransposeExtend）**：参与转置的轴最多 4 个（`total_dim ≤ 4`），其中内层连续轴最多 3 个（`inner_dim ≤ 3`，按 `vectorized_strides[i] == repeats[i+1]*strides[i+1]` 判定连续性）；超出部分由 Codegen 外抛 `outer_for_i` for 循环；
-- **dtype**：V2 转置 base case 仅支持 2/4 字节 dtype；V1 的 API tiling 字段（param0~param17）按 dtype size 和 32B block/16 对齐约束预计算；
+- **dtype**：V2 转置 base case 仅支持 2/4 字节 dtype；V1 的 API tiling 字段（param0~param17）按 dtype size 和 32B block 对齐约束预计算，对齐单位为 `max(16, blockSize)` 个元素（int8/uint8 为 32）；
 - **tmp buffer**：V1/V2 转置是唯一使用"全生命周期 TBuf"（life_time_axis_id = -1）的 API，tmp 用途不同（V1 存分形重排中间数据，V2 存 gather 索引），大小计算方式也不同；
 - **同步**：V1 生成调用后追加 `PipeBarrier<PIPE_ALL>()`，V2 无此要求。
 
@@ -72,7 +72,7 @@ Transpose 节点上**没有显式的 perm/axes 属性**。转置语义通过"输
 
 ### 4.1 算子定义接口
 
-- **IR 注册**：`REG_ASC_IR(Transpose).Input("x","T").Output("y","T").ComputeType(kComputeTranspose)`，支持 dtype：INT16/UINT16/INT32/UINT32/FLOAT16/FLOAT（以各平台注册为准）；
+- **IR 注册**：`REG_ASC_IR(Transpose).Input("x","T").Output("y","T").ComputeType(kComputeTranspose)`，支持 dtype：INT8/UINT8/INT16/UINT16/INT32/UINT32/FLOAT16/FLOAT（以各平台注册为准）；
 - **Python 前端**：`Transpose(owner_graph, x, axis=..., size=..., stride=...)`，用户直接指定转置后的轴序、size 与 stride。
 
 ### 4.2 生成代码接口（Device 侧）
@@ -238,7 +238,7 @@ gather_count = inner_dim ≤ 2 ? 2 × stride_count : stride_count + 1
 
 #### 6.3.3 V1 专用 API tiling 生成
 
-`autofuse/att/gen_model_info/api_tiling_gen/api/confusion_transpose.cpp`：用与 Codegen 相同的 `kPermutationTable` 把 permute 匹配到 7 种模式，为每种模式生成专用 tiling 计算代码。tiling 参数本质是按 32B block（`blockSize = 32/typeSize`）和 16 对齐（`firstAxisAlign = ALIGN_UP(height, 16)`，`repeat = width / blockSize`，`highBlock = height / 16`）的 cube 约束预计算的 stride/repeat。
+`autofuse/att/gen_model_info/api_tiling_gen/api/confusion_transpose.cpp`：用与 Codegen 相同的 `kPermutationTable` 把 permute 匹配到 7 种模式，为每种模式生成专用 tiling 计算代码。tiling 参数本质是按 32B block（`blockSize = 32/typeSize`）和 `axisAlign = max(16, blockSize)` 个元素对齐（`firstAxisAlign = ALIGN_UP(height, axisAlign)`，`repeat = width / blockSize`，`highBlock = height / 16`）的 cube 约束预计算的 stride/repeat。int8/uint8 的 `axisAlign` 为 32，与对齐策略把最内层轴补齐到 32B 的 UB 布局一致；此时 `ConfusionTranspose` 对每组 16 行按 DataBlock 的低半部、高半部各调用一次 `TransDataTo5HD`（通过 `srcHighHalf`/`dstHighHalf` 选择半部），源的高半部列转置后落在目的往后 16 行的位置，目的端写入低半部还是高半部由 16 行组的奇偶决定。
 
 #### 6.3.4 tiling 候选评估的特殊逻辑
 

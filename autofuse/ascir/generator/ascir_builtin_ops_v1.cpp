@@ -715,9 +715,10 @@ REG_ASC_IR(Transpose)
     .Input("x", "T")
     .Output("y", "T")
     .ComputeType(ComputeType::kComputeTranspose)
-    .Impl(v1_soc_versions, {af::ascir::AscIrImplCreator<af::ascir::TransposeAscIrAttImpl>(),
-                            af::ascir::AscIrImplCreator<af::ascir::TransposeAscIrCodegenImpl>(),
-                            {{"T", TensorType{DT_INT16, DT_UINT16, DT_INT32, DT_UINT32, DT_FLOAT16, DT_FLOAT}}}});
+    .Impl(v1_soc_versions,
+          {af::ascir::AscIrImplCreator<af::ascir::TransposeAscIrAttImpl>(),
+           af::ascir::AscIrImplCreator<af::ascir::TransposeAscIrCodegenImpl>(),
+           {{"T", TensorType{DT_INT8, DT_UINT8, DT_INT16, DT_UINT16, DT_INT32, DT_UINT32, DT_FLOAT16, DT_FLOAT}}}});
 
 // todo:目前前端dt构图用到了FlashSoftmax，暂时无法删除
 REG_ASC_IR(FlashSoftmax)
