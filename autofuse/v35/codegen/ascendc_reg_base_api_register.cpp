@@ -342,6 +342,9 @@ Register::Register() {
   const std::string kAscendcRandomRegBaseStr = {
 #include "random_reg_base.h"
   };
+  const std::string kAscendcRandomVectorRegBaseStr = {
+#include "random_vector_reg_base.h"
+  };
   const std::string kAscendcRandomUtilsRegBaseStr = {
 #include "random_utils_reg_base.h"
   };
@@ -556,6 +559,7 @@ Register::Register() {
       {"bucketize_reg_base.h", kAscendcBucketizeRegBaseStr},
       {"polygamma_reg_base.h", kAscendcPolyGammaRegBaseStr},
       {"random_reg_base.h", kAscendcRandomRegBaseStr},
+      {"random_vector_reg_base.h", kAscendcRandomVectorRegBaseStr},
       {"random_utils_reg_base.h", kAscendcRandomUtilsRegBaseStr},
       {"randint_reg_base.h", kAscendcRandIntRegBaseStr},
       {"signbit_reg_base.h", kAscendcSignBitRegBaseStr},

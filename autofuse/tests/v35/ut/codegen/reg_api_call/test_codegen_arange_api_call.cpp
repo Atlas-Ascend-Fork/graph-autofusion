@@ -116,8 +116,12 @@ struct DenseRandArangeFixture {
   Tiler tiler;
   TPipe tpipe{"tpipe", tiler};
   ascir::Axis axis;
+  ascir::Axis outer_axis;
+  ascir::Axis broadcast_axis;
+  bool multi_axis_vectorized{false};
 
-  explicit DenseRandArangeFixture(ge::DataType rand_dtype = ge::DT_FLOAT) {
+  explicit DenseRandArangeFixture(ge::DataType rand_dtype = ge::DT_FLOAT, bool multi_axis = false) {
+    multi_axis_vectorized = multi_axis;
     const auto size = graph.CreateSizeVar("size");
     axis = graph.CreateAxis("axis", size);
     auto seed = af::ascir::cg::IndexExpr("seed", graph, ge::DT_INT64, {axis.id}, {af::ops::One}, {af::ops::Zero},
@@ -128,6 +132,10 @@ struct DenseRandArangeFixture {
     offset.mem->tensor_id = 2;
     auto rand_output = af::ascir::cg::Rand("rand", graph, rand_dtype, {axis.id}, {size}, {af::ops::One}, seed, offset);
     rand_output.mem->tensor_id = 3;
+    if (multi_axis_vectorized) {
+      outer_axis = graph.CreateAxis("outer_axis", af::Symbol(2));
+      broadcast_axis = graph.CreateAxis("broadcast_axis", af::Symbol(2));
+    }
     arange_node = graph.FindNode("arange");
     rand_node = graph.FindNode("rand");
   }
@@ -142,6 +150,15 @@ struct DenseRandArangeFixture {
       attr->strides = {af::ops::One};
       attr->vectorized_axis = {axis.id};
       attr->vectorized_strides = {af::ops::One};
+    }
+    if (multi_axis_vectorized) {
+      // 复刻 B0Y4 布局: offset 随 (outer, inner) 两轴展开, 物理紧凑, 最内轴是 tile inner。
+      auto &offset_attr = arange_node->outputs[0].attr;
+      offset_attr.axis = {outer_axis.id, axis.id};
+      offset_attr.repeats = {af::Symbol(2), axis.size};
+      offset_attr.strides = {axis.size, af::ops::One};
+      offset_attr.vectorized_axis = {outer_axis.id, axis.id};
+      offset_attr.vectorized_strides = {axis.size, af::ops::One};
     }
     rand_node->attr.api.compute_type = af::ComputeType::kComputeElewise;
     rand_node->attr.api.type = af::ApiType::kAPITypeCompute;
@@ -174,6 +191,13 @@ struct DenseRandArangeFixture {
     }
     tiler.AddAxis(axis);
     tiler.AddSizeVar(af::SizeVar(axis.size));
+    if (multi_axis_vectorized) {
+      // B0Y4: 两轴都是 tile inner, 最内轴为 inner 才会触发多轴后缀拒绝。
+      tiler.axis_map.at(axis.id).type = ascir::Axis::Type::kAxisTypeTileInner;
+      tiler.AddAxis(outer_axis);
+      tiler.axis_map.at(outer_axis.id).type = ascir::Axis::Type::kAxisTypeTileInner;
+      tiler.AddAxis(broadcast_axis);
+    }
     return true;
   }
 };
@@ -398,6 +422,118 @@ TEST_F(ArangeApiCallTest, DenseRandOffsetMaterializesOnlyFirstElement) {
   EXPECT_EQ(result.find("arange_i"), std::string::npos);
   EXPECT_NE(result.find(".SetValue(static_cast<uint32_t>(0), static_cast<int32_t>((0) + (0) * (1)));"),
             std::string::npos);
+}
+
+// B0Y4 形态: dense 消费者的 offset 是 (outer, inner) 双轴向量化后缀, 最内轴为 tile inner。
+// dense 设备端只读 offset 首元素, 与后缀能否展平无关, 必须放行且只物化首元素。
+TEST_F(ArangeApiCallTest, DenseRandOffsetMultiaxisInnerTailMaterializesOnlyFirstElement) {
+  DenseRandArangeFixture fixture(ge::DT_FLOAT, true);
+  ASSERT_TRUE(fixture.InitTensors());
+  const auto *offset = fixture.tpipe.GetTensor(fixture.arange_node->outputs[0].attr.mem.tensor_id);
+  ASSERT_NE(offset, nullptr);
+  ASSERT_EQ(offset->vectorized_axis.size(), 2U);
+  EXPECT_TRUE(IsDenseRandOffsetProducer(fixture.arange_node, fixture.tpipe, *offset));
+  std::unique_ptr<ApiCall> call(CreateApiCallObject(fixture.arange_node));
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->Init(fixture.arange_node), af::SUCCESS);
+  std::string result;
+  ASSERT_EQ(call->Generate(fixture.tpipe, {}, result), af::SUCCESS);
+  RecordProperty("generated_code", result);
+  EXPECT_EQ(result.find("arange_i"), std::string::npos);
+  EXPECT_NE(result.find(".SetValue(static_cast<uint32_t>(0), static_cast<int32_t>((0) + (0) * (1)));"),
+            std::string::npos);
+}
+
+// 同一多轴后缀但存在非 dense 消费者时, 必须物化完整序列; 该形态无法展平, 保持 fail closed。
+TEST_F(ArangeApiCallTest, RejectsMultiaxisInnerTailWhenOffsetIsNotDenseOnly) {
+  DenseRandArangeFixture fixture(ge::DT_FLOAT, true);
+  ASSERT_TRUE(fixture.InitTensors());
+  af::ascir_op::Store store("store");
+  fixture.graph.AddNode(store);
+  ASSERT_EQ(af::GraphUtils::AddEdge(fixture.arange_node->GetOutDataAnchor(0),
+                                    fixture.graph.FindNode("store")->GetInDataAnchor(0)),
+            af::GRAPH_SUCCESS);
+  const auto *offset = fixture.tpipe.GetTensor(fixture.arange_node->outputs[0].attr.mem.tensor_id);
+  ASSERT_NE(offset, nullptr);
+  EXPECT_FALSE(IsDenseRandOffsetProducer(fixture.arange_node, fixture.tpipe, *offset));
+  std::unique_ptr<ApiCall> call(CreateApiCallObject(fixture.arange_node));
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->Init(fixture.arange_node), af::SUCCESS);
+  std::string result;
+  EXPECT_EQ(call->Generate(fixture.tpipe, {}, result), af::FAILED);
+  EXPECT_TRUE(result.empty());
+}
+
+// 0031_dyn 形态: dense 消费者的 offset 逻辑后缀不连续 (axis_stride 与期望 stride 不等),
+// 但写地址恒为 write_offset + 0、取值只看 logical_offset, 因此必须放行且只物化首元素。
+TEST_F(ArangeApiCallTest, DenseRandOffsetNonContiguousLogicalSuffixMaterializesOnlyFirstElement) {
+  DenseRandArangeFixture fixture;
+  ASSERT_TRUE(fixture.InitTensors());
+  auto *offset_ptr = fixture.tpipe.GetTensor(fixture.arange_node->outputs[0].attr.mem.tensor_id);
+  ASSERT_NE(offset_ptr, nullptr);
+  auto &offset = const_cast<Tensor &>(*offset_ptr);
+  ASSERT_FALSE(offset.vectorized_axis.empty());
+  const auto last = offset.vectorized_axis.size() - 1U;
+  ASSERT_EQ(last, offset.vectorized_axis_pos.size() - 1U);
+  // 尾轴逻辑步长置为非 1, 打破 "连续逻辑后缀" 断言。
+  offset.axis_strides[offset.vectorized_axis_pos[last]] = af::Symbol(2048);
+  EXPECT_TRUE(IsDenseRandOffsetProducer(fixture.arange_node, fixture.tpipe, offset));
+  std::unique_ptr<ApiCall> call(CreateApiCallObject(fixture.arange_node));
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->Init(fixture.arange_node), af::SUCCESS);
+  std::string result;
+  ASSERT_EQ(call->Generate(fixture.tpipe, {}, result), af::SUCCESS);
+  RecordProperty("generated_code", result);
+  EXPECT_EQ(result.find("arange_i"), std::string::npos);
+  EXPECT_NE(result.find(".SetValue(static_cast<uint32_t>(0), static_cast<int32_t>((0) + (0) * (1)));"),
+            std::string::npos);
+}
+
+// 同样的非连续逻辑后缀, 但 offset 存在非 dense 消费者时必须保持拒绝。
+TEST_F(ArangeApiCallTest, RejectsNonContiguousLogicalSuffixWhenOffsetIsNotDenseOnly) {
+  DenseRandArangeFixture fixture;
+  ASSERT_TRUE(fixture.InitTensors());
+  af::ascir_op::Store store("store");
+  fixture.graph.AddNode(store);
+  ASSERT_EQ(af::GraphUtils::AddEdge(fixture.arange_node->GetOutDataAnchor(0),
+                                    fixture.graph.FindNode("store")->GetInDataAnchor(0)),
+            af::GRAPH_SUCCESS);
+  auto *offset_ptr = fixture.tpipe.GetTensor(fixture.arange_node->outputs[0].attr.mem.tensor_id);
+  ASSERT_NE(offset_ptr, nullptr);
+  auto &offset = const_cast<Tensor &>(*offset_ptr);
+  ASSERT_FALSE(offset.vectorized_axis.empty());
+  const auto last = offset.vectorized_axis.size() - 1U;
+  offset.axis_strides[offset.vectorized_axis_pos[last]] = af::Symbol(2048);
+  EXPECT_FALSE(IsDenseRandOffsetProducer(fixture.arange_node, fixture.tpipe, offset));
+  std::unique_ptr<ApiCall> call(CreateApiCallObject(fixture.arange_node));
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->Init(fixture.arange_node), af::SUCCESS);
+  std::string result;
+  EXPECT_EQ(call->Generate(fixture.tpipe, {}, result), af::FAILED);
+  EXPECT_TRUE(result.empty());
+}
+
+// dense 判定成立但物化不满足首元素截断条件(存在广播帧)时, 放宽过的后缀必须显式失败。
+TEST_F(ArangeApiCallTest, RejectsRelaxedMultiaxisInnerTailWithoutFirstElementTruncation) {
+  DenseRandArangeFixture fixture(ge::DT_FLOAT, true);
+  ASSERT_TRUE(fixture.InitTensors());
+  // 追加一个 stride=0 的外层广播轴: dense 判定仍成立(尾 stride=1), 但广播帧使
+  // 首元素截断失效, 此时放宽过的多轴 inner 后缀无法展平, 必须显式失败。
+  auto *offset_ptr = fixture.tpipe.GetTensor(fixture.arange_node->outputs[0].attr.mem.tensor_id);
+  ASSERT_NE(offset_ptr, nullptr);
+  auto &offset = const_cast<Tensor &>(*offset_ptr);
+  offset.axis = {fixture.broadcast_axis.id, fixture.outer_axis.id, fixture.axis.id};
+  offset.axis_size = {af::Symbol(2), af::Symbol(2), fixture.axis.size};
+  offset.axis_strides = {af::ops::Zero, fixture.axis.size, af::ops::One};
+  offset.vectorized_axis = offset.axis;
+  offset.vectorized_axis_pos = {0, 1, 2};
+  offset.vectorized_strides = {af::Symbol(2) * fixture.axis.size, fixture.axis.size, af::ops::One};
+  std::unique_ptr<ApiCall> call(CreateApiCallObject(fixture.arange_node));
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->Init(fixture.arange_node), af::SUCCESS);
+  std::string result;
+  EXPECT_EQ(call->Generate(fixture.tpipe, {}, result), af::FAILED);
+  EXPECT_TRUE(result.empty());
 }
 
 TEST_F(ArangeApiCallTest, DenseRandOffsetProducerRequiresEveryConsumerDense) {

@@ -8,6 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -18,6 +20,7 @@
 #include "trigonometric_function_utils.h"
 #include "tikicpulib.h"
 #include "api_regbase/random_utils.h"
+#include "api_regbase/random_vector.h"
 #include "api_regbase/random.h"
 
 using namespace AscendC;
@@ -169,6 +172,19 @@ std::vector<T> RunRandnSeedOffset(int64_t seed, const std::vector<int32_t> &offs
   return result;
 }
 
+// CPU 仿真 UB 基址仅 16B 对齐，向量分支要求 32B，否则会静默回退 SIMT。此处把 dst/offset/tmp
+// 各自前移到 32B 边界，让向量实现真正被执行。
+template <typename T>
+LocalTensor<T> AlignUpView(const LocalTensor<T> &src) {
+  constexpr uintptr_t kAlign = 32U;
+  const uint32_t shift =
+      static_cast<uint32_t>((kAlign - (reinterpret_cast<uintptr_t>(src.GetPhyAddr()) % kAlign)) % kAlign);
+  if (shift == 0U) {
+    return src;
+  }
+  return src[std::max<uint32_t>(1U, shift / static_cast<uint32_t>(sizeof(T)))];
+}
+
 template <typename T>
 std::vector<T> RunRandSeedOffset(int64_t seed, const std::vector<int32_t> &offset) {
   T *allocatedResult = static_cast<T *>(AscendC::GmAlloc(sizeof(T) * offset.size() + 32U));
@@ -180,12 +196,12 @@ std::vector<T> RunRandSeedOffset(int64_t seed, const std::vector<int32_t> &offse
     TBuf<TPosition::VECCALC> dstBuf;
     TBuf<TPosition::VECCALC> offsetBuf;
     TBuf<TPosition::VECCALC> tmpBuf;
-    tpipe.InitBuffer(dstBuf, sizeof(T) * size);
-    tpipe.InitBuffer(offsetBuf, sizeof(int32_t) * size);
+    tpipe.InitBuffer(dstBuf, sizeof(T) * size + 32U);
+    tpipe.InitBuffer(offsetBuf, sizeof(int32_t) * size + 32U);
     tpipe.InitBuffer(tmpBuf, TMP_UB_SIZE);
-    LocalTensor<T> dst = dstBuf.Get<T>();
-    LocalTensor<int32_t> offsetTensor = offsetBuf.Get<int32_t>();
-    LocalTensor<uint8_t> tmp = tmpBuf.Get<uint8_t>();
+    LocalTensor<T> dst = AlignUpView(dstBuf.Get<T>());
+    LocalTensor<int32_t> offsetTensor = AlignUpView(offsetBuf.Get<int32_t>());
+    LocalTensor<uint8_t> tmp = AlignUpView(tmpBuf.Get<uint8_t>());
     for (uint32_t i = 0U; i < size; ++i) {
       offsetTensor.SetValue(i, offset[i]);
     }
@@ -229,6 +245,65 @@ std::vector<T> RunRandSeedOffsetDense(const int64_t seed, const uint32_t offset_
         RandSeedOffsetDense<T, kSegmentSize>(dst, seed, offsetTensor, size);
       }
     }
+    UbToGm(resultPtr, dst, size);
+  };
+  SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1);
+  std::vector<T> result(resultPtr, resultPtr + size);
+  AscendC::GmFree(allocatedResult);
+  return result;
+}
+
+template <typename T>
+std::vector<T> RunRandSeedOffsetDenseRow(const int64_t seed, const uint32_t element_base, const uint32_t row_len,
+                                         const uint32_t row_count, const uint32_t row_stride) {
+  const uint32_t size = row_count * row_len;
+  T *allocatedResult = static_cast<T *>(AscendC::GmAlloc(sizeof(T) * size + 32U));
+  const uintptr_t alignedAddress = (reinterpret_cast<uintptr_t>(allocatedResult) + 31U) & ~static_cast<uintptr_t>(31U);
+  T *resultPtr = reinterpret_cast<T *>(alignedAddress);
+  auto kernel = [seed, element_base, row_len, row_count, row_stride, size, resultPtr] {
+    TPipe tpipe;
+    TBuf<TPosition::VECCALC> dstBuf;
+    TBuf<TPosition::VECCALC> offsetBuf;
+    tpipe.InitBuffer(dstBuf, sizeof(T) * size);
+    tpipe.InitBuffer(offsetBuf, sizeof(int32_t) * size);
+    LocalTensor<T> dst = dstBuf.Get<T>();
+    LocalTensor<int32_t> offsetTensor = offsetBuf.Get<int32_t>();
+    for (uint32_t row = 0U; row < row_count; ++row) {
+      for (uint32_t col = 0U; col < row_len; ++col) {
+        offsetTensor.SetValue(row * row_len + col, static_cast<int32_t>(element_base + row * row_stride + col));
+      }
+    }
+    RandSeedOffsetDenseRow<T>(dst, seed, offsetTensor, row_len, row_count, row_stride);
+    UbToGm(resultPtr, dst, size);
+  };
+  SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1);
+  std::vector<T> result(resultPtr, resultPtr + size);
+  AscendC::GmFree(allocatedResult);
+  return result;
+}
+
+template <typename T>
+std::vector<T> RunRandSeedOffsetDenseRowWithOffsets(const int64_t seed, const std::vector<int32_t> &offsets,
+                                                    const uint32_t row_len, const uint32_t row_count,
+                                                    const uint32_t row_stride) {
+  const uint32_t size = static_cast<uint32_t>(offsets.size());
+  T *allocatedResult = static_cast<T *>(AscendC::GmAlloc(sizeof(T) * size + 32U));
+  const uintptr_t alignedAddress = (reinterpret_cast<uintptr_t>(allocatedResult) + 31U) & ~static_cast<uintptr_t>(31U);
+  T *resultPtr = reinterpret_cast<T *>(alignedAddress);
+  auto kernel = [seed, offsets, row_len, row_count, row_stride, size, resultPtr] {
+    TPipe tpipe;
+    TBuf<TPosition::VECCALC> dstBuf;
+    TBuf<TPosition::VECCALC> offsetBuf;
+    tpipe.InitBuffer(dstBuf, sizeof(T) * size);
+    tpipe.InitBuffer(offsetBuf, sizeof(int32_t) * size);
+    LocalTensor<T> dst = dstBuf.Get<T>();
+    LocalTensor<int32_t> offsetTensor = offsetBuf.Get<int32_t>();
+    for (uint32_t index = 0U; index < size; ++index) {
+      offsetTensor.SetValue(index, offsets[index]);
+    }
+    RandSeedOffsetDenseRow<T>(dst, seed, offsetTensor, row_len, row_count, row_stride);
     UbToGm(resultPtr, dst, size);
   };
   SetKernelMode(KernelMode::AIV_MODE);
@@ -470,6 +545,35 @@ TEST(TestApiRandSeedOffset, RandVectorTailMatchesHostGolden) {
   }
 }
 
+// Permuted consumer order over a dense tile (the shape seen in dropout graphs): offsets are contiguous but
+// visited out of order, e.g. a0*65536 + a2*128 + r*8192 + c. The vectorized seeded path must derive counter
+// and word from each lane's absolute offset and leave the scalar stream unchanged.
+TEST(TestApiRandSeedOffset, RandPermutedDenseOffsetMatchesHostGolden) {
+  constexpr int64_t kSeed = 0x5DEECE66DLL;
+  constexpr uint32_t kA0 = 2U;
+  constexpr uint32_t kA2 = 3U;
+  constexpr uint32_t kR = 8U;
+  constexpr uint32_t kC = 128U;
+  constexpr uint32_t kSize = kA0 * kA2 * kR * kC;
+  std::vector<int32_t> offset;
+  offset.reserve(kSize);
+  for (uint32_t a0 = 0U; a0 < kA0; ++a0) {
+    for (uint32_t a2 = 0U; a2 < kA2; ++a2) {
+      for (uint32_t r = 0U; r < kR; ++r) {
+        for (uint32_t c = 0U; c < kC; ++c) {
+          offset.push_back(static_cast<int32_t>(a0 * 65536U + a2 * 128U + r * 8192U + c));
+        }
+      }
+    }
+  }
+
+  const auto floatResult = RunRandSeedOffset<float>(kSeed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t element = static_cast<uint32_t>(offset[index]);
+    EXPECT_FLOAT_EQ(floatResult[index], GoldenRandFromWord(GoldenRandWord(kSeed, element)));
+  }
+}
+
 TEST(TestApiRandSeedOffset, RandDenseOffsetMatchesHostGolden) {
   constexpr int64_t kSeed = -987654321987654321LL;
   constexpr uint32_t kOffsetBase = 128U;
@@ -628,6 +732,27 @@ TEST(TestApiRandSeedOffset, RandBfloat16MatchesHostGolden) {
   for (size_t i = 0U; i < offset.size(); ++i) {
     const float expect = GoldenRandElement<bfloat16_t>(seed, static_cast<uint32_t>(offset[i]));
     EXPECT_FLOAT_EQ(static_cast<float>(result[i]), expect);
+  }
+}
+
+// Non-dense 16-bit Rand reuses the 32-bit word generator plus RandDenseUniformB16Cast once the tile reaches one
+// vector repeat. A non-contiguous offset keeps every lane on a distinct absolute element, so this pins the vector
+// branch to the same truncation stream as the per-element SIMT path it replaces.
+TEST(TestApiRandSeedOffset, RandHalfAndBfloat16WideNonContiguousOffsetMatchHostGolden) {
+  const int64_t seed = -24680;
+  constexpr uint32_t kSize = 517U;
+  std::vector<int32_t> offset(kSize);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    offset[index] = static_cast<int32_t>(1000U + 7U * index);
+  }
+
+  const auto halfResult = RunRandSeedOffset<half>(seed, offset);
+  const auto bfloat16Result = RunRandSeedOffset<bfloat16_t>(seed, offset);
+  for (uint32_t index = 0U; index < kSize; ++index) {
+    const uint32_t element = static_cast<uint32_t>(offset[index]);
+    EXPECT_FLOAT_EQ(static_cast<float>(halfResult[index]), GoldenRandElement<half>(seed, element)) << "index=" << index;
+    EXPECT_FLOAT_EQ(static_cast<float>(bfloat16Result[index]), GoldenRandElement<bfloat16_t>(seed, element))
+        << "index=" << index;
   }
 }
 
@@ -1001,5 +1126,120 @@ TEST(TestApiRandSeedOffset, RandnDenseOffsetAcrossPhiloxSegmentMatchesHostGolden
       ASSERT_FLOAT_EQ(result[index], std::sqrt(-2.0F * std::log(uniform)) * std::cos(kTwoPi * angle))
           << "size=" << size << " index=" << index;
     }
+  }
+}
+
+// Tile 切分无关性：dense 路径只把 offset[0] 当 tile 绝对起点，其余元素由 base+i 推导，因此同一 seed
+// 下逐 tile 生成的序列必须与一次性整段生成逐比特一致。用不等长 tile（首尾对齐/非 4 对齐）覆盖 tile
+// 起点推导，防止某个 tile 把 [0..tile) 当起点而静默重复输出。
+TEST(TestApiRandSeedOffset, RandDenseTilesMatchSingleCallStream) {
+  constexpr int64_t kSeed = -556677889900LL;
+  constexpr uint32_t kTotal = 517U;
+  constexpr std::array<uint32_t, 6U> kTileStarts = {0U, 64U, 65U, 193U, 194U, 256U};
+  constexpr std::array<uint32_t, 6U> kTileEnds = {64U, 65U, 193U, 194U, 256U, 517U};
+  const auto single = RunRandSeedOffsetDense<float, false>(kSeed, 0U, kTotal);
+  std::vector<float> tiled(kTotal, 0.0F);
+  for (size_t tile = 0U; tile < kTileStarts.size(); ++tile) {
+    const uint32_t begin = kTileStarts[tile];
+    const uint32_t size = kTileEnds[tile] - begin;
+    const auto chunk = RunRandSeedOffsetDense<float, false>(kSeed, begin, size);
+    std::copy(chunk.cbegin(), chunk.cend(), tiled.begin() + begin);
+  }
+  EXPECT_EQ(tiled, single);
+}
+
+// Dense 的 offset[0] 契约：设备端只读首元素当 tile 绝对起点，故整段与任意切分的首元素必须等于该
+// tile 起点；分片越界（误传 0）会让每个 tile 重复同一段序列，上面的逐比特用例同时守住该错误。
+TEST(TestApiRandSeedOffset, RandDenseTileSeedEqualsTileStart) {
+  constexpr int64_t kSeed = 987654321LL;
+  constexpr uint32_t kSize = 37U;
+  for (const uint32_t tileStart : {0U, 1U, 2U, 63U, 128U, 129U}) {
+    const auto tiledPrefix = RunRandSeedOffsetDense<float, false>(kSeed, tileStart, kSize);
+    const auto whole = RunRandSeedOffsetDense<float, false>(kSeed, 0U, tileStart + kSize);
+    EXPECT_TRUE(std::equal(tiledPrefix.cbegin(), tiledPrefix.cend(), whole.cbegin() + tileStart))
+        << "tileStart=" << tileStart;
+  }
+}
+
+template <typename T>
+void ExpectDenseRowMatchesGolden(const int64_t seed, const uint32_t row_len, const uint32_t row_count,
+                                 const uint32_t row_stride) {
+  const auto result = RunRandSeedOffsetDenseRow<T>(seed, 128U, row_len, row_count, row_stride);
+  for (uint32_t row = 0U; row < row_count; ++row) {
+    for (uint32_t col = 0U; col < row_len; ++col) {
+      const uint32_t element = 128U + row * row_stride + col;
+      const uint32_t word = GoldenPhiloxWord(seed, element / 4U, element % 4U);
+      if constexpr (std::is_same_v<T, uint32_t>) {
+        EXPECT_EQ(result[row * row_len + col], word);
+      } else if constexpr (std::is_same_v<T, int32_t>) {
+        EXPECT_EQ(result[row * row_len + col], static_cast<int32_t>(word));
+      } else {
+        EXPECT_FLOAT_EQ(result[row * row_len + col], GoldenRandFromWord(word));
+      }
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseRowFloatMatchesHostGolden) {
+  constexpr int64_t kSeed = -123456789123456789LL;
+  ExpectDenseRowMatchesGolden<float>(kSeed, 128U, 8U, 8192U);
+}
+
+TEST(TestApiRandSeedOffset, RandDenseRowUint32MatchesHostGolden) {
+  constexpr int64_t kSeed = -123456789123456789LL;
+  ExpectDenseRowMatchesGolden<uint32_t>(kSeed, 128U, 8U, 8192U);
+}
+
+TEST(TestApiRandSeedOffset, RandDenseRowInt32MatchesHostGolden) {
+  constexpr int64_t kSeed = -123456789123456789LL;
+  ExpectDenseRowMatchesGolden<int32_t>(kSeed, 128U, 8U, 8192U);
+}
+
+TEST(TestApiRandSeedOffset, RandDenseRowContiguousSingleRowMatchesHostGolden) {
+  constexpr int64_t kSeed = 20261218LL;
+  ExpectDenseRowMatchesGolden<float>(kSeed, 128U, 1U, 128U);
+  ExpectDenseRowMatchesGolden<float>(kSeed, 64U, 4U, 64U);
+}
+
+TEST(TestApiRandSeedOffset, IsRandSeedOffsetDenseRowParamsValidChecksBounds) {
+  EXPECT_TRUE(IsRandSeedOffsetDenseRowParamsValid(128U, 128U, 8U, 8192U));
+  EXPECT_TRUE(IsRandSeedOffsetDenseRowParamsValid(0U, 4U, 10000U, 8U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(129U, 128U, 8U, 8192U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 0U, 8U, 8192U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 128U, 0U, 8192U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 0x10000U, 1U, 0x10000U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 128U, 0x10000U, 8192U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 130U, 8U, 8192U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 128U, 8U, 8190U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 128U, 8U, 64U));
+  EXPECT_TRUE(IsRandSeedOffsetDenseRowParamsValid(128U, 64U, 4U, 64U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(128U, 512U, 129U, 512U));
+  EXPECT_TRUE(IsRandSeedOffsetDenseRowParamsValid(128U, 256U, 100U, 512U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(0xFFFFFFFCU, 128U, 2U, 128U));
+  EXPECT_FALSE(IsRandSeedOffsetDenseRowParamsValid(0U, 128U, 0xFFFFU, 0xFFFFU));
+}
+
+TEST(TestApiRandSeedOffset, RandDenseRowFallbackKeepsPerElementOffsets) {
+  constexpr int64_t kSeed = 99887766LL;
+  // rowStride < rowLen 触发 fallback；若 fallback 错把首元素当连续流，结果会与逐元素 offset 不一致。
+  const auto result = RunRandSeedOffsetDenseRow<float>(kSeed, 128U, 64U, 4U, 32U);
+  for (uint32_t row = 0U; row < 4U; ++row) {
+    for (uint32_t col = 0U; col < 64U; ++col) {
+      const uint32_t element = 128U + row * 32U + col;
+      EXPECT_FLOAT_EQ(result[row * 64U + col], GoldenRandFromWord(GoldenRandWord(kSeed, element)));
+    }
+  }
+}
+
+TEST(TestApiRandSeedOffset, RandDenseRowNegativeBaseFallsBackToPerElementOffsets) {
+  constexpr int64_t kSeed = 99887766LL;
+  std::vector<int32_t> offsets(16U);
+  for (uint32_t index = 0U; index < offsets.size(); ++index) {
+    offsets[index] = static_cast<int32_t>(index * 4U) - 100;
+  }
+  const auto result = RunRandSeedOffsetDenseRowWithOffsets<float>(kSeed, offsets, 4U, 4U, 8U);
+  for (uint32_t index = 0U; index < offsets.size(); ++index) {
+    const uint32_t element = static_cast<uint32_t>(offsets[index]);
+    EXPECT_FLOAT_EQ(result[index], GoldenRandFromWord(GoldenRandWord(kSeed, element)));
   }
 }
