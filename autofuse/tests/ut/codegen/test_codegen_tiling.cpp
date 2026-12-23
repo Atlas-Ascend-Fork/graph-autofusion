@@ -11370,6 +11370,32 @@ void ExpectCandidateApi(const ascir::FusedScheduledResult &schedule, const att::
   EXPECT_EQ(model.semantic_name, semantic_name);
   ExpectAttSemanticLookup(group_models, model.tiling_case_id, semantic_name, 0U, result, group);
 }
+
+void ExpectRandSemanticCandidate(const af::ComputeGraphPtr &input, const std::string &node_name,
+                                 const std::string &emitted_api, const std::string &feature,
+                                 const std::string &semantic_name) {
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult schedule;
+  ASSERT_EQ(optimizer.Optimize(input, schedule), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(schedule, kernel, true), af::SUCCESS);
+  att::FusedParsedScheduleResult models;
+  ASSERT_EQ(att::GetModelInfoMap(schedule, {}, models), af::SUCCESS);
+  const auto &impls = schedule.node_idx_to_scheduled_results.at(0).at(0).schedule_groups.at(0).impl_graphs;
+  ASSERT_FALSE(impls.empty());
+  const auto node = impls[0].FindNode(node_name.c_str());
+  ASSERT_NE(node, nullptr);
+  const auto api = codegen::CodegenApiParam::TryGetNodeApiParam(node);
+  ASSERT_NE(api, nullptr);
+  EXPECT_EQ(api->semantic_feature, feature);
+  EXPECT_NE(kernel.find(emitted_api + "("), std::string::npos);
+  const auto &group_models = models.at(0).at(0).groups_tiling_model_info.at(0);
+  ASSERT_FALSE(group_models.empty());
+  const auto &model = group_models[0];
+  EXPECT_EQ(model.semantic_name, semantic_name);
+  ExpectAttSemanticLookup(group_models, model.tiling_case_id, semantic_name, 0U, 0U, 0U);
+}
 }  // namespace
 
 TEST_F(TestCodegenTiling, SemanticE2eReduceBroadcastAndNddma) {
@@ -11683,4 +11709,16 @@ TEST_F(TestCodegenTiling, SemanticE2eOutputReuseAndMapping) {
   ExpectAttSemanticLookup(group_models, key, "Pointwise/Common", 0U, 0U, 0U);
 
   ASSERT_NO_FATAL_FAILURE(ExpectOutputReuseSemanticMapping(group_models, key));
+}
+
+TEST_F(TestCodegenTiling, SemanticE2eRandImplementations) {
+  ExpectRandSemanticCandidate(ascir::ShareGraph::RandSeedStoreFusedGraph(2, af::DT_FLOAT), "rand",
+                              "RandSeedOffsetDense", ascgen_utils::template_semantic::kSimd, "Pointwise/Common#SIMD");
+  ExpectRandSemanticCandidate(ascir::ShareGraph::RandSeedStoreStridedOffsetFusedGraph(1, af::DT_FLOAT), "rand",
+                              "RandSeedOffset", ascgen_utils::template_semantic::kAdaptive,
+                              "Pointwise/Common@Adaptive");
+  ExpectRandSemanticCandidate(ascir::ShareGraph::RandTensorSeedStoreFusedGraph(2, af::DT_FLOAT), "rand",
+                              "RandSeedOffset", ascgen_utils::template_semantic::kSimt, "Pointwise/Common#SIMT");
+  ExpectRandSemanticCandidate(ascir::ShareGraph::RandnSeedStoreFusedGraph(1, af::DT_FLOAT), "randn",
+                              "RandnSeedOffsetDense", ascgen_utils::template_semantic::kSimd, "Pointwise/Common#SIMD");
 }

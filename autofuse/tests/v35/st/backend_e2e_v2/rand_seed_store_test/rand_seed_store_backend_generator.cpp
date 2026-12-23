@@ -47,6 +47,15 @@ af::DataType GetRandDtype() {
 }
 
 void CheckRandSeedStoreKernel(const std::string &kernel, af::DataType dtype) {
+#if defined(RAND_STRIDED_OFFSET_ST)
+  // step=2 的 Arange 不能证明 offset[i] == base + i，dense 准入必须拒绝；非 dense 的标量 seed
+  // Rand 走 RandSeedOffset，设备端按每 lane 的绝对 offset 推导 counter/word。
+  EXPECT_EQ(kernel.find("RandSeedOffsetDense(local_"), std::string::npos);
+  EXPECT_NE(kernel.find("RandSeedOffset(local_"), std::string::npos);
+  EXPECT_NE(kernel.find("AscendC::Reg::Arange"), std::string::npos);
+  EXPECT_EQ(kernel.find("for (int64_t arange_i = 0;"), std::string::npos);
+  return;
+#endif
   const size_t dense_call_pos = kernel.find("RandSeedOffsetDense(local_");
   ASSERT_NE(dense_call_pos, std::string::npos);
   const size_t dense_call_end = kernel.find(';', dense_call_pos);
@@ -60,6 +69,14 @@ void CheckRandSeedStoreKernel(const std::string &kernel, af::DataType dtype) {
   }
   EXPECT_EQ(kernel.find("RandSeedOffset(local_"), std::string::npos);
 }
+
+af::ComputeGraphPtr BuildRandSeedStoreGraph(size_t dims_size, af::DataType dtype) {
+#if defined(RAND_STRIDED_OFFSET_ST)
+  return ascir::ShareGraph::RandSeedStoreStridedOffsetFusedGraph(dims_size, dtype);
+#else
+  return ascir::ShareGraph::RandSeedStoreFusedGraph(dims_size, dtype);
+#endif
+}
 }  // namespace
 
 TEST_F(TestBackendRandSeedStoreE2e, RandSeedStoreE2eCodegen) {
@@ -69,7 +86,7 @@ TEST_F(TestBackendRandSeedStoreE2e, RandSeedStoreE2eCodegen) {
 )";
   std::map<std::string, std::string> shape_info({{"s0", "stub_s0"}});
   const af::DataType dtype = GetRandDtype();
-  auto graph = ascir::ShareGraph::RandSeedStoreFusedGraph(1, dtype);
+  auto graph = BuildRandSeedStoreGraph(1, dtype);
   GenerateBackendKernelWithCheck(graph, shape_info, tiling_stub,
                                  [dtype](const std::string &kernel) { CheckRandSeedStoreKernel(kernel, dtype); });
 }

@@ -93,8 +93,16 @@ float GoldenRandConverted(const int64_t seed, const uint32_t index) {
 class E2EBackendRandSeedStoreCode : public testing::Test, public testing::WithParamInterface<int> {};
 
 namespace {
+#if defined(RAND_STRIDED_OFFSET_ST)
+// step=2 的 Arange 无法证明 offset[i] == base + i，dense 准入会拒绝，运行时走非 dense 路径。
+constexpr uint32_t kOffsetStep = 2U;
+#else
+constexpr uint32_t kOffsetStep = 1U;
+#endif
+
 // 跑一遍 kernel 并把每个元素与“按绝对下标推导”的 golden 比对。tile 划分完全由调用方给出的
 // tiling_data 决定, 这样既覆盖 AutofuseTiling 选出的划分, 也能覆盖手工构造的非默认划分。
+// offset[i] = i * kOffsetStep: 非 dense 路径必须逐元素读取 offset, 不能套用 base + i。
 void RunRandSeedStoreAndCheck(int test_size, AutofuseTilingData &tiling_data) {
   const int64_t seed = std::numeric_limits<int64_t>::min();
   int64_t *seed_buffer = static_cast<int64_t *>(AscendC::GmAlloc(test_size * sizeof(int64_t) + 32));
@@ -109,12 +117,13 @@ void RunRandSeedStoreAndCheck(int test_size, AutofuseTilingData &tiling_data) {
 
   uint32_t mismatch_count = 0;
   for (int i = 0; i < test_size; ++i) {
+    const uint32_t element = static_cast<uint32_t>(i) * kOffsetStep;
     if constexpr (std::is_same_v<OutputDtype, uint32_t> || std::is_same_v<OutputDtype, int32_t>) {
-      const uint32_t word = GoldenPhiloxWord(seed, static_cast<uint32_t>(i) / 4U, static_cast<uint32_t>(i) % 4U);
+      const uint32_t word = GoldenPhiloxWord(seed, element / 4U, element % 4U);
       mismatch_count += (static_cast<uint32_t>(y[i]) != word) ? 1U : 0U;
     } else {
       const float value = static_cast<float>(y[i]);
-      const float expect = GoldenRandConverted<OutputDtype>(seed, static_cast<uint32_t>(i));
+      const float expect = GoldenRandConverted<OutputDtype>(seed, element);
       mismatch_count += (value < 0.0F || value >= 1.0F || value != expect) ? 1U : 0U;
     }
   }

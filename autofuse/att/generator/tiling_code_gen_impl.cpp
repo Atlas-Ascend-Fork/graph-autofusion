@@ -4280,7 +4280,7 @@ void TilingCodeGenImpl::GenWorkspaceOffsetHelpers() {
     tiling_func_.AddLine("  }");
   }
   tiling_func_.AddLine("  if (workspace_offset > capacity) {");
-  tiling_func_.AddLine("    OP_LOGE(OP_NAME, \"Workspace offset %lu over capacity\", workspace_offset);");
+  tiling_func_.AddLine("    OP_LOGW(OP_NAME, \"Workspace offset %lu over capacity\", workspace_offset);");
   tiling_func_.AddLine("    return false;");
   tiling_func_.AddLine("  }");
   tiling_func_.AddLine("  return true;");

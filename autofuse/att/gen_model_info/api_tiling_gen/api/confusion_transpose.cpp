@@ -28,14 +28,15 @@ void GetConfusionTransposeOnlyTilingInfo(const ge::Shape &srcShape, const uint32
   (void)stackBufferSize;
   std::vector<int64_t> shapeDims = srcShape.GetDims();
   uint32_t blockSize = ONE_BLK_SIZE / typeSize;
+  uint32_t axisAlign = blockSize > 16U ? blockSize : 16U; // int8/uint8在UB中按32字节对齐，其余类型对齐到16个元素
   uint32_t height = shapeDims[0];
   uint32_t width = shapeDims[1];
   uint32_t highBlock = height / BLOCK_CUBE;
   uint32_t repeat = width / blockSize;
 
-  uint32_t firstAxisAlign = ALIGN_UP(height, BLOCK_CUBE);
+  uint32_t firstAxisAlign = ALIGN_UP(height, axisAlign);
   uint32_t firstAxisRem = height % BLOCK_CUBE;
-  uint32_t secondAxisAlign = ALIGN_UP(width, 16); // float32和float16的尾轴都对齐到16
+  uint32_t secondAxisAlign = ALIGN_UP(width, axisAlign);
   uint32_t secondAxisRem = width % blockSize;
   uint32_t stride = firstAxisAlign;
 
@@ -72,9 +73,10 @@ void GetConfusionTranspose102TilingInfo(const ge::Shape &srcShape, const uint32_
 
     /* 尾轴要求block对齐 */
     uint32_t blockSize = ONE_BLK_SIZE / typeSize;
+    uint32_t axisAlign = blockSize > 16U ? blockSize : 16U; // int8/uint8在UB中按32字节对齐，其余类型对齐到16个元素
 
     uint32_t lastDim = shapeDims[2];
-    uint32_t lastDimAlign = ALIGN_UP(lastDim, 16); // float32和float16的尾轴都对齐到16
+    uint32_t lastDimAlign = ALIGN_UP(lastDim, axisAlign);
 
     /* s2为单位搬移数据快大小，s1为blockCount，单位为block */
     uint32_t blockLen = lastDimAlign / blockSize;
@@ -109,8 +111,9 @@ std::string GetTransposeNLast4DCommonPrefix(const std::string &funcName) {
 
     /* 尾轴要求block对齐 */
     uint32_t blockSize = ONE_BLK_SIZE / typeSize;
+    uint32_t axisAlign = blockSize > 16U ? blockSize : 16U; // int8/uint8在UB中按32字节对齐，其余类型对齐到16个元素
     uint32_t lastDim = shapeDims[3];
-    uint32_t lastDimAlign = ALIGN_UP(lastDim, 16); // float32和float16的尾轴都对齐到16
+    uint32_t lastDimAlign = ALIGN_UP(lastDim, axisAlign);
 
     /* s3为单位搬移数据快大小，s1为blockCount，单位为block */
     uint32_t blockLen = lastDimAlign / blockSize;
@@ -181,6 +184,7 @@ std::string GetTranspose3DCommonPrefix(const std::string &funcName) {
     uint32_t width = shapeDims[2];
 
     uint32_t blockSize = ONE_BLK_SIZE / typeSize;
+    uint32_t axisAlign = blockSize > 16U ? blockSize : 16U; // int8/uint8在UB中按32字节对齐，其余类型对齐到16个元素
 )";
 }
 
@@ -207,9 +211,9 @@ std::string GetTranspose3DCommonSuffix() {
 std::string GetConfusionTranspose021TilingFunc() {
   return GetTranspose3DCommonPrefix("GetConfusionTranspose021TilingInfo") +
          R"(  uint32_t highBlock = height / BLOCK_CUBE;
-  uint32_t firstAxisAlign = ALIGN_UP(height, BLOCK_CUBE);
+  uint32_t firstAxisAlign = ALIGN_UP(height, axisAlign);
   uint32_t firstAxisRem = height % BLOCK_CUBE;
-  uint32_t secondAxisAlign = ALIGN_UP(width, 16); // float32和float16的尾轴都对齐到16
+  uint32_t secondAxisAlign = ALIGN_UP(width, axisAlign);
   uint32_t secondAxisRem = width % blockSize;
 
   uint32_t stride = firstAxisAlign;
@@ -220,11 +224,13 @@ std::string GetConfusionTranspose021TilingFunc() {
 std::string GetConfusionTranspose210TilingFunc() {
   return GetTranspose3DCommonPrefix("GetConfusionTranspose210TilingInfo") +
          R"(  uint32_t highBlock = channel / BLOCK_CUBE;
-  uint32_t firstAxisAlign = ALIGN_UP(channel, BLOCK_CUBE);
+  uint32_t firstAxisAlign = ALIGN_UP(channel, axisAlign);
   uint32_t firstAxisRem = channel % BLOCK_CUBE;
-  uint32_t secondAxisAlign = ALIGN_UP(width, 16); // float32和float16的尾轴都对齐到16
+  uint32_t secondAxisAlign = ALIGN_UP(width, axisAlign);
   uint32_t secondAxisRem = width % blockSize;
+
   uint32_t stride = firstAxisAlign * height;
+
 )" + GetTranspose3DCommonSuffix();
 }
 
@@ -240,12 +246,13 @@ void GetConfusionTranspose0321TilingInfo(const ge::Shape &srcShape, const uint32
   uint32_t width = shapeDims[3];
 
   uint32_t blockSize = ONE_BLK_SIZE / typeSize;
+  uint32_t axisAlign = blockSize > 16U ? blockSize : 16U; // int8/uint8在UB中按32字节对齐，其余类型对齐到16个元素
   uint32_t highBlock = channel / BLOCK_CUBE;
   uint32_t repeat = width / blockSize;
 
-  uint32_t firstAxisAlign = ALIGN_UP(channel, BLOCK_CUBE);
+  uint32_t firstAxisAlign = ALIGN_UP(channel, axisAlign);
   uint32_t firstAxisRem = channel % BLOCK_CUBE;
-  uint32_t secondAxisAlign = ALIGN_UP(width, 16); // float32和float16的尾轴都对齐到16
+  uint32_t secondAxisAlign = ALIGN_UP(width, axisAlign);
   uint32_t secondAxisRem = width % blockSize;
   uint32_t stride = firstAxisAlign * height;
 

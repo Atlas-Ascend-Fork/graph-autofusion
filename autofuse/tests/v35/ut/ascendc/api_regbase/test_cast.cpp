@@ -177,6 +177,146 @@ class TestApiCast : public testing::Test {
   }
 };
 
+TEST_F(TestApiCast, CastLayoutShortRows) {
+  const auto contiguous = GetCastLayout<2>({65535, 2}, {2, 1}, {2, 1});
+  EXPECT_EQ(contiguous.count, 131070U);
+  EXPECT_EQ(contiguous.loopNum, 1U);
+  for (const auto &layout :
+       {GetCastLayout<2>({65535, 2}, {16, 1}, {16, 1}), GetCastLayout<2>({65535, 2}, {2, 1}, {16, 1}),
+        GetCastLayout<2>({65535, 2}, {16, 1}, {2, 1})}) {
+    EXPECT_EQ(layout.count, 2U);
+    EXPECT_EQ(layout.loopNum, 65535U);
+  }
+}
+
+template <typename InT, typename OutT>
+static void CheckCastRowGaps(uint32_t rows, uint32_t columns, uint32_t inputStride, uint32_t outputStride) {
+  ASSERT_NE(outputStride, 0U);
+  const uint32_t size = (rows + 1) * outputStride;
+  auto *source = static_cast<InT *>(GmAlloc(rows * inputStride * sizeof(InT)));
+  auto *result = static_cast<OutT *>(GmAlloc(size * sizeof(OutT)));
+  for (uint32_t index = 0; index < rows * inputStride; ++index) {
+    source[index] = static_cast<InT>(static_cast<float>(index % 1021) * 0.125f);
+  }
+  auto kernel = [=] {
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> inputBuffer, outputBuffer;
+    pipe.InitBuffer(inputBuffer, rows * inputStride * sizeof(InT));
+    pipe.InitBuffer(outputBuffer, size * sizeof(OutT));
+    auto input = inputBuffer.Get<InT>();
+    auto output = outputBuffer.Get<OutT>();
+    GmToUb(input, source, rows * inputStride);
+    Duplicate(output, static_cast<OutT>(-1), size);
+    CastExtend<InT, OutT, 2>(output, input, {rows, columns}, {outputStride, 1}, {inputStride, 1});
+    UbToGm(result, output, size);
+  };
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1);
+  for (uint32_t row = 0; row <= rows; ++row) {
+    for (uint32_t column = 0; column < outputStride; ++column) {
+      const uint32_t index = row * outputStride + column;
+      const float expected =
+          row < rows && column < columns ? static_cast<float>(source[row * inputStride + column]) : -1.0f;
+      EXPECT_EQ(static_cast<float>(result[index]), expected) << index;
+    }
+  }
+  GmFree(source);
+  GmFree(result);
+}
+
+TEST_F(TestApiCast, CastPreservesRowGaps) {
+  constexpr uint32_t lanes = GetVecLen() / sizeof(float);
+  CheckCastRowGaps<half, float>(3, 2, 16, 16);
+  CheckCastRowGaps<half, float>(lanes, 3, 16, 16);
+  CheckCastRowGaps<float, half>(lanes + 1, 2, 8, 16);
+  CheckCastRowGaps<half, float>(lanes, 3, 16, 8);
+  CheckCastRowGaps<float, half>(2 * lanes - 1, 5, 16, 32);
+  CheckCastRowGaps<half, float>(lanes + 1, 1, 32, 16);
+  CheckCastRowGaps<half, float>(2 * lanes - 1, lanes / 8, 16, 8);
+}
+
+TEST_F(TestApiCast, CastInplaceNarrowStridedRows) {
+  constexpr uint32_t rows = 4;
+  constexpr uint32_t width = GetVecLen() / sizeof(float) + 1;
+  constexpr uint32_t inputStride = width + 7;
+  constexpr uint32_t outputStride = width + 15;
+  auto *source = static_cast<float *>(GmAlloc(rows * inputStride * sizeof(float)));
+  auto *result = static_cast<half *>(GmAlloc(rows * outputStride * sizeof(half)));
+  for (uint32_t index = 0; index < rows * inputStride; ++index) {
+    source[index] = static_cast<float>(index + 1);
+  }
+  auto kernel = [=] {
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buffer;
+    pipe.InitBuffer(buffer, rows * inputStride * sizeof(float));
+    auto input = buffer.Get<float>();
+    auto output = buffer.Get<half>();
+    GmToUb(input, source, rows * inputStride);
+    CastExtend<float, half, 2>(output, input, {rows, width}, {outputStride, 1}, {inputStride, 1});
+    UbToGm(result, output, rows * outputStride);
+  };
+  AscendC::SetKernelMode(KernelMode::AIV_MODE);
+  ICPU_RUN_KF(kernel, 1);
+  for (uint32_t row = 0; row < rows; ++row) {
+    for (uint32_t column = 0; column < width; ++column) {
+      EXPECT_EQ(static_cast<float>(result[row * outputStride + column]), source[row * inputStride + column]);
+    }
+  }
+  GmFree(source);
+  GmFree(result);
+}
+
+TEST_F(TestApiCast, CastStridedRows) {
+  constexpr uint32_t width = GetVecLen() / sizeof(float);
+  for (const auto &layout : {CastLayout{2, 127, 16, 16}, CastLayout{2, 127, 8, 16}, CastLayout{1, 128, 8, 16},
+                             CastLayout{width, 4, width, width + 16}, CastLayout{width + 1, 4, width + 8, width + 16},
+                             CastLayout{2 * width, 4, 2 * width, 2 * width + 16},
+                             CastLayout{2 * width + 3, 3, 2 * width + 8, 2 * width + 16},
+                             CastLayout{3 * width + 1, 2, 3 * width + 8, 3 * width + 16}}) {
+    TensorCastInputParam<half, float, 2> param{};
+    param.size = layout.loopNum * std::max(layout.inputStride, layout.outputStride);
+    param.output_dims[0] = layout.loopNum;
+    param.output_dims[1] = layout.count;
+    param.input_stride[0] = layout.inputStride;
+    param.output_stride[0] = layout.outputStride;
+    param.input_stride[1] = param.output_stride[1] = 1;
+    CreateTensorInput(param);
+    auto kernel = [&param] { InvokeKernelWithTwoTensorInput(param); };
+    AscendC::SetKernelMode(KernelMode::AIV_MODE);
+    ICPU_RUN_KF(kernel, 1);
+    for (uint32_t row = 0; row < layout.loopNum; ++row) {
+      for (uint32_t column = 0; column < layout.count; ++column) {
+        EXPECT_EQ(param.y[row * layout.outputStride + column], param.exp[row * layout.inputStride + column]);
+      }
+    }
+    AscendC::GmFree(param.y);
+    AscendC::GmFree(param.exp);
+    AscendC::GmFree(param.src0);
+  }
+}
+
+TEST_F(TestApiCast, CastLayoutOneDimAndEmpty) {
+  const auto oneDim = GetCastLayout<1>({65}, {1}, {1});
+  EXPECT_EQ(oneDim.count, 65U);
+  EXPECT_EQ(oneDim.loopNum, 1U);
+  EXPECT_EQ(GetCastLayout<2>({0, 2}, {16, 1}, {2, 1}).loopNum, 0U);
+  EXPECT_EQ(GetCastLayout<2>({4, 0}, {0, 1}, {0, 1}).count, 0U);
+}
+
+TEST_F(TestApiCast, CastContiguousShortRows) {
+  int32_t signedValues[256];
+  int64_t wideValues[256];
+  for (int32_t index = 0; index < 256; ++index) {
+    signedValues[index] = index - 128;
+    wideValues[index] = index + 256;
+  }
+  for (uint32_t rows : {127U, 128U}) {
+    CastTestWithValues<int32_t, float, 2>(signedValues, 256, {rows, 2}, {2, 1}, {2, 1});
+    CastTestWithValues<int32_t, uint32_t, 2>(signedValues, 256, {rows, 2}, {2, 1}, {2, 1});
+    CastTestWithValues<int64_t, uint8_t, 2>(wideValues, 256, {rows, 2}, {2, 1}, {2, 1});
+  }
+}
+
 TEST_F(TestApiCast, Cast_Test_Float_Int32) {
   CastTest<float, int32_t, 2>({1, 32}, {0, 1}, {0, 1});
 }

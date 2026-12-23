@@ -20,6 +20,17 @@ namespace codegen {
 // 判定与 GenerateSeededRandApiCall 的 is_dense_rand 严格同源, 保证回退 SIMT 时仍物化全量。
 bool IsDenseRandOffsetProducer(const ascir::NodeView &arange_node, const TPipe &tpipe, const Tensor &offset);
 
+struct DenseRowRandMeta {
+  std::string row_len_expr;
+  std::string row_count_expr;
+  uint32_t row_stride{0};
+  struct GroupStep {
+    std::string size_expr;
+    std::string stride_expr;
+  };
+  std::vector<GroupStep> group_steps;
+};
+
 class RandSeedOffsetApiCall final : public ApiCall {
  public:
   using ApiCall::Generate;
@@ -41,6 +52,9 @@ class RandSeedOffsetApiCall final : public ApiCall {
                                      const std::string &output_param, const std::string &seed_param,
                                      const std::string &offset_param, const std::string &tmp_buf_name,
                                      const std::string &actual_size, std::stringstream &ss) const;
+  Status EmitDenseRowRandCall(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &offset,
+                              const Tensor &y, const std::string &seed_param, const DenseRowRandMeta &meta,
+                              std::stringstream &ss) const;
 };
 
 }  // namespace codegen

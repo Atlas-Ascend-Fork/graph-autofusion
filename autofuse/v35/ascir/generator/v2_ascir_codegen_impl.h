@@ -6306,7 +6306,8 @@ class RandSeedOffsetAscIrCodegenImplV2 : public AscIrCodegenV2 {
   }
 
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
-    return {"trigonometric_function_utils_reg_base.h", "random_utils_reg_base.h", "random_reg_base.h"};
+    return {"trigonometric_function_utils_reg_base.h", "random_utils_reg_base.h", "random_vector_reg_base.h",
+            "random_reg_base.h"};
   }
 
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {

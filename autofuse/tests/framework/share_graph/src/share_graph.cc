@@ -15909,7 +15909,7 @@ af::ComputeGraphPtr ShareGraph::RandIntStoreFusedGraph(size_t dims_size) {
 }
 
 static void CreateRandSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, ge::DataType dtype,
-                                        bool scalar_seed = true, int64_t const_size = 0) {
+                                        bool scalar_seed = true, int64_t const_size = 0, int64_t arange_step = 1) {
   af::ascir_op::Data seed("data0", graph);
   seed.ir_attr.SetIndex(0);
   seed.y.dtype = af::DT_INT64;
@@ -15920,7 +15920,7 @@ static void CreateRandSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, g
 
   af::ascir_op::Arange arange("arange", graph);
   arange.ir_attr.SetBase(af::sym::kSymbolZero);
-  arange.ir_attr.SetStep(af::sym::kSymbolOne);
+  arange.ir_attr.SetStep(af::Symbol(arange_step));
   arange.attr.api.compute_type = af::ComputeType::kComputeElewise;
   arange.attr.api.type = af::ApiType::kAPITypeCompute;
   arange.attr.api.unit = af::ComputeUnit::kUnitVector;
@@ -15996,7 +15996,8 @@ static void CreateRandnSeedStoreAscGraph(af::AscGraph &graph, size_t dims_size, 
 }
 
 static af::ComputeGraphPtr CreateSeedStoreFusedGraph(size_t dims_size, const std::string &name, ge::DataType dtype,
-                                                     bool is_rand, bool scalar_seed = true, int64_t const_size = 0) {
+                                                     bool is_rand, bool scalar_seed = true, int64_t const_size = 0,
+                                                     int64_t arange_step = 1) {
   auto builder = GraphBuilder(name);
   auto data0 = builder.AddNode("data0", "Data", 0, 1);
   af::AttrUtils::SetInt(data0->GetOpDescBarePtr(), "_parent_node_index", 0);
@@ -16012,7 +16013,7 @@ static af::ComputeGraphPtr CreateSeedStoreFusedGraph(size_t dims_size, const std
   auto ascbc_node = compute_graph->FindNode("ascbc");
   af::AscGraph sub_graph(name.c_str());
   if (is_rand) {
-    CreateRandSeedStoreAscGraph(sub_graph, dims_size, dtype, scalar_seed, const_size);
+    CreateRandSeedStoreAscGraph(sub_graph, dims_size, dtype, scalar_seed, const_size, arange_step);
   } else {
     CreateRandnSeedStoreAscGraph(sub_graph, dims_size, dtype);
   }
@@ -16029,6 +16030,10 @@ af::ComputeGraphPtr ShareGraph::RandSeedStoreFusedGraph(size_t dims_size, af::Da
 
 af::ComputeGraphPtr ShareGraph::RandSeedStoreConstFusedGraph(size_t dims_size, af::DataType dtype, int64_t const_size) {
   return CreateSeedStoreFusedGraph(dims_size, "rand_seed_store_test", dtype, true, true, const_size);
+}
+
+af::ComputeGraphPtr ShareGraph::RandSeedStoreStridedOffsetFusedGraph(size_t dims_size, af::DataType dtype) {
+  return CreateSeedStoreFusedGraph(dims_size, "rand_seed_store_test", dtype, true, true, 0, 2);
 }
 
 af::ComputeGraphPtr ShareGraph::RandTensorSeedStoreFusedGraph(size_t dims_size, af::DataType dtype) {

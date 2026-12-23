@@ -43,12 +43,14 @@
 #include "platform_context.h"
 #include "platformv2.h"
 #include "optimize/graph_pass/pass_runner_handler.h"
+#include "common/rand_offset_attrs.h"
 #include "autoschedule/autoschedule.h"
 #include "base/att_const_values.h"
 #include "base/arch_param.h"
 #include "graph_pass/pow_equiv_substitution_pass.h"
 #include "optimize/graph_pass/softmax_pattern_fusion_pass.h"
 #include "optimize/graph_pass/scalar_broadcast_optimization.h"
+#include "v35/optimize/graph_pass/fold_rand_offset_arange_pass.h"
 #include "template/nddma_template.h"
 #include "common/autofuse_backend_spec_api.h"
 #define protected public
@@ -4788,6 +4790,141 @@ TEST_F(TestOptimizerV2, LoadAlignmentInferFunc_multiple_axis_discontine) {
   EXPECT_EQ(load_to_nddma_graph_num, 2UL);
 }
 
+namespace {
+// 构造一路尾部带长度1、步长0轴的跨步读取: 行间距为s1*2(规则的步长2序列), 行内步长2
+void AddTrailingSingletonStrideLoad(af::AscGraph &graph, const char *data_name, const uint32_t input_index, Load &load,
+                                    const std::vector<af::AxisId> &axes, const af::Expression &s0,
+                                    const af::Expression &s1) {
+  Data data(data_name, graph);
+  data.y.dtype = af::DT_FLOAT;
+  data.ir_attr.SetIndex(input_index);
+
+  load.attr.sched.axis = axes;
+  load.x = data.y;
+  *load.y.axis = axes;
+  load.y.dtype = af::DT_FLOAT;
+  *load.y.repeats = {s0, s1, One};
+  *load.y.strides = {s1 * af::Symbol(2), af::Symbol(2), Zero};
+}
+
+void BuildSliceConcatTrailingSingletonGraph(af::AscGraph &graph) {
+  auto s0 = graph.CreateSizeVar(128);
+  auto s1 = graph.CreateSizeVar(32);
+  auto s2 = graph.CreateSizeVar(2);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  const std::vector<af::AxisId> axes = {z0.id, z1.id, z2.id};
+
+  Load load0("load0");
+  AddTrailingSingletonStrideLoad(graph, "data0", 0U, load0, axes, s0, s1);
+  Load load1("load1");
+  AddTrailingSingletonStrideLoad(graph, "data1", 1U, load1, axes, s0, s1);
+
+  // 沿尾轴z2拼接, 输出交错排列
+  af::ascir_op::Concat concat_op("concat");
+  concat_op.attr.sched.axis = axes;
+  concat_op.x = {load0.y, load1.y};
+  concat_op.y.dtype = af::DT_FLOAT;
+  *concat_op.y.axis = axes;
+  *concat_op.y.repeats = {s0, s1, s2};
+  *concat_op.y.strides = {s1 * s2, s2, One};
+
+  Store store_op("store");
+  store_op.attr.sched.axis = axes;
+  store_op.x = concat_op.y;
+  *store_op.y.axis = axes;
+  store_op.y.dtype = af::DT_FLOAT;
+  *store_op.y.repeats = {s0, s1, s2};
+  *store_op.y.strides = {s1 * s2, s2, One};
+
+  Output output_op("output");
+  output_op.x = store_op.y;
+  output_op.y.dtype = af::DT_FLOAT;
+  output_op.ir_attr.SetIndex(0);
+}
+}  // namespace
+
+// 跨步读取尾部带有长度为1、步长为0的轴(由concat/unsqueeze引入)时, IsTailAxisTranspose会将其误判为尾轴转置;
+// 修复后仅用IsTailAxisTransposeV2判定, 行内步长为2不连续, 两路读取均应转为Nddma
+TEST_F(TestOptimizerV2, SliceLoadWithTrailingSingletonAxisConvertsToNddma) {
+  af::AscGraph graph("slice_concat_trailing_singleton");
+  BuildSliceConcatTrailingSingletonGraph(graph);
+
+  ::ascir::FusedScheduledResult fused_scheduled_result;
+  EXPECT_EQ(optimizer.Optimize(graph, fused_scheduled_result), af::SUCCESS);
+  ASSERT_EQ(fused_scheduled_result.node_idx_to_scheduled_results.size(), 1UL);
+  // NddmaTemplate生成的图名形如<name>_nddma_S<x>G<y>C<z>, 需排除LoadToNddmaTemplate生成的load_to_nddma图
+  size_t slice_nddma_graph_num = 0UL;
+  for (const auto &schedule_group : fused_scheduled_result.node_idx_to_scheduled_results[0][0].schedule_groups) {
+    for (auto &impl_graph : schedule_group.impl_graphs) {
+      const std::string name = impl_graph.GetName();
+      if (name.find("_nddma") == std::string::npos || name.find("load_to_nddma") != std::string::npos) {
+        continue;
+      }
+      ++slice_nddma_graph_num;
+      for (const char *load_name : {"load0", "load1"}) {
+        const auto load_node = impl_graph.FindNode(load_name);
+        ASSERT_NE(load_node, nullptr) << name;
+        EXPECT_EQ(load_node->GetType(), "Nddma") << name << ", " << load_name;
+      }
+    }
+  }
+  EXPECT_GT(slice_nddma_graph_num, 0UL);
+}
+
+// 真正的尾轴转置: 最后一个承载数据的向量化轴z1之后还有承载数据的轴z2(未向量化), 尾部再附加长度1、步长0的轴z3;
+// 这种读取即使尾部带有长度为1的轴也不能转为Nddma, 应保持Load
+TEST_F(TestOptimizerV2, TailAxisTransposeWithTrailingSingletonAxisKeepsLoad) {
+  af::AscGraph graph("tail_transpose_trailing_singleton");
+  auto s0 = graph.CreateSizeVar(128);
+  auto s1 = graph.CreateSizeVar(64);
+  auto s2 = graph.CreateSizeVar(16);
+  auto s3 = graph.CreateSizeVar(1);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  auto z3 = graph.CreateAxis("z3", s3);
+
+  Data data0("data0", graph);
+  data0.y.dtype = af::DT_FLOAT;
+  data0.ir_attr.SetIndex(0);
+
+  Load load0("load0");
+  load0.attr.sched.axis = {z0.id, z1.id, z2.id, z3.id};
+  load0.x = data0.y;
+  *load0.y.axis = {z0.id, z1.id, z2.id, z3.id};
+  load0.y.dtype = af::DT_FLOAT;
+  *load0.y.repeats = {s0, s1, s2, One};
+  *load0.y.strides = {s1 * s2, s2, One, Zero};
+  // 最内层数据轴z2未向量化
+  *load0.y.vectorized_axis = {z0.id, z1.id, z3.id};
+  *load0.y.vectorized_strides = {s1 * s2, s2, Zero};
+
+  Store store_op("store");
+  store_op.attr.sched.axis = {z0.id, z1.id, z2.id, z3.id};
+  store_op.x = load0.y;
+  *store_op.y.axis = {z0.id, z1.id, z2.id, z3.id};
+  store_op.y.dtype = af::DT_FLOAT;
+  *store_op.y.repeats = {s0, s1, s2, One};
+  *store_op.y.strides = {s1 * s2, s2, One, Zero};
+
+  Output output_op("output");
+  output_op.x = store_op.y;
+  output_op.y.dtype = af::DT_FLOAT;
+  output_op.ir_attr.SetIndex(0);
+
+  const auto load_node = graph.FindNode("load0");
+  ASSERT_NE(load_node, nullptr);
+  // 前置条件: 确认该读取是IsTailAxisTransposeV2判定的尾轴转置
+  EXPECT_TRUE(IsTailAxisTransposeV2(load_node));
+
+  bool is_nddma_generated = false;
+  EXPECT_EQ(NddmaTemplate::ProcessSliceToNddma(load_node, is_nddma_generated, graph), af::SUCCESS);
+  EXPECT_FALSE(is_nddma_generated);
+  EXPECT_EQ(load_node->GetType(), "Load");
+}
+
 TEST_F(TestOptimizerV2, JustMutmul) {
   af::AscGraph graph("mutmul");
 
@@ -8189,5 +8326,604 @@ TEST_F(TestOptimizerV2, ScalarBroadcastOptimization_RandIntLowHighStayScalarWith
   optimize::ScalarBroadcastOptimizationPass pass;
   ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
   ExpectRandIntLowHighScalar(graph);
+}
+
+// ---------------------------------------------------------------------------
+// FoldRandOffsetArangePass：把 seeded Rand/Randn 的
+//   Add(Broadcast(Arange(0,1)), Broadcast(Arange(0,cols)))
+// offset 链折叠成单个连续性 Arange，使间接加载模板可通过 merge 连续性判定。
+// ---------------------------------------------------------------------------
+namespace {
+
+void SetOffsetChainAttrs(af::ascir_op::Arange &arange, af::ascir_op::Broadcast &brc,
+                         const std::vector<af::AxisId> &axes, const std::vector<af::Expression> &repeats,
+                         const std::vector<af::Expression> &strides, ge::DataType dtype) {
+  arange.attr.sched.axis = axes;
+  arange.attr.sched.loop_axis = axes.front();
+  arange.attr.api.compute_type = af::ComputeType::kComputeElewise;
+  arange.y.dtype = dtype;
+  *arange.y.axis = axes;
+  *arange.y.repeats = repeats;
+  *arange.y.strides = strides;
+  *arange.y.vectorized_axis = axes;
+  *arange.y.vectorized_strides = strides;
+
+  brc.attr.sched.axis = axes;
+  brc.attr.sched.loop_axis = axes.front();
+  brc.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  brc.y.dtype = dtype;
+  *brc.y.axis = axes;
+  *brc.y.repeats = repeats;
+  *brc.y.strides = strides;
+  *brc.y.vectorized_axis = axes;
+  *brc.y.vectorized_strides = strides;
+}
+
+struct RandOffsetGraphNodes {
+  af::AscNodePtr rand;
+  af::AscNodePtr add;
+  af::AscNodePtr inner_arange;
+  af::AscNodePtr outer_arange;
+};
+
+struct RandOffset4DGraphNodes {
+  af::AscNodePtr rand;
+  af::AscNodePtr add;
+  af::AscNodePtr add1;
+  af::AscNodePtr add2;
+  af::AscNodePtr arange;
+  af::AscNodePtr arange1;
+  af::AscNodePtr arange2;
+  af::AscNodePtr arange3;
+};
+
+void SetupRandSeedLoad(af::ascir_op::Data &data, af::ascir_op::Load &seed_load, const std::vector<af::AxisId> &axes) {
+  data.ir_attr.SetIndex(0);
+  data.y.dtype = ge::DT_INT64;
+  seed_load.x = data.y;
+  const std::vector<af::Expression> ones(axes.size(), af::ops::One);
+  const std::vector<af::Expression> zeros(axes.size(), af::ops::Zero);
+  SetFullTensorAttrs(seed_load, axes, ones, zeros, af::ComputeType::kComputeLoad, ge::DT_INT64);
+}
+
+void SetupOffsetArangePair(af::ascir_op::Arange &inner_arange, af::ascir_op::Broadcast &inner_brc,
+                           af::ascir_op::Arange &outer_arange, af::ascir_op::Broadcast &outer_brc,
+                           const std::vector<af::AxisId> &axes, const std::vector<af::Expression> &full_rep,
+                           const std::vector<af::Expression> &full_str, const af::Expression &outer_step) {
+  inner_arange.ir_attr.SetBase(af::Symbol(0));
+  inner_arange.ir_attr.SetStep(af::Symbol(1));
+  inner_brc.x = inner_arange.y;
+  SetOffsetChainAttrs(inner_arange, inner_brc, axes, full_rep, full_str, ge::DT_INT32);
+  // inner：只沿最内层取值，外层为广播轴。
+  *inner_arange.y.repeats = {af::ops::One, full_rep.back()};
+  *inner_arange.y.strides = {af::ops::Zero, af::ops::One};
+
+  outer_arange.ir_attr.SetBase(af::Symbol(0));
+  outer_arange.ir_attr.SetStep(outer_step);
+  outer_brc.x = outer_arange.y;
+  SetOffsetChainAttrs(outer_arange, outer_brc, axes, full_rep, full_str, ge::DT_INT32);
+  // outer：只沿最外层取值，最内层为广播轴。
+  *outer_arange.y.repeats = {full_rep.front(), af::ops::One};
+  *outer_arange.y.strides = {af::ops::One, af::ops::Zero};
+}
+
+void SetupRandOrRandn(af::AscGraph &graph, const bool is_randn, const std::vector<af::AxisId> &axes,
+                      const std::vector<af::Expression> &full_rep, const std::vector<af::Expression> &full_str,
+                      const af::AscOpOutput &seed, const af::AscOpOutput &offset) {
+  if (is_randn) {
+    af::ascir_op::Randn rand_op("rand");
+    rand_op.seed = seed;
+    rand_op.offset = offset;
+    SetFullTensorAttrs(rand_op, axes, full_rep, full_str, af::ComputeType::kComputeElewise, ge::DT_FLOAT);
+    return;
+  }
+  af::ascir_op::Rand rand_op("rand");
+  rand_op.seed = seed;
+  rand_op.offset = offset;
+  SetFullTensorAttrs(rand_op, axes, full_rep, full_str, af::ComputeType::kComputeElewise, ge::DT_FLOAT);
+}
+
+struct RandOffset4DView {
+  std::vector<af::AxisId> axes;
+  std::vector<af::Expression> full_rep;
+  std::vector<af::Expression> full_str;
+};
+
+struct RandOffsetLeafView {
+  std::vector<af::Expression> repeats;
+  std::vector<af::Expression> strides;
+};
+
+RandOffsetLeafView MakeRandOffsetLeafView(size_t axis_count, size_t active_axis, const af::Expression &axis_size) {
+  std::vector<af::Expression> repeats(axis_count, af::ops::One);
+  std::vector<af::Expression> strides(axis_count, af::ops::Zero);
+  repeats[active_axis] = axis_size;
+  strides[active_axis] = af::ops::One;
+  return {repeats, strides};
+}
+
+void BuildRandOffset4DLeaf(af::AscGraph &graph, const RandOffset4DView &view, const char *arange_name,
+                           const char *brc_name, const af::Expression &step,
+                           const std::vector<af::Expression> &chain_rep, const std::vector<af::Expression> &chain_str,
+                           const RandOffsetLeafView &leaf_view, const std::vector<af::Expression> &brc_rep,
+                           const std::vector<af::Expression> &brc_str) {
+  af::ascir_op::Arange arange(arange_name, graph);
+  af::ascir_op::Broadcast brc(brc_name);
+  arange.ir_attr.SetBase(af::Symbol(0));
+  arange.ir_attr.SetStep(step);
+  brc.x = arange.y;
+  SetOffsetChainAttrs(arange, brc, view.axes, chain_rep, chain_str, ge::DT_INT32);
+  *arange.y.repeats = leaf_view.repeats;
+  *arange.y.strides = leaf_view.strides;
+  *brc.y.repeats = brc_rep;
+  *brc.y.strides = brc_str;
+}
+
+void BuildRandOffset4DAdd(af::AscGraph &graph, const RandOffset4DView &view, const char *add_name, const char *x1_name,
+                          const char *x2_name, const std::vector<af::Expression> &repeats,
+                          const std::vector<af::Expression> &strides) {
+  af::ascir_op::Add add(add_name);
+  af::Operator x1 = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(x1_name));
+  af::Operator x2 = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(x2_name));
+  add.x1 = af::AscOpOutput(&x1, 0U);
+  add.x2 = af::AscOpOutput(&x2, 0U);
+  SetFullTensorAttrs(add, view.axes, repeats, strides, af::ComputeType::kComputeElewise, ge::DT_INT32);
+}
+
+void BuildRandOffset4DBroadcast(af::AscGraph &graph, const RandOffset4DView &view, const char *brc_name,
+                                const char *x_name, const std::vector<af::Expression> &repeats,
+                                const std::vector<af::Expression> &strides) {
+  af::ascir_op::Broadcast brc(brc_name);
+  af::Operator x = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(x_name));
+  brc.x = af::AscOpOutput(&x, 0U);
+  SetFullTensorAttrs(brc, view.axes, repeats, strides, af::ComputeType::kComputeBroadcast, ge::DT_INT32);
+}
+
+void SetupRandOrRandnFromNodes(af::AscGraph &graph, const RandOffset4DView &view, const char *seed_name,
+                               const char *offset_name, const bool is_randn) {
+  af::Operator seed = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(seed_name));
+  af::Operator offset = af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(offset_name));
+  SetupRandOrRandn(graph, is_randn, view.axes, view.full_rep, view.full_str, af::AscOpOutput(&seed, 0U),
+                   af::AscOpOutput(&offset, 0U));
+}
+
+void CollectRandOffset4DGraphNodes(const af::AscGraph &graph, RandOffset4DGraphNodes &nodes) {
+  nodes.rand = graph.FindNode("rand");
+  nodes.add = graph.FindNode("add");
+  nodes.add1 = graph.FindNode("add1");
+  nodes.add2 = graph.FindNode("add2");
+  nodes.arange = graph.FindNode("arange");
+  nodes.arange1 = graph.FindNode("arange1");
+  nodes.arange2 = graph.FindNode("arange2");
+  nodes.arange3 = graph.FindNode("arange3");
+  EXPECT_NE(nodes.rand, nullptr);
+  EXPECT_NE(nodes.add, nullptr);
+}
+
+// 构造 2D [16, 4096] 场景与 0021 一致的 offset 链：
+//   arange(0,1) 视图 (1,4096) strides (0,1)
+//   arange1(0,4096) 视图 (16,1) strides (1,0)
+//   两者各自 Broadcast 到 (16,4096) strides (4096,1)，再 Add。
+RandOffsetGraphNodes BuildRandOffsetGraph(af::AscGraph &graph, const char *rand_type = "Rand") {
+  const auto s0 = graph.CreateSizeVar("s0");
+  const auto s1 = graph.CreateSizeVar("s1");
+  const auto z0 = graph.CreateAxis("z0", s0);
+  const auto z1 = graph.CreateAxis("z1", s1);
+  const std::vector<af::AxisId> axes{z0.id, z1.id};
+  const std::vector<af::Expression> full_rep{s0, s1};
+  const std::vector<af::Expression> full_str{s1, af::ops::One};
+
+  af::ascir_op::Data data("data", graph);
+  af::ascir_op::Load seed_load("seed_load");
+  SetupRandSeedLoad(data, seed_load, axes);
+  af::ascir_op::Arange inner_arange("arange", graph);
+  af::ascir_op::Broadcast inner_brc("broadcast2");
+  af::ascir_op::Arange outer_arange("arange1", graph);
+  af::ascir_op::Broadcast outer_brc("broadcast3");
+  SetupOffsetArangePair(inner_arange, inner_brc, outer_arange, outer_brc, axes, full_rep, full_str, s1);
+
+  af::ascir_op::Add add("add");
+  add.x1 = inner_brc.y;
+  add.x2 = outer_brc.y;
+  SetFullTensorAttrs(add, axes, full_rep, full_str, af::ComputeType::kComputeElewise, ge::DT_INT32);
+  SetupRandOrRandn(graph, std::string(rand_type) == "Randn", axes, full_rep, full_str, seed_load.y, add.y);
+
+  RandOffsetGraphNodes nodes;
+  nodes.rand = graph.FindNode("rand");
+  nodes.add = graph.FindNode("add");
+  nodes.inner_arange = graph.FindNode("arange");
+  nodes.outer_arange = graph.FindNode("arange1");
+  EXPECT_NE(nodes.rand, nullptr);
+  EXPECT_NE(nodes.add, nullptr);
+  EXPECT_NE(nodes.inner_arange, nullptr);
+  EXPECT_NE(nodes.outer_arange, nullptr);
+  return nodes;
+}
+
+// 构造与 0023 一致的 4D offset 树（4 个 Arange 逐层 Add，BroadcastBackward 在中间 Add 后插入 Broadcast）：
+//   arange(0,1)             视图 (1,1,1,s3)     strides (0,0,0,1)
+//   arange1(0,s2*s3)        视图 (1,s1,1,1)     strides (0,1,0,0)
+//   arange2(0,s3)           视图 (1,1,s2,1)     strides (0,0,1,0)
+//   arange3(0,s1*s2*s3)     视图 (s0,1,1,1)     strides (1,0,0,0)
+// 顶层 add2 输出视图 (s0,s1,s2,s3) strides (s1*s2*s3,s2*s3,s3,1)。
+RandOffset4DGraphNodes BuildRandOffset4DGraph(af::AscGraph &graph, const char *rand_type = "Rand") {
+  const auto s0 = graph.CreateSizeVar("s0");
+  const auto s1 = graph.CreateSizeVar("s1");
+  const auto s2 = graph.CreateSizeVar("s2");
+  const auto s3 = graph.CreateSizeVar("s3");
+  const auto z0 = graph.CreateAxis("z0", s0);
+  const auto z1 = graph.CreateAxis("z1", s1);
+  const auto z2 = graph.CreateAxis("z2", s2);
+  const auto z3 = graph.CreateAxis("z3", s3);
+  const RandOffset4DView view{{z0.id, z1.id, z2.id, z3.id},
+                              {s0, s1, s2, s3},
+                              {af::sym::Mul(af::sym::Mul(s1, s2), s3), af::sym::Mul(s2, s3), s3, af::ops::One}};
+  // add 输出 (1,s1,1,s3) 与 broadcast_backward 展开后的 (1,s1,s2,s3) 视图，与 0023 的中间形态一致。
+  const std::vector<af::Expression> add0_rep{af::ops::One, s1, af::ops::One, s3};
+  const std::vector<af::Expression> add0_str{af::ops::Zero, s3, af::ops::Zero, af::ops::One};
+  const std::vector<af::Expression> add1_rep{af::ops::One, s1, s2, s3};
+  const std::vector<af::Expression> add1_str{af::ops::Zero, af::sym::Mul(s2, s3), s3, af::ops::One};
+
+  af::ascir_op::Data data("data", graph);
+  af::ascir_op::Load seed_load("seed_load");
+  SetupRandSeedLoad(data, seed_load, view.axes);
+
+  // 4 个叶 Arange：各自仅沿一个轴推进，其它轴 repeat=1/stride=0。
+  BuildRandOffset4DLeaf(graph, view, "arange", "broadcast5", af::Symbol(1), view.full_rep, view.full_str,
+                        MakeRandOffsetLeafView(4U, 3U, s3), add0_rep, add0_str);
+  BuildRandOffset4DLeaf(graph, view, "arange1", "broadcast9", af::sym::Mul(s2, s3), view.full_rep, view.full_str,
+                        MakeRandOffsetLeafView(4U, 1U, s1), add0_rep, add0_str);
+  BuildRandOffset4DAdd(graph, view, "add", "broadcast5", "broadcast9", add0_rep, add0_str);
+  // BroadcastBackward 在中间 Add 输出上插入的透传 Broadcast（8 轴展开）。
+  BuildRandOffset4DBroadcast(graph, view, "backward_broadcast_graph_hint/add_2", "add", add1_rep, add1_str);
+  BuildRandOffset4DLeaf(graph, view, "arange2", "broadcast11", s3, view.full_rep, view.full_str,
+                        MakeRandOffsetLeafView(4U, 2U, s2), add1_rep, add1_str);
+  BuildRandOffset4DAdd(graph, view, "add1", "backward_broadcast_graph_hint/add_2", "broadcast11", add1_rep, add1_str);
+  BuildRandOffset4DBroadcast(graph, view, "backward_broadcast_graph_hint/add1_0", "add1", view.full_rep, view.full_str);
+  BuildRandOffset4DLeaf(graph, view, "arange3", "broadcast13", af::sym::Mul(af::sym::Mul(s1, s2), s3), view.full_rep,
+                        view.full_str, MakeRandOffsetLeafView(4U, 0U, s0), view.full_rep, view.full_str);
+  BuildRandOffset4DAdd(graph, view, "add2", "backward_broadcast_graph_hint/add1_0", "broadcast13", view.full_rep,
+                       view.full_str);
+  SetupRandOrRandnFromNodes(graph, view, "seed_load", "add2", std::string(rand_type) == "Randn");
+
+  RandOffset4DGraphNodes nodes;
+  CollectRandOffset4DGraphNodes(graph, nodes);
+  EXPECT_NE(nodes.add1, nullptr);
+  EXPECT_NE(nodes.add2, nullptr);
+  return nodes;
+}
+
+// 0023 形态：输出轴序被置换为 (a0, a2, a1, a3)，四个叶 Arange 的常量 step 依次为 1/128/8192/65536，
+// 输出 strides 为未置换的物理顺序，因此不能折叠为连续 Arange，只能写成 dense-row 注解。
+RandOffset4DGraphNodes BuildPermutedRandOffset4DGraph(af::AscGraph &graph, const char *rand_type = "Rand") {
+  const auto s0 = graph.CreateSizeVar(4L);
+  const auto s1 = graph.CreateSizeVar(8L);
+  const auto s2 = graph.CreateSizeVar(64L);
+  const auto s3 = graph.CreateSizeVar(128L);
+  const auto z0 = graph.CreateAxis("z0", s0);
+  const auto z1 = graph.CreateAxis("z1", s1);
+  const auto z2 = graph.CreateAxis("z2", s2);
+  const auto z3 = graph.CreateAxis("z3", s3);
+  const RandOffset4DView view{{z0.id, z2.id, z1.id, z3.id},
+                              {s0, s2, s1, s3},
+                              {af::Symbol(65536L), af::Symbol(128L), af::Symbol(8192L), af::ops::One}};
+  // 输出视图按未置换的物理布局排列，strides 与置换后的 offset 系数不一致。
+  const std::vector<af::Expression> out_rep{s0, s1, s2, s3};
+  const std::vector<af::Expression> out_str{af::Symbol(65536L), af::Symbol(8192L), af::Symbol(128L), af::ops::One};
+
+  af::ascir_op::Data data("data", graph);
+  af::ascir_op::Load seed_load("seed_load");
+  SetupRandSeedLoad(data, seed_load, view.axes);
+
+  BuildRandOffset4DLeaf(graph, view, "arange", "broadcast0", af::ops::One, out_rep, out_str,
+                        MakeRandOffsetLeafView(4U, 3U, s3), view.full_rep, view.full_str);
+  BuildRandOffset4DLeaf(graph, view, "arange1", "broadcast1", af::Symbol(8192L), out_rep, out_str,
+                        MakeRandOffsetLeafView(4U, 2U, s1), view.full_rep, view.full_str);
+  BuildRandOffset4DLeaf(graph, view, "arange2", "broadcast2", af::Symbol(128L), out_rep, out_str,
+                        MakeRandOffsetLeafView(4U, 1U, s2), view.full_rep, view.full_str);
+  BuildRandOffset4DLeaf(graph, view, "arange3", "broadcast3", af::Symbol(65536L), out_rep, out_str,
+                        MakeRandOffsetLeafView(4U, 0U, s0), view.full_rep, view.full_str);
+  BuildRandOffset4DAdd(graph, view, "add0", "broadcast0", "broadcast1", view.full_rep, view.full_str);
+  BuildRandOffset4DAdd(graph, view, "add1", "add0", "broadcast2", view.full_rep, view.full_str);
+  BuildRandOffset4DAdd(graph, view, "add", "add1", "broadcast3", view.full_rep, view.full_str);
+  SetupRandOrRandnFromNodes(graph, view, "seed_load", "add", std::string(rand_type) == "Randn");
+
+  RandOffset4DGraphNodes nodes;
+  CollectRandOffset4DGraphNodes(graph, nodes);
+  return nodes;
+}
+
+}  // namespace
+
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_FoldsBroadcastAddChainIntoContiguousArange) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange");
+  auto nodes = BuildRandOffsetGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  const int64_t expected_tensor_id = nodes.rand->inputs[1].attr.mem.tensor_id;
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  // offset 链的中间节点全部消失，Rand 的 offset 直连一个 Arange。
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_EQ(compute_graph->FindNode("add"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("broadcast2"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("broadcast3"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("arange1"), nullptr);
+  const auto folded = graph.FindNode("arange");
+  ASSERT_NE(folded, nullptr);
+
+  auto offset_anchor = nodes.rand->GetInDataAnchor(1);
+  ASSERT_NE(offset_anchor, nullptr);
+  ASSERT_NE(offset_anchor->GetPeerOutAnchor(), nullptr);
+  EXPECT_EQ(offset_anchor->GetPeerOutAnchor()->GetOwnerNode(), folded);
+
+  // 折叠后 Arange 沿用 Add 的连续视图，并保持 base/step = (0, 1)。
+  af::Expression base;
+  af::Expression step;
+  ASSERT_EQ(folded->attr.ir_attr->GetAttrValue("base", base), af::GRAPH_SUCCESS);
+  ASSERT_EQ(folded->attr.ir_attr->GetAttrValue("step", step), af::GRAPH_SUCCESS);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(base, af::sym::kSymbolZero), af::TriBool::kTrue);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(step, af::sym::kSymbolOne), af::TriBool::kTrue);
+  const auto &view = folded->outputs[0].attr;
+  EXPECT_EQ(view.repeats.size(), 2U);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(view.strides[0], af::sym::Mul(view.repeats[1], view.strides[1])),
+            af::TriBool::kTrue);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(view.strides[1], af::sym::kSymbolOne), af::TriBool::kTrue);
+
+  // 张量 id 沿用被替换的 offset，使 dense 判定与生产侧始终指向同一张量。
+  EXPECT_EQ(folded->outputs[0].attr.mem.tensor_id, expected_tensor_id);
+  EXPECT_EQ(nodes.rand->inputs[1].attr.mem.tensor_id, expected_tensor_id);
+}
+
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_FoldsForRandn) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_randn_offset_arange");
+  auto nodes = BuildRandOffsetGraph(graph, "Randn");
+  ASSERT_NE(nodes.rand, nullptr);
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_EQ(compute_graph->FindNode("add"), nullptr);
+  EXPECT_NE(graph.FindNode("arange"), nullptr);
+}
+
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_Folds4DAddTreeWithIntermediateBroadcast) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange_4d");
+  auto nodes = BuildRandOffset4DGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  const int64_t expected_tensor_id = nodes.rand->inputs[1].attr.mem.tensor_id;
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_EQ(compute_graph->FindNode("add"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("add1"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("add2"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("backward_broadcast_graph_hint/add_2"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("backward_broadcast_graph_hint/add1_0"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("broadcast5"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("broadcast9"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("broadcast11"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("broadcast13"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("arange1"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("arange2"), nullptr);
+  EXPECT_EQ(compute_graph->FindNode("arange3"), nullptr);
+
+  const auto folded = graph.FindNode("arange");
+  ASSERT_NE(folded, nullptr);
+  auto offset_anchor = nodes.rand->GetInDataAnchor(1);
+  ASSERT_NE(offset_anchor, nullptr);
+  ASSERT_NE(offset_anchor->GetPeerOutAnchor(), nullptr);
+  EXPECT_EQ(offset_anchor->GetPeerOutAnchor()->GetOwnerNode(), folded);
+
+  af::Expression base;
+  af::Expression step;
+  ASSERT_EQ(folded->attr.ir_attr->GetAttrValue("base", base), af::GRAPH_SUCCESS);
+  ASSERT_EQ(folded->attr.ir_attr->GetAttrValue("step", step), af::GRAPH_SUCCESS);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(base, af::sym::kSymbolZero), af::TriBool::kTrue);
+  EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(step, af::sym::kSymbolOne), af::TriBool::kTrue);
+
+  const auto &view = folded->outputs[0].attr;
+  EXPECT_EQ(view.repeats.size(), 4U);
+  EXPECT_EQ(view.strides.size(), 4U);
+  EXPECT_EQ(view.axis, nodes.add2->outputs[0].attr.axis);
+  for (size_t i = 0UL; i < view.repeats.size(); ++i) {
+    EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(view.repeats[i], nodes.add2->outputs[0].attr.repeats[i]),
+              af::TriBool::kTrue);
+    EXPECT_EQ(af::SymbolicUtils::StaticCheckEq(view.strides[i], nodes.add2->outputs[0].attr.strides[i]),
+              af::TriBool::kTrue);
+  }
+  EXPECT_EQ(folded->outputs[0].attr.mem.tensor_id, expected_tensor_id);
+  EXPECT_EQ(nodes.rand->inputs[1].attr.mem.tensor_id, expected_tensor_id);
+}
+
+// 反例：4D 树中某个叶 Arange 的 step 与输出 stride 不匹配时不能折叠。
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_Skips4DTreeWhenCoefficientMismatches) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange_4d_bad_step");
+  auto nodes = BuildRandOffset4DGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  auto *arange2_ir = nodes.arange2->attr.ir_attr->DownCastTo<af::ascir_op::Arange::AscArangeIrAttrDef>();
+  ASSERT_NE(arange2_ir, nullptr);
+  ASSERT_EQ(arange2_ir->SetStep(af::Symbol(3)), af::GRAPH_SUCCESS);
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_NE(compute_graph->FindNode("add2"), nullptr);
+}
+
+// 反例：Add 输出还有第二个消费者时不能折叠，否则会切断该分支。
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_SkipsWhenAddHasOtherConsumer) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange_shared_add");
+  auto nodes = BuildRandOffsetGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  const auto s0 = graph.CreateSizeVar("s0");
+  const auto s1 = graph.CreateSizeVar("s1");
+  const auto z0 = graph.CreateAxis("z0", s0);
+  const auto z1 = graph.CreateAxis("z1", s1);
+  af::ascir_op::Data data2("data2", graph);
+  data2.ir_attr.SetIndex(1);
+  data2.y.dtype = ge::DT_INT32;
+  af::ascir_op::Load load2("load2");
+  load2.x = data2.y;
+  SetFullTensorAttrs(load2, {z0.id, z1.id}, {s0, s1}, {s1, af::ops::One}, af::ComputeType::kComputeLoad, ge::DT_INT32);
+  af::ascir_op::Mul mul("mul");
+  mul.x2 = load2.y;
+  SetFullTensorAttrs(mul, {z0.id, z1.id}, {s0, s1}, {s1, af::ops::One}, af::ComputeType::kComputeElewise, ge::DT_INT32);
+  auto mul_node = graph.FindNode("mul");
+  ASSERT_NE(mul_node, nullptr);
+  ASSERT_EQ(af::GraphUtils::AddEdge(nodes.add->GetOutDataAnchor(0), mul_node->GetInDataAnchor(0)), af::GRAPH_SUCCESS);
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_NE(compute_graph->FindNode("add"), nullptr);
+  EXPECT_NE(compute_graph->FindNode("broadcast2"), nullptr);
+}
+
+// 反例：step 与最内层轴长度不匹配（不是 i*cols+j 形态）时不能折叠。
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_SkipsWhenOuterStepMismatchesInnerRepeat) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange_bad_step");
+  auto nodes = BuildRandOffsetGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  auto *outer_ir = nodes.outer_arange->attr.ir_attr->DownCastTo<af::ascir_op::Arange::AscArangeIrAttrDef>();
+  ASSERT_NE(outer_ir, nullptr);
+  ASSERT_EQ(outer_ir->SetStep(af::Symbol(3)), af::GRAPH_SUCCESS);
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_NE(compute_graph->FindNode("add"), nullptr);
+}
+
+// 反例：base 非 0 时不能折叠（折叠后只能表达 base=0 的扁平索引）。
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_SkipsWhenBaseNonZero) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange_bad_base");
+  auto nodes = BuildRandOffsetGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  auto *inner_ir = nodes.inner_arange->attr.ir_attr->DownCastTo<af::ascir_op::Arange::AscArangeIrAttrDef>();
+  ASSERT_NE(inner_ir, nullptr);
+  ASSERT_EQ(inner_ir->SetBase(af::Symbol(1)), af::GRAPH_SUCCESS);
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_NE(compute_graph->FindNode("add"), nullptr);
+}
+
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_AnnotatesPermutedDenseRowRand) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("annotate_permuted_rand_offset_4d");
+  auto nodes = BuildPermutedRandOffset4DGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  auto before = nodes.add;
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  // 图结构不变：offset 链仍保持原样，由 codegen 消费注解。
+  EXPECT_EQ(graph.FindNode("add"), before);
+  EXPECT_NE(graph.FindNode("arange"), nullptr);
+  EXPECT_NE(graph.FindNode("arange1"), nullptr);
+
+  auto op_desc = nodes.rand->GetOpDesc();
+  ASSERT_NE(op_desc, nullptr);
+  const auto axes = op_desc->TryGetExtAttr(af::kRandOffsetDenseRowAxesAttr, std::vector<af::AxisId>{});
+  const auto coeffs = op_desc->TryGetExtAttr(af::kRandOffsetDenseRowCoeffsAttr, std::vector<int64_t>{});
+  ASSERT_EQ(axes.size(), 4U);
+  ASSERT_EQ(coeffs.size(), 4U);
+  EXPECT_EQ(axes, nodes.add->outputs[0].attr.axis);
+  EXPECT_EQ(coeffs, (std::vector<int64_t>{65536L, 128L, 8192L, 1L}));
+}
+
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_DoesNotAnnotateRandn) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("annotate_permuted_randn_offset_4d");
+  auto nodes = BuildPermutedRandOffset4DGraph(graph, "Randn");
+  ASSERT_NE(nodes.rand, nullptr);
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  auto asc_node = std::dynamic_pointer_cast<af::AscNode>(nodes.rand);
+  ASSERT_NE(asc_node, nullptr);
+  std::vector<af::AxisId> axes;
+  std::vector<int64_t> coeffs;
+  EXPECT_FALSE(af::GetRandOffsetDenseRowAttrs(*asc_node, axes, coeffs));
+}
+
+// 反例：中间透传 Broadcast 改写非广播轴 repeats 时，offset 链不再是原样透传，不能折叠也不能注解。
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_SkipsWhenIntermediateBroadcastChangesRepeat) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange_bad_intermediate_brc_repeat");
+  auto nodes = BuildRandOffset4DGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  auto brc = graph.FindNode("backward_broadcast_graph_hint/add_2");
+  ASSERT_NE(brc, nullptr);
+  ASSERT_GE(brc->outputs[0].attr.repeats.size(), 2U);
+  brc->outputs[0].attr.repeats[1] = af::sym::Mul(brc->outputs[0].attr.repeats[1], af::Symbol(2L));
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_NE(compute_graph->FindNode("add"), nullptr);
+  EXPECT_NE(compute_graph->FindNode("add1"), nullptr);
+  EXPECT_NE(compute_graph->FindNode("add2"), nullptr);
+  auto asc_node = std::dynamic_pointer_cast<af::AscNode>(nodes.rand);
+  ASSERT_NE(asc_node, nullptr);
+  std::vector<af::AxisId> axes;
+  std::vector<int64_t> coeffs;
+  EXPECT_FALSE(af::GetRandOffsetDenseRowAttrs(*asc_node, axes, coeffs));
+}
+
+// 反例：中间透传 Broadcast 重排输出轴序时，同样不能折叠也不能注解。
+TEST_F(TestOptimizerV2, FoldRandOffsetArange_SkipsWhenIntermediateBroadcastReordersAxis) {
+  ge::PlatformContext::GetInstance().SetPlatform("3510");
+  af::AscGraph graph("fold_rand_offset_arange_bad_intermediate_brc_axis");
+  auto nodes = BuildRandOffset4DGraph(graph, "Rand");
+  ASSERT_NE(nodes.rand, nullptr);
+  auto brc = graph.FindNode("backward_broadcast_graph_hint/add_2");
+  ASSERT_NE(brc, nullptr);
+  auto &view = brc->outputs[0].attr;
+  ASSERT_GE(view.axis.size(), 3U);
+  ASSERT_GE(view.repeats.size(), 3U);
+  ASSERT_GE(view.strides.size(), 3U);
+  std::swap(view.axis[1], view.axis[2]);
+  std::swap(view.repeats[1], view.repeats[2]);
+  std::swap(view.strides[1], view.strides[2]);
+
+  optimize::FoldRandOffsetArangePass pass;
+  ASSERT_EQ(pass.RunPass(graph), af::SUCCESS);
+
+  auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  ASSERT_NE(compute_graph, nullptr);
+  EXPECT_NE(compute_graph->FindNode("add"), nullptr);
+  EXPECT_NE(compute_graph->FindNode("add1"), nullptr);
+  EXPECT_NE(compute_graph->FindNode("add2"), nullptr);
+  auto asc_node = std::dynamic_pointer_cast<af::AscNode>(nodes.rand);
+  ASSERT_NE(asc_node, nullptr);
+  std::vector<af::AxisId> axes;
+  std::vector<int64_t> coeffs;
+  EXPECT_FALSE(af::GetRandOffsetDenseRowAttrs(*asc_node, axes, coeffs));
 }
 }  // namespace

@@ -17,6 +17,110 @@
 #include "rand_seed_offset_api_call.h"
 
 namespace codegen {
+namespace {
+bool IsSymEqual(const af::Expression &lhs, const af::Expression &rhs) {
+  return af::SymbolicUtils::StaticCheckEq(lhs, rhs) == af::TriBool::kTrue;
+}
+
+// 退化轴(size 1 且逻辑 stride 0): 对物理偏移(size 1)和逻辑取值(stride 0)均无贡献,
+// 物化结果即扁平一维序列; 跳过该轴, 扩维由 Broadcast 通用路径处理。
+bool IsDegenerateAxis(const Tensor &output, const size_t pos) {
+  return IsSymEqual(output.axis_size[pos], af::sym::kSymbolOne) &&
+         IsSymEqual(output.axis_strides[pos], af::sym::kSymbolZero);
+}
+
+// 广播轴: 取值沿该轴重复, 逻辑偏移不前进。作为连续片段边界处理; 调用点外层循环不迭代该轴时,
+// 在调用内部展开逐帧写入, 物理偏移按连续布局前进, 取值按逻辑 stride(0)保持重复。
+void AppendBroadcastFrame(const TPipe &tpipe, const Tensor &output, const Axis &axis, const size_t pos,
+                          const size_t index, std::vector<std::pair<std::string, std::string>> &broadcast_frames) {
+  const bool size_equal = IsSymEqual(output.axis_size[pos], axis.size_expr);
+  const std::string frame_size = (axis.type == Axis::Type::kAxisTypeTileInner || size_equal)
+                                     ? axis.actual_size.Str()
+                                     : tpipe.tiler.Size(output.axis_size[pos]);
+  broadcast_frames.emplace_back(frame_size, tpipe.tiler.Size(output.vectorized_strides[index]));
+}
+
+// 后缀轴的逻辑/展平约束。dense Rand/Randn 只读取 offset 首元素, 写地址恒为 write_offset + 0,
+// 取值即 base + logical_offset * step, 两者都不依赖后缀轴的逻辑/物理连续性, 故 dense 下把约束
+// 整体放宽并记录事实, 由调用点统一 fail closed 兜底; 非 dense 保持原有硬失败。
+Status CheckLogicalSuffix(const TPipe &tpipe, const Tensor &output, const bool dense_first_element, const Tensor &slice,
+                          const af::Expression &stride, const bool has_fixed_axis, const size_t pos,
+                          bool &relaxed_suffix) {
+  const bool contiguous_logical_suffix = !has_fixed_axis && IsSymEqual(output.axis_strides[pos], stride);
+  if (!contiguous_logical_suffix) {
+    if (!dense_first_element) {
+      GELOGE(af::FAILED,
+             "Arange ApiCall requires a contiguous logical suffix, pos=%u, axis_stride=%s, expect stride=%s, "
+             "has_fixed_axis=%d",
+             pos, output.axis_strides[pos].Str().get(), stride.Str().get(), static_cast<int32_t>(has_fixed_axis));
+      return af::FAILED;
+    }
+    relaxed_suffix = true;
+  }
+  const bool unflattenable_inner_tail =
+      !slice.vectorized_axis.empty() && tpipe.tiler.GetAxis(slice.vectorized_axis.front()).IsInner();
+  if (unflattenable_inner_tail) {
+    if (!dense_first_element) {
+      GELOGE(af::FAILED, "Arange ApiCall cannot flatten a multi-axis inner tail");
+      return af::FAILED;
+    }
+    relaxed_suffix = true;
+  }
+  return af::SUCCESS;
+}
+
+// 物理步长约束: 从尾向前遍历（vectorized_axis 末位是最内层），首次进入本分支的是最内层轴,
+// 其 vectorized_strides 即物化时的物理步长。最内层允许连续（1）或对齐策略产生的 kDiscontinuous
+// 布局（32B 对齐因子 = 32/dtype_size，如 int64 下为 4）; 更外层后缀轴必须物理紧凑, 否则带空洞的
+// 视图（外层 pad/空洞）会静默错位。
+Status CheckPhysicalLayout(const Tensor &output, const bool dense_first_element, const bool is_inner_most,
+                           const size_t index, const af::Expression &stride, af::Expression &phys_stride,
+                           bool &relaxed_suffix) {
+  if (!is_inner_most) {
+    const bool compact_physical_suffix = IsSymEqual(output.vectorized_strides[index], stride);
+    if (!compact_physical_suffix) {
+      if (!dense_first_element) {
+        GELOGE(af::FAILED, "Arange ApiCall requires a compact physical suffix, vectorized_stride:%s",
+               output.vectorized_strides[index].Str().get());
+        return af::FAILED;
+      }
+      relaxed_suffix = true;
+    }
+    return af::SUCCESS;
+  }
+  phys_stride = output.vectorized_strides[index];
+  const int64_t dtype_size = af::GetSizeByDataType(output.dtype);
+  GE_ASSERT_TRUE(dtype_size > 0, "Arange output dtype size is invalid, dtype:%d", static_cast<int32_t>(output.dtype));
+  const int64_t align_factor = 32 / dtype_size;
+  const bool supported_phys_stride =
+      IsSymEqual(phys_stride, af::sym::kSymbolOne) || IsSymEqual(phys_stride, af::Symbol(align_factor));
+  if (!supported_phys_stride) {
+    if (!dense_first_element) {
+      GELOGE(af::FAILED, "Arange ApiCall supports only contiguous or 32B-aligned discontinuous layout, phys_stride:%s",
+             phys_stride.Str().get());
+      return af::FAILED;
+    }
+    relaxed_suffix = true;
+  }
+  return af::SUCCESS;
+}
+// 非广播、非固定的后缀轴: 记录连续后缀并校验逻辑/物理布局约束。
+Status AppendSuffixAxis(const TPipe &tpipe, const Tensor &output, const bool dense_first_element, const size_t index,
+                        const size_t pos, const ascir::AxisId axis_id, const af::Expression &stride, Tensor &slice,
+                        const bool has_fixed_axis, af::Expression &phys_stride, bool &relaxed_suffix) {
+  GE_CHK_STATUS_RET(
+      CheckLogicalSuffix(tpipe, output, dense_first_element, slice, stride, has_fixed_axis, pos, relaxed_suffix));
+  const bool is_inner_most = slice.vectorized_axis.empty();
+  slice.vectorized_axis.insert(slice.vectorized_axis.begin(), axis_id);
+  slice.vectorized_axis_pos.insert(slice.vectorized_axis_pos.begin(), pos);
+  slice.vectorized_strides.insert(slice.vectorized_strides.begin(), output.vectorized_strides[index]);
+  GE_CHK_STATUS_RET(
+      CheckPhysicalLayout(output, dense_first_element, is_inner_most, index, stride, phys_stride, relaxed_suffix));
+  return af::SUCCESS;
+}
+
+}  // namespace
+
 Status ArangeApiCall::ParseAttr(const ascir::NodeView &node) {
   GE_CHK_GRAPH_STATUS_RET(node->attr.ir_attr->GetAttrValue("base", base_), "Failed to get Arange base attr");
   GE_CHK_GRAPH_STATUS_RET(node->attr.ir_attr->GetAttrValue("step", step_), "Failed to get Arange step attr");
@@ -24,9 +128,10 @@ Status ArangeApiCall::ParseAttr(const ascir::NodeView &node) {
 }
 
 Status ArangeApiCall::ParseVectorizedLayout(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
-                                            const Tensor &output, Tensor &slice, af::Expression &stride,
-                                            bool &has_fixed_axis, af::Expression &phys_stride,
-                                            std::vector<std::pair<std::string, std::string>> &broadcast_frames) const {
+                                            const Tensor &output, const bool dense_first_element, Tensor &slice,
+                                            af::Expression &stride, bool &has_fixed_axis, af::Expression &phys_stride,
+                                            std::vector<std::pair<std::string, std::string>> &broadcast_frames,
+                                            bool &relaxed_suffix) const {
   GE_ASSERT_TRUE(output.vectorized_axis.size() == output.vectorized_axis_pos.size() &&
                      output.vectorized_axis.size() == output.vectorized_strides.size(),
                  "Arange vectorized layout metadata size mismatch: axis=%zu, axis_pos=%zu, strides=%zu, "
@@ -43,15 +148,11 @@ Status ArangeApiCall::ParseVectorizedLayout(const TPipe &tpipe, const std::vecto
                    "Arange vectorized axis position out of range, pos=%u, axis_size size=%zu, axis_strides "
                    "size=%zu",
                    pos, output.axis_size.size(), output.axis_strides.size());
-    // 退化轴(size 1 且逻辑 stride 0): 对物理偏移(size 1)和逻辑取值(stride 0)
-    // 均无贡献, 物化结果即扁平一维序列; 跳过该轴, 扩维由 Broadcast 通用路径处理。
-    if (af::SymbolicUtils::StaticCheckEq(output.axis_size[pos], af::sym::kSymbolOne) == af::TriBool::kTrue &&
-        af::SymbolicUtils::StaticCheckEq(output.axis_strides[pos], af::sym::kSymbolZero) == af::TriBool::kTrue) {
+    if (IsDegenerateAxis(output, pos)) {
       continue;
     }
     const auto &axis = tpipe.tiler.GetAxis(id);
-    GE_CHK_BOOL_RET_STATUS(af::SymbolicUtils::StaticCheckEq(output.axis_size[pos], axis.size) == af::TriBool::kTrue,
-                           af::FAILED,
+    GE_CHK_BOOL_RET_STATUS(IsSymEqual(output.axis_size[pos], axis.size), af::FAILED,
                            "Arange ApiCall requires a bounded vectorized layout, pos=%u, axis_size=%s, "
                            "axis size=%s",
                            pos, output.axis_size[pos].Str().get(), axis.size.Str().get());
@@ -64,56 +165,12 @@ Status ArangeApiCall::ParseVectorizedLayout(const TPipe &tpipe, const std::vecto
       GE_CHK_BOOL_RET_STATUS(axis.type == Axis::Type::kAxisTypeOriginal || axis.IsInner(), af::FAILED,
                              "Arange ApiCall cannot prove the current-axis loop bound");
       has_fixed_axis = true;
-    } else if (af::SymbolicUtils::StaticCheckEq(output.axis_strides[pos], af::sym::kSymbolZero) == af::TriBool::kTrue) {
-      // 广播轴: 取值沿该轴重复, 逻辑偏移不前进。作为连续片段边界处理;
-      // 调用点外层循环不迭代该轴时, 在调用内部展开逐帧写入,
-      // 物理偏移按连续布局前进, 取值按逻辑 stride(0)保持重复。
+    } else if (IsSymEqual(output.axis_strides[pos], af::sym::kSymbolZero)) {
       has_fixed_axis = true;
-      std::string frame_size;
-      const bool size_equal =
-          af::SymbolicUtils::StaticCheckEq(output.axis_size[pos], axis.size_expr) == af::TriBool::kTrue;
-      if (axis.type == Axis::Type::kAxisTypeTileInner || size_equal) {
-        frame_size = axis.actual_size.Str();
-      } else {
-        frame_size = tpipe.tiler.Size(output.axis_size[pos]);
-      }
-      broadcast_frames.emplace_back(frame_size, tpipe.tiler.Size(output.vectorized_strides[index]));
+      AppendBroadcastFrame(tpipe, output, axis, pos, index, broadcast_frames);
     } else {
-      GE_CHK_BOOL_RET_STATUS(
-          !has_fixed_axis && af::SymbolicUtils::StaticCheckEq(output.axis_strides[pos], stride) == af::TriBool::kTrue,
-          af::FAILED,
-          "Arange ApiCall requires a contiguous logical suffix, pos=%u, axis_stride=%s, expect stride=%s, "
-          "has_fixed_axis=%d",
-          pos, output.axis_strides[pos].Str().get(), stride.Str().get(), static_cast<int32_t>(has_fixed_axis));
-      GE_CHK_BOOL_RET_STATUS(
-          slice.vectorized_axis.empty() || !tpipe.tiler.GetAxis(slice.vectorized_axis.front()).IsInner(), af::FAILED,
-          "Arange ApiCall cannot flatten a multi-axis inner tail");
-      // 从尾向前遍历（vectorized_axis 末位是最内层），首次进入本分支的是最内层轴，
-      // 其 vectorized_strides 即物化时的物理步长。最内层允许连续（1）或对齐策略
-      // 产生的 kDiscontinuous 布局（32B 对齐因子 = 32/dtype_size，如 int64 下为 4）；
-      // 更外层后缀轴必须物理紧凑（vectorized_strides == stride），否则带空洞的
-      // 视图（外层 pad/空洞）会静默错位。
-      const bool is_inner_most = slice.vectorized_axis.empty();
-      slice.vectorized_axis.insert(slice.vectorized_axis.begin(), id);
-      slice.vectorized_axis_pos.insert(slice.vectorized_axis_pos.begin(), pos);
-      slice.vectorized_strides.insert(slice.vectorized_strides.begin(), output.vectorized_strides[index]);
-      if (is_inner_most) {
-        phys_stride = output.vectorized_strides[index];
-        const int64_t dtype_size = af::GetSizeByDataType(output.dtype);
-        GE_ASSERT_TRUE(dtype_size > 0, "Arange output dtype size is invalid, dtype:%d",
-                       static_cast<int32_t>(output.dtype));
-        const int64_t align_factor = 32 / dtype_size;
-        GE_CHK_BOOL_RET_STATUS(
-            af::SymbolicUtils::StaticCheckEq(phys_stride, af::sym::kSymbolOne) == af::TriBool::kTrue ||
-                af::SymbolicUtils::StaticCheckEq(phys_stride, af::Symbol(align_factor)) == af::TriBool::kTrue,
-            af::FAILED, "Arange ApiCall supports only contiguous or 32B-aligned discontinuous layout, phys_stride:%s",
-            phys_stride.Str().get());
-      } else {
-        GE_CHK_BOOL_RET_STATUS(
-            af::SymbolicUtils::StaticCheckEq(output.vectorized_strides[index], stride) == af::TriBool::kTrue,
-            af::FAILED, "Arange ApiCall requires a compact physical suffix, vectorized_stride:%s",
-            output.vectorized_strides[index].Str().get());
-      }
+      GE_CHK_STATUS_RET(AppendSuffixAxis(tpipe, output, dense_first_element, index, pos, id, stride, slice,
+                                         has_fixed_axis, phys_stride, relaxed_suffix));
     }
     stride = af::sym::Mul(stride, output.axis_size[pos]);
   }
@@ -149,9 +206,13 @@ Status ArangeApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
   bool has_fixed_axis = false;
   af::Expression phys_stride = af::sym::kSymbolOne;
   std::vector<std::pair<std::string, std::string>> broadcast_frames;
-  GE_CHK_STATUS_RET(
-      ParseVectorizedLayout(tpipe, current_axis, output, slice, stride, has_fixed_axis, phys_stride, broadcast_frames),
-      "Failed to parse Arange vectorized layout");
+  // dense 判定必须先于布局解析: 命中时只物化首元素, 布局解析只需放行不影响首元素
+  // 地址与取值的后缀约束。
+  const bool dense_first_element = IsDenseRandOffsetProducer(node, tpipe, output);
+  bool relaxed_suffix = false;
+  GE_CHK_STATUS_RET(ParseVectorizedLayout(tpipe, current_axis, output, dense_first_element, slice, stride,
+                                          has_fixed_axis, phys_stride, broadcast_frames, relaxed_suffix),
+                    "Failed to parse Arange vectorized layout");
   // 物化上界：连续布局下物理跨度即有效元素数，保持原有取值（TensorActualSize /
   // actual_size）；kDiscontinuous 布局下物理跨度是有效元素数的数倍，必须用后缀
   // 有效元素数（各后缀轴 size 乘积）作为循环上界，否则按 phys_stride 跳格写入会越界。
@@ -175,9 +236,18 @@ Status ArangeApiCall::Generate(const TPipe &tpipe, const std::vector<ascir::Axis
   // (write_offset + 0, 取值 base + logical_offset * step) 正是 dense 消费者
   // (同循环体内的 Rand/Randn) 读取的 offset 切片首元素。
   const bool dense_offset_only =
-      broadcast_frames.empty() &&
-      af::SymbolicUtils::StaticCheckEq(phys_stride, af::sym::kSymbolOne) == af::TriBool::kTrue &&
-      IsDenseRandOffsetProducer(node, tpipe, output);
+      dense_first_element && broadcast_frames.empty() &&
+      af::SymbolicUtils::StaticCheckEq(phys_stride, af::sym::kSymbolOne) == af::TriBool::kTrue;
+  // ParseVectorizedLayout 只在 dense 场景放宽了后缀约束; 若最终没有走首元素截断
+  // (如出现广播帧或非连续步长), 该后缀仍需完整展平, 必须显式失败, 不能退化成
+  // 静默错位的物化。未放宽的路径保持改动前的既有行为。
+  if (relaxed_suffix && !dense_offset_only) {
+    GELOGE(af::FAILED,
+           "Arange ApiCall cannot materialize a relaxed vectorized suffix without dense first-element truncation, "
+           "broadcast_frames=%zu, phys_stride=%s",
+           broadcast_frames.size(), phys_stride.Str().get());
+    return af::FAILED;
+  }
 
   std::stringstream ss;
   std::string write_addr = write_offset;

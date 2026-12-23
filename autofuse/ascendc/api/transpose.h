@@ -77,6 +77,77 @@ struct ConfusionTransposeNLast4DTiling {
   uint32_t fourthDimCnt;
 };
 
+/*
+ * int8/uint8 类型：TransDataTo5HD 每次只读写每个 DataBlock 的低半部或高半部（16 个字节），
+ * 所以一组 16 行数据要按源端低半部、高半部各调用一次，源端高半部的数据转置后落在目的端往后 16 行的位置。
+ * int8/uint8 的行跨度按 32 字节对齐，目的端每组 16 行落在 32 字节块的低半部还是高半部由组序号决定。
+ */
+__aicore__ inline bool IsB8DstHighHalf(uint32_t rowGroupIdx) {
+  return (rowGroupIdx % 2U) == 1U;
+}
+
+// 目的端第 rowGroupIdx 组 16 行所在的 32 字节对齐块的起始偏移，单位为元素
+__aicore__ inline uint64_t GetB8DstRowOffset(uint32_t rowGroupIdx) {
+  return (rowGroupIdx / 2U) * 2U * BLOCK_CUBE;
+}
+
+// 源地址列表：从 srcRowOffset 起、行跨度为 rowStride 的 16 行，行数不足 validRows 时用最后一行补齐
+template <typename T>
+__aicore__ inline void SetB8SrcLocalList(uint64_t (&srcLocalList)[NCHW_CONV_ADDR_LIST_SIZE],
+                                         const LocalTensor<T> &srcTensor, uint64_t srcRowOffset, uint32_t rowStride,
+                                         uint32_t validRows) {
+  for (uint32_t i = 0; i < NCHW_CONV_ADDR_LIST_SIZE; i++) {
+    const uint32_t row = (i < validRows) ? i : validRows - 1U;
+    srcLocalList[i] = reinterpret_cast<uint64_t>(srcTensor[srcRowOffset + row * rowStride].GetPhyAddr());
+  }
+}
+
+// 目的地址列表：从 dstRowOffset 起、行跨度为 rowStride 的 16 行，行数不足 validRows 时指向 tmpTensor 的占位块
+template <typename T>
+__aicore__ inline void SetB8DstLocalList(uint64_t (&dstLocalList)[NCHW_CONV_ADDR_LIST_SIZE],
+                                         const LocalTensor<T> &dstTensor, uint64_t dstRowOffset, uint32_t rowStride,
+                                         uint32_t validRows, const LocalTensor<T> &tmpTensor, uint32_t blockSize) {
+  for (uint32_t i = 0; i < NCHW_CONV_ADDR_LIST_SIZE; i++) {
+    if (i < validRows) {
+      dstLocalList[i] = reinterpret_cast<uint64_t>(dstTensor[dstRowOffset + i * rowStride].GetPhyAddr());
+    } else {
+      dstLocalList[i] = reinterpret_cast<uint64_t>(tmpTensor[(i - validRows) * blockSize].GetPhyAddr());
+    }
+  }
+}
+
+/*
+ * 转置源端连续 16 行，行跨度 srcRowStride，有效行数 srcValidRows。
+ * colRemain 为 0 表示列方向全部对齐，否则表示最后一个 32 字节块内有效的列数，此时无效的列写到 tmpTensor。
+ * 目的端行跨度 dstRowStride，dstHighHalf 表示写到目的 DataBlock 的高半部还是低半部。
+ */
+template <typename T>
+__aicore__ inline void TransposeB8Rows(uint64_t (&dstLocalList)[NCHW_CONV_ADDR_LIST_SIZE],
+                                       uint64_t (&srcLocalList)[NCHW_CONV_ADDR_LIST_SIZE],
+                                       const LocalTensor<T> &dstTensor, const LocalTensor<T> &srcTensor,
+                                       AscendC::TransDataTo5HDParams transParams, uint64_t srcRowOffset,
+                                       uint32_t srcRowStride, uint32_t srcValidRows, uint64_t dstRowOffset,
+                                       uint32_t dstRowStride, uint32_t colRemain, bool dstHighHalf, uint32_t blockSize,
+                                       const LocalTensor<T> &tmpTensor = LocalTensor<T>()) {
+  const uint32_t validLow = (colRemain == 0U) ? BLOCK_CUBE : ((colRemain < BLOCK_CUBE) ? colRemain : BLOCK_CUBE);
+  const uint32_t validHigh = (colRemain == 0U) ? BLOCK_CUBE : ((colRemain > BLOCK_CUBE) ? colRemain - BLOCK_CUBE : 0U);
+  SetB8SrcLocalList(srcLocalList, srcTensor, srcRowOffset, srcRowStride, srcValidRows);
+  transParams.dstHighHalf = dstHighHalf;
+  if (validLow > 0U) {
+    transParams.srcHighHalf = false;
+    SetB8DstLocalList(dstLocalList, dstTensor, dstRowOffset, dstRowStride, validLow, tmpTensor, blockSize);
+    TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+  }
+  if (validHigh > 0U) {
+    transParams.srcHighHalf = true;
+    SetB8DstLocalList(dstLocalList, dstTensor, dstRowOffset + BLOCK_CUBE * dstRowStride, dstRowStride, validHigh,
+                      tmpTensor, blockSize);
+    TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+  }
+  // 相邻两组 16 行会写同一个目的 DataBlock 的不同半部，需要同步
+  AscendC::PipeBarrier<PIPE_V>();
+}
+
 template <typename T>
 __aicore__ inline void Transpose10ConfigMatrixA(const LocalTensor<T> &dstTensor, const LocalTensor<T> &srcTensor,
                                                 const ConfusionTransposeLastTiling &tiling) {
@@ -108,6 +179,11 @@ __aicore__ inline void Transpose10ConfigMatrixA(const LocalTensor<T> &dstTensor,
             srcTensor[loopIdx * BLOCK_CUBE * tiling.secondAxisAlign + tiling.secondAxisAlign * i].GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                      loopIdx * BLOCK_CUBE * tiling.secondAxisAlign, tiling.secondAxisAlign, BLOCK_CUBE,
+                      GetB8DstRowOffset(loopIdx), tiling.firstAxisAlign, 0U, IsB8DstHighHalf(loopIdx),
+                      tiling.blockSize);
     }
   }
 }
@@ -154,6 +230,11 @@ __aicore__ inline void Transpose10ConfigMatrixB(const LocalTensor<T> &dstTensor,
                                                        .GetPhyAddr());
     }
     TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+  } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+    TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                    tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign, tiling.secondAxisAlign, tiling.firstAxisRem,
+                    GetB8DstRowOffset(tiling.highBlock), tiling.firstAxisAlign, 0U, IsB8DstHighHalf(tiling.highBlock),
+                    tiling.blockSize);
   }
 }
 
@@ -209,6 +290,11 @@ __aicore__ inline void Transpose10ConfigMatrixC(const LocalTensor<T> &dstTensor,
                 .GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                      srcAddrOffset + loopIdx * BLOCK_CUBE * tiling.secondAxisAlign, tiling.secondAxisAlign, BLOCK_CUBE,
+                      dstAddrOffset + GetB8DstRowOffset(loopIdx), tiling.firstAxisAlign, tiling.secondAxisRem,
+                      IsB8DstHighHalf(loopIdx), tiling.blockSize, tmpTensor);
     }
   }
 }
@@ -275,6 +361,11 @@ __aicore__ inline void Transpose10ConfigMatrixD(const LocalTensor<T> &dstTensor,
                                          .GetPhyAddr());
     }
     TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+  } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+    TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                    srcAddrOffset + tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign, tiling.secondAxisAlign,
+                    tiling.firstAxisRem, dstAddrOffset + GetB8DstRowOffset(tiling.highBlock), tiling.firstAxisAlign,
+                    tiling.secondAxisRem, IsB8DstHighHalf(tiling.highBlock), tiling.blockSize, tmpTensor);
   }
 }
 
@@ -388,6 +479,11 @@ __aicore__ inline void Transpose021ConfigMatrixA(const LocalTensor<T> &dstTensor
                   .GetPhyAddr());
         }
         TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+      } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+        TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                        srcMostOuterOffset + loopIdx * BLOCK_CUBE * tiling.secondAxisAlign, tiling.secondAxisAlign,
+                        BLOCK_CUBE, dstMostOuterOffset + GetB8DstRowOffset(loopIdx), tiling.firstAxisAlign, 0U,
+                        IsB8DstHighHalf(loopIdx), tiling.blockSize);
       }
     }
   }
@@ -447,6 +543,12 @@ __aicore__ inline void Transpose021ConfigMatrixB(const LocalTensor<T> &dstTensor
                 .GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                      srcMostOuterOffset + tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign,
+                      tiling.secondAxisAlign, tiling.firstAxisRem,
+                      dstMostOuterOffset + GetB8DstRowOffset(tiling.highBlock), tiling.firstAxisAlign, 0U,
+                      IsB8DstHighHalf(tiling.highBlock), tiling.blockSize);
     }
   }
 }
@@ -513,6 +615,12 @@ __aicore__ inline void Transpose021ConfigMatrixC(const LocalTensor<T> &dstTensor
                   .GetPhyAddr());
         }
         TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+      } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+        TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                        srcMostOuterOffset + srcAddrOffset + loopIdx * BLOCK_CUBE * tiling.secondAxisAlign,
+                        tiling.secondAxisAlign, BLOCK_CUBE,
+                        dstMostOuterOffset + dstAddrOffset + GetB8DstRowOffset(loopIdx), tiling.firstAxisAlign,
+                        tiling.secondAxisRem, IsB8DstHighHalf(loopIdx), tiling.blockSize, tmpTensor);
       }
     }
   }
@@ -590,6 +698,12 @@ __aicore__ inline void Transpose021ConfigMatrixD(const LocalTensor<T> &dstTensor
                 .GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                      srcMostOuterOffset + srcAddrOffset + tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign,
+                      tiling.secondAxisAlign, tiling.firstAxisRem,
+                      dstMostOuterOffset + dstAddrOffset + GetB8DstRowOffset(tiling.highBlock), tiling.firstAxisAlign,
+                      tiling.secondAxisRem, IsB8DstHighHalf(tiling.highBlock), tiling.blockSize, tmpTensor);
     }
   }
 }
@@ -661,6 +775,11 @@ __aicore__ inline void Transpose210ConfigMatrixA(const LocalTensor<T> &dstTensor
                   .GetPhyAddr());
         }
         TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+      } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+        TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                        srcOuterOffset + loopIdx * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+                        tiling.secondAxisAlign * tiling.height, BLOCK_CUBE, dstOuterOffset + GetB8DstRowOffset(loopIdx),
+                        tiling.firstAxisAlign * tiling.height, 0U, IsB8DstHighHalf(loopIdx), tiling.blockSize);
       }
     }
   }
@@ -723,6 +842,12 @@ __aicore__ inline void Transpose210ConfigMatrixB(const LocalTensor<T> &dstTensor
                 .GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                      srcOuterOffset + tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+                      tiling.secondAxisAlign * tiling.height, tiling.firstAxisRem,
+                      dstOuterOffset + GetB8DstRowOffset(tiling.highBlock), tiling.firstAxisAlign * tiling.height, 0U,
+                      IsB8DstHighHalf(tiling.highBlock), tiling.blockSize);
     }
   }
 }
@@ -789,6 +914,13 @@ __aicore__ inline void Transpose210ConfigMatrixC(const LocalTensor<T> &dstTensor
                   .GetPhyAddr());
         }
         TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+      } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+        TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                        srcOuterOffset + srcAddrOffset + loopIdx * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+                        tiling.secondAxisAlign * tiling.height, BLOCK_CUBE,
+                        dstOuterOffset + dstAddrOffset + GetB8DstRowOffset(loopIdx),
+                        tiling.firstAxisAlign * tiling.height, tiling.secondAxisRem, IsB8DstHighHalf(loopIdx),
+                        tiling.blockSize, tmpTensor);
       }
     }
   }
@@ -871,6 +1003,13 @@ __aicore__ inline void Transpose210ConfigMatrixD(const LocalTensor<T> &dstTensor
                 .GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(
+          dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+          srcOuterOffset + srcAddrOffset + tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+          tiling.secondAxisAlign * tiling.height, tiling.firstAxisRem,
+          dstOuterOffset + dstAddrOffset + GetB8DstRowOffset(tiling.highBlock), tiling.firstAxisAlign * tiling.height,
+          tiling.secondAxisRem, IsB8DstHighHalf(tiling.highBlock), tiling.blockSize, tmpTensor);
     }
   }
 }
@@ -952,6 +1091,13 @@ __aicore__ inline void Transpose0321ConfigMatrixAInnerProc(const LocalTensor<T> 
                                            .GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(
+          dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+          srcMostOuterOffset + srcOuterOffset + loopIdx * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+          tiling.secondAxisAlign * tiling.height, BLOCK_CUBE,
+          dstMostOuterOffset + dstOuterOffset + GetB8DstRowOffset(loopIdx), tiling.firstAxisAlign * tiling.height, 0U,
+          IsB8DstHighHalf(loopIdx), tiling.blockSize);
     }
   }
 }
@@ -1044,6 +1190,13 @@ __aicore__ inline void Transpose0321ConfigMatrixB(const LocalTensor<T> &dstTenso
                   .GetPhyAddr());
         }
         TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+      } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+        TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                        srcMostOuterOffset + srcOuterOffset +
+                            tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+                        tiling.secondAxisAlign * tiling.height, tiling.firstAxisRem,
+                        dstMostOuterOffset + dstOuterOffset + GetB8DstRowOffset(tiling.highBlock),
+                        tiling.firstAxisAlign * tiling.height, 0U, IsB8DstHighHalf(tiling.highBlock), tiling.blockSize);
       }
     }
   }
@@ -1108,6 +1261,14 @@ __aicore__ inline void Transpose0321ConfigMatrixCInnerProc(
                                            .GetPhyAddr());
       }
       TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+    } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                      srcMostOuterOffset + srcOuterOffset + srcAddrOffset +
+                          loopIdx * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+                      tiling.secondAxisAlign * tiling.height, BLOCK_CUBE,
+                      dstMostOuterOffset + dstOuterOffset + dstAddrOffset + GetB8DstRowOffset(loopIdx),
+                      tiling.firstAxisAlign * tiling.height, tiling.secondAxisRem, IsB8DstHighHalf(loopIdx),
+                      tiling.blockSize, tmpTensor);
     }
   }
 }
@@ -1214,6 +1375,14 @@ __aicore__ inline void Transpose0321ConfigMatrixD(const LocalTensor<T> &dstTenso
                   .GetPhyAddr());
         }
         TransDataTo5HD<T>(dstLocalList, srcLocalList, transParams);
+      } else if constexpr (sizeof(T) == sizeof(uint8_t)) {
+        TransposeB8Rows(dstLocalList, srcLocalList, dstTensor, srcTensor, transParams,
+                        srcMostOuterOffset + srcOuterOffset + srcAddrOffset +
+                            tiling.highBlock * BLOCK_CUBE * tiling.secondAxisAlign * tiling.height,
+                        tiling.secondAxisAlign * tiling.height, tiling.firstAxisRem,
+                        dstMostOuterOffset + dstOuterOffset + dstAddrOffset + GetB8DstRowOffset(tiling.highBlock),
+                        tiling.firstAxisAlign * tiling.height, tiling.secondAxisRem, IsB8DstHighHalf(tiling.highBlock),
+                        tiling.blockSize, tmpTensor);
       }
     }
   }

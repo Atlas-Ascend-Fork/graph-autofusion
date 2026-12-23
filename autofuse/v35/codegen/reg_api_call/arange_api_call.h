@@ -32,9 +32,12 @@ class ArangeApiCall final : public ApiCall {
  private:
   // 从尾向前解析向量化布局, 得到物化用的连续后缀(slice)、物理步长(phys_stride)、
   // 是否需要按实际大小取循环上界(has_fixed_axis)以及广播轴展开帧(broadcast_frames)。
+  // dense_first_element 为真时放宽后缀连续性约束, 并通过 relaxed_suffix 上报是否发生过放宽。
   Status ParseVectorizedLayout(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &output,
-                               Tensor &slice, af::Expression &stride, bool &has_fixed_axis, af::Expression &phys_stride,
-                               std::vector<std::pair<std::string, std::string>> &broadcast_frames) const;
+                               const bool dense_first_element, Tensor &slice, af::Expression &stride,
+                               bool &has_fixed_axis, af::Expression &phys_stride,
+                               std::vector<std::pair<std::string, std::string>> &broadcast_frames,
+                               bool &relaxed_suffix) const;
 
   af::Expression base_;
   af::Expression step_;

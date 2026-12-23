@@ -1969,6 +1969,7 @@ class PowAscIrCodegenImpl : public AscIrCodegen {
         "basic_api/kernel_operator_common_intf.h",
         "basic_api/kernel_operator_vec_binary_intf.h",
         "basic_api/kernel_operator_vec_cmpsel_intf.h",
+        "basic_api/kernel_operator_vec_vconv_intf.h",
         "basic_api/kernel_operator_vec_duplicate_intf.h",
     };
   }

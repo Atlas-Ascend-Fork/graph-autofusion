@@ -119,6 +119,23 @@ bool IsNddma(const af::AscNodePtr &node) {
   return ScheduleUtils::IsLoad(node) && node->attr.type == "Nddma";
 }
 
+// 判断向量化尾轴是否为不承载数据的长度为1的轴(repeat为1且GM stride为0)
+// 这类轴通常由concat、unsqueeze引入, IsTailAxisTranspose会据此把带有它的跨步读取误判为尾轴转置
+bool HasTrailingSingletonAxis(const af::AscTensorAttr &attr) {
+  const auto &vectorized_axis = attr.vectorized_axis;
+  if (vectorized_axis.empty()) {
+    return false;
+  }
+  const auto tail_axis_iter = std::find(attr.axis.begin(), attr.axis.end(), vectorized_axis.back());
+  GE_ASSERT_TRUE(tail_axis_iter != attr.axis.end(), "Cannot find vectorized axis [%ld], axis attr may be invalid.",
+                 vectorized_axis.back());
+  const size_t tail_index = static_cast<size_t>(std::distance(attr.axis.begin(), tail_axis_iter));
+  GE_ASSERT_TRUE(tail_index < attr.strides.size() && tail_index < attr.repeats.size(),
+                 "Tail axis [%ld] is out of range in strides or repeats.", vectorized_axis.back());
+  return af::SymbolicUtils::StaticCheckEq(attr.repeats[tail_index], af::sym::kSymbolOne) == af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(attr.strides[tail_index], af::sym::kSymbolZero) == af::TriBool::kTrue;
+}
+
 Status UpdateSimdIndirectLoadDenseInputLayouts(const af::OutDataAnchorPtr &producer_anchor) {
   for (const auto &consumer_anchor : producer_anchor->GetPeerInDataAnchors()) {
     const auto consumer = std::dynamic_pointer_cast<af::AscNode>(consumer_anchor->GetOwnerNode());
@@ -489,7 +506,13 @@ af::Status NddmaTemplate::ProcessSliceToNddma(const af::AscNodePtr &node_load, b
   GE_CHECK_NOTNULL(node_load);
   GE_CHECK_NOTNULL(node_load->GetOpDesc());
   bool is_node_no_transpose = node_load->GetName().rfind(kTransposePrefix, 0U) != 0U;
-  if (is_node_no_transpose && !(IsTailAxisTransposeV2(node_load) || IsTailAxisTranspose(node_load->outputs[0].attr))) {
+  // 尾部为长度1且stride为0的轴不承载数据, IsTailAxisTranspose会据此把跨步读取误判为尾轴转置;
+  // 这种情况下只用IsTailAxisTransposeV2判定, 它会跳过stride为0的尾部轴
+  const bool is_tail_transpose =
+      HasTrailingSingletonAxis(node_load->outputs[0].attr)
+          ? IsTailAxisTransposeV2(node_load)
+          : (IsTailAxisTransposeV2(node_load) || IsTailAxisTranspose(node_load->outputs[0].attr));
+  if (is_node_no_transpose && !is_tail_transpose) {
     bool need_nddma = false;
     GE_ASSERT_SUCCESS(IsSliceLoadNeedNddma(node_load, new_case, need_nddma));
     if (need_nddma) {

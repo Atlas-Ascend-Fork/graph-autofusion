@@ -57,7 +57,7 @@ A Transpose node has **no explicit perm/axes attribute**. The transpose semantic
 
 - **V1 (ConfusionTranspose)**: Only 7 fixed permute patterns are supported (ND2ND_ONLY, 102, 0213, 2103, 021, 210, 0321). The permute vector must hit `kPermutationTable` to be generated; a miss reports `TRANSPOSE_INVALID` and fails compilation;
 - **V2 (TransposeExtend)**: At most 4 axes participate in the transpose (`total_dim ≤ 4`), of which at most 3 are contiguous inner axes (`inner_dim ≤ 3`, contiguity determined by `vectorized_strides[i] == repeats[i+1]*strides[i+1]`); the excess axes are hoisted into `outer_for_i` for loops by Codegen;
-- **dtype**: The V2 transpose base case supports only 2/4-byte dtypes; the V1 API tiling fields (param0~param17) are pre-computed from dtype size and the 32B block / 16-alignment constraints;
+- **dtype**: The V2 transpose base case supports only 2/4-byte dtypes; the V1 API tiling fields (param0~param17) are pre-computed from dtype size and the 32B block alignment constraints, with an alignment unit of `max(16, blockSize)` elements (32 for int8/uint8);
 - **tmp buffer**: V1/V2 transposes are the only APIs using the "full-lifetime TBuf" (life_time_axis_id = -1); the tmp purposes differ (V1 stores fractal rearrangement intermediates, V2 stores gather indices), and so do the size calculations;
 - **Synchronization**: V1 appends `PipeBarrier<PIPE_ALL>()` after the call; V2 has no such requirement.
 
@@ -72,7 +72,7 @@ A Transpose node has **no explicit perm/axes attribute**. The transpose semantic
 
 ### 4.1 Operator Definition Interfaces
 
-- **IR registration**: `REG_ASC_IR(Transpose).Input("x","T").Output("y","T").ComputeType(kComputeTranspose)`; supported dtypes: INT16/UINT16/INT32/UINT32/FLOAT16/FLOAT (subject to each platform's registration);
+- **IR registration**: `REG_ASC_IR(Transpose).Input("x","T").Output("y","T").ComputeType(kComputeTranspose)`; supported dtypes: INT8/UINT8/INT16/UINT16/INT32/UINT32/FLOAT16/FLOAT (subject to each platform's registration);
 - **Python frontend**: `Transpose(owner_graph, x, axis=..., size=..., stride=...)`, where the user specifies the transposed axis order, sizes, and strides directly.
 
 ### 4.2 Generated Code Interfaces (Device Side)
@@ -243,7 +243,7 @@ Formula snapshots are locked by unit tests (`autofuse/tests/v35/ut/att/gen_model
 
 #### 6.3.3 V1 Dedicated API Tiling Generation
 
-`autofuse/att/gen_model_info/api_tiling_gen/api/confusion_transpose.cpp`: matches the permute to one of the 7 patterns using the same `kPermutationTable` as Codegen, and generates dedicated tiling computation code for each pattern. The tiling parameters are essentially strides/repeats pre-computed under the cube constraints of the 32B block (`blockSize = 32/typeSize`) and 16-alignment (`firstAxisAlign = ALIGN_UP(height, 16)`, `repeat = width / blockSize`, `highBlock = height / 16`).
+`autofuse/att/gen_model_info/api_tiling_gen/api/confusion_transpose.cpp`: matches the permute to one of the 7 patterns using the same `kPermutationTable` as Codegen, and generates dedicated tiling computation code for each pattern. The tiling parameters are essentially strides/repeats pre-computed under the cube constraints of the 32B block (`blockSize = 32/typeSize`) and alignment to `axisAlign = max(16, blockSize)` elements (`firstAxisAlign = ALIGN_UP(height, axisAlign)`, `repeat = width / blockSize`, `highBlock = height / 16`). For int8/uint8, `axisAlign` is 32, consistent with the UB layout in which the alignment strategy pads the innermost axis to 32B; in this case `ConfusionTranspose` calls `TransDataTo5HD` twice per 16-row group, once for the lower half and once for the upper half of each DataBlock (selected via `srcHighHalf`/`dstHighHalf`). The upper-half source columns land 16 rows further down in the destination, and whether the destination write goes to the lower or upper half is determined by the parity of the 16-row group.
 
 #### 6.3.4 Special Logic in Tiling Candidate Evaluation
 
