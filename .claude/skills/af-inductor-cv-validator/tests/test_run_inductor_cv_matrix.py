@@ -343,6 +343,8 @@ def test_matrix_plan_records_family_mode_variant_and_expected_template(tmp_path:
 def test_env_probe_records_portable_runner_inputs(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()
+    unrelated_cwd = tmp_path / "unrelated_cwd"
+    unrelated_cwd.mkdir()
     cann = make_fake_cann(tmp_path)
     torchair = make_fake_torchair(tmp_path)
     run_dir = repo / "temp" / "inductor_cv_validation" / "fresh"
@@ -366,6 +368,7 @@ def test_env_probe_records_portable_runner_inputs(tmp_path: Path):
         capture_output=True,
         check=False,
         timeout=120,
+        cwd=unrelated_cwd,
     )
 
     assert proc.returncode == 0, proc.stderr + proc.stdout
