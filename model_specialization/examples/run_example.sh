@@ -82,6 +82,7 @@ run_example() {
         local status=$?
         echo "[ModelSpec][ERROR] $name failed (exit code $status)" >&2
         if [[ -s "$error_log" ]]; then
+            grep -E '^\[ERROR\]' "$run_log" >&2 || true
             cat "$error_log" >&2 || true
         else
             tail -n 60 "$run_log" >&2 || true
