@@ -87,6 +87,7 @@ class AscendBuildExtension(build_ext):
             "-std=c++17",
             *_torch_abi_compile_flags(),
             "-ltorch_npu",
+            "-ltorch_python",
             "-ltorch",
             "-lc10",
             *ext.sources,
