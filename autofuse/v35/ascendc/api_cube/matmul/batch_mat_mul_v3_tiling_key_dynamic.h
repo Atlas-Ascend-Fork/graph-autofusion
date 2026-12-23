@@ -61,9 +61,10 @@ ASCENDC_TPL_ARGS_DECL(
 // 用于调用GET_TPL_TILING_KEY获取TilingKey时，接口内部校验TilingKey是否合法
 ASCENDC_TPL_SEL(
 
-#if !defined(CV_UB_FUSION) && CV_TENSOR_API_SUPPORTED
+// Dynamic GE kernels can select Common at runtime even when compiled with CV_UB_FUSION.
+#if CV_TENSOR_API_SUPPORTED
     ASCENDC_TPL_ARGS_SEL(
-#if defined(CV_SAFETY_FUSION)
+#if defined(CV_UB_FUSION) || defined(CV_SAFETY_FUSION)
         ASCENDC_TPL_KERNEL_TYPE_SEL(AF_MATMUL_CV_TASK_TYPE),
 #else
         ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_AIC_ONLY),
