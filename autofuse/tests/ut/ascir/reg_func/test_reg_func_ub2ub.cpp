@@ -37,5 +37,19 @@ TEST_F(Ub2ubInferDataTypeTest, Ub2ubInferDataType_SupportsBf16) {
         << "npu_arch=" << npu_arch;
   }
 }
+
+/**
+ * @tc.name: Ub2ubInferDataType_SupportsInt64
+ * @tc.number: Ub2ubInferDataType_Test_002
+ * @tc.desc: Test Ub2ub accepts DT_INT64 on both v1(2201) and v2 platforms
+ */
+TEST_F(Ub2ubInferDataTypeTest, Ub2ubInferDataType_SupportsInt64) {
+  for (const auto *npu_arch : {"2201", "3510", "5102", "9201", "9202"}) {
+    std::vector<af::DataType> input_dtypes{af::DT_INT64};
+    std::vector<af::DataType> output_dtypes{af::DT_INT64};
+    EXPECT_EQ(af::ascir_op::Ub2ub::InferDataType(input_dtypes, output_dtypes, npu_arch), af::SUCCESS)
+        << "npu_arch=" << npu_arch;
+  }
+}
 }  // namespace ascir
 }  // namespace af
