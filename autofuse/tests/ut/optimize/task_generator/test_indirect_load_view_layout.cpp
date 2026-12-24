@@ -13,6 +13,8 @@
 #include "ascendc_ir.h"
 #include "ascir_ops.h"
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
+#include "indirect_load_utils.h"
+#include "task_generator/indirect_load/indirect_load_graph_utils.h"
 #include "task_generator/indirect_load/indirect_load_view_layout.h"
 
 namespace optimize {
@@ -136,6 +138,20 @@ TEST_F(IndirectLoadViewLayoutTest, ApplyPhysicalView_ShouldRewriteView_WhenSched
   EXPECT_EQ(broadcast->outputs[0].attr.strides, layout.strides);
 }
 
+TEST_F(IndirectLoadViewLayoutTest, CanKeepWholeColumn_RespectsWidthAndResidentBudget) {
+  EXPECT_TRUE(CanKeepWholeColumn(40L, 253952L, 8L, 4L, {}));
+  EXPECT_TRUE(CanKeepWholeColumn(8192L, 253952L, 1L, 4L, {}));
+  EXPECT_FALSE(CanKeepWholeColumn(10250L, 253952L, 1L, 4L, {}));
+  EXPECT_FALSE(CanKeepWholeColumn(8064L, 253952L, 31L, 4L, {}));
+}
+
+TEST_F(IndirectLoadViewLayoutTest, CanKeepWholeColumn_AccountsForPaddingDoubleBufferAndTmp) {
+  // 41 个 fp32 对齐到 192B；两份驻留、双缓冲，临时空间分别取固定值和列宽下限。
+  const int64_t required = 32768L + 2L * 2L * 192L + 256L + 164L;
+  EXPECT_TRUE(CanKeepWholeColumn(41L, required, 2L, 4L, {256L, 0L}));
+  EXPECT_FALSE(CanKeepWholeColumn(41L, required - 1L, 2L, 4L, {256L, 0L}));
+}
+
 // [UB 预算求解] 预算内取最大 8 对齐整除列块：col_size=8064、脊 31 份 fp32、可用预算
 // 221184（=253952-32768）时上限 1781，向下取 8 对齐整除因子得 1344（0491 实测形态）。
 TEST_F(IndirectLoadViewLayoutTest, SolveUbBudgetColumnTile_ShouldPickAlignedDivisor_WithinBudget) {
@@ -224,7 +240,7 @@ TEST_F(IndirectLoadViewLayoutTest, ShrinkTileByUbBudget_ShouldKeepTile_WhenPlatf
   auto graph = BuildBroadcastGraph();
   const auto broadcast = graph.FindNode("brc");
   ASSERT_NE(broadcast, nullptr);
-  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, broadcast, 8064L, 8064L), 8064L);
+  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, broadcast, 8064L, 8064L, 2UL), 8064L);
 }
 
 // [UB 预算收缩] 平台 3510：host UT 环境 TryGetIndirectLoadPlatformUbSize 仍取不到平台
@@ -250,7 +266,7 @@ TEST_F(IndirectLoadViewLayoutTest, ShrinkTileByUbBudget_ShouldKeepTile_WhenPlatf
   ASSERT_NE(store, nullptr);
   const NodeSet chain{broadcast.get(), load.get(), store.get()};
   NodeSet ub_resident{store.get()};
-  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, broadcast, 8064L, 8064L), 8064L);
+  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, broadcast, 8064L, 8064L, 2UL), 8064L);
 }
 
 // [UB 预算模型] fp16 输出取 dtype_bytes=2；非常量 tmp（Symbol 无常量值）按 0 记，由
@@ -551,6 +567,89 @@ af::AscGraph BuildBroadcastWindowGraph(BroadcastWindowGraphHandle &handle, int64
   return graph;
 }
 
+// 用显式注入的平台 UB 覆盖新增的整列保留分支：阈值内不切，低于阈值时单 Store
+// 保留原候选块、多 Store 继续收缩。
+class ScopedPlatformUb {
+ public:
+  explicit ScopedPlatformUb(int64_t ub_size) {
+    ge::PlatformInfo platform_info;
+    platform_info.soc_ver = "3510";
+    platform_info.aiv_num = 48;
+    platform_info.ub_size = ub_size;
+    ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  }
+  ~ScopedPlatformUb() {
+    ge::PlatformContext::GetInstance().Reset();
+  }
+};
+
+TEST_F(IndirectLoadViewLayoutTest, ShrinkTileByUbBudget_ShouldKeepWholeColumn_WhenPlatformBudgetFits) {
+  ScopedPlatformUb platform(40000L);
+  BroadcastWindowGraphHandle handle;
+  auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 20L);
+  const auto store = graph.FindNode("store");
+  const auto fused_add = graph.FindNode("fused_add");
+  ASSERT_NE(handle.indirect_load, nullptr);
+  ASSERT_NE(store, nullptr);
+  ASSERT_NE(fused_add, nullptr);
+  NodeSet chain{handle.indirect_load.get(), fused_add.get(), store.get()};
+  NodeSet ub_resident{store.get()};
+  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, handle.indirect_load, 40L, 20L, 1UL), 40L);
+  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, handle.indirect_load, 40L, 20L, 2UL), 40L);
+}
+
+TEST_F(IndirectLoadViewLayoutTest, ShrinkTileByUbBudget_ShouldKeepSingleStoreTile_WhenWholeColumnExceedsBudget) {
+  ScopedPlatformUb platform(32847L);  // 整列需求 33088，预算少 241B；扣除预留后仍可缩到 8。
+  BroadcastWindowGraphHandle handle;
+  auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 20L);
+  const auto store = graph.FindNode("store");
+  const auto fused_add = graph.FindNode("fused_add");
+  ASSERT_NE(handle.indirect_load, nullptr);
+  ASSERT_NE(store, nullptr);
+  ASSERT_NE(fused_add, nullptr);
+  NodeSet chain{handle.indirect_load.get(), fused_add.get(), store.get()};
+  NodeSet ub_resident{store.get()};
+  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, handle.indirect_load, 40L, 20L, 1UL), 20L);
+  EXPECT_EQ(ShrinkTileByUbBudget(chain, ub_resident, handle.indirect_load, 40L, 20L, 2UL), 8L);
+}
+
+TEST_F(IndirectLoadViewLayoutTest,
+       SplitBoundaryFusionColumnTile_ShouldKeepWholeColumn_WithoutColumnAxis_WhenBudgetFits) {
+  ScopedPlatformUb platform(253952L);
+  BroadcastWindowGraphHandle handle;
+  auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 24L);
+  const auto store = graph.FindNode("store");
+  const auto idx_load = graph.FindNode("idx_load");
+  ASSERT_NE(handle.indirect_load, nullptr);
+  ASSERT_NE(store, nullptr);
+  const auto before = handle.indirect_load->outputs()[0]->attr.axis;
+  ASSERT_EQ(before.size(), 3UL);
+  ASSERT_EQ(SplitBoundaryFusionColumnTile(graph, handle.indirect_load, store, {idx_load}), af::SUCCESS);
+  EXPECT_EQ(handle.indirect_load->outputs()[0]->attr.axis, before);
+  int64_t tile_inner = 0L;
+  EXPECT_FALSE(af::AttrUtils::GetInt(handle.indirect_load->GetOpDesc(), "af.internal.indirect_load.column_tile_inner",
+                                     tile_inner));
+}
+
+TEST_F(IndirectLoadViewLayoutTest, SplitBoundaryFusionColumnTile_ShouldSplitSingleStore_WhenWholeColumnExceedsBudget) {
+  ScopedPlatformUb platform(32769L);
+  BroadcastWindowGraphHandle handle;
+  auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 24L);
+  const auto store = graph.FindNode("store");
+  const auto idx_load = graph.FindNode("idx_load");
+  ASSERT_NE(handle.indirect_load, nullptr);
+  ASSERT_NE(store, nullptr);
+  const auto before = handle.indirect_load->outputs()[0]->attr.axis;
+  ASSERT_EQ(before.size(), 3UL);
+  ASSERT_EQ(SplitBoundaryFusionColumnTile(graph, handle.indirect_load, store, {idx_load}), af::SUCCESS);
+  const auto &after = handle.indirect_load->outputs()[0]->attr;
+  EXPECT_EQ(after.axis.size(), 4UL);
+  int64_t tile_inner = 0L;
+  ASSERT_TRUE(af::AttrUtils::GetInt(handle.indirect_load->GetOpDesc(), "af.internal.indirect_load.column_tile_inner",
+                                    tile_inner));
+  EXPECT_EQ(tile_inner, 8L);
+}
+
 // [R5] 广播源 a0 步长为 0 且消费者为 Broadcast（校验型）时：前缀切分必死（fatal），
 // 剔除广播投影轴 a0 后 outer 保留 {a1T}，启用轴子集切分。
 TEST_F(IndirectLoadViewLayoutTest, TryExcludeBroadcastProjectionAxes_ShouldExcludeRowAxis_WhenSourceBroadcasts) {
@@ -672,9 +771,11 @@ TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldShrink
   ASSERT_EQ(outer_subset, (std::vector<af::AxisId>{handle.a1_tile_outer}));
   size_t boundary = handle.indirect_load->outputs()[0]->attr.axis.size() - 1UL;
   const auto &out_attr = handle.indirect_load->outputs()[0]->attr;
-  ASSERT_EQ(
-      ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 34800L, outer_subset, boundary),
-      af::SUCCESS);
+  BroadcastWindowMode mode = BroadcastWindowMode::kRejected;
+  ASSERT_EQ(ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 34800L, outer_subset,
+                                             boundary, mode),
+            af::SUCCESS);
+  EXPECT_EQ(mode, BroadcastWindowMode::kAdaptive);  // axis=1 未命中二维行广播重建分支，保持旧切分路径。
   // 列内轴被再切分：输出视图 3 轴 → 4 轴，outer 子集追加列外块轴。
   ASSERT_EQ(out_attr.axis.size(), 4UL);
   ASSERT_EQ(outer_subset, (std::vector<af::AxisId>{handle.a1_tile_outer, out_attr.axis[2]}));
@@ -722,9 +823,11 @@ TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldKeepLa
   std::vector<af::AxisId> outer_subset;
   ASSERT_TRUE(TryExcludeBroadcastProjectionAxes(graph, handle.indirect_load, outer_subset));
   size_t boundary = handle.indirect_load->outputs()[0]->attr.axis.size() - 1UL;
-  ASSERT_EQ(
-      ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 36000L, outer_subset, boundary),
-      af::SUCCESS);
+  BroadcastWindowMode mode = BroadcastWindowMode::kRejected;
+  ASSERT_EQ(ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 36000L, outer_subset,
+                                             boundary, mode),
+            af::SUCCESS);
+  EXPECT_EQ(mode, BroadcastWindowMode::kAdaptive);
   EXPECT_EQ(handle.indirect_load->outputs()[0]->attr.axis.size(), 3UL);
   EXPECT_EQ(outer_subset, (std::vector<af::AxisId>{handle.a1_tile_outer}));
   EXPECT_EQ(boundary, 2UL);
@@ -744,9 +847,11 @@ TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldKeepLa
   std::vector<af::AxisId> outer_subset;
   ASSERT_TRUE(TryExcludeBroadcastProjectionAxes(graph, handle.indirect_load, outer_subset));
   size_t boundary = handle.indirect_load->outputs()[0]->attr.axis.size() - 1UL;
-  ASSERT_EQ(
-      ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 33000L, outer_subset, boundary),
-      af::SUCCESS);
+  BroadcastWindowMode mode = BroadcastWindowMode::kRejected;
+  ASSERT_EQ(ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 33000L, outer_subset,
+                                             boundary, mode),
+            af::SUCCESS);
+  EXPECT_EQ(mode, BroadcastWindowMode::kAdaptive);
   EXPECT_EQ(handle.indirect_load->outputs()[0]->attr.axis.size(), 3UL);
   EXPECT_EQ(outer_subset, (std::vector<af::AxisId>{handle.a1_tile_outer}));
   EXPECT_EQ(boundary, 2UL);
@@ -764,12 +869,199 @@ TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldKeepLa
   std::vector<af::AxisId> outer_subset;
   ASSERT_TRUE(TryExcludeBroadcastProjectionAxes(graph, handle.indirect_load, outer_subset));
   size_t boundary = handle.indirect_load->outputs()[0]->attr.axis.size() - 1UL;
-  ASSERT_EQ(
-      ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 0L, outer_subset, boundary),
-      af::SUCCESS);
+  BroadcastWindowMode mode = BroadcastWindowMode::kRejected;
+  ASSERT_EQ(ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 0L, outer_subset, boundary,
+                                             mode),
+            af::SUCCESS);
+  EXPECT_EQ(mode, BroadcastWindowMode::kAdaptive);
   EXPECT_EQ(handle.indirect_load->outputs()[0]->attr.axis.size(), 3UL);
   EXPECT_EQ(outer_subset, (std::vector<af::AxisId>{handle.a1_tile_outer}));
   EXPECT_EQ(boundary, 2UL);
+}
+
+static void SetPreSplitLogicalViewForColumnBlockWindow(const BroadcastWindowGraphHandle &handle, int64_t rows,
+                                                       int64_t cols, bool row_broadcast_index = false) {
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  view.output.axis_ids = {handle.a0, handle.a1_tile_inner};
+  view.output.sizes = {af::Symbol(rows), af::Symbol(cols)};
+  view.output.strides = {af::Symbol(cols), af::sym::kSymbolOne};
+  for (auto *layout : {&view.input, &view.index}) {
+    layout->axis_ids = {handle.a0, handle.a1_tile_inner};
+    layout->sizes = {af::Symbol(rows), af::Symbol(cols)};
+    layout->strides = {af::Symbol(cols), af::sym::kSymbolOne};
+    layout->physical_repeats = {af::Symbol(rows), af::Symbol(cols)};
+    layout->kind = ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided;
+  }
+  if (row_broadcast_index) {
+    view.index.strides = {af::sym::kSymbolZero, af::sym::kSymbolOne};
+    view.index.physical_repeats = {af::sym::kSymbolOne, af::Symbol(cols)};
+  }
+  ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateLogicalView(handle.indirect_load, view), af::SUCCESS);
+}
+
+// axis-0 gather 命中二维行广播：把原列轴重建为 block x column，逻辑视图改为块优先，
+// 链上的物理视图保留行优先，并按新轴序重映射 gather 轴与访问信息。
+TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldRebuildBlockMajorViews_ForRowAxisGather) {
+  BroadcastWindowGraphHandle handle;
+  auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 20L);
+  ASSERT_NE(handle.indirect_load, nullptr);
+  auto *ir = handle.indirect_load->attr.ir_attr->DownCastTo<af::ascir_op::IndirectLoad::AscIndirectLoadIrAttrDef>();
+  ASSERT_NE(ir, nullptr);
+  ASSERT_EQ(ir->SetAxis(0L), af::SUCCESS);
+  SetPreSplitLogicalViewForColumnBlockWindow(handle, 3L, 40L);
+  const auto store = graph.FindNode("store");
+  const auto idx_load = graph.FindNode("idx_load");
+  std::vector<af::AxisId> outer_subset;
+  ASSERT_TRUE(TryExcludeBroadcastProjectionAxes(graph, handle.indirect_load, outer_subset));
+  size_t boundary = handle.indirect_load->outputs()[0]->attr.axis.size() - 1UL;
+  BroadcastWindowMode mode = BroadcastWindowMode::kRejected;
+  ASSERT_EQ(ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 34800L, outer_subset,
+                                             boundary, mode),
+            af::SUCCESS);
+  EXPECT_EQ(mode, BroadcastWindowMode::kFixed);
+  const auto &out_attr = handle.indirect_load->outputs()[0]->attr;
+  ASSERT_EQ(out_attr.axis.size(), 3UL);
+  ASSERT_EQ(outer_subset.size(), 1UL);
+  EXPECT_EQ(outer_subset.front(), out_attr.axis[1]);
+  EXPECT_EQ(GetViewConstValues(out_attr.repeats), (std::vector<int64_t>{3, 4, 10}));
+  EXPECT_EQ(GetViewConstValues(out_attr.strides), (std::vector<int64_t>{40, 10, 1}));
+  EXPECT_EQ(handle.indirect_load->attr.sched.axis,
+            (std::vector<af::AxisId>{outer_subset.front(), handle.a0, out_attr.axis.back()}));
+  EXPECT_EQ(GetIndirectLoadAxisIndex(handle.indirect_load), 1UL);
+  int64_t tile_inner = 0L;
+  ASSERT_TRUE(af::AttrUtils::GetInt(handle.indirect_load->GetOpDesc(), "af.internal.indirect_load.column_tile_inner",
+                                    tile_inner));
+  EXPECT_EQ(tile_inner, 10L);
+  // 下游 VF/Store 的物理视图按 [row, block, column] 保留原始行距。
+  const auto store_attr = store->outputs()[0]->attr;
+  EXPECT_EQ(store_attr.axis, (std::vector<af::AxisId>{handle.a0, out_attr.axis[1], out_attr.axis[2]}));
+  EXPECT_EQ(GetViewConstValues(store_attr.repeats), (std::vector<int64_t>{3, 4, 10}));
+  EXPECT_EQ(GetViewConstValues(store_attr.strides), (std::vector<int64_t>{40, 10, 1}));
+  const auto src_load = graph.FindNode("src_load");
+  ASSERT_NE(src_load, nullptr);
+  const auto src_attr = src_load->outputs()[0]->attr;
+  EXPECT_EQ(GetViewConstValues(src_attr.repeats), (std::vector<int64_t>{1, 4, 10}));
+  EXPECT_EQ(GetViewConstValues(src_attr.strides), (std::vector<int64_t>{0, 10, 1}));
+  // SIMT 逻辑视图按 [block, row, column] 块优先寻址，输入/索引走带步长路径。
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(handle.indirect_load, view), af::SUCCESS);
+  EXPECT_EQ(GetViewConstValues(view.output.sizes), (std::vector<int64_t>{4, 3, 10}));
+  EXPECT_EQ(GetViewConstValues(view.output.strides), (std::vector<int64_t>{30, 10, 1}));
+  EXPECT_EQ(GetViewConstValues(view.input.sizes), (std::vector<int64_t>{4, 3, 10}));
+  EXPECT_EQ(GetViewConstValues(view.input.strides), (std::vector<int64_t>{10, 40, 1}));
+  EXPECT_EQ(view.input.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(view.index.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+}
+
+// 行广播索引在逻辑视图中只沿列维展开：重建后的物理视图保留块/列维常量重复。
+TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldPreserveRowBroadcastIndex) {
+  BroadcastWindowGraphHandle handle;
+  auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 20L);
+  ASSERT_NE(handle.indirect_load, nullptr);
+  auto *ir = handle.indirect_load->attr.ir_attr->DownCastTo<af::ascir_op::IndirectLoad::AscIndirectLoadIrAttrDef>();
+  ASSERT_NE(ir, nullptr);
+  ASSERT_EQ(ir->SetAxis(0L), af::SUCCESS);
+  SetPreSplitLogicalViewForColumnBlockWindow(handle, 3L, 40L, true);
+  const auto store = graph.FindNode("store");
+  const auto idx_load = graph.FindNode("idx_load");
+  std::vector<af::AxisId> outer_subset;
+  ASSERT_TRUE(TryExcludeBroadcastProjectionAxes(graph, handle.indirect_load, outer_subset));
+  size_t boundary = handle.indirect_load->outputs()[0]->attr.axis.size() - 1UL;
+  BroadcastWindowMode mode = BroadcastWindowMode::kRejected;
+  ASSERT_EQ(ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 34800L, outer_subset,
+                                             boundary, mode),
+            af::SUCCESS);
+  EXPECT_EQ(mode, BroadcastWindowMode::kFixed);
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(handle.indirect_load, view), af::SUCCESS);
+  EXPECT_EQ(GetViewConstValues(view.index.sizes), (std::vector<int64_t>{4, 3, 10}));
+  EXPECT_EQ(GetViewConstValues(view.index.strides), (std::vector<int64_t>{10, 0, 1}));
+  EXPECT_EQ(GetViewConstValues(view.index.physical_repeats), (std::vector<int64_t>{4, 1, 10}));
+}
+
+// 稠密计算结果对应按行读取的列广播源，窗口重建须保留实际行距。
+TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldAddressCompactRowIndex_ByRow) {
+  for (const int64_t row_stride : {1L, 3L}) {
+    SCOPED_TRACE(row_stride);
+    BroadcastWindowGraphHandle handle;
+    auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 20L);
+    ASSERT_NE(handle.indirect_load, nullptr);
+    auto *ir = handle.indirect_load->attr.ir_attr->DownCastTo<af::ascir_op::IndirectLoad::AscIndirectLoadIrAttrDef>();
+    ASSERT_NE(ir, nullptr);
+    ASSERT_EQ(ir->SetAxis(0L), af::SUCCESS);
+    SetPreSplitLogicalViewForColumnBlockWindow(handle, 3L, 40L);
+    const auto store = graph.FindNode("store");
+    const auto idx_load = graph.FindNode("idx_load");
+    ASSERT_NE(idx_load, nullptr);
+    auto &source = idx_load->outputs()[0]->attr;
+    source.repeats = {af::Symbol(3), af::sym::kSymbolOne, af::sym::kSymbolOne};
+    source.strides = {af::Symbol(row_stride), af::sym::kSymbolZero, af::sym::kSymbolZero};
+    std::vector<af::AxisId> outer_subset;
+    ASSERT_TRUE(TryExcludeBroadcastProjectionAxes(graph, handle.indirect_load, outer_subset));
+    size_t boundary = handle.indirect_load->outputs()[0]->attr.axis.size() - 1UL;
+    BroadcastWindowMode mode = BroadcastWindowMode::kRejected;
+    ASSERT_EQ(ResplitBroadcastWindowColumnTile(graph, handle.indirect_load, store, {idx_load}, 34800L, outer_subset,
+                                               boundary, mode),
+              af::SUCCESS);
+    ASSERT_EQ(mode, BroadcastWindowMode::kFixed);
+    ascgen_utils::indirect_load::TemplateLogicalView view;
+    ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(handle.indirect_load, view), af::SUCCESS);
+    EXPECT_EQ(GetViewConstValues(view.index.sizes), (std::vector<int64_t>{4, 3, 10}));
+    EXPECT_EQ(GetViewConstValues(view.index.strides), (std::vector<int64_t>{0, row_stride, 0}));
+    EXPECT_EQ(GetViewConstValues(view.index.physical_repeats), (std::vector<int64_t>{1, 3, 1}));
+  }
+}
+
+TEST_F(IndirectLoadViewLayoutTest, ResplitBroadcastWindowColumnTile_ShouldRejectBeforeChangingGraph) {
+  enum class InvalidView { kRank, kTail, kPartialSchedule, kIndexAxes, kMixedStride };
+  for (const auto invalid : {InvalidView::kRank, InvalidView::kTail, InvalidView::kPartialSchedule,
+                             InvalidView::kIndexAxes, InvalidView::kMixedStride}) {
+    SCOPED_TRACE(static_cast<int>(invalid));
+    BroadcastWindowGraphHandle handle;
+    auto graph = BuildBroadcastWindowGraph(handle, 0, af::ComputeType::kComputeBroadcast, 20L);
+    const auto &load = handle.indirect_load;
+    ASSERT_NE(load, nullptr);
+    auto *ir = load->attr.ir_attr->DownCastTo<af::ascir_op::IndirectLoad::AscIndirectLoadIrAttrDef>();
+    ASSERT_NE(ir, nullptr);
+    ASSERT_EQ(ir->SetAxis(0L), af::SUCCESS);
+    SetPreSplitLogicalViewForColumnBlockWindow(handle, 3L, invalid == InvalidView::kTail ? 41L : 40L);
+    const auto index = graph.FindNode("idx_load");
+    ASSERT_NE(index, nullptr);
+    std::vector<af::AxisId> outer;
+    ASSERT_TRUE(TryExcludeBroadcastProjectionAxes(graph, load, outer));
+    auto &attr = index->outputs()[0]->attr;
+    if (invalid == InvalidView::kRank) {
+      ascgen_utils::indirect_load::TemplateLogicalView view;
+      ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(load, view), af::SUCCESS);
+      view.output.axis_ids.push_back(handle.a1_tile_outer);
+      view.output.sizes.push_back(af::Symbol(40));
+      view.output.strides.push_back(af::sym::kSymbolOne);
+      ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateLogicalView(load, view), af::SUCCESS);
+    } else if (invalid == InvalidView::kPartialSchedule) {
+      index->attr.sched.axis.pop_back();
+    } else if (invalid == InvalidView::kIndexAxes) {
+      attr.axis = {handle.a0};
+      attr.repeats = {af::Symbol(3)};
+      attr.strides = {af::sym::kSymbolOne};
+      index->attr.sched.axis = attr.axis;
+    } else if (invalid == InvalidView::kMixedStride) {
+      attr.strides.back() = af::sym::kSymbolZero;
+    }
+    const auto original_outer = outer;
+    const auto original_axes = load->outputs()[0]->attr.axis;
+    const auto axis_count = graph.GetAllAxis().size();
+    size_t boundary = 2UL;
+    BroadcastWindowMode mode = BroadcastWindowMode::kFixed;
+    ASSERT_EQ(
+        ResplitBroadcastWindowColumnTile(graph, load, graph.FindNode("store"), {index}, 34800L, outer, boundary, mode),
+        af::SUCCESS);
+    EXPECT_EQ(mode, BroadcastWindowMode::kRejected);
+    EXPECT_EQ(graph.GetAllAxis().size(), axis_count);
+    EXPECT_EQ(load->outputs()[0]->attr.axis, original_axes);
+    EXPECT_EQ(outer, original_outer);
+    EXPECT_EQ(boundary, 2UL);
+    EXPECT_EQ(GetIndirectLoadAxisIndex(load), 0L);
+  }
 }
 
 }  // namespace indirect_load_detail

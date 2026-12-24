@@ -748,13 +748,29 @@ af::Status ApplyBoundaryFusionColumnTile(af::AscGraph &graph, const NodeSet &cha
   return af::SUCCESS;
 }
 
-// [多分支 UB 预算收缩] 按平台 UB 预算求收缩后的列块宽：分母口径 = 脊 + vectorized 侧链
-// 物化租户（P1-2，排除 IL 直接 producer 的 GM 直读，见 IncludeVectorizedSideTenants），
-// 使预筛与静态 UB 过滤的模板真实用量同口径；模型输入见 CollectUbBudgetModel，求解见
-// SolveUbBudgetColumnTile。返回收缩后的块宽；无解（预算容不下任何 ≥8 的整除因子）
-// 返回 0（caller 放弃列分块，fail-safe）。
+constexpr int64_t kWindowDoubleBufferScale = 2L;
+
+// 首次分块和广播窗口收缩共用同一预算：逐行对齐、双缓冲、IL 预留和链上临时空间。
+static int64_t WindowUbDemand(int64_t width, int64_t rows, int64_t dtype_bytes,
+                              const std::vector<int64_t> &tmp_orig_bytes) {
+  constexpr int64_t kBlockBytes = 32L;
+  const int64_t row_bytes = (width * dtype_bytes + kBlockBytes - 1L) / kBlockBytes * kBlockBytes;
+  int64_t total = kWindowDoubleBufferScale * rows * row_bytes + kIndirectLoadUbReservedBytes;
+  for (const int64_t orig : tmp_orig_bytes) {
+    total += std::max(orig, width * 4L);
+  }
+  return total;
+}
+
+bool CanKeepWholeColumn(int64_t col_size, int64_t ub_size, int64_t resident_count, int64_t dtype_bytes,
+                        const std::vector<int64_t> &tmp_orig_bytes) {
+  // 保留原列宽上限。未拆列时外轴仍可按行切分，只需验证最小的一行窗口。
+  return col_size <= kBoundaryFusionColumnTileElems &&
+         WindowUbDemand(col_size, resident_count, dtype_bytes, tmp_orig_bytes) <= ub_size;
+}
+
 int64_t ShrinkTileByUbBudget(const NodeSet &chain, NodeSet &ub_resident, const af::AscNodePtr &indirect_load,
-                             int64_t col_size, int64_t col_tile) {
+                             int64_t col_size, int64_t col_tile, size_t store_count) {
   int64_t ub_size = 0L;
   if (!TryGetIndirectLoadPlatformUbSize(ub_size) || ub_size <= kIndirectLoadUbReservedBytes) {
     return col_tile;
@@ -770,8 +786,13 @@ int64_t ShrinkTileByUbBudget(const NodeSet &chain, NodeSet &ub_resident, const a
   int64_t dtype_bytes = 4L;
   std::vector<int64_t> tmp_orig_bytes;
   CollectUbBudgetModel(ub_resident, chain, dtype_bytes, tmp_orig_bytes);
-  // 1D 列块窗口（多 Store 列分块）行乘子恒 1：行总数 = 驻留张量数，与旧口径逐字节一致。
   const int64_t window_row_total = static_cast<int64_t>(std::max<size_t>(ub_resident.size(), 1UL));
+  if (CanKeepWholeColumn(col_size, ub_size, window_row_total, dtype_bytes, tmp_orig_bytes)) {
+    return col_size;
+  }
+  if (store_count <= 1UL) {
+    return col_tile;
+  }
   const int64_t solved = SolveUbBudgetColumnTile(col_size, col_tile, ub_size - kIndirectLoadUbReservedBytes,
                                                  window_row_total, dtype_bytes, tmp_orig_bytes);
   if (solved <= 0) {
@@ -817,17 +838,10 @@ af::Status SplitBoundaryFusionColumnTile(af::AscGraph &graph, const af::AscNodeP
                                   store_count)) {
     return af::SUCCESS;
   }
-  // [多分支 UB 预算] 扇出到多条 Store 链（store_count ≥ 2）时输出链 tensor 数量成倍
-  // 增加，逐 tensor 一份列块缓冲；按 8192 固定块可能整体超出平台 UB（静态 UB 过滤会把
-  // 全部模板判死）。以真·Store 计数作门禁（P1-A）：数据汇点不作门禁信号——单链图
-  // （1 Store，其 Output 只是汇聚点）保持原块大小不变；预算模型的保守上界只作用于
-  // 多分支形态。
-  int64_t applied_col_tile = col_tile;
-  if (store_count > 1UL) {
-    applied_col_tile = ShrinkTileByUbBudget(chain, ub_resident, indirect_load, col_size, col_tile);
-    if (applied_col_tile <= 0) {
-      return af::SUCCESS;  // 无解：放弃列分块（原图不变），回退由上游调度决定
-    }
+  const int64_t applied_col_tile =
+      ShrinkTileByUbBudget(chain, ub_resident, indirect_load, col_size, col_tile, store_count);
+  if (applied_col_tile <= 0L || applied_col_tile == col_size) {
+    return af::SUCCESS;  // 整列可驻留或无可行块宽，均不创建列轴。
   }
   return ApplyBoundaryFusionColumnTile(graph, chain, indirect_load, col_axis_id, applied_col_tile);
 }
@@ -906,34 +920,234 @@ static bool CalcBroadcastWindowRowTotal(const NodeSet &ub_resident, const std::v
 static int64_t SolveBroadcastWindowInnerWidth(int64_t col_size, int64_t usable_ub_bytes, int64_t window_row_total,
                                               int64_t dtype_bytes, const std::vector<int64_t> &tmp_orig_bytes,
                                               const char *node_name) {
-  constexpr int64_t kResplitUbDoubleBufferScale = 2L;
-  const auto window_demand = [&window_row_total, &dtype_bytes, &tmp_orig_bytes](int64_t w) {
-    int64_t total = kResplitUbDoubleBufferScale * window_row_total * ((w * dtype_bytes + 31L) / 32L) * 32L +
-                    kIndirectLoadUbReservedBytes;
-    for (const int64_t orig : tmp_orig_bytes) {
-      total += std::max(orig, w * 4L);
-    }
-    return total;
-  };
-  if (window_demand(col_size) <= usable_ub_bytes) {
+  if (WindowUbDemand(col_size, window_row_total, dtype_bytes, tmp_orig_bytes) <= usable_ub_bytes) {
     return 0L;
   }
   const int64_t solved =
       SolveUbBudgetColumnTile(col_size, col_size, usable_ub_bytes - kIndirectLoadUbReservedBytes,
-                              kResplitUbDoubleBufferScale * window_row_total, dtype_bytes, tmp_orig_bytes);
+                              kWindowDoubleBufferScale * window_row_total, dtype_bytes, tmp_orig_bytes);
   if (solved <= 0) {
     GELOGW(
         "[IndirectLoad] broadcast window column resplit abandoned: no feasible inner width within ub=%ld, "
         "window_row_total=%ld, scale=%ld, dtype_bytes=%ld, node[%s].",
-        usable_ub_bytes, window_row_total, kResplitUbDoubleBufferScale, dtype_bytes, node_name);
+        usable_ub_bytes, window_row_total, kWindowDoubleBufferScale, dtype_bytes, node_name);
     return 0L;
   }
   GELOGI(
       "[IndirectLoad] broadcast window column resplit: ub=%ld, window_row_total=%ld, scale=%ld, tmp_bufs=%zu, "
       "dtype_bytes=%ld, col=%ld, inner=%ld, node[%s].",
-      usable_ub_bytes, window_row_total, kResplitUbDoubleBufferScale, tmp_orig_bytes.size(), dtype_bytes, col_size,
-      solved, node_name);
+      usable_ub_bytes, window_row_total, kWindowDoubleBufferScale, tmp_orig_bytes.size(), dtype_bytes, col_size, solved,
+      node_name);
   return solved;
+}
+
+// 列块窗口写回模板逻辑视图：input/index/output 统一为 [行, 列块, 块内列]。广播维（原
+// stride 为 0）在列块与块内列上的 repeat 固定为 1，稠密维分别为块数与块宽。
+static void ApplyColumnBlockWindowToView(ascgen_utils::indirect_load::TemplateLogicalView &view,
+                                         const std::vector<af::AxisId> &axes, const af::Expression &blocks,
+                                         const af::Expression &width) {
+  for (auto *layout : {&view.input, &view.index}) {
+    const auto stride = layout->strides.back();
+    const bool broadcast = af::SymbolicUtils::StaticCheckEq(stride, af::sym::kSymbolZero) == af::TriBool::kTrue;
+    layout->axis_ids = axes;
+    layout->physical_repeats = {broadcast ? af::sym::kSymbolOne : blocks, layout->physical_repeats.front(),
+                                broadcast ? af::sym::kSymbolOne : width};
+    layout->strides = {width * stride, layout->strides.front(), stride};
+    layout->sizes = {blocks, layout->sizes.front(), width};
+    layout->kind = ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided;
+  }
+  // SIMT 在 UB 内线性写入窗口，GM 的原始行距只属于下游 Store 的物理视图。
+  view.output.axis_ids = axes;
+  view.output.sizes = {blocks, view.output.sizes.front(), width};
+  view.output.strides = {view.output.sizes[1] * width, width, af::sym::kSymbolOne};
+}
+
+// 把列块窗口视图提交到 IndirectLoad 节点：回写模板视图与访存信息，并记录块内列宽
+// （column_tile_inner，供下游读取）。
+static af::Status CommitColumnBlockWindow(const af::AscNodePtr &indirect_load,
+                                          const ascgen_utils::indirect_load::TemplateLogicalView &view, int64_t tile) {
+  auto *ir = indirect_load->attr.ir_attr->DownCastTo<af::ascir_op::IndirectLoad::AscIndirectLoadIrAttrDef>();
+  GE_ASSERT_NOTNULL(ir);
+  GE_ASSERT_SUCCESS(ir->SetAxis(1L));
+  GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetTemplateLogicalView(indirect_load, view));
+  ascgen_utils::indirect_load::IndirectLoadAccessInfo access_info;
+  GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::AnalyzeIndirectLoadAccess(indirect_load, view, access_info));
+  GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::SetIndirectLoadAccessInfo(indirect_load, access_info));
+  GE_ASSERT_TRUE(
+      af::AttrUtils::SetInt(indirect_load->GetOpDesc(), "af.internal.indirect_load.column_tile_inner", tile));
+  return af::SUCCESS;
+}
+
+// 仅迁移完整的列轴对。无关标量和行视图不参与迁移，不能残留部分旧列轴。
+static bool CanRebuildWindowChain(af::AscGraph &graph, const NodeSet &chain, const std::vector<af::AxisId> &axes) {
+  const auto uses_column = [&axes](const std::vector<af::AxisId> &ids) {
+    return std::find(ids.begin(), ids.end(), axes[1]) != ids.end() ||
+           std::find(ids.begin(), ids.end(), axes[2]) != ids.end();
+  };
+  const auto compatible = [&](const af::AscTensor *tensor) {
+    if (tensor == nullptr || !uses_column(tensor->attr.axis)) {
+      return true;
+    }
+    const auto &attr = tensor->attr;
+    return attr.axis == axes && attr.strides.size() == axes.size() && attr.repeats.size() == axes.size();
+  };
+  for (const auto &node : graph.GetAllNodes()) {
+    if (chain.count(node.get()) == 0UL) {
+      continue;
+    }
+    const auto &sched = node->attr.sched.axis;
+    if (uses_column(sched) && sched != axes) {
+      return false;
+    }
+    for (const auto *input : node->inputs()) {
+      if (!compatible(input)) {
+        return false;
+      }
+    }
+    for (const auto *output : node->outputs()) {
+      if (!compatible(output) || (sched == axes && output != nullptr && output->attr.axis != axes)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// 多源由 lowering 按各自视图寻址。唯一 Load 若沿列广播，必须能证明其实际行距。
+static bool PrepareWindowIndex(const af::AscNodePtr &indirect_load, const NodePath &index_region,
+                               const std::vector<af::AxisId> &axes,
+                               ascgen_utils::indirect_load::TemplateLogicalView &view) {
+  NodeSet region;
+  CollectInputRegionMembers(indirect_load, ascgen_utils::indirect_load::kIndexTensorIndex, region);
+  af::AscNodePtr source;
+  size_t load_count = 0UL;
+  for (const auto &node : index_region) {
+    if (region.count(node.get()) == 0UL || !af::ops::IsOps<af::ascir_op::Load>(node)) {
+      continue;
+    }
+    if (node->outputs().empty() || node->outputs()[0]->attr.axis != axes) {
+      return false;
+    }
+    ++load_count;
+    source = node;
+  }
+  if (load_count != 1UL) {
+    return true;
+  }
+  const auto &attr = source->outputs()[0]->attr;
+  const auto block_zero = af::SymbolicUtils::StaticCheckEq(attr.strides[1], af::sym::kSymbolZero);
+  const auto column_zero = af::SymbolicUtils::StaticCheckEq(attr.strides[2], af::sym::kSymbolZero);
+  if (block_zero == af::TriBool::kFalse && column_zero == af::TriBool::kFalse) {
+    return true;
+  }
+  if (block_zero != af::TriBool::kTrue || column_zero != af::TriBool::kTrue) {
+    return false;
+  }
+  view.index.strides = {attr.strides.front(), af::sym::kSymbolZero};
+  view.index.physical_repeats = {attr.repeats.front(), af::sym::kSymbolOne};
+  return true;
+}
+
+// 将已校验的同轴链从 [row, col_outer, col_inner] 改写为物理 [row, block, column]。
+static void RewriteColumnBlockWindowChain(af::AscGraph &graph, const NodeSet &chain,
+                                          const std::vector<af::AxisId> &old_axes, const std::vector<af::AxisId> &axes,
+                                          const af::Expression &blocks, const af::Expression &width) {
+  const auto block = axes.front();
+  const auto column = axes.back();
+  const auto update = [&](af::AscTensor *tensor) {
+    if (tensor == nullptr || tensor->attr.axis != old_axes) {
+      return;
+    }
+    auto &attr = tensor->attr;
+    const auto stride = attr.strides.back();
+    const bool broadcast = af::SymbolicUtils::StaticCheckEq(stride, af::sym::kSymbolZero) == af::TriBool::kTrue;
+    attr.axis = {old_axes.front(), block, column};
+    attr.repeats = {attr.repeats.front(), broadcast ? af::sym::kSymbolOne : blocks,
+                    broadcast ? af::sym::kSymbolOne : width};
+    attr.strides = {attr.strides.front(), width * stride, stride};
+  };
+  for (const auto &node : graph.GetAllNodes()) {
+    if (chain.count(node.get()) == 0UL) {
+      continue;
+    }
+    for (auto *tensor : node->inputs()) {
+      update(tensor);
+    }
+    for (auto *tensor : node->outputs()) {
+      update(tensor);
+    }
+    if (node->attr.sched.axis == old_axes) {
+      node->attr.sched.axis = axes;
+    }
+  }
+}
+
+// 行广播使 [行, 列块] 不可线性合并。将列块提到最外层，使 SIMT 的线性 output_index
+// 与 VF 的窗口次序一致；整除分解没有尾块，不引入依赖 TileInner 的第二对调度轴。
+static af::Status BuildColumnBlockWindow(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                         const NodePath &index_region, const NodeSet &chain, int64_t tile,
+                                         std::vector<af::AxisId> &outer_subset, BroadcastWindowMode &mode) {
+  ascgen_utils::indirect_load::TemplateLogicalView view;
+  GE_ASSERT_SUCCESS(ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, view));
+  const auto old_axes = indirect_load->outputs()[0]->attr.axis;
+  // tile 是 caller 求得的块内列宽，恒为正。零值与负值校验各自做成独立的前置返回，并
+  // 紧邻块数除法，便于静态检查（G.EXP.22-CPP）识别除数非零。
+  if (tile == 0L) {
+    GELOGE(af::FAILED, "[IndirectLoad] column block window tile is zero, node[%s].", indirect_load->GetNamePtr());
+    return af::FAILED;
+  }
+  if (tile < 0L) {
+    GELOGE(af::FAILED, "[IndirectLoad] column block window tile %ld is negative, node[%s].", tile,
+           indirect_load->GetNamePtr());
+    return af::FAILED;
+  }
+  int64_t columns = 0L;
+  if (view.output.sizes.size() != 2UL || view.input.sizes.size() != 2UL || view.index.sizes.size() != 2UL ||
+      !view.output.sizes.back().GetConstValue(columns) || columns <= 0L || !IsExactDivisor(columns, tile) ||
+      !CanRebuildWindowChain(graph, chain, old_axes) ||
+      !PrepareWindowIndex(indirect_load, index_region, old_axes, view)) {
+    GELOGI("[IndirectLoad] Reject incompatible column block window for node[%s].", indirect_load->GetNamePtr());
+    mode = BroadcastWindowMode::kRejected;
+    return af::SUCCESS;
+  }
+  const auto width = af::Symbol(tile);
+  // columns 已由整数 tile 整除校验；使用整数除法让除零规则能识别已校验的除数。
+  const auto blocks = af::Symbol(columns / tile);
+  const auto block = graph.CreateAxis("window_block", blocks).id;
+  const auto column = graph.CreateAxis("window_column", width).id;
+  const std::vector<af::AxisId> axes{block, old_axes.front(), column};
+  // 物理视图保留 [行, 列块, 块内列]，使 Store 可以一次跨行搬运；不让未对齐的
+  // 整窗字节数进入 MTE 的外层循环步长。共享 tensor 首次更新后不再匹配 old_axes。
+  RewriteColumnBlockWindowChain(graph, chain, old_axes, axes, blocks, width);
+  ApplyColumnBlockWindowToView(view, axes, blocks, width);
+  GE_ASSERT_SUCCESS(CommitColumnBlockWindow(indirect_load, view, tile));
+  outer_subset = {block};
+  mode = BroadcastWindowMode::kFixed;
+  return af::SUCCESS;
+}
+
+// [R5 列内轴预算再切分] 收集广播窗口的 UB 预算模型并求收缩后的列内轴宽度：链/预算
+// 分母口径与首次列分块同源（同参数重收集：两时点间仅角色标注变化，图结构未变，收集
+// 结果一致），收集到的链经 chain 回传给 caller 落地切分。链收集失败、行乘子非常量
+// （动态 shape）或无解（容不下任何 ≥8 的整除因子）时返回 0，caller 保持 R5 原布局。
+static int64_t SolveBroadcastWindowInnerWidthForGraph(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                                      const af::AscNodePtr &output_store,
+                                                      const std::vector<af::AscNodePtr> &index_region,
+                                                      const std::vector<af::AxisId> &row_axes, int64_t col_size,
+                                                      int64_t usable_ub_bytes, NodeSet &chain) {
+  NodeSet ub_resident;
+  if (!CollectBroadcastWindowResidentSet(graph, indirect_load, output_store, index_region, chain, ub_resident)) {
+    return 0L;
+  }
+  int64_t window_row_total = 0L;
+  if (!CalcBroadcastWindowRowTotal(ub_resident, row_axes, window_row_total)) {
+    return 0L;
+  }
+  int64_t dtype_bytes = 4L;
+  std::vector<int64_t> tmp_orig_bytes;
+  CollectUbBudgetModel(ub_resident, chain, dtype_bytes, tmp_orig_bytes);
+  return SolveBroadcastWindowInnerWidth(col_size, usable_ub_bytes, window_row_total, dtype_bytes, tmp_orig_bytes,
+                                        indirect_load->GetNamePtr());
 }
 
 // [R5 列内轴预算再切分] 广播投影轴留窗口后，窗口物化面从 1D 列块（w 元素）变为
@@ -957,7 +1171,9 @@ static int64_t SolveBroadcastWindowInnerWidth(int64_t col_size, int64_t usable_u
 af::Status ResplitBroadcastWindowColumnTile(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                             const af::AscNodePtr &output_store,
                                             const std::vector<af::AscNodePtr> &index_region, int64_t usable_ub_bytes,
-                                            std::vector<af::AxisId> &outer_subset, size_t &boundary) {
+                                            std::vector<af::AxisId> &outer_subset, size_t &boundary,
+                                            BroadcastWindowMode &mode) {
+  mode = BroadcastWindowMode::kAdaptive;
   if (usable_ub_bytes <= 0L) {
     return af::SUCCESS;
   }
@@ -984,21 +1200,15 @@ af::Status ResplitBroadcastWindowColumnTile(af::AscGraph &graph, const af::AscNo
   // 链/预算分母口径与首次列分块同源（同参数重收集：两时点间仅角色标注变化，图结构
   // 未变，收集结果一致）。
   NodeSet chain;
-  NodeSet ub_resident;
-  if (!CollectBroadcastWindowResidentSet(graph, indirect_load, output_store, index_region, chain, ub_resident)) {
-    return af::SUCCESS;
-  }
-  int64_t window_row_total = 0L;
-  if (!CalcBroadcastWindowRowTotal(ub_resident, row_axes, window_row_total)) {
-    return af::SUCCESS;
-  }
-  int64_t dtype_bytes = 4L;
-  std::vector<int64_t> tmp_orig_bytes;
-  CollectUbBudgetModel(ub_resident, chain, dtype_bytes, tmp_orig_bytes);
-  const int64_t solved = SolveBroadcastWindowInnerWidth(col_size, usable_ub_bytes, window_row_total, dtype_bytes,
-                                                        tmp_orig_bytes, indirect_load->GetNamePtr());
+  const int64_t solved = SolveBroadcastWindowInnerWidthForGraph(graph, indirect_load, output_store, index_region,
+                                                                row_axes, col_size, usable_ub_bytes, chain);
   if (solved <= 0L) {
     return af::SUCCESS;
+  }
+  if (out_attr.axis.size() == 3UL && outer_subset.size() == 1UL && outer_subset.front() == out_attr.axis[1] &&
+      col_axis->type == ascir::Axis::Type::kAxisTypeTileInner &&
+      col_axis->split_pair_other_id == outer_subset.front() && GetIndirectLoadAxisIndex(indirect_load) == 0UL) {
+    return BuildColumnBlockWindow(graph, indirect_load, index_region, chain, solved, outer_subset, mode);
   }
   ascir::AxisId col_outer = af::kIdNone;
   GE_ASSERT_SUCCESS(ApplyBoundaryFusionColumnTile(graph, chain, indirect_load, col_axis_id, solved, &col_outer));
