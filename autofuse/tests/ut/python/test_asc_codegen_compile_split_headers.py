@@ -385,6 +385,50 @@ def test_dynamic_cv_header_contains_runtime_stage_fields(
     assert "sizeof(BatchMatMulV3MergeBatchBasicTilingData)" in batch_host
 
 
+@pytest.mark.parametrize("use_common", [False, True])
+@pytest.mark.parametrize("tensor_supported", [False, True])
+def test_dynamic_bmm_broadcast_common_entry(
+    asc_codegen_compile_module, tmp_path, use_common, tensor_supported
+):
+    from pathlib import Path
+    import subprocess
+
+    # Use the actual GE device defines. An initial UB schedule may switch to Common at runtime.
+    inputs = [{"dtype": "float16"}]
+    asc_codegen_compile_module.create_matmul_dynamic_tiling_data(
+        str(tmp_path), [4, True, [use_common], False, inputs, inputs]
+    )
+    device = tmp_path / "device"
+    (device / "arch35").mkdir()
+    for header in (
+        "arch35/mat_mul_tiling_data.h",
+        "arch35/mat_mul_v3_tiling_key_public.h",
+        "autofuse_tiling_data.h",
+        "mat_mul_v3_common.h",
+        "template_argument.h",
+    ):
+        (device / header).touch()
+    api = Path(__file__).resolve().parents[3] / "v35/ascendc/api_cube/matmul"
+    command = [
+        "g++",
+        "-E",
+        "-P",
+        "-I",
+        str(device),
+        "-include",
+        "autofuse_cube_tiling_data.h",
+        f"-DCV_TENSOR_API_SUPPORTED={int(tensor_supported)}",
+        "-DCV_USE_TENSOR_API=CV_TENSOR_API_SUPPORTED",
+        str(api / "batch_mat_mul_v3_tiling_key_dynamic.h"),
+    ]
+    output = subprocess.check_output(command, text=True)
+    entries = output.split("ASCENDC_TPL_ARGS_SEL(")[1:]
+    broadcast = [entry for entry in entries if "MAT_MUL_BROADCAST_BATCH" in entry]
+    assert len(broadcast) == int(tensor_supported)
+    if tensor_supported:
+        assert "ASCENDC_TPL_MIX_AIC_1_2" in broadcast[0]
+
+
 @pytest.mark.parametrize("is_batch", [False, True])
 @pytest.mark.parametrize("vector_words", [1, 2])
 def test_dynamic_cv_vector_view_preserves_runtime_abi(

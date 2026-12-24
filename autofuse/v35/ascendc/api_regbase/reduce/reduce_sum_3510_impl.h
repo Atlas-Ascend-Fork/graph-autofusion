@@ -22,7 +22,7 @@
 namespace AscendC {
 namespace ReduceExtendInternal {
 namespace Internal {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 3510) || (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
 template <const Reg::RegTrait &Trait>
 __simd_callee__ inline void ReduceSumInt16(Reg::RegTensor<int16_t, Trait> &dst, Reg::RegTensor<int16_t, Trait> src,
                                            Reg::MaskReg mask) {
@@ -53,7 +53,7 @@ __aicore__ inline void ReduceSumARB64ReuseSourceCompute(__ubuf__ T *dstAddr, __u
 template <class T, bool isReuseSource = false>
 __aicore__ inline void ReduceSumARReuseSourceCompute(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, __ubuf__ T *tmpAddr,
                                                      const uint32_t srcShape[]) {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 3510) || (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
   if constexpr (std::is_same_v<T, int16_t>) {
     if ((srcShape[1] * sizeof(T)) % 32 == 0 || srcShape[1] == 1) {
       ReduceARImpl<T, Reg::RegTraitNumOne, Reg::Add<T, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<T>>,
@@ -115,7 +115,7 @@ __aicore__ inline void ReduceSumRAReuseSourceCompute(__ubuf__ T *dstAddr, __ubuf
   }
 }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 3510) || (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
 __simd_vf__ inline void NarrowReduceSumOutput(__ubuf__ int8_t *dstAddr, __ubuf__ int16_t *srcAddr, uint32_t count) {
   constexpr uint32_t elementsPerLoop = GetVecLen() / sizeof(int16_t);
   const uint32_t loops = CeilDivision(count, elementsPerLoop);
@@ -165,7 +165,7 @@ __aicore__ inline void ReduceSumImpl(const LocalTensor<T> &dst, const LocalTenso
   CheckTensorPos<uint8_t>(sharedTmpBuffer, Hardware::UB, "sharedTmpBuffer", "VECIN/VECCALC/VECOUT", "ReduceSum");
   static_assert(std::is_same_v<pattern, Pattern::Reduce::AR> || std::is_same_v<pattern, Pattern::Reduce::RA>,
                 "ReduceSum only support AR and RA pattern on current device!");
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 3510) || (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
   static_assert(SupportType<T, int8_t, int16_t, int32_t, uint32_t, float, int64_t, uint64_t>(),
                 "ReduceSum only support int8_t/int16_t/int32_t/uint32_t/float/int64_t/uint64_t data type on current "
                 "device!");
@@ -177,7 +177,7 @@ __aicore__ inline void ReduceSumImpl(const LocalTensor<T> &dst, const LocalTenso
   __ubuf__ T *srcAddr = (__ubuf__ T *)src.GetPhyAddr();
   LocalTensor<T> tmpBuf = sharedTmpBuffer.ReinterpretCast<T>();
   __ubuf__ T *tmpAddr = (__ubuf__ T *)tmpBuf.GetPhyAddr();
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 3510) || (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
   if constexpr (std::is_same_v<T, int8_t>) {
     ReduceSumInt8Compute<pattern>(dst, src, sharedTmpBuffer, srcShape);
   } else
