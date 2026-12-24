@@ -2180,6 +2180,14 @@ class MockApiCall : public virtual codegen::ApiCall {
   };
 };
 
+class MockMutatingInputApiCall : public MockApiCall {
+ public:
+  explicit MockMutatingInputApiCall(const std::string &api_name) : codegen::ApiCall(api_name), MockApiCall(api_name) {}
+  bool MutatesInputInPlace() const override {
+    return true;
+  }
+};
+
 class CodegenKernel_CallSync : public ::testing::Test {
  protected:
   af::AscGraph graph;
@@ -7929,6 +7937,50 @@ TEST(CodegenKernel, FusedCacheWithoutBlockInnerDoesNotInventExtent) {
   ASSERT_NE(params, nullptr);
   ASSERT_EQ(params->cache_executions.size(), 1U);
   EXPECT_EQ(params->cache_executions.front().guard.block_inner_extent, Zero);
+}
+
+TEST(CodegenKernel, CacheGuardSkippedWhenOutputMutatedInPlaceByReader) {
+  af::Axis axis{.id = 0, .name = "tile", .size = af::Symbol(20)};
+  codegen::Tiler tiler;
+  ASSERT_EQ(tiler.AddAxis(axis), af::SUCCESS);
+  tiler.axis_map.at(axis.id).is_split_b = true;
+  af::AscGraph graph("mutated_output_cache");
+  af::ascir_op::Data producer("producer", graph);
+  af::ascir_op::Data consumer("consumer", graph);
+  auto producer_node = graph.FindNode("producer");
+  producer_node->outputs[0].attr.mem.tensor_id = 0;
+  producer_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeGlobal;
+
+  MockApiCall cached_call("cached_call");
+  cached_call.node = producer_node;
+  cached_call.type = "Broadcast";
+  cached_call.unit = af::ComputeUnit::kUnitVector;
+  cached_call.enable_cache = true;
+  cached_call.exec_condition = af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis;
+  cached_call.outputs.emplace_back();
+  cached_call.outputs.back().id = 0;
+
+  MockMutatingInputApiCall reduce_call("reduce_call");
+  reduce_call.node = graph.FindNode("consumer");
+  reduce_call.type = "Sum";
+  reduce_call.unit = af::ComputeUnit::kUnitVector;
+  cached_call.outputs[0].reads.push_back(&reduce_call);
+
+  codegen::Loop loop(axis.id);
+  loop.is_graph_has_reduce_node = true;
+  loop.AddCall(&cached_call);
+  loop.AddCall(&reduce_call);
+
+  codegen::TPipe tpipe("tpipe", tiler);
+  std::string dtype_name("float");
+  tpipe.tensors.emplace(0, codegen::Tensor(producer_node->outputs[0], dtype_name));
+  std::string source;
+  ASSERT_EQ(loop.Generate(tiler, tpipe, source), af::SUCCESS);
+  EXPECT_EQ(source.find("enable_cache_fused_brc_axis"), std::string::npos) << source;
+  const auto params = ascir_param::GetAscirNodeParams(cached_call.node);
+  ASSERT_NE(params, nullptr);
+  ASSERT_FALSE(params->cache_executions.empty());
+  EXPECT_EQ(params->cache_executions.front().mode, ascir_param::CacheExecutionMode::kNoGuard);
 }
 
 TEST(CodegenKernel, ChangingGmOffsetRecordsNoGuardForReduceMovement) {

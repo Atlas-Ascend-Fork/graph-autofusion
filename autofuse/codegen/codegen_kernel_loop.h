@@ -86,6 +86,21 @@ class ApiCall {
     (void)node;
     return af::SUCCESS;
   }
+  // 调用执行时是否原地改写输入张量（如 ReduceInit 改写 Reduce 的 source buffer）。
+  virtual bool MutatesInputInPlace() const {
+    return false;
+  }
+  // 输出是否会被下游调用原地改写；若是，该输出 buffer 不能跨循环迭代缓存复用。
+  bool HasOutputMutatedInPlace() const {
+    for (const auto &output : outputs) {
+      for (const ApiCall *reader : output.reads) {
+        if (reader != nullptr && reader->MutatesInputInPlace()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   virtual Status BuildApiParam(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                                const std::vector<std::reference_wrapper<const Tensor>> &input,
                                const std::vector<std::reference_wrapper<const Tensor>> &output) const;

@@ -806,7 +806,8 @@ static bool HasReusedQueueLoadInCacheChain(const ApiCall &call, const TPipe &tpi
 
 static std::string GetCacheGuardCondition(const ApiCall &call, bool is_enable_cache, bool is_double_tile,
                                           bool has_reduce_node, bool is_cache_input_invariant) {
-  if (!is_enable_cache) {
+  // 输出会被下游原地改写时，跨迭代缓存的旧值已失效，不生成缓存守卫。
+  if (!is_enable_cache || call.HasOutputMutatedInPlace()) {
     return "";
   }
   // 双 Tile Reduce 使用专用的 A/R 缓存条件。
@@ -844,6 +845,11 @@ static std::string GetLoopCacheGuard(const ApiCall &call, const TPipe &tpipe, as
   if (is_enable_cache && has_reduce_node && !is_double_tile && !is_input_invariant) {
     GELOGD("Node[%s][%s] cache guard skipped because GM offset depends on loop axis[%ld]", call.node_name.c_str(),
            call.type.c_str(), axis_id);
+  }
+  // 实际清空在 GetCacheGuardCondition，这里仅记录跳过原因。
+  if (is_enable_cache && call.HasOutputMutatedInPlace()) {
+    GELOGD("Node[%s][%s] cache guard skipped because output is modified in place by a reader.", call.node_name.c_str(),
+           call.type.c_str());
   }
   return guard;
 }
@@ -1681,7 +1687,9 @@ void Loop::GenerateEnCacheCondition(const Tiler &tiler, const TPipe &tpipe, cons
            << block_in_size.Str().get() << " + " << axis << ") % " << tile_out_axis.loop_size << " < 1);" << std::endl;
         break;
       }
-      if (body.call->unit == af::ComputeUnit::kUnitNone || !body.call->enable_cache) {
+      // 输出会被原地改写的调用已不生成缓存守卫，跳过其 A/R 缓存条件声明。
+      if (body.call->unit == af::ComputeUnit::kUnitNone || !body.call->enable_cache ||
+          body.call->HasOutputMutatedInPlace()) {
         continue;
       }
       // 本层直接调用只有在深层 double-tile 时才使用 R；浅层由下方 fused/origin 声明覆盖。

@@ -196,6 +196,12 @@ Status RegReduceApiCall::ParseAttr(const ascir::NodeView &node) {
   if (af::ascir::HasSingleOutNode(in_node) && !af::ascir::HasUpstreamBroadcastOnReduceAxis(*node)) {
     is_reuse_source_ = "true";
   }
+  const auto &in_attr = in_node->outputs[0].attr;
+  const auto &out_attr = node->outputs[0].attr;
+  const bool is_ar = !in_attr.vectorized_strides.empty() && !out_attr.vectorized_strides.empty() &&
+                     in_attr.vectorized_strides.back() != 0 && out_attr.vectorized_strides.back() == 0;
+  // ReduceInit 会原地改写 AR 归约的输入 source；is_reuse_source 也允许 API 复用输入 buffer。
+  mutates_input_in_place_ = is_ar || is_reuse_source_ == "true";
   return af::SUCCESS;
 }
 
