@@ -14,6 +14,7 @@ ICPU 模拟器允许在 aicore 函数内做 half 标量运算，因此 TestApiCo
 """
 
 import os
+import platform
 import subprocess
 from pathlib import Path
 
@@ -54,8 +55,9 @@ def _find_bisheng():
     return bisheng if bisheng.is_file() else None
 
 
-def _find_bisheng_machine_dir(ascend_home):
-    machine_dir = Path(ascend_home) / "x86_64-linux/asc/include"
+def _get_cann_arch_dir(ascend_home):
+    # CANN 按主机架构分目录，x86_64 与 aarch64 的安装布局一致但目录名不同
+    machine_dir = Path(ascend_home) / f"{platform.machine()}-linux"
     return machine_dir if machine_dir.is_dir() else None
 
 
@@ -67,16 +69,16 @@ def _find_bisheng_machine_dir(ascend_home):
 def test_half_scalar_broadcast_compiles_for_aicore(tmp_path, mode):
     bisheng = _find_bisheng()
     ascend_home = os.environ["ASCEND_HOME_PATH"]
-    machine_dir = _find_bisheng_machine_dir(ascend_home)
-    assert machine_dir is not None, f"未找到 aicore 头文件目录: {ascend_home}"
+    arch_dir = _get_cann_arch_dir(ascend_home)
+    assert arch_dir is not None, f"未找到 CANN 架构目录: {ascend_home}"
 
     source = tmp_path / f"compare_half_scalar_broadcast_{mode.lower()}.cpp"
     source.write_text(KERNEL_TEMPLATE.format(mode=mode), encoding="utf-8")
 
     command = [
         os.fspath(bisheng),
-        f"-I{machine_dir}",
-        f"-I{Path(ascend_home) / 'x86_64-linux/ascendc/include/highlevel_api'}",
+        f"-I{arch_dir / 'asc/include'}",
+        f"-I{arch_dir / 'ascendc/include/highlevel_api'}",
         f"-I{API_DIR}",
         "-fPIC",
         "--npu-arch=dav-2201",
