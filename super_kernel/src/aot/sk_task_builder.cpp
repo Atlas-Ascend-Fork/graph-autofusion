@@ -1238,6 +1238,12 @@ bool SkTaskBuilder::DispatchSyncTasks(SkTask &aicTask, SkTask &aivTask, const Sk
     }
     const uint32_t activeCoreCount = kernel == nullptr ? 0 : GetTaskNumBlocks(*kernel, queue, input.coreSpec);
     const SkKernelType relatedType = kernel == nullptr ? SkKernelType::DEFAULT : kernel->kernelType;
+    const uint32_t fullCoreCount = queue == SkQueueType::AIC ? input.coreSpec.cubeNum : input.coreSpec.vectorNum;
+    if (relatedType != SkKernelType::DEFAULT && fullCoreCount > 0 && activeCoreCount >= fullCoreCount) {
+      SK_LOGD("skip full-core early-start sync task: task=%zu, queue=%s, flag=%s, activeCoreCount=%u, fullCoreCount=%u",
+              taskIndex, to_string(queue), to_string(syncType->second), activeCoreCount, fullCoreCount);
+      return true;
+    }
     if (!AddSyncTask(target, input.config, taskIndex, syncType->second, static_cast<uint8_t>(mask), activeCoreCount,
                      relatedType)) {
       SK_LOGE("DispatchSyncTasks failed: add early start sync task failed, mask=%s", to_string(mask));
