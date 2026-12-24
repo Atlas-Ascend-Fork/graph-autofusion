@@ -36,6 +36,7 @@ aclrtFuncHandle ResolveFunction(const char *name);
 bool FunctionBinary(aclrtFuncHandle function, aclrtBinHandle &binary);
 bool FunctionAddress(aclrtFuncHandle function, void **cube, void **vector);
 bool BinaryAddress(aclrtBinHandle binary, void **address, size_t *size);
+bool NativeKernelBinary(aclrtBinHandle binary, void **buffer, uint32_t *size);
 bool BinaryMetadata(aclrtBinHandle binary, size_t count, void **data, size_t *sizes, int &result);
 bool HasBinary(aclrtBinHandle binary);
 void TrackAllocation(void *address, size_t size);

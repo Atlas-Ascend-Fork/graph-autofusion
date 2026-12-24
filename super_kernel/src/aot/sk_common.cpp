@@ -130,6 +130,39 @@ static bool ValidateElfSectionRange(size_t binSize, uint64_t offset, uint64_t si
   return offset <= binSize && size <= binSize - offset;
 }
 
+static SkCompatModeResult ParseCompatSection(const char *data, size_t size) {
+  constexpr uint16_t COMPAT_MODE_TYPE = 21U;
+  bool foundCompatMode = false;
+  uint32_t compatMode = 0U;
+  size_t pos = 0;
+  while (pos < size) {
+    if (size - pos < 4U) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    uint16_t type = 0, length = 0;
+    std::memcpy(&type, data + pos, sizeof(type));
+    std::memcpy(&length, data + pos + 2, sizeof(length));
+    pos += 4U;
+    if (length > size - pos) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    if (type == COMPAT_MODE_TYPE) {
+      if (length < sizeof(uint32_t)) {
+        return SkCompatModeResult::UNKNOWN;
+      }
+      uint32_t value = 0;
+      std::memcpy(&value, data + pos, sizeof(value));
+      if (value > 1U || (foundCompatMode && value != compatMode)) {
+        return SkCompatModeResult::UNKNOWN;
+      }
+      foundCompatMode = true;
+      compatMode = value;
+    }
+    pos += length;
+  }
+  return compatMode == 1U ? SkCompatModeResult::COMPATIBLE : SkCompatModeResult::NATIVE;
+}
+
 static bool FindElfSymbolTables(const char *binAddr, size_t binSize, ElfSymbolTables &tables) {
   constexpr size_t ELF64_EHDR_SIZE = sizeof(Elf64_Ehdr);
   constexpr size_t ELF64_SHDR_SIZE = sizeof(Elf64_Shdr);
@@ -240,6 +273,65 @@ SkFuncSymbolTable BuildFuncSymbolTable(const char *binAddr, size_t binSize) {
 }
 
 }  // namespace
+
+SkCompatModeResult GetKernelCompatMode(const char *binAddr, size_t binSize, const std::string &funcName) {
+  if (binAddr == nullptr || binSize < sizeof(Elf64_Ehdr)) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(binAddr);
+  if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+      ehdr->e_ident[EI_DATA] != ELFDATA2LSB || ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shnum == 0 ||
+      ehdr->e_shoff > binSize ||
+      static_cast<uint64_t>(ehdr->e_shnum) > (binSize - ehdr->e_shoff) / sizeof(Elf64_Shdr) ||
+      ehdr->e_shstrndx >= ehdr->e_shnum) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const auto *sections = reinterpret_cast<const Elf64_Shdr *>(binAddr + ehdr->e_shoff);
+  const auto &namesHdr = sections[ehdr->e_shstrndx];
+  if (!ValidateElfSectionRange(binSize, namesHdr.sh_offset, namesHdr.sh_size)) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const char *names = binAddr + namesHdr.sh_offset;
+  const std::string prefix = ".ascend.meta." + funcName;
+  const std::string aicName = prefix + "_mix_aic";
+  const std::string aivName = prefix + "_mix_aiv";
+  const Elf64_Shdr *aicSection = nullptr;
+  const Elf64_Shdr *aivSection = nullptr;
+  for (uint16_t i = 0; i < ehdr->e_shnum; ++i) {
+    if (sections[i].sh_name >= namesHdr.sh_size) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    const size_t nameAvail = namesHdr.sh_size - sections[i].sh_name;
+    const size_t nameLength = strnlen(names + sections[i].sh_name, nameAvail);
+    if (nameLength == nameAvail) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    const std::string sectionName(names + sections[i].sh_name, nameLength);
+    if (sectionName != aicName && sectionName != aivName) {
+      continue;
+    }
+    if (sections[i].sh_type == SHT_NOBITS ||
+        !ValidateElfSectionRange(binSize, sections[i].sh_offset, sections[i].sh_size)) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    const Elf64_Shdr **target = sectionName == aicName ? &aicSection : &aivSection;
+    if (*target != nullptr) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    *target = &sections[i];
+  }
+  if (aicSection == nullptr || aivSection == nullptr) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const auto aicMode = ParseCompatSection(binAddr + aicSection->sh_offset, aicSection->sh_size);
+  const auto aivMode = ParseCompatSection(binAddr + aivSection->sh_offset, aivSection->sh_size);
+  if (aicMode == SkCompatModeResult::UNKNOWN || aivMode == SkCompatModeResult::UNKNOWN) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  return aicMode == SkCompatModeResult::COMPATIBLE || aivMode == SkCompatModeResult::COMPATIBLE
+             ? SkCompatModeResult::COMPATIBLE
+             : SkCompatModeResult::NATIVE;
+}
 
 bool GetFuncSymbolInfo(aclrtBinHandle binHdl, const char *binAddr, size_t binSize, uint64_t funcAddr,
                        std::string &symbolName, uint64_t &funcSize, std::string &symbolBind)

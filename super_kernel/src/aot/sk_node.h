@@ -74,6 +74,8 @@ enum class FusionFailReason {
   KERNEL_ATTR_GET_FAILED,  // 15: Failed to get kernel attribute for SuperKernel fusion
   EXCEED_SCOPE_MAX,        // 16: Exceeded maximum scope number limit for SuperKernel fusion
   MIX12_UNSUPPORTED,       // 17: No MIX 1:2 SK entry on this architecture
+  MIX_COMPAT_UNSUPPORTED,  // 18: Compatibility-mode MIX kernel is kept out of SK
+  MIX_COMPAT_CHECK_FAILED, // 19: Kernel compatibility mode could not be determined
 };
 
 // Bindmap related fail reason detail
@@ -194,6 +196,10 @@ inline const char *to_string(FusionFailReason reason) {
       return "EXCEED_SCOPE_MAX";
     case FusionFailReason::MIX12_UNSUPPORTED:
       return "MIX12_UNSUPPORTED";
+    case FusionFailReason::MIX_COMPAT_UNSUPPORTED:
+      return "MIX_COMPAT_UNSUPPORTED";
+    case FusionFailReason::MIX_COMPAT_CHECK_FAILED:
+      return "MIX_COMPAT_CHECK_FAILED";
     default:
       return "UNKNOWN_FUSION_FAIL_REASON";
   }

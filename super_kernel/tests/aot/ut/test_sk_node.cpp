@@ -446,6 +446,35 @@ int FakeRtGetBinBufferEmptyForSkNode(void *binHdl, int addrType, void **buffer, 
   return 0;
 }
 
+int FakeRtGetBinBufferForCompatCheck(void *binHdl, int addrType, void **buffer, uint32_t *size) {
+  (void)binHdl;
+  (void)addrType;
+  static char data = 0;
+  *buffer = &data;
+  *size = 1;
+  return 0;
+}
+
+int FakeRtGetBinBufferFailureForCompatCheck(void *binHdl, int addrType, void **buffer, uint32_t *size) {
+  (void)binHdl;
+  (void)addrType;
+  (void)buffer;
+  (void)size;
+  return -1;
+}
+
+SkKernelArch FakeGetCurrentSkKernelArchDav9201() {
+  return SkKernelArch::DAV_9201;
+}
+
+SkCompatModeResult FakeGetKernelCompatModeCompatible(const char *binAddr, size_t binSize,
+                                                      const std::string &funcName) {
+  (void)binAddr;
+  (void)binSize;
+  (void)funcName;
+  return SkCompatModeResult::COMPATIBLE;
+}
+
 aclError FakeAclrtBinaryGetDevAddressForSkNode(aclrtBinHandle binHdl, void **devAddr, size_t *devSize) {
   (void)binHdl;
   if (devAddr == nullptr || devSize == nullptr) {
@@ -637,6 +666,10 @@ TEST_F(SkNodeTest, FusionFailReasonStrings_CoverAllEnumNamesAndDetails) {
       {FusionFailReason::KERNEL_ATTR_GET_FAILED, "KERNEL_ATTR_GET_FAILED",
        "Failed to get kernel attribute for SuperKernel fusion"},
       {FusionFailReason::EXCEED_SCOPE_MAX, "EXCEED_SCOPE_MAX", "Exceeded maximum scope number limit"},
+      {FusionFailReason::MIX_COMPAT_UNSUPPORTED, "MIX_COMPAT_UNSUPPORTED",
+       "Compatibility-mode MIX kernels must run outside SuperKernel"},
+      {FusionFailReason::MIX_COMPAT_CHECK_FAILED, "MIX_COMPAT_CHECK_FAILED",
+       "Failed to determine whether the MIX kernel uses compatibility mode"},
   };
   for (const auto &item : fusionReasonCases) {
     EXPECT_STREQ(to_string(item.reason), item.name);
@@ -945,6 +978,47 @@ TEST_F(SkNodeTest, KernelInitNode_BindmapEmptyReasonIsRecorded) {
   EXPECT_FALSE(node.IsFusible());
   EXPECT_EQ(node.GetFusionFailReason(), FusionFailReason::OP_UNSUPPORT);
   EXPECT_EQ(node.GetFusionFailReasonInfo().GetBindmapFailReason(), BindmapFailReason::BINDMAP_INIT_EMPTY);
+}
+
+TEST_F(SkNodeTest, KernelInitNode_RejectsCompatibilityModeMix11OnDav9201) {
+  UtSkNodeRITaskInternal task{};
+  task.taskId = 16;
+  task.type = ACL_MODEL_RI_TASK_KERNEL;
+  task.params.type = ACL_MODEL_RI_TASK_KERNEL;
+  task.params.kernelTaskParams.funcHandle = reinterpret_cast<aclrtFuncHandle>(0x6106);
+  task.params.kernelTaskParams.numBlocks = 6;
+
+  MOCKER(GetCurrentSkKernelArch).stubs().will(invoke(FakeGetCurrentSkKernelArchDav9201));
+  MOCKER(aclrtGetFunctionName).stubs().will(invoke(FakeAclrtGetFunctionNameRegular));
+  MOCKER(aclrtGetFunctionAttribute).stubs().will(invoke(FakeAclrtGetFunctionAttributeMix11));
+  MOCKER(aclrtFunctionGetBinary).stubs().will(invoke(FakeAclrtFunctionGetBinaryNonNull));
+  MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForCompatCheck));
+  MOCKER(GetKernelCompatMode).stubs().will(invoke(FakeGetKernelCompatModeCompatible));
+
+  SuperKernelKernelNode node(MakeOriginTask(task), ACL_MODEL_RI_TASK_KERNEL, 0, 0, 0, INVALID_TASK_ID);
+  EXPECT_TRUE(node.InitNode());
+  EXPECT_FALSE(node.IsFusible());
+  EXPECT_EQ(node.GetFusionFailReason(), FusionFailReason::MIX_COMPAT_UNSUPPORTED);
+}
+
+TEST_F(SkNodeTest, KernelInitNode_RecordsCompatibilityCheckFailureOnDav9201) {
+  UtSkNodeRITaskInternal task{};
+  task.taskId = 17;
+  task.type = ACL_MODEL_RI_TASK_KERNEL;
+  task.params.type = ACL_MODEL_RI_TASK_KERNEL;
+  task.params.kernelTaskParams.funcHandle = reinterpret_cast<aclrtFuncHandle>(0x6107);
+  task.params.kernelTaskParams.numBlocks = 6;
+
+  MOCKER(GetCurrentSkKernelArch).stubs().will(invoke(FakeGetCurrentSkKernelArchDav9201));
+  MOCKER(aclrtGetFunctionName).stubs().will(invoke(FakeAclrtGetFunctionNameRegular));
+  MOCKER(aclrtGetFunctionAttribute).stubs().will(invoke(FakeAclrtGetFunctionAttributeMix11));
+  MOCKER(aclrtFunctionGetBinary).stubs().will(invoke(FakeAclrtFunctionGetBinaryNonNull));
+  MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferFailureForCompatCheck));
+
+  SuperKernelKernelNode node(MakeOriginTask(task), ACL_MODEL_RI_TASK_KERNEL, 0, 0, 0, INVALID_TASK_ID);
+  EXPECT_TRUE(node.InitNode());
+  EXPECT_FALSE(node.IsFusible());
+  EXPECT_EQ(node.GetFusionFailReason(), FusionFailReason::MIX_COMPAT_CHECK_FAILED);
 }
 
 TEST_F(SkNodeTest, KernelInitNode_MixSplitFlagHonorsUbufLockIgnoreKernel) {

@@ -85,6 +85,9 @@ inline bool SupportsSkMix12(SkKernelArch arch) {
 }
 
 const char *GetSkKernelArchSymbolSuffix(SkKernelArch arch);
+enum class SkCompatModeResult : uint8_t { NATIVE, COMPATIBLE, UNKNOWN };
+inline bool NeedsSkCompatModeCheck(SkKernelArch arch) { return arch == SkKernelArch::DAV_9201; }
+SkCompatModeResult GetKernelCompatMode(const char *binAddr, size_t binSize, const std::string &funcName);
 
 enum class SkNodeType : uint32_t {
   NODE_KERNEL = 0,

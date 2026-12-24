@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <elf.h>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -28,6 +29,7 @@ struct Function {
   std::optional<std::vector<BinaryBinding>> bindings;
   // The fake code is never executed; offsets describe the SK binary metadata.
   std::array<unsigned char, 256> code{};
+  std::vector<unsigned char> nativeMixElf;
 };
 struct OwnedTask {
   RuntimeTask task;
@@ -81,6 +83,46 @@ Function *GetFunction(const std::string &name, const KernelSpec &spec = {}) {
   function.spec = spec;
   functionHandles[&function] = &function;
   return &function;
+}
+
+std::vector<unsigned char> BuildNativeMixElf(const std::string &name) {
+  constexpr size_t sectionCount = 4U;
+  const size_t shoff = sizeof(Elf64_Ehdr);
+  const std::string aicName = ".ascend.meta." + name + "_mix_aic";
+  const std::string aivName = ".ascend.meta." + name + "_mix_aiv";
+  std::string shstrtab(1U, '\0');
+  const size_t aicNameOffset = shstrtab.size();
+  shstrtab += aicName;
+  shstrtab.push_back('\0');
+  const size_t aivNameOffset = shstrtab.size();
+  shstrtab += aivName;
+  shstrtab.push_back('\0');
+  const size_t tableNameOffset = shstrtab.size();
+  shstrtab += ".shstrtab";
+  shstrtab.push_back('\0');
+  const size_t namesOffset = shoff + sectionCount * sizeof(Elf64_Shdr);
+  std::vector<unsigned char> buffer(namesOffset + shstrtab.size(), 0U);
+  auto *ehdr = reinterpret_cast<Elf64_Ehdr *>(buffer.data());
+  std::memcpy(ehdr->e_ident, ELFMAG, SELFMAG);
+  ehdr->e_ident[EI_CLASS] = ELFCLASS64;
+  ehdr->e_ident[EI_DATA] = ELFDATA2LSB;
+  ehdr->e_shoff = shoff;
+  ehdr->e_shentsize = sizeof(Elf64_Shdr);
+  ehdr->e_shnum = static_cast<uint16_t>(sectionCount);
+  ehdr->e_shstrndx = static_cast<uint16_t>(sectionCount - 1U);
+  std::memcpy(buffer.data() + namesOffset, shstrtab.data(), shstrtab.size());
+  auto *sections = reinterpret_cast<Elf64_Shdr *>(buffer.data() + shoff);
+  sections[1].sh_name = static_cast<uint32_t>(aicNameOffset);
+  sections[1].sh_type = SHT_NOTE;
+  sections[1].sh_offset = buffer.size();
+  sections[2].sh_name = static_cast<uint32_t>(aivNameOffset);
+  sections[2].sh_type = SHT_NOTE;
+  sections[2].sh_offset = buffer.size();
+  sections[3].sh_name = static_cast<uint32_t>(tableNameOffset);
+  sections[3].sh_type = SHT_STRTAB;
+  sections[3].sh_offset = namesOffset;
+  sections[3].sh_size = shstrtab.size();
+  return buffer;
 }
 
 OwnedTask &AppendTask(Stream &stream, aclmdlRITaskType type) {
@@ -522,6 +564,23 @@ bool BinaryAddress(aclrtBinHandle handle, void **address, size_t *size) {
   }
   *address = it->second->code.data();
   *size = it->second->code.size();
+  return true;
+}
+bool NativeKernelBinary(aclrtBinHandle handle, void **buffer, uint32_t *size) {
+  auto it = functionHandles.find(handle);
+  if (it == functionHandles.end()) {
+    return false;
+  }
+  auto &function = *it->second;
+  if (function.spec.type != ACL_KERNEL_TYPE_MIX || function.spec.cubeRatio != 1U ||
+      function.spec.vectorRatio != 1U) {
+    return false;
+  }
+  if (function.nativeMixElf.empty()) {
+    function.nativeMixElf = BuildNativeMixElf(function.name);
+  }
+  *buffer = function.nativeMixElf.data();
+  *size = static_cast<uint32_t>(function.nativeMixElf.size());
   return true;
 }
 void SetKernelBindings(aclmdlRITask task, const std::vector<BinaryBinding> &bindings) {

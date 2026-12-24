@@ -103,6 +103,10 @@ const char *FusionFailReasonDetail(FusionFailReason reason) {
       return "Exceeded maximum scope number limit for SuperKernel fusion";
     case FusionFailReason::MIX12_UNSUPPORTED:
       return "MIX 1:2 kernels must run outside SuperKernel on this architecture";
+    case FusionFailReason::MIX_COMPAT_UNSUPPORTED:
+      return "Compatibility-mode MIX kernels must run outside SuperKernel";
+    case FusionFailReason::MIX_COMPAT_CHECK_FAILED:
+      return "Failed to determine whether the MIX kernel uses compatibility mode";
     default:
       return "UNKNOWN_REASON";
   }
@@ -1096,6 +1100,27 @@ bool SuperKernelKernelNode::InitNode(const SuperKernelOptionsManager *opts) {
     isFusible = false;
     SetFusionFailReason(FusionFailReason::MIX12_UNSUPPORTED);
     return true;
+  }
+  if (!isScopeNode && kt == SkKernelType::MIX_AIC_1_1 && NeedsSkCompatModeCheck(GetCurrentSkKernelArch())) {
+    void *binHostAddr = nullptr;
+    uint32_t binHostSize = 0;
+    if (rtGetBinBuffer(nodeInfos.kernelInfos.binHdl, RT_BIN_HOST_ADDR, &binHostAddr, &binHostSize) != 0) {
+      isFusible = false;
+      SetFusionFailReason(FusionFailReason::MIX_COMPAT_CHECK_FAILED);
+      return true;
+    }
+    const auto compat = GetKernelCompatMode(static_cast<const char *>(binHostAddr), binHostSize,
+                                            nodeInfos.kernelInfos.funcName);
+    if (compat == SkCompatModeResult::UNKNOWN) {
+      isFusible = false;
+      SetFusionFailReason(FusionFailReason::MIX_COMPAT_CHECK_FAILED);
+      return true;
+    }
+    if (compat == SkCompatModeResult::COMPATIBLE) {
+      isFusible = false;
+      SetFusionFailReason(FusionFailReason::MIX_COMPAT_UNSUPPORTED);
+      return true;
+    }
   }
   if (!isScopeNode && !nodeInfos.kernelInfos.funcName.empty() && nodeInfos.kernelInfos.binHdl != nullptr) {
     isFusible = InitKernelResolvedFuncs(nodeInfos.kernelInfos);
