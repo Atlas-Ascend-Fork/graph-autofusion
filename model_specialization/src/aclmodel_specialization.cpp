@@ -21,7 +21,7 @@
 
 #include "acl_spec_optimizer.h"
 #include "feature_manager.h"
-#include "sk_log.h"
+#include "model_spec_log.h"
 #include "spec_scope_launch.h"
 
 using model_spec::AclSpecOptimizer;
@@ -34,13 +34,13 @@ aclError OptimizeModelImpl(aclmdlRI modelRI, aclmdlRISpecOptions *options, bool 
     FeatureManager featureManager;
     if (!featureManager.Init(options, isScopeJit)) {
       // 非法配置项的名称、当前值与期望值已由 CompileOptionFeature 校验时逐项输出，此处补充结论。
-      SK_DLOGE("%s invalid configuration: model=%p options=%p specCompileOptionCount=%" PRIu64
-               " specSKFeatureCount=%" PRIu64
-               ", reason=invalid specCompileOptions or specSKFeatures, "
-               "expected each option non-null and kernelName pattern valid",
-               apiName, modelRI, static_cast<const void *>(options),
-               options == nullptr ? 0UL : options->specCompileOptionCount,
-               options == nullptr ? 0UL : options->specSKFeatureCount);
+      MODEL_SPEC_DLOGE("%s invalid configuration: model=%p options=%p specCompileOptionCount=%" PRIu64
+                       " specSKFeatureCount=%" PRIu64
+                       ", reason=invalid specCompileOptions or specSKFeatures, "
+                       "expected each option non-null and kernelName pattern valid",
+                       apiName, modelRI, static_cast<const void *>(options),
+                       options == nullptr ? 0UL : options->specCompileOptionCount,
+                       options == nullptr ? 0UL : options->specSKFeatureCount);
       return ACL_ERROR_INVALID_PARAM;
     }
     AclSpecOptimizer optimizer;
@@ -50,19 +50,19 @@ aclError OptimizeModelImpl(aclmdlRI modelRI, aclmdlRISpecOptions *options, bool 
     }
     return optimizer.Optimize(modelRI, featureManager);
   } catch (const std::bad_alloc &) {
-    SK_DLOGE("%s allocation exception: model=%p", apiName, modelRI);
+    MODEL_SPEC_DLOGE("%s allocation exception: model=%p", apiName, modelRI);
     return ACL_ERROR_BAD_ALLOC;
   } catch (const std::length_error &) {
-    SK_DLOGE("%s length exception: model=%p", apiName, modelRI);
+    MODEL_SPEC_DLOGE("%s length exception: model=%p", apiName, modelRI);
     return ACL_ERROR_BAD_ALLOC;
   } catch (const std::invalid_argument &) {
-    SK_DLOGE("%s invalid argument exception: model=%p", apiName, modelRI);
+    MODEL_SPEC_DLOGE("%s invalid argument exception: model=%p", apiName, modelRI);
     return ACL_ERROR_INVALID_PARAM;
   } catch (const std::exception &error) {
-    SK_DLOGE("%s exception: model=%p reason=%s", apiName, modelRI, error.what());
+    MODEL_SPEC_DLOGE("%s exception: model=%p reason=%s", apiName, modelRI, error.what());
     return ACL_ERROR_FAILURE;
   } catch (...) {
-    SK_DLOGE("%s unknown exception: model=%p", apiName, modelRI);
+    MODEL_SPEC_DLOGE("%s unknown exception: model=%p", apiName, modelRI);
     return ACL_ERROR_FAILURE;
   }
 }
@@ -73,19 +73,19 @@ aclError SpecScopeEntry(aclrtStream stream, model_spec::SpecScopeMarkerKind kind
   try {
     return model_spec::LaunchSpecScopeMarker(stream, kind);
   } catch (const std::bad_alloc &) {
-    SK_DLOGE("%s allocation exception: stream=%p", apiName, stream);
+    MODEL_SPEC_DLOGE("%s allocation exception: stream=%p", apiName, stream);
     return ACL_ERROR_BAD_ALLOC;
   } catch (const std::length_error &) {
-    SK_DLOGE("%s length exception: stream=%p", apiName, stream);
+    MODEL_SPEC_DLOGE("%s length exception: stream=%p", apiName, stream);
     return ACL_ERROR_BAD_ALLOC;
   } catch (const std::invalid_argument &) {
-    SK_DLOGE("%s invalid argument exception: stream=%p", apiName, stream);
+    MODEL_SPEC_DLOGE("%s invalid argument exception: stream=%p", apiName, stream);
     return ACL_ERROR_INVALID_PARAM;
   } catch (const std::exception &error) {
-    SK_DLOGE("%s exception: stream=%p reason=%s", apiName, stream, error.what());
+    MODEL_SPEC_DLOGE("%s exception: stream=%p reason=%s", apiName, stream, error.what());
     return ACL_ERROR_FAILURE;
   } catch (...) {
-    SK_DLOGE("%s unknown exception: stream=%p", apiName, stream);
+    MODEL_SPEC_DLOGE("%s unknown exception: stream=%p", apiName, stream);
     return ACL_ERROR_FAILURE;
   }
 }

@@ -69,7 +69,7 @@ enum class MlirCodegenGate {
   kCubeFusion,            // Cube 融合，明确不在这条路的范围
   kSocVersion,            // soc_version 解析不出来
   kCandidatePreparation,  // 候选选择 / ATT tiling
-  kPipelineSession,       // 这颗芯片没有 TargetProfile
+  kPipelineSession,       // Pipeline session 创建失败或 TargetProfile 缺少 UB 容量信息
   kLowering,              // bridge、能力层或 pattern
   kArtifactAssembly,      // kernel / tiling 文本装配
   kException,             // 抛了异常
@@ -83,14 +83,15 @@ inline constexpr llvm::StringLiteral kMlirCodegenStrictMarker = "AF_MLIR_STRICT"
 // select plan candidates, lower each through addPlanCandidateLoweringPipeline,
 // aggregate into one entry module, and emit kernel/tiling artifacts into
 // `result`. With AUTOFUSE_DFX_FLAGS="--mlir_codegen_config=none" (the default),
-// returns kNotSupported so the caller keeps the legacy path. With
-// "--mlir_codegen_config=mlir", any unsupported or failed result becomes
-// kFailed. With "--mlir_codegen_config=fallback", unsupported and failed MLIR
-// attempts return kNotSupported so the caller can use legacy. Invalid values
-// return kFailed.
+// returns kNotSupported so the caller keeps the legacy path. Cube fusion
+// returns kNotSupported for all valid configurations.
+// Otherwise, with "--mlir_codegen_config=mlir", any unsupported or failed
+// result becomes kFailed. With "--mlir_codegen_config=fallback", unsupported
+// and failed MLIR attempts return kNotSupported so the caller can use legacy.
+// Invalid values return kFailed.
 // When `soc_version` is empty, the current SoC name is resolved through
-// aclrtGetSocName(); under the fallback configuration, a resolution failure is
-// also handled according to the configured policy.
+// aclrtGetSocName(). A resolution failure is not a capability shortfall: it
+// returns kFailed under "mlir" and kNotSupported under "fallback".
 MlirCodegenStatus RunMlirCodegen(const ascir::FusedScheduledResult &fused_schedule_result, MlirCallerScene scene,
                                  const std::string &soc_version, codegen::CodegenResult &result);
 

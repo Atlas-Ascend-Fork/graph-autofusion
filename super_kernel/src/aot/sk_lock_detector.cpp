@@ -1450,7 +1450,7 @@ const SuperKernelScopeInfo *ScopeDeadlockDetector::CheckParallelScopeResources(
   std::function<bool(size_t)> check = [&](size_t index) {
     if (index == candidates.size()) {
       if (selected.size() >= 2) {
-        SK_LOGI("[ParallelResource] Checking scope combination: %s", FormatScopeIds(selected).c_str());
+        SK_LOGD("[ParallelResource] Checking scope combination: %s", FormatScopeIds(selected).c_str());
       }
       return CheckSelectedScopeResourceBranches(selected, ranges, riskWaitId, riskScope, conflictInfo);
     }
@@ -1463,7 +1463,7 @@ const SuperKernelScopeInfo *ScopeDeadlockDetector::CheckParallelScopeResources(
     }
     for (const auto *scope : selected) {
       if (!concurrentRanges_.CanRunTogether(scope->GetScopeId(), candidate->GetScopeId(), ranges)) {
-        SK_LOGI("[ParallelResource] Skip scope %u with combination %s: cannot run with scope %u",
+        SK_LOGD("[ParallelResource] Skip scope %u with combination %s: cannot run with scope %u",
                 candidate->GetScopeId(), FormatScopeIds(selected).c_str(), scope->GetScopeId());
         return true;
       }
@@ -1484,7 +1484,7 @@ const SuperKernelScopeInfo *ScopeDeadlockDetector::CheckParallelScopeResources(
     const auto previousDemand = selectedDemand;
     selectedDemand = {candidateCube, candidateVec};
     selected.push_back(candidate);
-    SK_LOGI("[ParallelResource] Add scope %u to combination %s: cube=%lu, vec=%lu", candidate->GetScopeId(),
+    SK_LOGD("[ParallelResource] Add scope %u to combination %s: cube=%lu, vec=%lu", candidate->GetScopeId(),
             FormatScopeIds(selected).c_str(), candidateCube, candidateVec);
     const bool safe = check(index + 1);
     selected.pop_back();
@@ -1565,7 +1565,7 @@ bool ScopeDeadlockDetector::CheckSelectedScopeResourceBranches(
       if (node->GetNodeType() != SkNodeType::NODE_WAIT || waitResources_.ShouldBypassValueWaitDeadlock(*node)) {
         continue;
       }
-      SK_LOGI("[ParallelResource] Checking scope combination %s: scope=%u, wait=%lu", FormatScopeIds(selected).c_str(),
+      SK_LOGD("[ParallelResource] Checking scope combination %s: scope=%u, wait=%lu", FormatScopeIds(selected).c_str(),
               scopeId, node->GetNodeId());
       if (!waitResources_.CheckWaitResourceBranches(*node, scopeId, rootDemand, scope->GetNodes(), residents, &ranges,
                                                     conflictInfo)) {

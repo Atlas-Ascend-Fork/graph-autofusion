@@ -37,18 +37,14 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <cstdlib>
+#include <cstddef>
 #include <cstring>
-#include <elf.h>
-#include <boost/filesystem.hpp>
-#include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
 #include <optional>
 #include <poll.h>
 #include <string>
-#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -76,6 +72,8 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
 }
 
 namespace model_spec {
+
+std::vector<uint8_t> MakeKernelBinary();
 
 class AclSpecOptimizerTestAccess {
  public:
@@ -113,6 +111,13 @@ struct TaskState {
   aclmdlRITaskType type = ACL_MODEL_RI_TASK_KERNEL;
   aclError typeError = ACL_SUCCESS;
   aclError paramsError = ACL_SUCCESS;
+  uint8_t schemMode = 0;
+  uint32_t dynUBufSize = 0;
+  std::unordered_map<aclrtLaunchKernelAttrId, aclError> attributeErrors;
+  // The scope fixture hands out const task states, while the query stub records every call.
+  mutable std::vector<aclrtLaunchKernelAttrId> attributeQueries;
+  std::vector<aclrtLaunchKernelAttr> launchAttributes;
+  aclrtLaunchKernelCfg launchConfig{};
   std::optional<uint32_t> sequenceId;
   aclError sequenceError = ACL_SUCCESS;
 };
@@ -125,8 +130,37 @@ size_t updateCount = 0;
 aclError SetTaskParams(aclmdlRITask task, aclmdlRITaskParams *params) {
   const size_t index = touched.size();
   touched.push_back(task);
-  static_cast<TaskState *>(task)->params = *params;
+  auto &state = *static_cast<TaskState *>(task);
+  // The production code passes a cfg that is local to the update call, so keep a copy of its attributes.
+  state.launchAttributes.clear();
+  const auto *cfg = params->kernelTaskParams.cfg;
+  if (cfg != nullptr && cfg->numAttrs != 0) {
+    state.launchAttributes.assign(cfg->attrs, cfg->attrs + cfg->numAttrs);
+  }
+  state.params = *params;
+  state.launchConfig = {state.launchAttributes.data(), state.launchAttributes.size()};
+  state.params.kernelTaskParams.cfg = cfg != nullptr ? &state.launchConfig : nullptr;
   return index < setResults.size() ? setResults[index] : ACL_SUCCESS;
+}
+
+aclError GetTaskLaunchAttribute(aclmdlRITask task, aclrtLaunchKernelAttrId attrId, aclrtLaunchKernelAttrValue *value) {
+  const auto &state = *static_cast<TaskState *>(task);
+  state.attributeQueries.push_back(attrId);
+  const auto failure = state.attributeErrors.find(attrId);
+  if (failure != state.attributeErrors.cend()) {
+    return failure->second;
+  }
+  switch (attrId) {
+    case ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE:
+      value->schemMode = state.schemMode;
+      return ACL_SUCCESS;
+    case ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE:
+      value->dynUBufSize = state.dynUBufSize;
+      return ACL_SUCCESS;
+    default:
+      ADD_FAILURE() << "unexpected launch attribute query: " << static_cast<uint32_t>(attrId);
+      return ACL_ERROR_FAILURE;
+  }
 }
 
 aclError UpdateModel(aclmdlRI) {
@@ -137,6 +171,16 @@ aclError UpdateModel(aclmdlRI) {
 std::vector<std::string> commitOperations;
 std::vector<aclmdlRITask> disabled;
 std::vector<aclError> disableResults;
+
+void ResetTaskUpdateMocks() {
+  setResults.clear();
+  updateResults.clear();
+  touched.clear();
+  commitOperations.clear();
+  disabled.clear();
+  disableResults.clear();
+  updateCount = 0;
+}
 
 aclError RecordSetTaskParams(aclmdlRITask task, aclmdlRITaskParams *params) {
   commitOperations.emplace_back("SetParams");
@@ -183,21 +227,24 @@ aclError GetTaskType(aclmdlRITask task, aclmdlRITaskType *type) {
   return state.typeError;
 }
 
+void ExpectLaunchAttributes(const TaskState &task, uint8_t schemMode, uint32_t dynUBufSize) {
+  ASSERT_EQ(task.launchAttributes.size(), 2U);
+  EXPECT_EQ(task.launchAttributes[0].id, ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE);
+  EXPECT_EQ(task.launchAttributes[0].value.schemMode, schemMode);
+  EXPECT_EQ(task.launchAttributes[1].id, ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
+  EXPECT_EQ(task.launchAttributes[1].value.dynUBufSize, dynUBufSize);
+}
+
 class AclSpecOptimizerUpdateTest : public testing::Test {
  protected:
   void SetUp() override {
     SkUtResetTestControls();
     MOCKER(aclmdlRITaskSetParams).stubs().will(invoke(RecordSetTaskParams));
+    MOCKER(aclmdlRIKernelTaskGetAttribute).stubs().will(invoke(GetTaskLaunchAttribute));
     MOCKER(aclmdlRITaskDisable).stubs().will(invoke(DisableTask));
     MOCKER(aclmdlRIUpdate).stubs().will(invoke(RecordUpdateModel));
     ut_log::LogBuffer::Instance().Clear();
-    commitOperations.clear();
-    disabled.clear();
-    disableResults.clear();
-    setResults.clear();
-    updateResults.clear();
-    touched.clear();
-    updateCount = 0;
+    ResetTaskUpdateMocks();
     for (size_t index = 0; index < tasks.size(); ++index) {
       auto &params = tasks[index].params;
       params = {};
@@ -262,7 +309,61 @@ TEST_F(AclSpecOptimizerUpdateTest, SuccessPreservesAllOtherFieldsAndUpdatesOnce)
     EXPECT_EQ(tasks[index].params.kernelTaskParams.funcHandle, rewrites[index]->specFuncHandle);
     auto restored = tasks[index].params;
     restored.kernelTaskParams.funcHandle = rewrites[index]->originalParams.kernelTaskParams.funcHandle;
+    restored.kernelTaskParams.cfg = rewrites[index]->originalParams.kernelTaskParams.cfg;
     EXPECT_EQ(std::memcmp(&restored, &rewrites[index]->originalParams, sizeof(restored)), 0);
+  }
+}
+
+TEST_F(AclSpecOptimizerUpdateTest, PreservesEachTaskLaunchAttributesWhenGetParamsHasNoCfg) {
+  tasks[0].schemMode = 1;
+  tasks[1].schemMode = 0;
+  tasks[2].schemMode = 1;
+  tasks[0].dynUBufSize = 0;
+  tasks[1].dynUBufSize = 128;
+  tasks[2].dynUBufSize = 196608;
+  for (auto &request : rewrites) {
+    request->originalParams.kernelTaskParams.cfg = nullptr;
+  }
+  ASSERT_EQ(updater.UpdateTasks(model, rewrites), ACL_SUCCESS);
+  for (const auto &task : tasks) {
+    ASSERT_NO_FATAL_FAILURE(ExpectLaunchAttributes(task, task.schemMode, task.dynUBufSize));
+  }
+}
+
+TEST_F(AclSpecOptimizerUpdateTest, IgnoresOriginalCfgAndWritesQueriedValuesIncludingZero) {
+  // GetParams returns an empty cfg. Should the field carry anything, the original task stays the only
+  // source: the given attributes are dropped and a queried zero is written as is.
+  aclrtLaunchKernelAttr attrs[] = {{ACL_RT_LAUNCH_KERNEL_ATTR_ENGINE_TYPE, {}},
+                                   {ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE, {}}};
+  attrs[1].value.schemMode = 1;
+  config = {attrs, std::size(attrs)};
+  ASSERT_EQ(updater.UpdateTasks(model, rewrites), ACL_SUCCESS);
+  for (const auto &task : tasks) {
+    ASSERT_NO_FATAL_FAILURE(ExpectLaunchAttributes(task, 0, 0U));
+  }
+}
+
+TEST_F(AclSpecOptimizerUpdateTest, FailedLaunchAttributeQueryStopsUpdateWithoutCommit) {
+  // Each attribute fails with its own error code, so the test also checks that the code is returned as is.
+  const std::pair<aclrtLaunchKernelAttrId, aclError> failures[]{
+      {ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE, ACL_ERROR_FAILURE},
+      {ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE, ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY}};
+  for (const auto &[attrId, error] : failures) {
+    tasks[1].attributeErrors[attrId] = error;
+    touched.clear();
+    updateCount = 0;
+    EXPECT_EQ(updater.UpdateTasks(model, rewrites), error) << "attrId=" << static_cast<uint32_t>(attrId);
+    EXPECT_EQ(touched, (std::vector<aclmdlRITask>{&tasks[0]})) << "attrId=" << static_cast<uint32_t>(attrId);
+    EXPECT_EQ(tasks[1].params.kernelTaskParams.funcHandle, rewrites[1]->originalParams.kernelTaskParams.funcHandle);
+    EXPECT_EQ(updateCount, 0U);
+    // SCHEM_MODE is queried first, so its failure leaves DYN_UBUF_SIZE unqueried.
+    std::vector<aclrtLaunchKernelAttrId> expectedQueries{ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE};
+    if (attrId == ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE) {
+      expectedQueries.push_back(ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE);
+    }
+    EXPECT_EQ(tasks[1].attributeQueries, expectedQueries) << "attrId=" << static_cast<uint32_t>(attrId);
+    tasks[1].attributeErrors.erase(attrId);
+    tasks[1].attributeQueries.clear();
   }
 }
 
@@ -290,286 +391,6 @@ TEST_F(AclSpecOptimizerUpdateTest, FailedUpdateIsReportedOnce) {
   EXPECT_EQ(result, ACL_ERROR_FAILURE);
   EXPECT_EQ(touched.size(), tasks.size());
   EXPECT_EQ(updateCount, 1U);
-}
-
-TEST(SpecOutputDirectoryTest, SameModelGetsUniqueDirectoriesAndRestrictedPermissions) {
-  SpecOutputDirectory first;
-  SpecOutputDirectory second;
-  ASSERT_EQ(first.Create(17), ACL_SUCCESS);
-  ASSERT_EQ(second.Create(17), ACL_SUCCESS);
-  EXPECT_NE(first.Path(), second.Path());
-  struct stat info {};
-  ASSERT_EQ(stat(first.Path().c_str(), &info), 0);
-  EXPECT_EQ(info.st_mode & 0777, 0700);
-  EXPECT_NE(first.Path().find("_17_"), std::string::npos);
-  EXPECT_EQ(first.Create(17), ACL_ERROR_INVALID_PARAM);
-}
-
-TEST(SpecOutputDirectoryTest, CleanupRemovesOnlyOwnedDirectoryAndDoesNotFollowSymlinks) {
-  SpecOutputDirectory neighbor;
-  ASSERT_EQ(neighbor.Create(17), ACL_SUCCESS);
-  const auto protectedFile = boost::filesystem::path(neighbor.Path()) / "keep.elf";
-  std::ofstream(protectedFile.string()) << "keep";
-  std::string removedPath;
-  {
-    SpecOutputDirectory current;
-    ASSERT_EQ(current.Create(17), ACL_SUCCESS);
-    removedPath = current.Path();
-    std::ofstream((boost::filesystem::path(removedPath) / "task.elf").string()) << "temporary";
-    boost::filesystem::create_directory_symlink(neighbor.Path(), boost::filesystem::path(removedPath) / "link");
-  }
-  EXPECT_FALSE(boost::filesystem::exists(removedPath));
-  EXPECT_TRUE(boost::filesystem::exists(protectedFile));
-}
-
-TEST(SpecOutputDirectoryTest, UncreatedDirectoryHasNothingToClean) {
-  SpecOutputDirectory directory;
-  EXPECT_TRUE(directory.Path().empty());
-}
-
-TEST(SpecOutputDirectoryTest, InvalidTemporaryRootFailsWithoutDeletingExistingFiles) {
-  SpecOutputDirectory parent;
-  ASSERT_EQ(parent.Create(17), ACL_SUCCESS);
-  const std::string existingFile = parent.Path() + "/not-a-directory";
-  std::ofstream(existingFile) << "keep";
-  const char *previous = std::getenv("TMPDIR");
-  const bool hadPrevious = previous != nullptr;
-  const std::string saved = hadPrevious ? previous : "";
-  ASSERT_EQ(setenv("TMPDIR", existingFile.c_str(), 1), 0);
-  SpecOutputDirectory directory;
-  const aclError result = directory.Create(17);
-  if (hadPrevious) {
-    EXPECT_EQ(setenv("TMPDIR", saved.c_str(), 1), 0);
-  } else {
-    EXPECT_EQ(unsetenv("TMPDIR"), 0);
-  }
-  EXPECT_EQ(result, ACL_ERROR_FAILURE);
-  EXPECT_TRUE(directory.Path().empty());
-  EXPECT_TRUE(boost::filesystem::exists(existingFile));
-}
-
-namespace {
-struct MetaEntry {
-  uint16_t type;
-  uint16_t length;
-  std::vector<uint8_t> value;
-};
-
-// {4, 4, feature} is the shape every asc-devkit feature header contributes to .ascend.meta:
-// l2cache = 3, debug = 1, assert = 5 and print = 4. Each is eight bytes, so in a kernel built
-// with any of them the resource ID is not the first entry of the section.
-MetaEntry FeatureEntry(uint8_t feature) {
-  return {4, 4, {feature, 0, 0, 0}};
-}
-
-MetaEntry ResourceIdEntry(char digit) {
-  return {SPEC_RESOURCE_ID_TLV_TYPE, SPEC_RESOURCE_ID_TLV_LENGTH,
-          std::vector<uint8_t>(SPEC_RESOURCE_ID_TLV_LENGTH, static_cast<uint8_t>(digit))};
-}
-
-std::vector<uint8_t> MakeMetaSection(const std::vector<MetaEntry> &entries) {
-  std::vector<uint8_t> section;
-  for (const auto &entry : entries) {
-    const uint16_t head[]{entry.type, entry.length};
-    const auto *headBytes = reinterpret_cast<const uint8_t *>(head);
-    section.insert(section.end(), headBytes, headBytes + sizeof(head));
-    section.insert(section.end(), entry.value.begin(), entry.value.end());
-  }
-  return section;
-}
-
-// Section 0 is null and section 1 is .shstrtab, so the sole metadata section of a default
-// ELF stays at index 2 for the tests that rewrite it through ChangeSection.
-std::vector<uint8_t> MakeElfWithMetaSections(const std::vector<std::vector<uint8_t>> &metaSections) {
-  const char names[] = "\0.shstrtab\0.ascend.meta\0";
-  const size_t sectionCount = 2 + metaSections.size();
-  const size_t stringsOffset = sizeof(Elf64_Ehdr) + sectionCount * sizeof(Elf64_Shdr);
-  std::vector<size_t> metaOffsets;
-  size_t nextOffset = stringsOffset + sizeof(names);
-  for (const auto &metaSection : metaSections) {
-    metaOffsets.push_back(nextOffset);
-    nextOffset += metaSection.size();
-  }
-  std::vector<uint8_t> bytes(nextOffset, 0);
-  Elf64_Ehdr header{};
-  std::memcpy(header.e_ident, ELFMAG, SELFMAG);
-  header.e_ident[EI_CLASS] = ELFCLASS64;
-  header.e_ident[EI_DATA] = ELFDATA2LSB;
-  header.e_ident[EI_VERSION] = EV_CURRENT;
-  header.e_version = EV_CURRENT;
-  header.e_ehsize = sizeof(header);
-  header.e_shoff = sizeof(header);
-  header.e_shentsize = sizeof(Elf64_Shdr);
-  header.e_shnum = static_cast<Elf64_Half>(sectionCount);
-  header.e_shstrndx = 1;
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  std::vector<Elf64_Shdr> sections(sectionCount);
-  sections[1].sh_name = 1;
-  sections[1].sh_type = SHT_STRTAB;
-  sections[1].sh_offset = stringsOffset;
-  sections[1].sh_size = sizeof(names);
-  for (size_t index = 0; index < metaSections.size(); ++index) {
-    sections[2 + index].sh_name = 11;
-    sections[2 + index].sh_type = SHT_NOTE;
-    sections[2 + index].sh_offset = metaOffsets[index];
-    sections[2 + index].sh_size = metaSections[index].size();
-  }
-  std::memcpy(bytes.data() + header.e_shoff, sections.data(), sectionCount * sizeof(Elf64_Shdr));
-  std::memcpy(bytes.data() + stringsOffset, names, sizeof(names));
-  for (size_t index = 0; index < metaSections.size(); ++index) {
-    if (metaSections[index].empty()) {
-      continue;
-    }
-    std::memcpy(bytes.data() + metaOffsets[index], metaSections[index].data(), metaSections[index].size());
-  }
-  return bytes;
-}
-
-std::vector<uint8_t> MakeElf() {
-  return MakeElfWithMetaSections({MakeMetaSection({ResourceIdEntry('a')})});
-}
-
-void ChangeSection(std::vector<uint8_t> &bytes, size_t index, const Elf64_Shdr &section) {
-  std::memcpy(bytes.data() + sizeof(Elf64_Ehdr) + index * sizeof(section), &section, sizeof(section));
-}
-
-Elf64_Shdr GetSection(const std::vector<uint8_t> &bytes, size_t index) {
-  Elf64_Shdr section{};
-  std::memcpy(&section, bytes.data() + sizeof(Elf64_Ehdr) + index * sizeof(section), sizeof(section));
-  return section;
-}
-}  // namespace
-
-TEST(SpecResourceIdTest, ReadsNonNullTerminatedResourceId) {
-  const auto bytes = MakeElf();
-  std::string result;
-  ASSERT_TRUE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  EXPECT_EQ(result, std::string(64, 'a'));
-}
-
-TEST(SpecResourceIdTest, RejectsEveryTruncatedPrefixWithoutChangingOutput) {
-  const auto bytes = MakeElf();
-  for (size_t size = 0; size < bytes.size(); ++size) {
-    std::string result = "unchanged";
-    EXPECT_FALSE(ReadSpecResourceId(bytes.data(), size, result)) << size;
-    EXPECT_EQ(result, "unchanged");
-  }
-}
-
-TEST(SpecResourceIdTest, RejectsInvalidHeadersAndNullInput) {
-  auto bytes = MakeElf();
-  std::string result;
-  EXPECT_FALSE(ReadSpecResourceId(nullptr, bytes.size(), result));
-  bytes[EI_MAG0] = 0;
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  bytes[EI_DATA] = ELFDATA2MSB;
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  Elf64_Ehdr header{};
-  std::memcpy(&header, bytes.data(), sizeof(header));
-  header.e_shoff = std::numeric_limits<uint64_t>::max();
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-}
-
-TEST(SpecResourceIdTest, RejectsInvalidSectionBoundsAndNames) {
-  auto bytes = MakeElf();
-  std::string result;
-  auto section = GetSection(bytes, 2);
-  section.sh_offset = std::numeric_limits<uint64_t>::max();
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  section = GetSection(bytes, 2);
-  section.sh_name = std::numeric_limits<uint32_t>::max();
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  section = GetSection(bytes, 1);
-  std::memset(bytes.data() + section.sh_offset, 'x', section.sh_size);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-}
-
-TEST(SpecResourceIdTest, RejectsMissingOrInvalidResourcePayload) {
-  auto bytes = MakeElf();
-  std::string result;
-  bytes.back() = 'z';
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  auto section = GetSection(bytes, 2);
-  section.sh_size = 63;
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  bytes = MakeElf();
-  section = GetSection(bytes, 2);
-  section.sh_type = SHT_NOBITS;
-  ChangeSection(bytes, 2, section);
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-}
-
-TEST(SpecResourceIdTest, WireFormatMatchesAscDevkitMetadataEntry) {
-  // Pins what this repository hard-codes. The defining header lives in asc-devkit and is not
-  // reachable from this build, so a rename or renumbering there cannot fail here; this only
-  // catches an accidental local edit and records where the other half of the contract lives.
-  EXPECT_EQ(SPEC_RESOURCE_ID_SECTION_NAME, ".ascend.meta");
-  EXPECT_EQ(SPEC_RESOURCE_ID_TLV_TYPE, 6);
-  EXPECT_EQ(SPEC_RESOURCE_ID_TLV_LENGTH, 64);
-  // sizeof(BinaryMetaSpecializationResourceId): a two-field BaseTlv head plus the value.
-  EXPECT_EQ(2 * sizeof(uint16_t) + SPEC_RESOURCE_ID_TLV_LENGTH, 68U);
-  std::string result = "unchanged";
-  for (const uint16_t neighbouringType : {uint16_t{5}, uint16_t{7}}) {
-    auto entry = ResourceIdEntry('a');
-    entry.type = neighbouringType;
-    const auto bytes = MakeElfWithMetaSections({MakeMetaSection({entry})});
-    EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result)) << neighbouringType;
-  }
-  auto shortEntry = ResourceIdEntry('a');
-  shortEntry.length = SPEC_RESOURCE_ID_TLV_LENGTH - 1;
-  shortEntry.value.pop_back();
-  const auto bytes = MakeElfWithMetaSections({MakeMetaSection({shortEntry})});
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  EXPECT_EQ(result, "unchanged");
-}
-
-TEST(SpecResourceIdTest, ReadsResourceIdAmongTheFeatureEntries) {
-  // A kernel's .ascend.meta is the concatenation of every contributing header's entry, so the
-  // resource ID is neither the first nor necessarily the last entry of the section.
-  const std::vector<std::vector<MetaEntry>> layouts{
-      {FeatureEntry(3), FeatureEntry(1), FeatureEntry(5), ResourceIdEntry('a')},
-      {FeatureEntry(3), ResourceIdEntry('a'), FeatureEntry(4)},
-  };
-  for (const auto &entries : layouts) {
-    const auto bytes = MakeElfWithMetaSections({MakeMetaSection(entries)});
-    std::string result;
-    ASSERT_TRUE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-    EXPECT_EQ(result, std::string(SPEC_RESOURCE_ID_TLV_LENGTH, 'a'));
-  }
-}
-
-TEST(SpecResourceIdTest, RejectsRepeatedResourceIdWhereverItIsDuplicated) {
-  std::string result = "unchanged";
-  // ld.lld -r concatenates same-name entries rather than replacing them.
-  const auto repeatedInOneSection =
-      MakeElfWithMetaSections({MakeMetaSection({ResourceIdEntry('a'), ResourceIdEntry('b')})});
-  EXPECT_FALSE(ReadSpecResourceId(repeatedInOneSection.data(), repeatedInOneSection.size(), result));
-  // objcopy --add-section on an existing section appends a second section of the same name.
-  const auto repeatedAcrossSections =
-      MakeElfWithMetaSections({MakeMetaSection({ResourceIdEntry('a')}), MakeMetaSection({ResourceIdEntry('b')})});
-  EXPECT_FALSE(ReadSpecResourceId(repeatedAcrossSections.data(), repeatedAcrossSections.size(), result));
-  EXPECT_EQ(result, "unchanged");
-  // A single entry stays unambiguous even when the section itself is duplicated.
-  const auto singleAcrossSections =
-      MakeElfWithMetaSections({MakeMetaSection({FeatureEntry(3)}), MakeMetaSection({ResourceIdEntry('b')})});
-  ASSERT_TRUE(ReadSpecResourceId(singleAcrossSections.data(), singleAcrossSections.size(), result));
-  EXPECT_EQ(result, std::string(SPEC_RESOURCE_ID_TLV_LENGTH, 'b'));
-}
-
-TEST(SpecResourceIdTest, RejectsSectionThatCarriesOnlyFeatureEntries) {
-  std::string result = "unchanged";
-  const auto bytes = MakeElfWithMetaSections({MakeMetaSection({FeatureEntry(3), FeatureEntry(1)})});
-  EXPECT_FALSE(ReadSpecResourceId(bytes.data(), bytes.size(), result));
-  EXPECT_EQ(result, "unchanged");
 }
 
 namespace {
@@ -622,14 +443,6 @@ bool loadErrorHasHandle = false;
 int staticBinaryToken = 0;
 int staticFunctionToken = 0;
 
-std::vector<uint8_t> MakeKernelBinary() {
-  auto bytes = MakeElf();
-  const auto resource = GetSection(bytes, 2);
-  std::fill(bytes.begin() + resource.sh_offset + sizeof(uint16_t) * 2,
-            bytes.begin() + resource.sh_offset + resource.sh_size, 'b');
-  return bytes;
-}
-
 aclError GetStreams(aclmdlRI model, aclrtStream *streams, uint32_t *count);
 aclError GetStreamId(aclrtStream stream, int32_t *id) {
   ++streamIdQueries;
@@ -653,7 +466,11 @@ aclError CopyArgs(void *dst, size_t capacity, const void *src, size_t size, aclr
   if (SkUtFailAclrtMemcpy() || src == nullptr || dst == nullptr || size > capacity) {
     return ACL_ERROR_FAILURE;
   }
-  std::memcpy(dst, src, size);
+  const auto *source = static_cast<const std::byte *>(src);
+  std::string bytes(size, '\0');
+  std::transform(source, source + size, bytes.begin(), [](std::byte byte) { return std::to_integer<char>(byte); });
+  auto *destination = static_cast<std::byte *>(dst);
+  std::transform(bytes.begin(), bytes.end(), destination, [](char byte) { return static_cast<std::byte>(byte); });
   return ACL_SUCCESS;
 }
 
@@ -688,13 +505,7 @@ class AclSpecOptimizerCollectionTest : public testing::Test {
     binaryLoadHandles.clear();
     unloadedBinaries.clear();
     loadErrorHasHandle = false;
-    setResults.clear();
-    updateResults.clear();
-    touched.clear();
-    commitOperations.clear();
-    disabled.clear();
-    disableResults.clear();
-    updateCount = 0;
+    ResetTaskUpdateMocks();
     kernel.binary = MakeKernelBinary();
     task.type = ACL_MODEL_RI_TASK_KERNEL;
     task.params.type = ACL_MODEL_RI_TASK_KERNEL;
@@ -720,6 +531,7 @@ class AclSpecOptimizerCollectionTest : public testing::Test {
 
   void MockRuntimeCalls() {
     MOCKER(aclmdlRITaskSetParams).stubs().will(invoke(RecordSetTaskParams));
+    MOCKER(aclmdlRIKernelTaskGetAttribute).stubs().will(invoke(GetTaskLaunchAttribute));
     MOCKER(aclmdlRIUpdate).stubs().will(invoke(RecordUpdateModel));
     MOCKER(aclmdlRIGetStreams).stubs().will(invoke(GetStreams));
     MOCKER(aclrtStreamGetId).stubs().will(invoke(GetStreamId));
@@ -843,15 +655,18 @@ aclError GetFunctionName(aclrtFuncHandle function, uint32_t capacity, char *name
   if (state.nameError != ACL_SUCCESS) {
     return state.nameError;
   }
+  if (name == nullptr || capacity == 0) {
+    return ACL_ERROR_INVALID_PARAM;
+  }
   if (state.unterminatedName) {
-    std::memset(name, 'x', capacity);
+    std::fill_n(name, capacity, 'x');
     return ACL_SUCCESS;
   }
   const auto &value = state.name;
   if (value.size() >= capacity) {
     return ACL_ERROR_FAILURE;
   }
-  std::memcpy(name, value.c_str(), value.size() + 1);
+  *std::copy(value.begin(), value.end(), name) = '\0';
   return ACL_SUCCESS;
 }
 
@@ -984,6 +799,44 @@ class AclSpecOptimizerScopeTest : public AclSpecOptimizerCollectionTest, public 
   aclError RunEntry() {
     return GetParam() ? aclmdlRISpecOptimizeByFlag(&model, nullptr) : aclmdlRISpecOptimize(&model, nullptr);
   }
+  void ExpectTaskParametersPreserved(const CollectorTask &updated, const aclmdlRITaskParams &original) {
+    auto restored = updated.params;
+    EXPECT_EQ(restored.kernelTaskParams.funcHandle, &staticFunctionToken);
+    restored.kernelTaskParams.funcHandle = original.kernelTaskParams.funcHandle;
+    // The update supplies a rebuilt cfg, so only its contents are compared, not the pointer.
+    restored.kernelTaskParams.cfg = original.kernelTaskParams.cfg;
+    EXPECT_EQ(std::memcmp(&restored, &original, sizeof(original)), 0);
+  }
+  void ExpectScopeSelectionLogs() {
+    const auto logs = ut_log::LogBuffer::Instance().GetContent();
+    EXPECT_EQ(logs.find("streamIndex="), std::string::npos);
+    EXPECT_EQ(logs.find("taskIndex="), std::string::npos);
+    if (GetParam()) {
+      const char *rows[]{"streamId=37, taskId=2, type=KERNEL, kernel=AddCustom",
+                         "streamId=37, taskId=3, type=KERNEL, kernel=sk_scope_kernel_begin_dav_2201",
+                         "streamId=95, taskId=9, type=KERNEL, kernel=AddCustom"};
+      size_t next = 0;
+      for (const char *row : rows) {
+        const std::string line = std::string("Kernel Specialization: [IN_SCOPE] ") + row;
+        const size_t position = logs.find(line, next);
+        ASSERT_NE(position, std::string::npos) << line;
+        next = position + line.size();
+        EXPECT_EQ(logs.find(line, next), std::string::npos);
+      }
+      size_t logCount = 0;
+      for (size_t pos = logs.find("Kernel Specialization:"); pos != std::string::npos;
+           pos = logs.find("Kernel Specialization:", pos + 1)) {
+        ++logCount;
+      }
+      EXPECT_EQ(logCount, std::size(rows));
+    } else {
+      EXPECT_EQ(logs.find("Kernel Specialization:"), std::string::npos);
+    }
+    EXPECT_EQ(logs.find("JIT Scope:"), std::string::npos);
+    const char *apiName = GetParam() ? "aclmdlRISpecOptimizeByFlag" : "aclmdlRISpecOptimize";
+    EXPECT_NE(logs.find(std::string(apiName) + " started:"), std::string::npos);
+    EXPECT_NE(logs.find(std::string(apiName) + " finished:"), std::string::npos);
+  }
   aclmdlRITask MakeUnreadableTask(size_t failure, KernelState &invalidKernel, CollectorTask &invalid) {
     invalid.sequenceId = std::numeric_limits<uint32_t>::max();
     invalid.params.kernelTaskParams.funcHandle = &invalidKernel;
@@ -1045,9 +898,9 @@ TEST_P(AclSpecOptimizerScopeTest, RejectsUnreadableTasksBeforeCompilationOrMutat
     EXPECT_TRUE(disabled.empty());
     EXPECT_EQ(updateCount, 0U);
     const auto logs = ut_log::LogBuffer::Instance().GetContent();
-    const std::string location =
+    const std::string taskContext =
         "streamId=37 taskId=" + (failure == 0 ? std::string("-1") : std::to_string(*invalid.sequenceId));
-    EXPECT_NE(logs.find("[ERROR] [SK][ReadTaskIdentity] Task identity unavailable: " + location +
+    EXPECT_NE(logs.find("[ERROR] [MODEL_SPEC][ReadTaskIdentity] Task identity unavailable: " + taskContext +
                         " reason=" + std::string(reasons[failure]) + " ret=" + std::to_string(expected)),
               std::string::npos);
     EXPECT_EQ(logs.find("Kernel Specialization:"), std::string::npos);
@@ -1083,45 +936,16 @@ TEST_P(AclSpecOptimizerScopeTest, MultiStreamSelectionPreservesOtherTasksAndComm
   EXPECT_EQ(binaryQueries, expected.size());
   EXPECT_EQ(copyQueries, 0U);
   EXPECT_EQ(updateCount, 1U);
-  EXPECT_EQ(sequenceQueries, 11U);
-  EXPECT_EQ(streamIdQueries, 3U);
-  auto restored = task.params;
-  EXPECT_EQ(restored.kernelTaskParams.funcHandle, &staticFunctionToken);
-  restored.kernelTaskParams.funcHandle = original.kernelTaskParams.funcHandle;
-  EXPECT_EQ(std::memcmp(&restored, &original, sizeof(original)), 0);
+  EXPECT_EQ(sequenceQueries, stream.tasks.size() + empty.tasks.size() + second.tasks.size());
+  EXPECT_EQ(streamIdQueries, model.streams.size());
+  ExpectTaskParametersPreserved(task, original);
+  ASSERT_NO_FATAL_FAILURE(ExpectLaunchAttributes(task, task.schemMode, task.dynUBufSize));
   EXPECT_EQ(args, originalArgs);
   if (GetParam()) {
     EXPECT_EQ(std::memcmp(&before.params, &original, sizeof(original)), 0);
     EXPECT_EQ(std::memcmp(&after.params, &original, sizeof(original)), 0);
   }
-  const auto logs = ut_log::LogBuffer::Instance().GetContent();
-  EXPECT_EQ(logs.find("streamIndex="), std::string::npos);
-  EXPECT_EQ(logs.find("taskIndex="), std::string::npos);
-  if (GetParam()) {
-    const std::array<const char *, 3> rows{"streamId=37, taskId=2, type=KERNEL, kernel=AddCustom",
-                                           "streamId=37, taskId=3, type=KERNEL, kernel=sk_scope_kernel_begin_dav_2201",
-                                           "streamId=95, taskId=9, type=KERNEL, kernel=AddCustom"};
-    size_t next = 0;
-    for (const char *row : rows) {
-      const std::string line = std::string("Kernel Specialization: [IN_SCOPE] ") + row;
-      const size_t position = logs.find(line, next);
-      ASSERT_NE(position, std::string::npos) << line;
-      next = position + line.size();
-      EXPECT_EQ(logs.find(line, next), std::string::npos);
-    }
-    size_t logCount = 0;
-    for (size_t pos = logs.find("Kernel Specialization:"); pos != std::string::npos;
-         pos = logs.find("Kernel Specialization:", pos + 1)) {
-      ++logCount;
-    }
-    EXPECT_EQ(logCount, rows.size());
-  } else {
-    EXPECT_EQ(logs.find("Kernel Specialization:"), std::string::npos);
-  }
-  EXPECT_EQ(logs.find("JIT Scope:"), std::string::npos);
-  const char *apiName = GetParam() ? "aclmdlRISpecOptimizeByFlag" : "aclmdlRISpecOptimize";
-  EXPECT_NE(logs.find(std::string(apiName) + " started:"), std::string::npos);
-  EXPECT_NE(logs.find(std::string(apiName) + " finished:"), std::string::npos);
+  ExpectScopeSelectionLogs();
 }
 
 TEST_P(AclSpecOptimizerScopeTest, MissingStreamIdDoesNotChangeOptimizationBehavior) {
@@ -1138,6 +962,15 @@ TEST_P(AclSpecOptimizerScopeTest, MissingStreamIdDoesNotChangeOptimizationBehavi
   }
 }
 
+TEST_P(AclSpecOptimizerScopeTest, FailedLaunchAttributeQueryStopsBeforeDisablingMarkers) {
+  stream.tasks = {&begin, &task, &end};
+  task.attributeErrors[ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE] = ACL_ERROR_FAILURE;
+  EXPECT_EQ(RunEntry(), ACL_ERROR_FAILURE);
+  EXPECT_TRUE(touched.empty());
+  EXPECT_TRUE(disabled.empty());
+  EXPECT_EQ(updateCount, 0U);
+}
+
 TEST_P(AclSpecOptimizerScopeTest, TaskSequenceFailurePreventsCompilationOrMutation) {
   stream.tasks = {&begin, &task, &end};
   task.sequenceError = ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY;
@@ -1149,7 +982,9 @@ TEST_P(AclSpecOptimizerScopeTest, TaskSequenceFailurePreventsCompilationOrMutati
   EXPECT_EQ(loadCalls, 0U);
   EXPECT_TRUE(commitOperations.empty());
   const auto logs = ut_log::LogBuffer::Instance().GetContent();
-  EXPECT_NE(logs.find("[ERROR] [SK][Collect] Failed to get task sequence ID: streamId=37 streamIndex=0 taskIndex=1"),
+  EXPECT_NE(logs.find("[ERROR] [MODEL_SPEC][CollectStreamTaskIdentitiesAndScopeMarkers] Failed to get task sequence "
+                      "ID: streamId=37 "
+                      "streamIndex=0 taskIndex=1"),
             std::string::npos);
 }
 
@@ -1408,7 +1243,7 @@ TEST_P(AclSpecOptimizerCandidateTest, KeepsSkippedTasksAndCleansMarkersAfterComp
   const char *apiName = std::get<0>(GetParam()) ? "aclmdlRISpecOptimizeByFlag" : "aclmdlRISpecOptimize";
   EXPECT_NE(logs.find(std::string(apiName) + " started:"), std::string::npos);
   if (expected.taskCount == expected.unsupportedCount) {
-    EXPECT_NE(logs.find("[WARN] [SK][Optimize] " + std::string(apiName) + " has no candidate kernels"),
+    EXPECT_NE(logs.find("[WARN] [MODEL_SPEC][Optimize] " + std::string(apiName) + " has no candidate kernels"),
               std::string::npos);
     EXPECT_EQ(logs.find("finished with nothing to specialize"), std::string::npos);
   }
@@ -1506,9 +1341,79 @@ TEST_F(AclSpecOptimizerCollectionTest, UsesFeatureQueriesAndPassesRuntimeSizeWit
   }
   EXPECT_EQ(lastParameterIndex, kernel.paramCount - 1);
   EXPECT_EQ(request.basicOptionStorage, (std::vector<std::string>{"-mllvm", "value with spaces", "-mllvm"}));
-  EXPECT_EQ(request.skOptionStorage, (std::vector<std::string>{"--enable-super-kernel"}));
+  EXPECT_EQ(request.skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel", "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=7"}));
   EXPECT_EQ(request.outputElfPath, "/tmp/spec-output/stream_0_task_0.elf");
   EXPECT_EQ(task.params.kernelTaskParams.funcHandle, &kernel);
+}
+
+TEST_F(AclSpecOptimizerCollectionTest, EarlyStartCandidatesReachCollectedKernelRequest) {
+  const char *names[] = {".*"};
+  aclmdlRISpecSKFeature feature{"EARLY_START", 1, names};
+  aclmdlRISpecOptions options{};
+  options.enableSK = true;
+  options.specSKFeatureCount = 1;
+  options.specSKFeatures = &feature;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), 1U);
+  EXPECT_EQ(requests.front()->skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel", "-D__ASCENDC_SUPERKERNEL_EARLY_START_V3",
+                                      "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START", "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END",
+                                      "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=7"}));
+}
+
+TEST_F(AclSpecOptimizerCollectionTest, LogicalBlockCountsArePerTaskAndSkOnly) {
+  constexpr uint32_t FIRST_TASK_BLOCKS = 4;
+  constexpr uint32_t SECOND_TASK_BLOCKS = 8;
+  CollectorTask secondTask = task;
+  task.params.kernelTaskParams.numBlocks = FIRST_TASK_BLOCKS;
+  secondTask.params.kernelTaskParams.numBlocks = SECOND_TASK_BLOCKS;
+  stream.tasks = {&task, &secondTask};
+  aclmdlRISpecOptions options{};
+  options.enableSK = true;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), stream.tasks.size());
+  EXPECT_EQ(requests[0]->skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel",
+                                      "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=" + std::to_string(FIRST_TASK_BLOCKS)}));
+  EXPECT_EQ(requests[1]->skOptionStorage,
+            (std::vector<std::string>{"--enable-super-kernel",
+                                      "-D__SUPER_KERNEL_STATIC_BLOCK_NUM__=" + std::to_string(SECOND_TASK_BLOCKS)}));
+  EXPECT_TRUE(requests[0]->basicOptionStorage.empty());
+  EXPECT_TRUE(requests[1]->basicOptionStorage.empty());
+  EXPECT_EQ(task.params.kernelTaskParams.numBlocks, FIRST_TASK_BLOCKS);
+  EXPECT_EQ(secondTask.params.kernelTaskParams.numBlocks, SECOND_TASK_BLOCKS);
+
+  options.enableSK = false;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), stream.tasks.size());
+  EXPECT_TRUE(requests[0]->skOptionStorage.empty());
+  EXPECT_TRUE(requests[1]->skOptionStorage.empty());
+}
+
+TEST_F(AclSpecOptimizerCollectionTest, InvalidSkBlockCountKeepsOnlyThatTaskDynamic) {
+  CollectorTask validTask = task;
+  task.params.kernelTaskParams.numBlocks = 0;
+  stream.tasks = {&task, &validTask};
+  aclmdlRISpecOptions options{};
+  options.enableSK = true;
+  ASSERT_TRUE(manager.Init(&options));
+  const auto originalFunction = task.params.kernelTaskParams.funcHandle;
+  ut_log::LogBuffer::Instance().Clear();
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  ASSERT_EQ(requests.size(), 1U);
+  EXPECT_EQ(requests.front()->task, &validTask);
+  EXPECT_EQ(task.params.kernelTaskParams.funcHandle, originalFunction);
+  const auto logs = ut_log::LogBuffer::Instance().GetContent();
+  EXPECT_NE(logs.find("invalid logical block count numBlocks=0"), std::string::npos);
+
+  options.enableSK = false;
+  ASSERT_TRUE(manager.Init(&options));
+  ASSERT_EQ(Collect(), ACL_SUCCESS);
+  EXPECT_EQ(requests.size(), stream.tasks.size());
 }
 
 TEST_F(AclSpecOptimizerCollectionTest, DeviceBufferIsUnsupportedWithoutDeviceCopy) {
@@ -1575,7 +1480,10 @@ TEST_F(AclSpecOptimizerCollectionTest, UnknownArgsTypeKeepsDynamicTask) {
 TEST_F(AclSpecOptimizerCollectionTest, HostBufferBindsPlaceholderDataInsteadOfPointerSlot) {
   aclrtPlaceHolderInfo placeHolder{16, 64};
   const std::array<uint32_t, 2> tiling{16384, 8};
-  std::memcpy(args.data() + placeHolder.dataOffset, tiling.data(), sizeof(tiling));
+  ASSERT_LE(placeHolder.dataOffset, args.size());
+  ASSERT_LE(sizeof(tiling), args.size() - placeHolder.dataOffset);
+  std::copy_n(reinterpret_cast<const unsigned char *>(tiling.data()), sizeof(tiling),
+              args.data() + placeHolder.dataOffset);
   auto &params = task.params.kernelTaskParams;
   params.argsType = ACL_RT_KERNEL_ARGS_HOST_BUFFER;
   params.hostBuffer = {args.data(), args.size(), &placeHolder, 1};
@@ -1621,10 +1529,13 @@ TEST_F(AclSpecOptimizerCollectionTest, RealAclnnTilingSnapshotIsIndependentOfLau
     EXPECT_EQ(request.argumentAddresses[4], request.hostArgs.data() + 56);
     EXPECT_EQ(request.argumentBytes[4], 32U);
     EXPECT_EQ(std::memcmp(request.argumentAddresses[4], expected.data(), sizeof(expected)), 0);
+    ASSERT_EQ(request.hostArgs.size(), sizeof(captured));
     EXPECT_EQ(std::memcmp(request.hostArgs.data(), captured.data(), sizeof(captured)), 0);
-    uint64_t savedPointer = 0;
-    std::memcpy(&savedPointer, request.hostArgs.data() + 32, sizeof(savedPointer));
-    EXPECT_EQ(savedPointer, pointer);
+    const std::string savedPointerBytes(request.hostArgs.begin() + placeHolder.addrOffset,
+                                        request.hostArgs.begin() + placeHolder.addrOffset + sizeof(pointer));
+    const auto *expectedPointer = static_cast<const unsigned char *>(static_cast<const void *>(&pointer));
+    const std::string expectedPointerBytes(expectedPointer, expectedPointer + sizeof(pointer));
+    EXPECT_EQ(savedPointerBytes, expectedPointerBytes);
     for (size_t index = 0; index < 4; ++index) {
       EXPECT_EQ(request.argumentAddresses[index], request.hostArgs.data() + index * 8);
       EXPECT_EQ(request.argumentBytes[index], 8U);

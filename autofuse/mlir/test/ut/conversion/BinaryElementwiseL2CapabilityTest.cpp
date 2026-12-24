@@ -1167,5 +1167,85 @@ TEST(BinaryElementwiseL2CapabilityTest, SymbolicIndependentPitchesAndAxisOrder) 
   EXPECT_EQ(prepareElementwiseLocalView(op, {}, false, view), LocalViewCompatibility::UnsupportedShape);
 }
 
+using ascend::kernel::elementwise::ElementwiseLocalView;
+using ascend::kernel::elementwise::LocalViewCompatibility;
+using ascend::kernel::elementwise::StridedElementPolicy;
+
+// 结果恒为 `ui8` 的 `afir.logical_and`：输入为 `f32` 时与目的地异宽，输入为 `ui8` 时同宽。
+OwningOpRef<ModuleOp> ParseMaskedLogicalAnd(MLIRContext &context, llvm::StringRef inputDtype) {
+  const std::string input = "!ascendc.local_tensor<?x" + inputDtype.str() + ">";
+  const std::string mask = "!ascendc.local_tensor<?xui8>";
+  const std::string ir =
+      "module {\n"
+      "  func.func @test(%lhs: " +
+      input + ", %rhs: " + input + ", %destination: " + mask + ", %tmp: " + mask +
+      ") {\n"
+      "    %unused = afir.logical_and %lhs, %rhs outs(%destination) tmp(%tmp) {afir.operand_descs = "
+      "[#afir.tensor_desc<role = <input>>, #afir.tensor_desc<role = <input>>], afir.destination_descs = "
+      "[#afir.tensor_desc<role = <compute>>], afir.result_descs = [#afir.tensor_desc<role = <compute>>]} : (" +
+      input + ", " + input + "), " + mask + ", " + mask + " -> " + mask +
+      "\n"
+      "    return\n"
+      "  }\n"
+      "}\n";
+  return parseSourceString<ModuleOp>(ir, &context);
+}
+
+// 两个元素铺在 padded 的一行上：行距是 `pitch` 个元素，最后一个向量化的 stride 为 0。
+LocalViewCompatibility PrepareStridedLocalView(MLIRContext &context, Operation *op, StringRef sourcePitch,
+                                               StringRef destinationPitch, StridedElementPolicy policy,
+                                               ElementwiseLocalView &view) {
+  auto expr = [&](StringRef text) { return *makeExprAttr(&context, text); };
+  auto desc = [&](StringRef pitch) {
+    return TensorDescAttr::get(&context, {0, 1}, {expr("2"), expr("1")}, {expr("1"), expr("0")}, {0, 1},
+                               {expr(pitch), expr("0")}, RoleAttr::get(&context, Role::Compute));
+  };
+  auto source = desc(sourcePitch);
+  auto destination = desc(destinationPitch);
+  op->setAttr(kOperandDescsAttrName, ArrayAttr::get(&context, {source, source}));
+  op->setAttr(kDestinationDescsAttrName, ArrayAttr::get(&context, {destination}));
+  op->setAttr(kResultDescsAttrName, ArrayAttr::get(&context, {destination}));
+  return ascend::kernel::elementwise::prepareElementwiseLocalView(op, {}, false, view, policy);
+}
+
+TEST(BinaryElementwiseL2CapabilityTest, StridedMixedWidthElementsFallBackPerElement) {
+  MLIRContext context;
+  LoadDialects(context);
+  auto module = ParseMaskedLogicalAnd(context, "f32");
+  ASSERT_TRUE(module);
+  Operation *op = FindOperation(*module, "afir.logical_and");
+  // f32 的行距是 8 个元素，ui8 掩码是 32 个：位宽不等，只有声明了策略才退到逐元素。
+  ElementwiseLocalView view;
+  EXPECT_EQ(PrepareStridedLocalView(context, op, "8", "32", StridedElementPolicy::Reject, view),
+            LocalViewCompatibility::UnsupportedShape);
+  EXPECT_EQ(PrepareStridedLocalView(context, op, "8", "32", StridedElementPolicy::MixedWidthOnly, view),
+            LocalViewCompatibility::Compatible);
+  EXPECT_EQ(view.apiWindowSize, 0U);
+  EXPECT_EQ(PrepareStridedLocalView(context, op, "8", "32", StridedElementPolicy::Allow, view),
+            LocalViewCompatibility::Compatible);
+  EXPECT_EQ(view.apiWindowSize, 0U);
+}
+
+TEST(BinaryElementwiseL2CapabilityTest, StridedEqualWidthElementsKeepTheirContract) {
+  MLIRContext context;
+  LoadDialects(context);
+  auto module = ParseMaskedLogicalAnd(context, "ui8");
+  ASSERT_TRUE(module);
+  Operation *op = FindOperation(*module, "afir.logical_and");
+  ElementwiseLocalView view;
+  // 行距相等：整窗路径与策略无关。
+  for (auto policy :
+       {StridedElementPolicy::Reject, StridedElementPolicy::MixedWidthOnly, StridedElementPolicy::Allow}) {
+    EXPECT_EQ(PrepareStridedLocalView(context, op, "32", "32", policy, view), LocalViewCompatibility::Compatible);
+    EXPECT_GT(view.apiWindowSize, 0U);
+  }
+  // 行距不等：结果虽是 ui8 掩码，同宽仍按原约束拒收。
+  EXPECT_EQ(PrepareStridedLocalView(context, op, "64", "32", StridedElementPolicy::MixedWidthOnly, view),
+            LocalViewCompatibility::UnsupportedShape);
+  EXPECT_EQ(PrepareStridedLocalView(context, op, "64", "32", StridedElementPolicy::Allow, view),
+            LocalViewCompatibility::Compatible);
+  EXPECT_EQ(view.apiWindowSize, 0U);
+}
+
 }  // namespace
 }  // namespace mlir::afir

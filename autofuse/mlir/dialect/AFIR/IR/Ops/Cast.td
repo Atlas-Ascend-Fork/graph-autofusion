@@ -24,7 +24,9 @@ include "mlir/IR/CommonTypeConstraints.td"
 // 可能错误接受推导出的元素类型；谓词和 truediv 的结果可由输入确定，与 Cast 不同。
 class AFIR_BufferizableCastOp<string mnemonic, list<Type> inputTypes, list<Type> resultTypes> :
     AFIR_BufferizableUnaryOpBase<mnemonic,
-                                 AFIR_BufferizableDestinationStyleTraits,
+                                 // 不声明 `InferTypeOpInterface`（理由见下），但按 tile
+                                 // 一一映射这一位照常成立：改的只是元素类型。
+                                 AFIR_BufferizableDestinationStyleTraits # [AFIR_TilewiseMap],
                                  1,
                                  AFIR_BufferizableShapedType<inputTypes>,
                                  AFIR_BufferizableShapedType<resultTypes>>,

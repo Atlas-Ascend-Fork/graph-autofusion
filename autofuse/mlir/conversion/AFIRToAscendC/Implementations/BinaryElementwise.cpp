@@ -328,7 +328,10 @@ elementwise::LocalViewCompatibility checkBinaryLocalViews(Operation *op, ScalarO
     scalars.push_back(*scalar);
   }
   elementwise::ElementwiseLocalView view;
-  auto result = elementwise::prepareElementwiseLocalView(op, scalars, broadcastInline, view, false, broadcastInline);
+  // 最后一段带 stride 的视图只有异宽形态（如 `f32` 输入、`ui8` 掩码结果）才退到逐元素；同宽视图的
+  // 约束不变。判据与理由见 `elementwise::StridedElementPolicy`。
+  auto result = elementwise::prepareElementwiseLocalView(
+      op, scalars, broadcastInline, view, elementwise::StridedElementPolicy::MixedWidthOnly, broadcastInline);
   if (result == elementwise::LocalViewCompatibility::Compatible && wholeTensor) {
     *wholeTensor = !view.vectorPlan;
   }
@@ -571,8 +574,9 @@ FailureOr<BinaryOperandTiles> materializeOperandTiles(SourceOp op, OpAdaptor ada
     scalarIndices.push_back(**scalarIndex);
   }
   elementwise::ElementwiseLocalView view;
-  if (elementwise::prepareElementwiseLocalView(op, scalarIndices, compactTail, view, false, broadcastInline) !=
-      elementwise::LocalViewCompatibility::Compatible) {
+  if (elementwise::prepareElementwiseLocalView(op, scalarIndices, compactTail, view,
+                                               elementwise::StridedElementPolicy::MixedWidthOnly,
+                                               broadcastInline) != elementwise::LocalViewCompatibility::Compatible) {
     return failure();
   }
   if (!view.vectorPlan) {

@@ -96,7 +96,7 @@ void DumpTaskQueDetail(const TaskQue *que, const char *name, const std::vector<S
     const TaskInfo &ti = que->taskInfos[i];
     const uint64_t nodeId = GetTaskNodeIdByIndex(tasks, ti.index);
     SK_LOGD(
-        "[%u] type=%s, idx=%u, nodeId=%lu, relatedType=%s, blk=%u, entries=%u, args=0x%llx, argsSize=%u, "
+        "[%u] type=%s, idx=%u, nodeId=%lu, relatedType=%s, blk=%u, entries=%u, args=0x%llx, argsSize=%u bytes, "
         "debugOptions=0x%llx, extraInfo=0x%llx",
         i, to_string(ti.type), ti.index, nodeId, to_string(ti.relatedType), ti.numBlocks, ti.entryCnt,
         (unsigned long long)ti.args, ti.argsSize, (unsigned long long)ti.debugOptions,
@@ -529,7 +529,10 @@ bool SkTaskBuilder::ExtractSyncRelationsFromGraph(const std::vector<SkTaskDesc> 
 bool SkTaskBuilder::ValidateGraphRelations(const std::vector<SkTaskDesc> &tasks, const SkTaskContext &context,
                                            bool allowExternalDependencies) const {
   if (context.nodeIdToIndex.size() != tasks.size() || context.indexToNodeId.size() != tasks.size()) {
-    SK_LOGE("ValidateGraphRelations failed: task index is not built for taskCount=%zu", tasks.size());
+    SK_LOGE(
+        "ValidateGraphRelations failed: task index is not built for taskCount=%zu, nodeIdToIndexSize=%zu, "
+        "indexToNodeIdSize=%zu",
+        tasks.size(), context.nodeIdToIndex.size(), context.indexToNodeId.size());
     return false;
   }
   for (size_t sourceIndex = 0; sourceIndex < tasks.size(); ++sourceIndex) {
@@ -784,8 +787,8 @@ void SkTaskBuilder::RemoveRedundantCrossSync(const std::vector<SkTaskDesc> &task
     // Check for WAIT tasks that can remove redundant cross sync hints.
     if (tasks[i].kind == SkTaskKind::WAIT) {
       if (tasks[i].queueType != SkQueueType::AIC && tasks[i].queueType != SkQueueType::AIV) {
-        SK_LOGE("Unexpected queue type %s for WAIT node, cannot determine candidate kernel for redundant sync removal.",
-                to_string(tasks[i].queueType));
+        SK_LOGW("Unexpected queue type %s for WAIT node %lu at task index %zu, skipping redundant sync removal",
+                to_string(tasks[i].queueType), tasks[i].nodeId, i);
         continue;
       }
       const size_t candidate = tasks[i].queueType == SkQueueType::AIC ? lastAic : lastAiv;
@@ -896,7 +899,7 @@ bool SkTaskBuilder::PrecomputeSyncRelationsByMixGroups(const std::vector<SkTaskD
       ++end;
     }
     std::vector<SkTaskDesc> group(tasks.begin() + begin, tasks.begin() + end);
-    SK_LOGI(
+    SK_LOGD(
         "ProcessSyncRelationSplitGroup: process group index=%zu, offset=%zu, size=%zu, isMixGroup=%d, "
         "firstNodeId=%lu, lastNodeId=%lu",
         groupIndex, begin, group.size(), static_cast<int>(IsMixKernelTask(group.front())), group.front().nodeId,
@@ -931,7 +934,7 @@ bool SkTaskBuilder::PrecomputeSyncRelationsByMixGroups(const std::vector<SkTaskD
       }
       merged.push_back(std::move(info));
     }
-    SK_LOGI("ProcessSyncRelationSplitGroup: finish group index=%zu, mergedTaskCount=%zu", groupIndex, merged.size());
+    SK_LOGD("ProcessSyncRelationSplitGroup: finish group index=%zu, mergedTaskCount=%zu", groupIndex, merged.size());
     begin = end;
     ++groupIndex;
   }
@@ -1075,7 +1078,7 @@ bool SkTaskBuilder::ApplyEarlyStartSyncPass(const std::vector<SkTaskDesc> &tasks
   };
   for (size_t i = 0; i < context.syncInfos.size(); ++i) {
     const auto &early = context.syncInfos[i].earlyStartInfo;
-    SK_LOGI(
+    SK_LOGD(
         "early-start final: task[%zu](nodeId=%lu), funcConfig=0x%x, syncConfig=0x%x, "
         "relatedSetNodeId=%lu, relatedWaitNodeId=%lu, nextAicNodeId=%lu, nextAivNodeId=%lu",
         i, tasks[i].nodeId, early.funcConfig, early.syncConfig, getNodeId(early.relatedSetTask),
@@ -1092,8 +1095,11 @@ bool SkTaskBuilder::AddSyncTask(SkTask &task, const SkTaskConfig &config, size_t
     return false;
   }
   if (activeCoreCount > std::numeric_limits<uint8_t>::max() || taskIndex > std::numeric_limits<uint32_t>::max()) {
-    SK_LOGE("AddSyncTask failed: task index or active core count overflow, taskIndex=%zu, activeCoreCount=%u",
-            taskIndex, activeCoreCount);
+    SK_LOGE(
+        "AddSyncTask failed: task index or active core count overflow, taskIndex=%zu, maxTaskIndex=%u, "
+        "activeCoreCount=%u, maxActiveCoreCount=%u",
+        taskIndex, std::numeric_limits<uint32_t>::max(), activeCoreCount,
+        static_cast<unsigned int>(std::numeric_limits<uint8_t>::max()));
     return false;
   }
   TaskInfo &info = queue->taskInfos[queue->taskCnt];
@@ -1179,7 +1185,8 @@ bool SkTaskBuilder::DispatchSyncTasks(SkTask &skTaskCube, SkTask &skTaskVec, con
         nextType = SkQueueType::UNKNOWN;
         break;
       default:
-        SK_LOGE("unknown sync type %s, skipping", to_string(syncType));
+        SK_LOGE("DispatchSyncTasks failed: unknown sync type %s (%u), taskIndex=%zu", to_string(syncType),
+                static_cast<unsigned int>(syncType), nodeIndex);
         return false;
     }
 
@@ -1385,8 +1392,11 @@ bool SkTaskBuilder::AddFuncTask(SkTask &task, const SkKernelDesc &kernel, const 
     return false;
   }
   if (taskIndex > std::numeric_limits<uint32_t>::max() || numBlocks > std::numeric_limits<uint8_t>::max()) {
-    SK_LOGE("AddFuncTask failed: task index or block count overflow, taskIndex=%zu, numBlocks=%u", taskIndex,
-            numBlocks);
+    SK_LOGE(
+        "AddFuncTask failed: task index or block count overflow, taskIndex=%zu, numBlocks=%u, "
+        "maxTaskIndex=%u, maxNumBlocks=%u",
+        taskIndex, numBlocks, std::numeric_limits<uint32_t>::max(),
+        static_cast<unsigned>(std::numeric_limits<uint8_t>::max()));
     return false;
   }
   TaskInfo &info = queue->taskInfos[queue->taskCnt];
@@ -1402,8 +1412,8 @@ bool SkTaskBuilder::AddFuncTask(SkTask &task, const SkKernelDesc &kernel, const 
             kernel.functionName.c_str(), kernel.functions.size(), binaryCount);
   }
   if (binaryCount > kernel.functions.size() || binaryCount > kMaxSplitBinCount) {
-    SK_LOGE("AddFuncTask failed: invalid split binary count, kernel=%s, resolved=%zu, configured=%u",
-            kernel.functionName.c_str(), kernel.functions.size(), binaryCount);
+    SK_LOGE("AddFuncTask failed: invalid split binary count, kernel=%s, resolved=%zu, configured=%u, maxAllowed=%u",
+            kernel.functionName.c_str(), kernel.functions.size(), binaryCount, kMaxSplitBinCount);
     return false;
   }
   for (uint32_t i = 0; i < binaryCount; ++i) {
@@ -1413,7 +1423,7 @@ bool SkTaskBuilder::AddFuncTask(SkTask &task, const SkKernelDesc &kernel, const 
       info.argsSize = kernel.argsSize;
       info.extraInfo = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kernel.deviceArgs));
       if (i == 0) {
-        SK_LOGI("kernel name: %s, prefetch count: %lu %lu", kernel.functionName.c_str(), function.prefetchCount[0],
+        SK_LOGD("kernel name: %s, prefetch count: %lu %lu", kernel.functionName.c_str(), function.prefetchCount[0],
                 function.prefetchCount[1]);
       }
     }
@@ -1450,7 +1460,12 @@ bool SkTaskBuilder::DispatchFuncTask(SkTask &skTaskCube, SkTask &skTaskVec, cons
   const auto queueType = task.queueType;
   const auto binCount = input.config.splitBinCount;
   if (task.kind != SkTaskKind::KERNEL || kernel == nullptr) {
-    SK_LOGE("DispatchFuncTask failed: unsupported node type for FUNC/PRELOAD task");
+    SK_LOGE(
+        "DispatchFuncTask failed: invalid FUNC/PRELOAD task, nodeIndex=%zu, kind=%s(%u), "
+        "taskType=%s(%u), kernelIsNull=%d, reason=%s",
+        nodeIndex, to_string(task.kind), static_cast<unsigned>(task.kind), to_string(taskType),
+        static_cast<unsigned>(taskType), kernel == nullptr,
+        task.kind != SkTaskKind::KERNEL ? "unsupported kind" : "kernel is null");
     return false;
   }
   const uint32_t cubeNum = UsesAic(queueType) ? GetTaskNumBlocks(*kernel, SkQueueType::AIC, input.coreSpec) : 0;
@@ -1574,14 +1589,27 @@ DeviceArgsPtr SkTaskBuilder::GenEntryArgs(const SkTask &aicTask, const SkTask &a
   size_t aivQueueCopiesSize = 0;
   size_t counterSize = 0;
   size_t dfxSize = 0;
-  if (!CheckedMultiply(aicQueueSize, 4U, aicQueueCopiesSize) ||
-      !CheckedMultiply(aivQueueSize, 4U, aivQueueCopiesSize) ||
-      !CheckedMultiply(input.config.counterSlotCount, sizeof(SkCounterInfo), counterSize) ||
-      !CheckedMultiply(input.tasks.size(), sizeof(SkDfxInfo), dfxSize)) {
+  const char *overflowItem = nullptr;
+  size_t overflowLeft = 0;
+  size_t overflowRight = 0;
+  const auto checkedSize = [&](const char *item, size_t left, size_t right, size_t &result) {
+    if (CheckedMultiply(left, right, result)) {
+      return true;
+    }
+    overflowItem = item;
+    overflowLeft = left;
+    overflowRight = right;
+    return false;
+  };
+  if (!checkedSize("aicQueueCopiesSize", aicQueueSize, 4U, aicQueueCopiesSize) ||
+      !checkedSize("aivQueueCopiesSize", aivQueueSize, 4U, aivQueueCopiesSize) ||
+      !checkedSize("counterSize", input.config.counterSlotCount, sizeof(SkCounterInfo), counterSize) ||
+      !checkedSize("dfxSize", input.tasks.size(), sizeof(SkDfxInfo), dfxSize)) {
     SK_LOGE(
         "GenEntryArgs failed: argument size overflow, aicQueSize=%zu, aivQueSize=%zu, "
-        "counterSlotCount=%u, taskCount=%zu",
-        aicQueueSize, aivQueueSize, input.config.counterSlotCount, input.tasks.size());
+        "counterSlotCount=%u, taskCount=%zu, item=%s, left=%zu, right=%zu, maxSize=%zu",
+        aicQueueSize, aivQueueSize, input.config.counterSlotCount, input.tasks.size(), overflowItem, overflowLeft,
+        overflowRight, std::numeric_limits<size_t>::max());
     return {};
   }
   const size_t eventConfigSize = sizeof(SkEventConfig);
@@ -1596,13 +1624,29 @@ DeviceArgsPtr SkTaskBuilder::GenEntryArgs(const SkTask &aicTask, const SkTask &a
       !CheckedAdd(aivQueueOffset, aivQueueCopiesSize, unalignedCounterOffset) ||
       !CheckedAlignUp(unalignedCounterOffset, kCounterAlignBytes, counterOffset) ||
       !CheckedAdd(counterOffset, counterSize, dfxOffset) || !CheckedAdd(dfxOffset, dfxSize, eventConfigOffset) ||
-      !CheckedAdd(eventConfigOffset, eventConfigSize, totalSize) ||
-      aicQueueSize > std::numeric_limits<uint32_t>::max() || aivQueueSize > std::numeric_limits<uint32_t>::max() ||
-      aicQueueOffset > std::numeric_limits<uint32_t>::max() || aivQueueOffset > std::numeric_limits<uint32_t>::max() ||
-      counterOffset > std::numeric_limits<uint32_t>::max() || dfxOffset > std::numeric_limits<uint32_t>::max() ||
-      eventConfigOffset > std::numeric_limits<uint32_t>::max()) {
-    SK_LOGE("GenEntryArgs failed: invalid task argument layout");
+      !CheckedAdd(eventConfigOffset, eventConfigSize, totalSize)) {
+    SK_LOGE(
+        "GenEntryArgs failed: task argument layout overflows size_t, aicQueSize=%zu, aivQueSize=%zu, "
+        "counterSize=%zu, dfxSize=%zu, maxSize=%zu",
+        aicQueueSize, aivQueueSize, counterSize, dfxSize, std::numeric_limits<size_t>::max());
     return {};
+  }
+  constexpr uint32_t maxFieldValue = std::numeric_limits<uint32_t>::max();
+  const std::pair<const char *, size_t> headerFields[] = {
+      {"aicQueSize", aicQueueSize},
+      {"aivQueSize", aivQueueSize},
+      {"aicQueOffset", aicQueueOffset},
+      {"aivQueOffset", aivQueueOffset},
+      {"counterOffset", counterOffset},
+      {"dfxOffset", dfxOffset},
+      {"eventConfigOffset", eventConfigOffset},
+  };
+  for (const auto &field : headerFields) {
+    if (field.second > maxFieldValue) {
+      SK_LOGE("GenEntryArgs failed: invalid task argument layout, field=%s, value=%zu, maxValue=%u", field.first,
+              field.second, maxFieldValue);
+      return {};
+    }
   }
   SK_LOGI(
       "sk total args size: %zu, header_size: %zu, aic_que_size: %zu, aiv_que_size: %zu, counter_size: %zu, "
@@ -1751,8 +1795,11 @@ bool SkTaskBuilder::ValidateInput(const SkTaskIR &input) const {
   if (input.tasks.size() > std::numeric_limits<uint32_t>::max() || input.config.splitBinCount == 0 ||
       input.config.splitBinCount > kMaxSplitBinCount || input.config.counterSlotCount == 0 ||
       !ValidateTaskConfigAttributes(input.config.attributes)) {
-    SK_LOGE("Build failed: invalid task count or configuration, taskCount=%zu, splitBinCount=%u, counterSlotCount=%u",
-            input.tasks.size(), input.config.splitBinCount, input.config.counterSlotCount);
+    SK_LOGE(
+        "Build failed: invalid task count or configuration, taskCount=%zu (expected 1..%u), "
+        "splitBinCount=%u (expected 1..%u), counterSlotCount=%u (expected > 0)",
+        input.tasks.size(), std::numeric_limits<uint32_t>::max(), input.config.splitBinCount, kMaxSplitBinCount,
+        input.config.counterSlotCount);
     return false;
   }
   bool hasKernel = false;
@@ -1914,7 +1961,7 @@ SkBuildResult SkTaskBuilder::Build(const SkTaskIR &input) const {
       return {};
     }
     if (task.kind == SkTaskKind::KERNEL) {
-      SK_LOGI("add task func, task index is %zu", i);
+      SK_LOGD("add task func, task index is %zu", i);
       if (!DispatchFuncTask(aicTask, aivTask, input, context, i, &dfxInfos[i], SkTaskType::TYPE_FUNC)) {
         SK_LOGE("Build failed: function dispatch failed at task index %zu", i);
         return {};
@@ -1922,21 +1969,21 @@ SkBuildResult SkTaskBuilder::Build(const SkTaskIR &input) const {
     } else {
       switch (task.kind) {
         case SkTaskKind::NOTIFY:
-          SK_LOGI("add task notify, task index is %zu", i);
+          SK_LOGD("add task notify, task index is %zu", i);
           if (!DispatchEventTask(aicTask, aivTask, task, i, EventTaskType(task.kind))) {
             SK_LOGE("Build failed: notify dispatch failed at task index %zu", i);
             return {};
           }
           break;
         case SkTaskKind::WAIT:
-          SK_LOGI("add task wait, task index is %zu", i);
+          SK_LOGD("add task wait, task index is %zu", i);
           if (!DispatchEventTask(aicTask, aivTask, task, i, EventTaskType(task.kind))) {
             SK_LOGE("Build failed: wait dispatch failed at task index %zu", i);
             return {};
           }
           break;
         case SkTaskKind::RESET:
-          SK_LOGI("add task reset, task index is %zu", i);
+          SK_LOGD("add task reset, task index is %zu", i);
           if (!DispatchEventTask(aicTask, aivTask, task, i, EventTaskType(task.kind))) {
             SK_LOGE("Build failed: reset dispatch failed at task index %zu", i);
             return {};
@@ -1950,7 +1997,7 @@ SkBuildResult SkTaskBuilder::Build(const SkTaskIR &input) const {
     }
     if (preloadDistance > 0 && i + preloadDistance < input.tasks.size() &&
         input.tasks[i + preloadDistance].kind == SkTaskKind::KERNEL) {
-      SK_LOGI("add tasks preload, task index is %zu", i + preloadDistance);
+      SK_LOGD("add tasks preload, task index is %zu", i + preloadDistance);
       if (!DispatchFuncTask(aicTask, aivTask, input, context, i + preloadDistance, &dfxInfos[i + preloadDistance],
                             SkTaskType::TYPE_PRELOAD)) {
         SK_LOGE("Build failed: rolling preload dispatch failed at task index %zu", i + preloadDistance);

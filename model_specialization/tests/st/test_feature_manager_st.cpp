@@ -10,6 +10,7 @@
 #include "feature_manager.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -50,6 +51,20 @@ TEST_F(FeatureManagerSt, AutomaticAndExplicitJobsCanBeReinitialized) {
   options.jobs = 1;
   ASSERT_TRUE(manager.Init(&options));
   EXPECT_EQ(manager.Get<Feature::COMPILE_JOBS>(), 1U);
+}
+
+TEST_F(FeatureManagerSt, EarlyStartAndDebugScopesProduceKernelSpecificCandidates) {
+  const char *early[] = {".*"};
+  const char *debug[] = {"add.*"};
+  aclmdlRISpecSKFeature features[] = {{"DEBUG_SYNC_ALL", 1, debug}, {"EARLY_START", 1, early}};
+  options.enableSK = true;
+  options.specSKFeatureCount = std::size(features);
+  options.specSKFeatures = features;
+  ASSERT_TRUE(manager.Init(&options));
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("add_100000"), Arguments{"--enable-super-kernel"});
+  EXPECT_EQ(manager.Get<Feature::SK_COMPILE_OPTIONS>("relu_100000"),
+            (Arguments{"--enable-super-kernel", "-D__ASCENDC_SUPERKERNEL_EARLY_START_V3",
+                       "-D__ASCENDC_ENABLE_SET_NEXT_TASK_START", "-D__ASCENDC_ENABLE_WAIT_PRE_TASK_END"}));
 }
 
 TEST_F(FeatureManagerSt, PublicApiInitializesAndQueriesMultipleKernels) {

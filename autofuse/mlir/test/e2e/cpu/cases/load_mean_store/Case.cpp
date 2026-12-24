@@ -116,7 +116,7 @@ void CheckTemplatesAreDispatched(const std::string &kernel) {
 }  // namespace
 
 void CheckGeneratedKernel(const std::string &kernel) {
-#ifdef AF_REDUCE_PARTITION
+#if defined(AF_REDUCE_PARTITION) || defined(AF_MEAN_RCORE_TEST)
   EXPECT_NE(kernel.find("stage1_template"), std::string::npos);
 #endif
   EXPECT_NE(kernel.find(std::string(load_mean_store::kKernelName) + "_subgraph0_plan0"), std::string::npos);

@@ -12,7 +12,6 @@
 
 #include "dialect/AFIR/Analysis/ReducePlan.h"
 
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -23,9 +22,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
@@ -45,10 +42,11 @@ LogicalResult failWithReason(std::string *diagnostic, llvm::StringRef reason) {
 }
 
 // 被归约的维：destination 在这一维不前进（stride 0），而 input 前进。
-// 两侧都为 0 的维是广播维，不是归约维——`CalcReduceTmpSize` 的 `r_in_ub_exp`
-// 用的也是这条判据（`ascir/reg_func/reduce.cpp:66-70`）。
+// Physical accumulation excludes broadcast dimensions (both strides zero).
+// Mean denominator analysis additionally includes repeated broadcast dimensions.
 LogicalResult collectReducedAxes(TensorDescAttr input, TensorDescAttr destination,
-                                 llvm::SmallDenseSet<int64_t, 4> &reducedAxes, std::string *diagnostic) {
+                                 llvm::SmallDenseSet<int64_t, 4> &reducedAxes, std::string *diagnostic,
+                                 bool includeRepeatedBroadcasts = false) {
   ArrayRef<int64_t> axis = destination.getAxis();
   if (axis.empty() || input.getAxis() != axis) {
     return failWithReason(diagnostic, "input and destination do not agree on one non-empty axis list");
@@ -58,14 +56,22 @@ LogicalResult collectReducedAxes(TensorDescAttr input, TensorDescAttr destinatio
   if (inputStrides.size() != axis.size() || destinationStrides.size() != axis.size()) {
     return failWithReason(diagnostic, "stride list length does not match the axis list");
   }
+  auto repeats = input.getRepeats();
+  if (includeRepeatedBroadcasts && !repeats.empty() && repeats.size() != axis.size()) {
+    return failWithReason(diagnostic, "repeat list length does not match the axis list");
+  }
   for (auto [index, axisId] : llvm::enumerate(axis)) {
-    if (mlir::afir::isZeroExpr(destinationStrides[index]) && !mlir::afir::isZeroExpr(inputStrides[index])) {
+    // Legacy Mean includes zero-stride axes when their logical repeat is not 1.
+    // Missing optional repeats retain the stride-only descriptor convention.
+    const bool repeated =
+        includeRepeatedBroadcasts && !repeats.empty() && repeats[index].getValue().getValue().trim() != "1";
+    if (mlir::afir::isZeroExpr(destinationStrides[index]) &&
+        (!mlir::afir::isZeroExpr(inputStrides[index]) || repeated)) {
       reducedAxes.insert(axisId);
     }
   }
   if (reducedAxes.empty()) {
-    return failWithReason(diagnostic,
-                          "no axis is reduced: no axis has a zero destination stride and a non-zero input stride");
+    return failWithReason(diagnostic, "no axis is reduced: no zero destination stride with an active input dimension");
   }
   return success();
 }
@@ -313,7 +319,8 @@ FailureOr<LogicalReductionDomain> analyzeLogicalReductionDomain(Operation *op, s
   }
 
   llvm::SmallDenseSet<int64_t, 4> reducedAxes;
-  if (failed(collectReducedAxes(descs->input, descs->destination, reducedAxes, diagnostic))) {
+  if (failed(collectReducedAxes(descs->input, descs->destination, reducedAxes, diagnostic,
+                                /*includeRepeatedBroadcasts=*/true))) {
     return failure();
   }
 
@@ -355,164 +362,14 @@ FailureOr<LogicalReductionDomain> analyzeLogicalReductionDomain(Operation *op, s
   return domain;
 }
 
-namespace {
-
-bool isReduceOp(Operation *op) {
-  return isa_and_nonnull<SumOp, MaxOp, MinOp, MeanOp, ProdOp, AnyOp, AllOp>(op);
-}
-
-// 这个值是不是一块 GM workspace（跨阶段/跨 template 的载体）。是的话给出它的 buffer id：
-// 那是调度器的 tensor id，也是唯一跨 func 对得上的身份——两个阶段各自建自己的
-// `memref.alloc`，彼此之间没有 SSA 边。
-std::optional<int64_t> workspaceBufferId(Value value) {
-  auto alloc = value.getDefiningOp<memref::AllocOp>();
-  if (!alloc) {
-    return std::nullopt;
-  }
-  auto descriptor = alloc->getAttrOfType<BufferDescAttr>(kBufferDescAttrName);
-  if (!descriptor || descriptor.getSpace().getValue() != Space::GM) {
-    return std::nullopt;
-  }
-  int64_t bufferId = descriptor.getBufferId();
-  if (bufferId < 0) {
-    return std::nullopt;
-  }
-  return bufferId;
-}
-
-// 「写进某块 workspace 的东西里有没有经过归约」。只用于跨阶段那一侧，见下面
-// `reachesAPartialWorkspace` 的注释。
-//
-// `workspaceCarriesReduction` 是跨 func 的那一半：由下面的不动点算出，这里只查。memo 只在
-// 同一轮不动点内有效（表一变结论就可能变），所以由调用方按轮清空。
-bool touchesAReduction(Value value, const llvm::DenseMap<int64_t, bool> &workspaceCarriesReduction,
-                       llvm::DenseMap<Value, bool> &memo) {
-  if (auto cached = memo.find(value); cached != memo.end()) {
-    return cached->second;
-  }
-  // 先占位成「没有」：正常 IR 的生产者锥无环，占位只为坏图下不至于栈溢出。
-  memo[value] = false;
-  if (std::optional<int64_t> bufferId = workspaceBufferId(value)) {
-    auto found = workspaceCarriesReduction.find(*bufferId);
-    bool carries = found != workspaceCarriesReduction.end() && found->second;
-    memo[value] = carries;
-    return carries;
-  }
-  Operation *producer = value.getDefiningOp();
-  // 块参数即 kernel 入参。跨阶段的 partial 不从这里进来——它走的是上面那块 GM
-  // workspace；入参里与 workspace 有关的只有一个偏移标量。
-  if (!producer) {
-    return false;
-  }
-  if (isReduceOp(producer)) {
-    memo[value] = true;
-    return true;
-  }
-  bool touched = false;
-  for (Value operand : producer->getOperands()) {
-    if (touchesAReduction(operand, workspaceCarriesReduction, memo)) {
-      touched = true;
-      break;
-    }
-  }
-  memo[value] = touched;
-  return touched;
-}
-
-// 检查来源是否涉及携带归约产物的跨阶段 workspace，避免把 partial 数量当作 Mean 分母。
-// 同函数内的已完成归约可继续参与 Mean，不能仅凭祖先中存在 reduce 就拒绝。
-// 跨阶段暂不区分已完成结果与 partial，两者均保守地视为未证明完整归约域。
-bool reachesAPartialWorkspace(Value value, const llvm::DenseMap<int64_t, bool> &workspaceCarriesReduction,
-                              llvm::DenseMap<Value, bool> &memo) {
-  if (auto cached = memo.find(value); cached != memo.end()) {
-    return cached->second;
-  }
-  memo[value] = false;
-  if (std::optional<int64_t> bufferId = workspaceBufferId(value)) {
-    auto found = workspaceCarriesReduction.find(*bufferId);
-    bool carries = found != workspaceCarriesReduction.end() && found->second;
-    memo[value] = carries;
-    return carries;
-  }
-  Operation *producer = value.getDefiningOp();
-  if (!producer) {
-    return false;
-  }
-  bool reaches = false;
-  for (Value operand : producer->getOperands()) {
-    if (reachesAPartialWorkspace(operand, workspaceCarriesReduction, memo)) {
-      reaches = true;
-      break;
-    }
-  }
-  memo[value] = reaches;
-  return reaches;
-}
-
-// 在模块内迭代传播 workspace 的归约来源，覆盖跨阶段链。
-// 标记单调增长；未收敛则失败，不用不完整的结果标注归约域。
-FailureOr<llvm::DenseMap<int64_t, bool>> computeWorkspaceCarriesReduction(ModuleOp module) {
-  llvm::SmallDenseSet<int64_t, 4> workspaceIds;
-  module->walk([&](Operation *op) {
-    for (Value operand : op->getOperands()) {
-      if (std::optional<int64_t> bufferId = workspaceBufferId(operand)) {
-        workspaceIds.insert(*bufferId);
-      }
-    }
-  });
-
-  llvm::DenseMap<int64_t, bool> carries;
-  bool changed = true;
-  // N 个 workspace 最多生成生 N 轮标记变化，之后检查收敛。
-  for (size_t round = 0; round <= workspaceIds.size() + 1U; ++round) {
-    if (!changed) {
-      return carries;
-    }
-    changed = false;
-    llvm::DenseMap<Value, bool> memo;
-    module->walk([&](Operation *op) {
-      // 本算子的 workspace 操作数与其余操作数要分开看：往一块 workspace 里写的是「其余
-      // 操作数」的派生物。`afir.load %ws outs(%ub)` 反过来是读，其余操作数只有那块干净的
-      // UB destination，于是这里不会给它添任何标记——读的那一侧由查表得出。
-      llvm::SmallVector<int64_t, 2> written;
-      bool sourceTouched = false;
-      for (Value operand : op->getOperands()) {
-        if (std::optional<int64_t> bufferId = workspaceBufferId(operand)) {
-          written.push_back(*bufferId);
-          continue;
-        }
-        sourceTouched = sourceTouched || touchesAReduction(operand, carries, memo);
-      }
-      if (!sourceTouched || written.empty()) {
-        return;
-      }
-      for (int64_t bufferId : written) {
-        bool &entry = carries[bufferId];
-        if (!entry) {
-          entry = true;
-          changed = true;
-        }
-      }
-    });
-  }
-  return failure();
-}
-
-}  // namespace
-
+// Match legacy: the scheduled Mean owns its denominator. A split Mean is
+// scaled in phase 1 and the scheduler emits Sum in phase 2; producer kinds and
+// workspace identities do not change the current Mean's original axes.
 void annotateReductionDomains(ModuleOp module) {
   if (!module) {
     return;
   }
-  FailureOr<llvm::DenseMap<int64_t, bool>> carries = computeWorkspaceCarriesReduction(module);
-  if (failed(carries)) {
-    return;
-  }
-  llvm::DenseMap<Value, bool> memo;
   module->walk([&](MeanOp mean) {
-    if (reachesAPartialWorkspace(mean.getInput(), *carries, memo)) {
-      return;
-    }
     FailureOr<LogicalReductionDomain> domain = analyzeLogicalReductionDomain(mean);
     if (failed(domain)) {
       return;
@@ -532,8 +389,7 @@ FailureOr<LogicalReductionDomain> getProvenReductionDomain(Operation *op, std::s
   auto carried = op->getAttrOfType<ReductionDomainAttr>(kReductionDomainAttrName);
   if (!carried) {
     return failWithReason(diagnostic,
-                          "the input is not proven to carry the full logical reduction domain: no "
-                          "'afir.reduction_domain' was attached where the provenance was still visible");
+                          "no 'afir.reduction_domain' was captured from the scheduled Mean axes before lowering");
   }
   LogicalReductionDomain domain;
   domain.originalAxes.assign(carried.getAxes().begin(), carried.getAxes().end());

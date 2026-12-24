@@ -126,7 +126,7 @@ class SuperKernelFeatureManager:
                 LogUtil.print_compile_log(
                     "Super Kernel Feature Manager",
                     f"{feature_name} is not supported in ascendc compile, please upgrade the CANN version",
-                    AscendCLogLevel.LOG_INFO,
+                    AscendCLogLevel.LOG_WARNING,
                 )
             else:
                 feature_instance = self._support_features_instances[feature_name]
@@ -189,7 +189,7 @@ class SuperKernelFeatureManager:
                 "Super Kernel Feature Manager",
                 f"{feature_name} is not supported in ascendc compile, \
                     please upgrade the related software version, i.e. cann, opp, graph-autofusion.",
-                AscendCLogLevel.LOG_INFO,
+                AscendCLogLevel.LOG_WARNING,
             )
             return
         if self.check_feature_valid(feature_name, feature_value):
@@ -201,7 +201,7 @@ class SuperKernelFeatureManager:
                 currently supported version is {self._available_feature_version_map[feature_name]}, \
                 please upgrade the related software version, \
                 i.e. cann, opp, graph-autofusion.",
-                AscendCLogLevel.LOG_INFO,
+                AscendCLogLevel.LOG_WARNING,
             )
 
     def get_feature_value(self, feature_name: str) -> any:
@@ -213,7 +213,7 @@ class SuperKernelFeatureManager:
                 "Super Kernel Feature Manager",
                 f"{feature_name} is not supported in ascendc compile, \
                     please upgrade the related software version, i.e. cann, opp, graph-autofusion.",
-                AscendCLogLevel.LOG_INFO,
+                AscendCLogLevel.LOG_WARNING,
             )
             return None
         return self._enable_features_base[feature_name]

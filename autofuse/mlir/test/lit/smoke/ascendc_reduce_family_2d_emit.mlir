@@ -29,8 +29,33 @@ func.func @reduce_max_2d(%dst: !ascendc.local_tensor<4x1xf32>, %src: !ascendc.lo
 }
 
 // CHECK-LABEL: reduce_max_2d
-// CHECK: uint32_t {{[a-zA-Z0-9_]+}}_reduce_shape[] = {static_cast<uint32_t>({{[a-zA-Z0-9_]+}}), static_cast<uint32_t>({{[a-zA-Z0-9_]+}})};
+// CHECK: uint32_t tmp_reduce_shape[] = {static_cast<uint32_t>({{[a-zA-Z0-9_]+}}), static_cast<uint32_t>({{[a-zA-Z0-9_]+}})};
 // CHECK: ReduceMax<float, AscendC::Pattern::Reduce::AR, false>
+
+// -----
+
+// Reusing the destination must not redeclare its shape in the enclosing scope.
+// Each call must also retain its own input extents.
+func.func @reduce_reused_destination(%dst: !ascendc.local_tensor<4x1xf32>,
+    %src: !ascendc.local_tensor<4x8xf32>, %tmp: !ascendc.local_tensor<?xui8>,
+    %a: i32, %r: i32, %otherR: i32) {
+  ascendc.reduce_max_2d_l2 %dst, %src, %tmp, %a, %r {layout = 0 : i32, srcInnerPad = true}
+      : !ascendc.local_tensor<4x1xf32>, !ascendc.local_tensor<4x8xf32>, !ascendc.local_tensor<?xui8>, i32, i32
+  ascendc.reduce_sum_2d_l2 %dst, %src, %tmp, %a, %otherR {layout = 0 : i32, srcInnerPad = true}
+      : !ascendc.local_tensor<4x1xf32>, !ascendc.local_tensor<4x8xf32>, !ascendc.local_tensor<?xui8>, i32, i32
+  return
+}
+
+// CHECK-LABEL: void reduce_reused_destination(
+// CHECK-SAME: int32_t [[A:[a-zA-Z0-9_]+]], int32_t [[R:[a-zA-Z0-9_]+]], int32_t [[OTHER_R:[a-zA-Z0-9_]+]]) {
+// CHECK-NEXT: {{^ *}}{
+// CHECK-NEXT: uint32_t tmp_reduce_shape[] = {static_cast<uint32_t>([[A]]), static_cast<uint32_t>([[R]])};
+// CHECK-NEXT: AscendC::ReduceMax<float, AscendC::Pattern::Reduce::AR, false>({{.*}}, tmp_reduce_shape, true);
+// CHECK-NEXT: {{^ *}}};
+// CHECK-NEXT: {{^ *}}{
+// CHECK-NEXT: uint32_t tmp_reduce_shape[] = {static_cast<uint32_t>([[A]]), static_cast<uint32_t>([[OTHER_R]])};
+// CHECK-NEXT: AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, false>({{.*}}, tmp_reduce_shape, true);
+// CHECK-NEXT: {{^ *}}};
 
 // -----
 

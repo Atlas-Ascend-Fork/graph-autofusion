@@ -194,7 +194,7 @@ If independent reproducibility is required for promotion, record it separately o
 repeat the instrumented candidate profile; never merge that audit into mapping errors.
 
 When optional child-scheduling diagnosis is requested, reject that diagnosis if
-`super_kernel.log` reports `buffer is full, stop dump the time of nodes`; the incomplete
+`super_kernel.log` reports `buffer is full`; the incomplete
 lane set cannot prove Cube/Vector or DCCI behavior. This does not invalidate an exact
 projected baseline mapping or its interval classification.
 

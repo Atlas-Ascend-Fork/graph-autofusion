@@ -2349,7 +2349,7 @@ OwningOpRef<ModuleOp> BuildAfirModule(MLIRContext &context, const PlanInfo &sour
     }
   }
 
-  // 全部 template 建完后追踪跨 stage 归约来源；需早于内存分配改写 SSA 关系。
+  // Capture Mean denominators from original axes before buffer materialization.
   afir::annotateReductionDomains(*module);
 
   if (failed(verify(*module))) {

@@ -145,7 +145,7 @@ bool SuperKernelGraph::ExpandUpdateNodes(std::vector<SuperKernelBaseNode *> &cus
   for (auto *node : customNodes) {
     if (node != nullptr && needUpdateNodes.find(node) == needUpdateNodes.end()) {
       needUpdateNodes.insert(node);
-      SK_LOGI("Insert into sk graph needUpdateNodes, node info: %s", node->Format().c_str());
+      SK_LOGD("Insert into sk graph needUpdateNodes, node info: %s", node->Format().c_str());
     }
   }
   return true;
@@ -417,7 +417,7 @@ void SuperKernelGraph::BuildEventNodeAssociations() {
         std::vector<uint64_t> waitNodeIds(eventInfo.waitNodeIdList.begin(), eventInfo.waitNodeIdList.end());
         notifyNode->SetCorrespondingWaitNodeIds(waitNodeIds);
 
-        SK_LOGI("notify node %lu has %zu wait nodes", eventInfo.notifyNodeId, waitNodeIds.size());
+        SK_LOGD("notify node %lu has %zu wait nodes", eventInfo.notifyNodeId, waitNodeIds.size());
 
         // Set corresponding notify node ID for each wait node
         for (uint64_t waitNodeId : waitNodeIds) {
@@ -434,7 +434,7 @@ void SuperKernelGraph::BuildEventNodeAssociations() {
       auto *notifyNode = GetNodeById(eventInfo.notifyNodeId);
       if (notifyNode != nullptr && notifyNode->GetNodeType() == SkNodeType::NODE_NOTIFY) {
         notifyNode->SetCorrespondingWaitNodeIds({});
-        SK_LOGI("Event 0x%lx: notify node %lu has no wait node in modelRI, keep current fusible state", eventId,
+        SK_LOGD("Event 0x%lx: notify node %lu has no wait node in modelRI, keep current fusible state", eventId,
                 eventInfo.notifyNodeId);
       } else {
         SK_LOGE("Event 0x%lx: orphan notify node %lu is invalid or not a notify node", eventId, eventInfo.notifyNodeId);
@@ -495,11 +495,11 @@ bool SuperKernelGraph::ProcessMemoryWriteNodes(const uint64_t eventId, const Mem
   bool waitFusible = false;
   // check notify size and apply corresponding bypass policy
   if (notifyIdVec.size() > 1) {
-    SK_LOGE("there exist multiple memory write nodes which are notify, it is illegal, eventId: 0x%lx", eventId);
+    SK_LOGE("Too many memory-write notify nodes for event 0x%lx, count=%zu, maxCount=1", eventId, notifyIdVec.size());
     return false;
   } else if (notifyIdVec.size() == 1) {
     auto *writeNode = GetNodeById(notifyIdVec[0]);
-    SK_LOGD("there exists only one memory write node which is notify, it may cause dead lock, details=%s",
+    SK_LOGD("A single memory-write node acts as the notify node, which may cause a deadlock. Details=%s",
             writeNode->Format().c_str());
     writeNode->SetNodeType(SkNodeType::NODE_NOTIFY);
     writeNode->SetIsFusible(enablePairedWaitBypass);
@@ -560,7 +560,7 @@ bool SuperKernelGraph::PostProcessMemoryNode() {
     if (memoryInfo.writeNodeIdList.empty() && !memoryInfo.waitNodeIdList.empty()) {
       // No memory write exists, meaning the memory write is outside modelRI.
       if (enableUnpairedWaitBypass) {
-        SK_LOGI(
+        SK_LOGD(
             "value_breaker_bypass=0x%x enables 0b10 unpaired wait bypass, "
             "mark wait event 0x%lx as fusible",
             valueBreakerBypass, eventId);
@@ -835,7 +835,7 @@ bool SuperKernelGraph::UpdateNodeScopeBitFlags() {
               to_string(node->GetNodeType()), BitsetToString(node->GetScopeBitFlags()).c_str(), node->IsFusible(),
               scopeStack.size());
     }
-    SK_LOGI("Processed node %s: type=%s, scopeFlags=%s, isFusible=%d, stackSize=%zu", node->Format().c_str(),
+    SK_LOGD("Processed node %s: type=%s, scopeFlags=%s, isFusible=%d, stackSize=%zu", node->Format().c_str(),
             to_string(node->GetNodeType()), BitsetToString(node->GetScopeBitFlags()).c_str(), node->IsFusible(),
             scopeStack.size());
   }
@@ -1115,7 +1115,7 @@ bool SuperKernelGraph::InitStreamsFromModelRI(std::vector<uint32_t> &streamTaskN
       return false;
     }
     if (taskNum == 0) {
-      SK_LOGI("No tasks found in stream %u, skip this stream", streamIdx);
+      SK_LOGD("No tasks found in stream %u, skip this stream", streamIdx);
       continue;
     }
     validStreams.emplace_back(modelStreams[streamIdx]);
@@ -1156,7 +1156,7 @@ bool SuperKernelGraph::ProcessAllStreamsAndTasks(const std::vector<uint32_t> &st
       SK_LOGE("Failed to get tasks in stream %u, ret=%d", streamIdx, ret);
       return false;
     }
-    SK_LOGI("Stream %u has %u tasks", streamIdx, taskNum);
+    SK_LOGD("Stream %u has %u tasks", streamIdx, taskNum);
 
     uint64_t preNodeId = INVALID_TASK_ID;
     for (uint32_t taskIdx = 0; taskIdx < taskNum; ++taskIdx) {
@@ -1254,7 +1254,7 @@ void SuperKernelGraph::RegisterFusibleScope(const std::unique_ptr<SuperKernelBas
       uint32_t scopeIdx = static_cast<uint32_t>(scopeNameToIdx.size());
       scopeNameToIdx[scopeName] = scopeIdx;
       scopeIdxToName[scopeIdx] = scopeName;
-      SK_LOGI("Registered fusible scope '%s' with index %u", scopeName.c_str(), scopeIdx);
+      SK_LOGD("Registered fusible scope '%s' with index %u", scopeName.c_str(), scopeIdx);
     }
   }
 }

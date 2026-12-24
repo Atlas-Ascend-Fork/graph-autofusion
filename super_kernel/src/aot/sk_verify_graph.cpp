@@ -45,24 +45,28 @@ bool IsDynamicScopeVerifyNode(const aclskScopeVerifyNodeInfo &node) {
 
 bool ValidateScopeVerifyNode(const aclskScopeVerifyNodeInfo &node) {
   if (node.taskId < 0) {
-    SK_DLOGE("aclskScopeVerify invalid taskId: %ld", node.taskId);
+    SK_DLOGE("aclskScopeVerify invalid taskId: %ld, expected taskId >= 0", node.taskId);
     return false;
   }
   if (node.streamId < 0 || node.streamId > std::numeric_limits<int32_t>::max()) {
-    SK_DLOGE("aclskScopeVerify invalid streamId: %ld, taskId=%ld", node.streamId, node.taskId);
+    SK_DLOGE("aclskScopeVerify invalid streamId: %ld, taskId=%ld, expected streamId in [0, %d]", node.streamId,
+             node.taskId, std::numeric_limits<int32_t>::max());
     return false;
   }
   if (!IsValidScopeVerifyNodeType(node.taskType)) {
-    SK_DLOGE("aclskScopeVerify invalid taskType: %d, taskId=%ld", static_cast<int32_t>(node.taskType), node.taskId);
+    SK_DLOGE("aclskScopeVerify invalid taskType: %d, taskId=%ld, expected WAIT, NOTIFY or COMPUTE",
+             static_cast<int32_t>(node.taskType), node.taskId);
     return false;
   }
   if ((node.taskType == ACLSK_SCOPE_VERIFY_NODE_WAIT || node.taskType == ACLSK_SCOPE_VERIFY_NODE_NOTIFY) &&
       node.eventId < 0) {
-    SK_DLOGE("aclskScopeVerify invalid eventId: %ld, taskId=%ld", node.eventId, node.taskId);
+    SK_DLOGE("aclskScopeVerify invalid eventId: %ld, taskId=%ld, expected eventId >= 0 for WAIT/NOTIFY", node.eventId,
+             node.taskId);
     return false;
   }
   if (IsScopeVerifyAiCoreOp(node) && !IsValidScopeVerifyKernelType(node.kernelType)) {
-    SK_DLOGE("aclskScopeVerify invalid kernelType: %d, taskId=%ld", static_cast<int32_t>(node.kernelType), node.taskId);
+    SK_DLOGE("aclskScopeVerify invalid kernelType: %d, taskId=%ld, expected CUBE, VECTOR or MIX",
+             static_cast<int32_t>(node.kernelType), node.taskId);
     return false;
   }
   if (node.extendType != 0 || node.extendInfo != nullptr) {
@@ -76,8 +80,8 @@ bool ValidateScopeVerifyNode(const aclskScopeVerifyNodeInfo &node) {
       return false;
     }
     if (node.coreLimit[0] < 0 || node.coreLimit[1] < 0) {
-      SK_DLOGE("aclskScopeVerify invalid dynamic coreLimit={%d,%d}, taskId=%ld", node.coreLimit[0], node.coreLimit[1],
-               node.taskId);
+      SK_DLOGE("aclskScopeVerify invalid dynamic coreLimit={%d,%d}, taskId=%ld, expected both core limits >= 0",
+               node.coreLimit[0], node.coreLimit[1], node.taskId);
       return false;
     }
   }
@@ -131,8 +135,10 @@ bool FillScopeVerifyKernelInfos(const aclskScopeVerifyNodeInfo &verifyNode, Kern
       } else if (cubeRatio == 1 && vecRatio == 2) {
         kernelInfos.kernelType = SkKernelType::MIX_AIC_1_2;
       } else {
-        SK_DLOGE("aclskScopeVerify invalid MIX taskRatio, taskId=%ld, ratio={%u,%u}", verifyNode.taskId, cubeRatio,
-                 vecRatio);
+        SK_DLOGE(
+            "aclskScopeVerify invalid MIX taskRatio, taskId=%ld, ratio={%u,%u}, "
+            "expected {0,1}, {1,0}, {1,1} or {1,2}",
+            verifyNode.taskId, cubeRatio, vecRatio);
         return false;
       }
       kernelInfos.cubeNum = verifyNode.numBlocks * cubeRatio;

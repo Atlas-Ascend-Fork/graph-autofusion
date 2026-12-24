@@ -364,6 +364,7 @@ class InitialScopeSplitPass : public ScopeSplitPass {
 
   // ============ Node Processing ============
   void InitNodeHeap();
+  bool MatchesCurrentScope(const SuperKernelBaseNode &node, uint32_t streamIdx) const;
   void TryAddNodeToHeap(uint32_t streamIdx);
   void HandleWaitNode(SuperKernelBaseNode *waitNode, uint32_t streamIdx);
   void ProcessNotifyNode(SuperKernelBaseNode *notifyNode);

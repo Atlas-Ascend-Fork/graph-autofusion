@@ -577,7 +577,8 @@ FailureOr<VectorWindow> prepareVectorWindow(afir::VectorFuncOp op, OpBuilder &bu
     elementwise::ElementwiseLocalView view;
     auto compatible = elementwise::prepareElementwiseLocalView(op, {}, true, view);
     if (compatible != elementwise::LocalViewCompatibility::Compatible) {
-      compatible = elementwise::prepareElementwiseLocalView(op, {}, true, view, false, true);
+      compatible =
+          elementwise::prepareElementwiseLocalView(op, {}, true, view, elementwise::StridedElementPolicy::Reject, true);
     }
     if (compatible != elementwise::LocalViewCompatibility::Compatible) {
       return afir::emitCapabilityShortfall(loc) << "UnsupportedOperation: incompatible vector function local views";

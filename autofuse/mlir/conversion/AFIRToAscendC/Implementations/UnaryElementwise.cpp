@@ -193,8 +193,12 @@ class UnaryElementwiseCapabilityProvider final : public ascend::instruction::Cap
       return CapabilitySupport::unsupported(CapabilityReason::MissingInformation);
     }
     bool wholeTensor = true;
-    const elementwise::LocalViewCompatibility compatibility = elementwise::checkElementwiseLocalViews(
-        operation, &wholeTensor, mapping_->resultElementType == ResultElementRule::CastPair);
+    // 只有 `CastPair` 那一档（`afir.cast`）无条件放开 strided 视图，其余拒收。
+    const auto stridedElements = mapping_->resultElementType == ResultElementRule::CastPair
+                                     ? elementwise::StridedElementPolicy::Allow
+                                     : elementwise::StridedElementPolicy::Reject;
+    const elementwise::LocalViewCompatibility compatibility =
+        elementwise::checkElementwiseLocalViews(operation, &wholeTensor, stridedElements);
     if (compatibility == elementwise::LocalViewCompatibility::UnsupportedShape) {
       return CapabilitySupport::unsupported(CapabilityReason::UnsupportedShape);
     }

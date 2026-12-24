@@ -14,18 +14,14 @@ add_executable(model_specialization_stest
     ${CMAKE_CURRENT_SOURCE_DIR}/test_feature_manager_st.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/feature_manager.cpp
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src/kernel_compile_features.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common/pattern_common.cpp
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/sk_log.cpp
+    ${GRAPH_AUTOFUSION_ROOT_DIR}/common/string_pattern.cpp
 )
 add_dependencies(model_specialization_stest model_specialization)
 
 target_include_directories(model_specialization_stest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/include/model_specialization
     ${GRAPH_AUTOFUSION_ROOT_DIR}/model_specialization/src
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot/common
-    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/include/super_kernel
 )
 
 target_compile_options(model_specialization_stest PRIVATE

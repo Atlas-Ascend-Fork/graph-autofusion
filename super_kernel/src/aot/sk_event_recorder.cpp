@@ -50,10 +50,10 @@ static int32_t AscendProfilingCallBack(uint32_t type, void *data, uint32_t len) 
   (void)data;
   (void)len;
 
-  SK_LOGI("[sk time profiling] AscendProfilingCallBack triggered, type=%u\n", type);
+  SK_LOGI("[sk time profiling] AscendProfilingCallBack triggered, type=%u", type);
 
   uint32_t val = g_profSignal.fetch_add(1, std::memory_order_relaxed) + 1;
-  SK_LOGI("[sk time profiling] Prof signal updated to %u (even=%d)\n", val, (val % 2 == 0 && val != 0));
+  SK_LOGI("[sk time profiling] Prof signal updated to %u (even=%d)", val, (val % 2 == 0 && val != 0));
 
   return 0;
 }
@@ -85,7 +85,7 @@ bool SetupProfilingRuntime(const std::vector<SuperKernelBaseNode *> &taskNodes, 
   if (recorder.IsEnabled()) {
     const aclError ret = aclrtGetDevice(&deviceId);
     if (ret != ACL_SUCCESS) {
-      SK_LOGE("[sk time profiling] Failed to get device id, ret=%d\n", ret);
+      SK_LOGE("[sk time profiling] Failed to get device id, ret=%d", ret);
       return false;
     }
   }
@@ -102,7 +102,7 @@ bool SetupProfilingRuntime(const std::vector<SuperKernelBaseNode *> &taskNodes, 
 
   launchInfo.modelIdIndex = SkEventRecorder::Instance().RegisterModelId(modelId);
   launchInfo.skId = static_cast<uint32_t>(scopeInfo.GetScopeId());
-  SK_LOGI("[sk time profiling] Event recording %s, gm_addr=%p, modelId=%s, skId=%u\n",
+  SK_LOGI("[sk time profiling] Event recording %s, gm_addr=%p, modelId=%s, skId=%u",
           profilingEnabled ? "enabled" : "disabled", launchInfo.eventGmAddr, modelId.c_str(), launchInfo.skId);
   // 更新 devArgs 中的事件配置（通过 profilingEnabled 控制 enabled 值，防止kernel侧往错误的地址写入）
   if (launchInfo.devArgs.Get() != nullptr && launchInfo.devArgs.Get()->skHeader.eventConfigOffset != 0) {
@@ -115,7 +115,7 @@ bool SetupProfilingRuntime(const std::vector<SuperKernelBaseNode *> &taskNodes, 
     eventConfig->enabled = profilingEnabled ? 1 : 0;
     eventConfig->coreSize = SkEventRecorder::Instance().GetCoreSize();
   }
-  SK_LOGI("[sk time profiling] Event recording %s, gm_addr=%p, modelId=%lu, skId=%u\n",
+  SK_LOGI("[sk time profiling] Event recording %s, gm_addr=%p, modelId=%lu, skId=%u",
           profilingEnabled ? "enabled" : "disabled", launchInfo.eventGmAddr, launchInfo.modelIdIndex, launchInfo.skId);
   // 建立 modelId -> skId -> nodeId -> (nodeName, numBlocks) 映射
   for (size_t nodeId = 0; nodeId < taskNodes.size(); ++nodeId) {
@@ -259,8 +259,9 @@ bool SkEventRecorder::ParseEnvAndSetSize() {
   }
   if (val > 1024) {  // 超过 1MB 的 coreSize 没必要，提示用户不需要这么大
     SK_LOGW(
-        "[sk time profiling] It is not recommended to set ASCEND_PROF_SK_ON above 1024; allocating excessive profiling "
-        "buffer may be unnecessary.\n");
+        "[sk time profiling] It is not recommended to set ASCEND_PROF_SK_ON above 1024 KB per core; allocating "
+        "excessive profiling "
+        "buffer may be unnecessary.");
   }
 
   // 向上取整到 64KB 的倍数（输入单位为 KB，对齐到 64）
@@ -269,7 +270,7 @@ bool SkEventRecorder::ParseEnvAndSetSize() {
   totalSize_ = GetSkRuntimeConfig().eventCoreNum * coreSize_;
 
   SK_LOGI(
-      "[sk time profiling] ASCEND_PROF_SK_ON=%s, coreSize=%u KB (aligned), totalSize=%u MB for each device profiling\n",
+      "[sk time profiling] ASCEND_PROF_SK_ON=%s, coreSize=%u KB (aligned), totalSize=%u MB for each device profiling",
       env, coreSizeKB, totalSize_ / (1024U * 1024U));
   return true;
 }
@@ -283,8 +284,8 @@ aclError SkEventRecorder::GetGmAddrForDevice(uint32_t deviceId, void *&gmAddr) {
     return error_.load();
   }
   if (deviceId >= SK_EVENT_MAX_DEVICE_NUM) {
-    SK_LOGE("[sk time profiling] deviceId %u is out of range [0, %u)\n", deviceId, SK_EVENT_MAX_DEVICE_NUM);
-    SK_LOGD("[sk time profiling] End get device gm addr on device: %u\n", deviceId);
+    SK_LOGE("[sk time profiling] deviceId %u is out of range [0, %u)", deviceId, SK_EVENT_MAX_DEVICE_NUM);
+    SK_LOGD("[sk time profiling] End get device gm addr on device: %u", deviceId);
     return ACL_ERROR_INVALID_PARAM;
   }
   if (deviceId != static_cast<uint32_t>(dumpDeviceId)) {
@@ -307,8 +308,8 @@ aclError SkEventRecorder::GetGmAddrForDevice(uint32_t deviceId, void *&gmAddr) {
     return error_.load();
   }
   if (ctx->active.load() || ctx->gmAddr != nullptr) {
-    SK_LOGI("[sk time profiling] Device gm addr already exists for device %u, addr: %p\n", deviceId, ctx->gmAddr.get());
-    SK_LOGI("[sk time profiling] End get device gm addr on device: %u, addr: %p\n", deviceId, ctx->gmAddr.get());
+    SK_LOGI("[sk time profiling] Device gm addr already exists for device %u, addr: %p", deviceId, ctx->gmAddr.get());
+    SK_LOGI("[sk time profiling] End get device gm addr on device: %u, addr: %p", deviceId, ctx->gmAddr.get());
     gmAddr = ctx->gmAddr.get();
     return ACL_SUCCESS;
   } else {
@@ -316,8 +317,8 @@ aclError SkEventRecorder::GetGmAddrForDevice(uint32_t deviceId, void *&gmAddr) {
     // 创建上下文
     ctx = CreateDeviceCtx(deviceId);
     if (ctx == nullptr) {
-      SK_LOGE("[sk time profiling] Failed to create device ctx for device %u\n", deviceId);
-      SK_LOGD("[sk time profiling] End get device gm addr on device: %u\n", deviceId);
+      SK_LOGE("[sk time profiling] Failed to create device ctx for device %u", deviceId);
+      SK_LOGD("[sk time profiling] End get device gm addr on device: %u", deviceId);
       // 上下文尚未发布给后台线程或设备任务，可以清理本次创建的资源。
       deviceCtxs.outputFp.Close();
       deviceCtxs.hostBuf.reset();
@@ -328,8 +329,8 @@ aclError SkEventRecorder::GetGmAddrForDevice(uint32_t deviceId, void *&gmAddr) {
       SkProfilingShutdown();
       return error_.load();
     }
-    SK_LOGI("[sk time profiling] Device gm addr created for device: %u, addr: %p\n", deviceId, ctx->gmAddr.get());
-    SK_LOGI("[sk time profiling] End get device gm addr on device: %u\n", deviceId);
+    SK_LOGI("[sk time profiling] Device gm addr created for device: %u, addr: %p", deviceId, ctx->gmAddr.get());
+    SK_LOGI("[sk time profiling] End get device gm addr on device: %u", deviceId);
   }
 
   const aclError ret = error_.load();
@@ -342,8 +343,8 @@ aclError SkEventRecorder::GetGmAddrForDevice(uint32_t deviceId, void *&gmAddr) {
 bool SkEventRecorder::InitDeviceOutputFile(SkEventDeviceCtx *ctx, uint32_t deviceId) {
   const std::string filename = GetProfilingFilePath(ctx->outputDir, deviceId);
   if (filename.size() >= SPRINT_LEN_BUFFER) {
-    SK_LOGE("[sk time profiling] Output filename too long for device %u, length=%zu, max=%u\n", deviceId,
-            filename.size(), SPRINT_LEN_BUFFER - 1);
+    SK_LOGE("[sk time profiling] Output filename too long for device %u, length=%zu, max=%u", deviceId, filename.size(),
+            SPRINT_LEN_BUFFER - 1);
     ReportError(ACL_ERROR_FAILURE);
     return false;
   }
@@ -357,7 +358,7 @@ bool SkEventRecorder::InitDeviceOutputFile(SkEventDeviceCtx *ctx, uint32_t devic
   const char *jsonStart = "[{}]";
   size_t written = fwrite(jsonStart, 1, strlen(jsonStart), ctx->outputFp.Get());
   if (written != strlen(jsonStart)) {
-    SK_LOGE("[sk time profiling] Failed to write JSON start to file: %s, written=%zu, expected=%zu\n", filename.c_str(),
+    SK_LOGE("[sk time profiling] Failed to write JSON start to file: %s, written=%zu, expected=%zu", filename.c_str(),
             written, strlen(jsonStart));
     ReportError(ACL_ERROR_FAILURE);
     return false;
@@ -373,7 +374,7 @@ SkEventDeviceCtx *SkEventRecorder::CreateDeviceCtx(uint32_t deviceId) {
   // 1. 初始化输出目录：创建 sk_meta/<pid> 文件夹
   ctx->outputDir = CreateOutputDir();
   if (ctx->outputDir.empty()) {
-    SK_LOGE("[sk time profiling] Failed to create output directory for device %u\n", deviceId);
+    SK_LOGE("[sk time profiling] Failed to create output directory for device %u", deviceId);
     ReportError(ACL_ERROR_FAILURE);
     return nullptr;
   }
@@ -611,8 +612,10 @@ bool SkEventRecorder::WriteNodeEventToJson(SkEventDeviceCtx *ctx, const SkKernel
                          timestamps.str().c_str(), escapedModelId.c_str(), record->skId, record->nodeId);
 
     if (len < 0 || !timestamps.good()) {
-      SK_LOGE("[sk time profiling] snprintf_s failed for JSON line, modelId=%s, skId=%u, nodeId=%u\n", modelId.c_str(),
-              record->skId, record->nodeId);
+      SK_LOGE(
+          "[sk time profiling] Failed to format JSON line: len=%d, expected 1..%zu bytes, "
+          "timestampsValid=%d, modelId=%s, skId=%u, nodeId=%u",
+          len, sizeof(jsonLine) - 1, timestamps.good(), modelId.c_str(), record->skId, record->nodeId);
       ctx->outputFp.Close();
       ReportError(ACL_ERROR_FAILURE);
       return false;
@@ -626,8 +629,10 @@ bool SkEventRecorder::WriteNodeEventToJson(SkEventDeviceCtx *ctx, const SkKernel
         return false;
       }
     } else {
-      SK_LOGW("[sk time profiling] JSON line too long or truncated, modelId=%s, skId=%u, nodeName=%s,len=%d\n",
-              modelId.c_str(), record->skId, nodeInfo.nodeName.c_str(), len);
+      SK_LOGW(
+          "[sk time profiling] Invalid profiling JSON line length: len=%d, expected 1..%zu bytes, "
+          "modelId=%s, skId=%u, nodeName=%s",
+          len, sizeof(jsonLine) - 1, modelId.c_str(), record->skId, nodeInfo.nodeName.c_str());
     }
   } else {
     SK_LOGW(
@@ -696,8 +701,10 @@ bool SkEventRecorder::WriteSkEventToJson(SkEventDeviceCtx *ctx, const SkKernelEv
         return false;
       }
     } else {
-      SK_LOGW("[sk time profiling] sk event JSON line too long or truncated, modelId=%s, skId=%u, len=%d\n",
-              modelId.c_str(), record->skId, len);
+      SK_LOGW(
+          "[sk time profiling] SK event JSON line length out of range, modelId=%s, skId=%u, "
+          "len=%d, expected 1..%zu bytes",
+          modelId.c_str(), record->skId, len, sizeof(jsonLine) - 1);
     }
   } else {
     SK_LOGW("[sk time profiling] Invalid event record with endTime <= startTime, modelId=%s, skId=%u, skName=%s\n",
@@ -769,15 +776,16 @@ void SkEventRecorder::DumpDeviceData(SkEventDeviceCtx *ctx) {
     ctx->lastOffset[core] = lastOff;
     if (lastOff + sizeof(SkKernelEventRecord) > coreSize_) {
       // 缓冲区已满，后续不再打印
-      SK_LOGW(
-          "[sk time profiling]  device %u core %u buffer is full, stop dump the time of nodes on device %u core %u\n",
-          ctx->deviceId, core, ctx->deviceId, core);
+      SK_LOGW("[sk time profiling] Device %u core %u buffer is full. Stopping node timing dump for this core.",
+              ctx->deviceId, core);
     }
   }
 
   if (hasNewData && ctx->outputFp.IsValid()) {
     if (fflush(ctx->outputFp.Get()) != 0) {
-      SK_LOGE("[sk time profiling] Failed to flush profiling output, errno=%d", errno);
+      const int flushErrno = errno;
+      SK_LOGE("[sk time profiling] Failed to flush profiling output file %s, errno=%d",
+              GetProfilingFilePath(ctx->outputDir, ctx->deviceId).c_str(), flushErrno);
       ReportError(ACL_ERROR_FAILURE);
     }
   }

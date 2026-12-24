@@ -406,11 +406,12 @@ def ReductionDomainAttr : AFIR_Attr<"ReductionDomain", "reduction_domain"> {
   let summary = "The full logical reduction domain this operation's input stands for";
   let description = [{
     标记单个归约算子输入所代表的完整逻辑归约域，当前用于 `afir.mean` 的分母计算。
-    bridge 在内存物化前追踪输入来源并写入；下降侧不能仅凭阶段内的 Original 轴
-    推断该域，因为跨阶段生成的轴可能只表示 partial 数量。
+    bridge 按 legacy Mean 规则从输入/输出 strides 和输入 repeats 识别归约维，
+    沿 from 链追溯并去重 Original 轴，在内存物化前写入。不检查 workspace
+    生产者或阶段完成身份；分阶段 Mean 由调度器保证第一阶段缩放、第二阶段求和。
 
     `axes` 为 Original 轴 ID，`sizes` 为一一对应的尺寸表达式，其乘积为分母 `N`。
-    属性缺席表示归约域尚未证明，消费侧必须拒绝。
+    属性缺席表示尚未捕获分母，消费侧必须拒绝。
   }];
 
   let parameters = (ins

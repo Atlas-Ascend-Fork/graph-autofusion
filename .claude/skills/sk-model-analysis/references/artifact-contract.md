@@ -12,6 +12,8 @@
 
 JSON 模式只读 JSON，Log 模式只读日志。Both 独立提取后比较；日志独有信息可以按可信身份关联。不同实例不得只按 nodeId 合并。
 
+采集节点库分析所需的日志时，优先保留 `sk_node_detail.log`。如果只能提供 `super_kernel.log`，请保留其中 DEBUG 级别的 `Processed node` 记录。缺少专用文件且只采集 INFO 时，回退提取的节点库可能缺少节点明细。
+
 ## 覆盖与来源选择
 
 快照状态为 complete / partial / unavailable。JSON 局部有效仍优先并显示 partial；不可用时才回退 Log。双方未提供某字段不代表校验通过。比较区分字段差异、单侧信息和不可比较。

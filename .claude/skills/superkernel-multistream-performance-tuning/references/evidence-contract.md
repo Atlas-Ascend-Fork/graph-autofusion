@@ -110,7 +110,7 @@ config/control/workload binding、每个 target 的唯一 decision、performance
 
 ## Trace 溢出
 
-`super_kernel.log` 出现 `buffer is full, stop dump the time of nodes` 时，该 attempt 不能
+`super_kernel.log` 出现 `buffer is full` 时，该 attempt 不能
 证明内部 lane、Cube/Vector 或 DCCI 行为。最多用更短窗口重采三次；每次使用新的输出根，
 保存失败日志和 fingerprint。溢出只阻塞多流分支，不否决 incumbent 已有的 interval
 classification。

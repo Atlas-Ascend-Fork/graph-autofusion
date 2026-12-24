@@ -39,11 +39,21 @@ target_compile_options(model_spec_compile_common PRIVATE
 target_link_libraries(model_spec_compile_common PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
 add_executable(aclrtc_compile_worker aclrtc_compile_worker.cpp)
-target_include_directories(aclrtc_compile_worker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../super_kernel/src/aot)
 target_link_libraries(aclrtc_compile_worker PRIVATE model_spec_compile_common acl_rtc unified_dlog)
-target_compile_options(aclrtc_compile_worker PRIVATE -Wall -Wextra -Werror -fstack-protector-strong)
-target_link_options(aclrtc_compile_worker PRIVATE -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
-set_target_properties(aclrtc_compile_worker PROPERTIES INSTALL_RPATH "$ORIGIN")
+target_compile_options(aclrtc_compile_worker PRIVATE -Wall -Wextra -Werror -fstack-protector-strong -fPIE)
+target_link_options(aclrtc_compile_worker PRIVATE
+    -pie
+    -Wl,-z,relro
+    -Wl,-z,now
+    -Wl,-z,noexecstack
+    $<$<CONFIG:Release>:-s>
+)
+# worker 通过 CANN 环境定位依赖库，不在构建和安装产物中记录库搜索路径。
+set_target_properties(aclrtc_compile_worker PROPERTIES
+    SKIP_BUILD_RPATH TRUE
+    INSTALL_RPATH ""
+    INSTALL_RPATH_USE_LINK_PATH FALSE
+)
 
 set(SPEC_SCOPE_TARGETS)
 foreach(SPEC_KERNEL_ARCH IN ITEMS dav-2201 dav-3510)
@@ -61,12 +71,11 @@ endforeach()
 add_library(model_specialization SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/feature_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_compile_features.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/string_pattern.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/acl_spec_optimizer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/compile_process_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/aclmodel_specialization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/spec_scope_launch.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../super_kernel/src/aot/common/pattern_common.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../super_kernel/src/aot/sk_log.cpp
 )
 
 target_compile_options(model_specialization PRIVATE
@@ -91,12 +100,7 @@ target_compile_definitions(model_specialization PRIVATE
 target_include_directories(model_specialization
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include/model_specialization>
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../super_kernel/include/super_kernel>
         $<INSTALL_INTERFACE:${CMAKE_SYSTEM_PROCESSOR}-linux/include/model_specialization>
-        $<INSTALL_INTERFACE:${CMAKE_SYSTEM_PROCESSOR}-linux/include/super_kernel>
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../super_kernel/src/aot
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../super_kernel/src/aot/common
 )
 
 target_link_libraries(model_specialization
@@ -113,7 +117,6 @@ target_link_libraries(model_specialization
         acl_rt
         acl_rtc
         runtime
-        error_manager
         c_sec
         unified_dlog
 )

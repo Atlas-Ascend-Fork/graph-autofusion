@@ -54,6 +54,8 @@ def AFIR_VectorFuncOp : AFIR_Op<"vector_func", [
     SingleBlockImplicitTerminator<"::mlir::afir::VectorFuncYieldOp">,
     IsolatedFromAbove,
     AttrSizedOperandSegments,
+    // 按 lane 算一张子图：第 k 个 tile 的输出只由各输入的第 k 个 tile 决定，所以这一位成立。
+    AFIR_TilewiseMap,
     // 接口方法在 `extraClassDeclaration` 里就地实现（三行），所以这里直接列接口，
     // 不用 `DeclareOpInterfaceMethods`——后者会再声明一遍，与就地实现撞成重载。
     AFIRDestinationStyleInterface

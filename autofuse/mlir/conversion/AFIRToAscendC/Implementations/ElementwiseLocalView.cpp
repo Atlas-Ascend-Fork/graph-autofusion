@@ -842,17 +842,13 @@ LocalViewCompatibility checkLocalTensorCapacity(TensorDescAttr desc, Value value
       (requiredSpan && *capacity >= 0 && *requiredSpan > *capacity / elementBytes)) {
     return LocalViewCompatibility::UnsupportedShape;
   }
-  // Resource-sized tensors may exceed their logical shape only through padding.
-  // Preserve the original real-stride geometry check without treating the shape
-  // as the backing allocation size.
-  auto buffer = getBufferDescAttr(value);
-  if (*capacity < 0 && buffer && buffer.getSizeFromResource()) {
-    auto logicalCapacity = localShapeCapacityBytes(value);
-    if (failed(logicalCapacity) || (*logicalCapacity >= 0 && laneSpan && *laneSpan > *logicalCapacity / elementBytes &&
-                                    (!realSpan || *realSpan > *logicalCapacity / elementBytes))) {
-      return LocalViewCompatibility::UnsupportedShape;
-    }
-  }
+  // ATT sizes this buffer from the vectorized geometry: `AlignToBlock(repeats * aligned stride *
+  // dtype size)` per tensor, max over the tensors sharing the resource
+  // (`common/ub_expr/asc_graph_ub_expr_builder.cpp:89`). Addressing uses the same
+  // `vectorized_strides`, and `staticSpan`'s monotonicity guard (`:433` above) gives
+  // `laneSpan <= count * outermost aligned stride` — exactly that per-tensor size — so the walk
+  // never leaves the allocation. The shape product and the origin-format `strides` bound
+  // neither, so no cap is synthesized here.
   return LocalViewCompatibility::Compatible;
 }
 
@@ -893,7 +889,26 @@ LocalViewCompatibility checkLocalTensorAliasing(Value value, Value destinationVa
   return LocalViewCompatibility::Compatible;
 }
 
-LocalViewCompatibility selectLocalApiWindow(ArrayRef<Value> values, bool unequal, bool allowStridedElements,
+// A mixed-width view has no common row pitch in elements: a 32-byte padded row
+// holds a different number of elements for each width, so its strides never
+// compare equal with the destination's and the whole-window branch of
+// `selectLocalApiWindow` is unreachable for it.
+bool hasMixedElementWidths(ArrayRef<Value> values, Type destinationType) {
+  return llvm::any_of(values, [&](Value value) {
+    auto type = dyn_cast<ascendc::LocalTensorType>(value.getType());
+    return type && type.getElementType() != destinationType &&
+           type.getElementType().getIntOrFloatBitWidth() != destinationType.getIntOrFloatBitWidth();
+  });
+}
+
+bool allowsStridedElements(ArrayRef<Value> values, Type destinationType, StridedElementPolicy policy) {
+  if (policy == StridedElementPolicy::Reject) {
+    return false;
+  }
+  return policy == StridedElementPolicy::Allow || hasMixedElementWidths(values, destinationType);
+}
+
+LocalViewCompatibility selectLocalApiWindow(ArrayRef<Value> values, bool unequal, StridedElementPolicy stridedElements,
                                             ElementwiseLocalView &view) {
   if (!view.vectorPlan->segments.empty() && !llvm::all_of(view.vectorPlan->segments.back().strides, provablyOne)) {
     auto destinationType = cast<ascendc::LocalTensorType>(values.back().getType()).getElementType();
@@ -907,7 +922,10 @@ LocalViewCompatibility selectLocalApiWindow(ArrayRef<Value> values, bool unequal
       // Scalars were excluded above; mixed-width and broadcast views cannot use this path.
       view.physicalSpan = true;
       view.apiWindowSize = view.vectorPlan->segments.size();
-    } else if (allowStridedElements) {
+    } else if (allowsStridedElements(values, destinationType, stridedElements)) {
+      // One element per API call. Each call then starts on a data block and uses
+      // storage distinct from the destination; `checkLocalTensorAccesses` verifies
+      // both for every tensor once `apiWindowSize` is zero.
       view.apiWindowSize = 0;
     } else {
       return LocalViewCompatibility::UnsupportedShape;
@@ -946,7 +964,7 @@ LocalViewCompatibility checkLocalTensorAccesses(ArrayRef<TensorDescAttr> descrip
 }  // namespace
 
 LocalViewCompatibility prepareElementwiseLocalView(Operation *op, ArrayRef<unsigned> scalarInputs, bool compactTail,
-                                                   ElementwiseLocalView &view, bool allowStridedElements,
+                                                   ElementwiseLocalView &view, StridedElementPolicy stridedElements,
                                                    bool broadcastInline) {
   auto result = analyzeElementwiseLocalView(op, scalarInputs, compactTail, view);
   if (result != LocalViewCompatibility::Compatible) {
@@ -965,16 +983,17 @@ LocalViewCompatibility prepareElementwiseLocalView(Operation *op, ArrayRef<unsig
   }
   const auto destination = descriptors.back();
   const bool unequal = llvm::any_of(descriptors, [&](auto desc) { return !sameStrides(desc, destination); });
-  result = selectLocalApiWindow(values, unequal, allowStridedElements, view);
+  result = selectLocalApiWindow(values, unequal, stridedElements, view);
   if (result != LocalViewCompatibility::Compatible) {
     return result;
   }
   return checkLocalTensorAccesses(descriptors, values, unequal, view);
 }
 
-LocalViewCompatibility checkElementwiseLocalViews(Operation *op, bool *wholeTensor, bool allowStridedElements) {
+LocalViewCompatibility checkElementwiseLocalViews(Operation *op, bool *wholeTensor,
+                                                  StridedElementPolicy stridedElements) {
   ElementwiseLocalView view;
-  auto result = prepareElementwiseLocalView(op, {}, false, view, allowStridedElements);
+  auto result = prepareElementwiseLocalView(op, {}, false, view, stridedElements);
   if (result == LocalViewCompatibility::Compatible && wholeTensor) {
     *wholeTensor = !view.vectorPlan;
   }

@@ -471,6 +471,21 @@ This phase's handling: **RA requires `plan.last.axes.size() == 1`**. With one R 
 rows are necessarily contiguous, and `outerActual = R_actual` holds unconditionally. RCore phase 2's `[Rm, A]` is exactly one R axis,
 covering the driving scenario. RA with multiple R axes returns `UnsupportedShape`, pinned by one lit negative case.
 
+**2026-12-08 follow-up: multi-axis RA is now allowed; the criterion became "can the outer group form one contiguous piece".**
+
+"Will this axis take a tail block at this op" **is now decidable at compile time**: tiling axes carry
+`afir.axis_binding<role = actual_size>` on their SSA value, and the capability query checks, axis by axis, whether
+every axis of the outer group except the outermost is full (`effectivePhysicalAxes` / `checkFlattenedAxisTails`
+in `ReduceGeometry.cpp`). The restriction in "this phase's handling" above therefore no longer holds: the number of
+R axes is not the criterion. Multi-axis R is accepted when the rows form one contiguous piece and still returns
+`UnsupportedShape` otherwise - the negative case `afir-to-ascendc-reduce-sum-ra-rejected.mlir` now pins an inner
+reduced axis that takes a tail block; the positive case and numeric evidence are
+`afir-to-ascendc-reduce-min-ra-multi-axis.mlir` and `load_sum_store_ra_multi_axis_{3x8x5,22x8x88,334x8x88}`.
+
+What has **no** direct corpus here is the "multi-axis R x multi-axis A" combination: every new case has a single A
+axis, so the relaxation "RA no longer checks the inner group" relies on the strided-slot invariant already verified
+numerically by 3.4 (`load_sum_store_ra_agap_*`).
+
 ### 3.4 An Inner A Axis with a Tail Block (recorded only within this design; fixed separately on 2026-10-02)
 
 `emitAccumulation`'s `count = align(Π A_actual)` assumes A's result slots are **contiguous** in the destination.
@@ -872,7 +887,7 @@ No mocking of ReduceSum numerics; CPU E2E uses the existing tikicpulib. Plan-lay
 | Function | R/A double tail block `[37, 17]` reduce axis 0 | Combined boundary | CPU E2E |
 | Function | Multiple R tiles (R large enough to need cross-round accumulation) | Numerics correct after first-round Copy and subsequent Adds | CPU E2E |
 | Function | RCore phase 2 `[Rm, A] -> [1, A]` | The scheduler's real artifact enters the lowering | Integration + lit |
-| Exception | RA + two axes in group R | Still reports `UnsupportedShape` | UT + lit |
+| Exception | RA + two axes in group R taking a tail block (rows not contiguous) | Still reports `UnsupportedShape`; contiguous multi-axis R is accepted since 2026-12-08 (see 3.3 follow-up) | UT + lit |
 | Exception | Both dimensions reduced / both retained | `buildReducePlan` failure (existing case) | UT |
 | Exception | Non-f32, non-UB, insufficient scratch | Keep the existing reason | UT/lit |
 | Probe | **Two A axes + an inner axis with a tail block** | Compare against the host reference; failing confirms 3.4 is a pre-existing defect | CPU E2E |

@@ -8,6 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include "../../../../common/string_pattern.h"
+
 #include <gtest/gtest.h>
 #include "mockcpp/mockcpp.hpp"
 #include <cmath>
@@ -984,6 +986,37 @@ TEST_F(SuperKernelOptionsManagerTest, ParseOptions_LargeNumberOptions) {
 // 仅支持 "." 和 "*" 的正则表达式匹配（完全匹配，非部分匹配）
 //   .   - 匹配任意单个字符
 //   *   - 匹配前一个字符0次或多次
+
+TEST_F(SuperKernelOptionsManagerTest, SharedPatternValidationReportsFailureReason) {
+  using string_pattern::PatternStatus;
+  using string_pattern::TrimAndValidatePattern;
+  std::string normalized;
+  EXPECT_EQ(TrimAndValidatePattern("*add", normalized), PatternStatus::LeadingWildcard);
+  EXPECT_EQ(TrimAndValidatePattern("", normalized), PatternStatus::Empty);
+  EXPECT_EQ(TrimAndValidatePattern("add[0]", normalized), PatternStatus::InvalidCharacter);
+  EXPECT_EQ(TrimAndValidatePattern(" \tadd.*\n", normalized), PatternStatus::Valid);
+  EXPECT_EQ(normalized, "add.*");
+  EXPECT_EQ(string_pattern::TrimString(" \tadd.*\n"), "add.*");
+
+  EXPECT_FALSE(opts_test->MatchRegex("*add", "add"));
+  EXPECT_TRUE(opts_test->MatchRegex(" \tadd.*\n", "addcustom"));
+  EXPECT_FALSE(opts_test->MatchRegex(" \t ", "add"));
+  EXPECT_FALSE(opts_test->MatchRegex("add[0]", "add0"));
+  const auto invalidMatch = string_pattern::MatchPattern("add[0]", "add[0]");
+  EXPECT_EQ(invalidMatch.status, PatternStatus::InvalidCharacter);
+  EXPECT_FALSE(invalidMatch.matched);
+}
+
+TEST_F(SuperKernelOptionsManagerTest, SharedSuperKernelRuleSemantics) {
+  EXPECT_TRUE(opts_test->MatchRegex("Add*", "Ad"));
+  EXPECT_TRUE(opts_test->MatchRegex("Add*", "Adddd"));
+  EXPECT_FALSE(opts_test->MatchRegex("Add*", "Add_123"));
+  EXPECT_TRUE(opts_test->MatchRegex("a.c", "abc"));
+  EXPECT_FALSE(opts_test->MatchRegex("a.c", "ac"));
+  EXPECT_TRUE(opts_test->MatchRegex("a*", ""));
+  EXPECT_TRUE(opts_test->MatchRegex(" \t.*Add.*\n", "xAdd_1"));
+  EXPECT_FALSE(opts_test->MatchRegex("Add", "add"));
+}
 
 TEST_F(SuperKernelOptionsManagerTest, MatchRegex_ExactMatch) {
   // 精确匹配（无特殊字符）

@@ -30,7 +30,7 @@ from typing import Any, TypeVar
 
 RE_SCOPE_SUMMARY = re.compile(
     r"Scope (\d+)(?: \(scopeId=(\d+)\))?: (\d+) nodes, (\d+) streams, "
-    r"scopeBitFlags=([0-9a-fA-F]+), scopeNames=\[(.*)\]"
+    r"scopeBitFlags=([0-9a-fA-F]+), scopeNames=\[([^\]]*)\]"
 )
 RE_SCOPE_NODE = re.compile(
     r"\[(\d+)\] \[nodeId:(\d+), streamId:(-?\d+), "

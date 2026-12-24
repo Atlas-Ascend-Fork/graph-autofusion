@@ -228,10 +228,6 @@ FailureOr<afir::VectorPlan> duplicateRows(Operation *op) {
   if (!paddedSingleton && (rows->segments.size() < kMinimumDuplicateSegments || !afir::provablyOne(innerStride))) {
     return failure();
   }
-  // The mem-based ui8 wrapper uses GetSize() rather than count: it cannot fill a subrow.
-  if (type.getElementType().isUnsignedInteger(kEightBitIntegerWidth)) {
-    return failure();
-  }
   for (const auto &segment : llvm::drop_end(rows->segments)) {
     auto stride = segment.strides.front();
     if (!afir::ProveExpressionMultipleOf(stride.getValue().getValue(), blockElements)) {

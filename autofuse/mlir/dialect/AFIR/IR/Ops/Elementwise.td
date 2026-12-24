@@ -67,8 +67,13 @@ defvar AFIR_BufferizableDestinationStyleTraits =
 // 声明了却推不准比不声明更坏：`verifyInferredResultTypes` 用的是
 // `isCompatibleReturnTypes`，而这一类的那个只比形状，于是一个错的元素类型会被
 // 静默放行。见 Cast.td。
+// `AFIR_TilewiseMap` 在这里给出：一元、二元、三元 elementwise，以及骑在一元形状契约上的
+// `afir.pad` / `afir.remove_pad` / `afir.ub2ub`，沿 tile 轴都是逐 tile 一一映射。另外三个
+// 不走本 defvar 的 elementwise 族（`afir.cast`、`afir.logical_not`、`Ops/Cast.td` 的基类）
+// 各自就地声明，理由同它们不声明 `InferTypeOpInterface` 的那一条。
 defvar AFIR_BufferizableElementwiseTraits =
-    AFIR_BufferizableDestinationStyleTraits # [DeclareOpInterfaceMethods<InferTypeOpInterface>];
+    AFIR_BufferizableDestinationStyleTraits # [AFIR_TilewiseMap,
+                                               DeclareOpInterfaceMethods<InferTypeOpInterface>];
 
 // 一个 bufferizable elementwise Op 的六个方法，同一 arity 下逐字相同：verify 走共享
 // 检查，tie 恒为 0，effects 与 speculatability 只看形态，结果类型要么取 destination
@@ -1120,7 +1125,8 @@ def AFIR_SignOp : AFIR_BufferizableUnaryElementwiseOp<"sign", [F16, F32, I32, UI
 // `verifyLogicalNotPair`（并集：结果等于输入，或者结果是 `ui8`）。
 class AFIR_BufferizableLogicalNotOp<string mnemonic, list<Type> inputTypes, list<Type> resultTypes> :
     AFIR_BufferizableUnaryOpBase<mnemonic,
-                                 AFIR_BufferizableDestinationStyleTraits,
+                                 // 与 `afir.cast` 同理：推不出结果元素类型，但逐 tile 映射成立。
+                                 AFIR_BufferizableDestinationStyleTraits # [AFIR_TilewiseMap],
                                  1,
                                  AFIR_BufferizableShapedType<inputTypes>,
                                  AFIR_BufferizableShapedType<resultTypes>>,
