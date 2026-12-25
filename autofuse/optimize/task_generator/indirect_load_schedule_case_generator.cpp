@@ -785,7 +785,11 @@ af::Status ApplyGraphPass(af::AscGraph &graph, const af::AscNodePtr &indirect_lo
   if (template_id == ascir::TemplateId::kIndirectLoadSimt) {
     GE_ASSERT_SUCCESS(AnnotateSimtScheduleRoles(graph, indirect_load, analysis));
   }
-  GE_ASSERT_SUCCESS(NormalizeTemplateAxes(graph, indirect_load, template_id, analysis, boundary));
+  GE_ASSERT_SUCCESS(NormalizeTemplateAxes(graph, indirect_load, template_id, analysis, boundary, is_candidate_legal));
+  if (!is_candidate_legal) {
+    MarkCandidateRejected(template_id, indirect_load);
+    return af::SUCCESS;
+  }
   // [边界化视图播种] value tensor 的向量化视图按模板 vectorized 轴播种（与组员同构）：
   // 行为复位使 preserves_vectorized_axis 失效，调度期通用 DeriveNodeVectorizedAxes 会
   // 重算写入，播种提供调度前的中间态防护（actual_size/offset 表达式的量纲来源，

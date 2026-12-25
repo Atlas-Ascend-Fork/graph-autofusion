@@ -587,3 +587,106 @@ TEST(CodegenKernel, StoreRegApiCall_FiveDimStore) {
                         "static_cast<uint64_t>(8 * 4), "
                         "static_cast<uint64_t>(32 * 4)});\n}\n"});
 }
+
+namespace {
+
+void InitDynamicTailStoreNode(const af::AscNodePtr &load, const af::AscNodePtr &store, const af::Expression &width,
+                              const std::vector<af::AxisId> &axes) {
+  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load->attr.api.type = af::ApiType::kAPITypeCompute;
+  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load->attr.sched.loop_axis = axes[0];
+  load->outputs[0].attr.vectorized_axis = {axes[1], axes[2], axes[3]};
+  load->outputs[0].attr.vectorized_strides = {af::Symbol(4) * width, width, One};
+  load->outputs[0].attr.dtype = af::DT_FLOAT;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.tensor_id = 0;
+  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load->outputs[0].attr.que.id = 1;
+  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
+  store->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  store->attr.api.type = af::ApiType::kAPITypeCompute;
+  store->attr.api.unit = af::ComputeUnit::kUnitVector;
+  store->attr.sched.loop_axis = axes[0];
+  store->outputs[0].attr.vectorized_axis = {axes[1], axes[2], axes[3]};
+  store->outputs[0].attr.vectorized_strides = {af::Symbol(4) * width, width, One};
+  store->outputs[0].attr.dtype = af::DT_FLOAT;
+  store->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  store->outputs[0].attr.mem.tensor_id = 1;
+  store->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  store->outputs[0].attr.que.id = 2;
+  store->outputs[0].attr.opt.merge_scope = af::kIdNone;
+}
+
+void InitDynamicTailTiler(codegen::Tiler &tiler, const af::Expression &width, bool has_tail, bool unknown_actual) {
+  tiler.sizes.emplace_back(width, af::Symbol(11));
+  if (has_tail) {
+    tiler.actual_sizes.emplace_back(width, unknown_actual ? af::Symbol("tile_width_actual") : af::Symbol(4));
+  }
+}
+
+std::string GenerateStoreWithDynamicTail(const af::Expression &width, bool has_tail, bool unknown_actual = false) {
+  af::AscGraph graph("store_dynamic_tail");
+  auto s0 = af::Symbol(16);
+  auto s1 = af::Symbol(8);
+  auto s2 = af::Symbol(4);
+  auto z0 = graph.CreateAxis("z0", af::Axis::kAxisTypeTileInner, s0, {}, -1);
+  auto z1 = graph.CreateAxis("z1", af::Axis::kAxisTypeTileInner, s1, {}, -1);
+  auto z2 = graph.CreateAxis("z2", af::Axis::kAxisTypeTileInner, s2, {}, -1);
+  auto z3 = graph.CreateAxis("z3", af::Axis::kAxisTypeTileInner, width, {}, -1);
+  Data x_op("x", graph);
+  Load load_op("load");
+  af::ascir_op::Store store_op("store");
+  graph.AddNode(load_op);
+  graph.AddNode(store_op);
+  const std::vector<af::AxisId> axes = {z0.id, z1.id, z2.id, z3.id};
+  const std::vector<af::Expression> repeats = {s0, s1, s2, width};
+  const std::vector<af::Expression> strides = {s1 * s2 * width, s2 * width, width, One};
+  load_op.x = x_op.y;
+  load_op.attr.sched.axis = axes;
+  *load_op.y.axis = axes;
+  *load_op.y.repeats = repeats;
+  *load_op.y.strides = strides;
+  store_op.x = load_op.y;
+  store_op.ir_attr.SetOffset(af::Symbol(0));
+  *store_op.y.axis = axes;
+  *store_op.y.repeats = repeats;
+  *store_op.y.strides = strides;
+  auto load = graph.FindNode("load");
+  auto store = graph.FindNode("store");
+  InitDynamicTailStoreNode(load, store, width, axes);
+  codegen::Tiler tiler;
+  for (const auto &axis : {z0, z1, z2, z3}) {
+    EXPECT_EQ(tiler.AddAxis(axis), af::SUCCESS);
+  }
+  InitDynamicTailTiler(tiler, width, has_tail, unknown_actual);
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(graph);
+  EXPECT_EQ(tpipe.AddTensor(load->outputs[0]), af::SUCCESS);
+  EXPECT_EQ(tpipe.AddTensor(store->outputs[0]), af::SUCCESS);
+  codegen::ApiTensor x1;
+  x1.id = load->outputs[0].attr.mem.tensor_id;
+  codegen::StoreRegApiCall call_0("DataCopyPadExtend");
+  EXPECT_EQ(call_0.Init(store), 0);
+  call_0.inputs.push_back(&x1);
+  std::string result;
+  EXPECT_EQ(call_0.Generate(tpipe, std::vector<af::AxisId>{}, result), af::SUCCESS);
+  return result;
+}
+
+}  // namespace
+
+TEST(CodegenKernel, StoreRegApiCall_DynamicTailNonzeroGapUsesNormal) {
+  const auto result = GenerateStoreWithDynamicTail(af::Symbol("tile_width"), true);
+  EXPECT_NE(result.find("DataCopyPadExtend<float, AscendC::PaddingMode::Normal>("), std::string::npos) << result;
+}
+
+TEST(CodegenKernel, StoreRegApiCall_DynamicTailZeroGapKeepsCompact) {
+  const auto result = GenerateStoreWithDynamicTail(af::Symbol("tile_width"), false);
+  EXPECT_NE(result.find("DataCopyPadExtend<float, AscendC::PaddingMode::Compact>("), std::string::npos) << result;
+}
+
+TEST(CodegenKernel, StoreRegApiCall_DynamicTailUnknownGapUsesNormal) {
+  const auto result = GenerateStoreWithDynamicTail(af::Symbol("tile_width"), true, true);
+  EXPECT_NE(result.find("DataCopyPadExtend<float, AscendC::PaddingMode::Normal>("), std::string::npos) << result;
+}

@@ -311,7 +311,9 @@ void EmitDirectBroadcastEnCacheConditions(const Loop &loop, const Tiler &tiler, 
   bool need_create_fused_cond = true;
   bool need_create_origin_cond = true;
   for (auto body : loop.bodys) {
-    if (body.type != LoopType::CALL || body.call->unit == af::ComputeUnit::kUnitNone || !body.call->enable_cache) {
+    // 输出会被原地改写的调用已不生成缓存守卫，跳过其广播缓存条件声明。
+    if (body.type != LoopType::CALL || body.call->unit == af::ComputeUnit::kUnitNone || !body.call->enable_cache ||
+        body.call->HasOutputMutatedInPlace()) {
       continue;
     }
     if (body.call->exec_condition == af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis &&

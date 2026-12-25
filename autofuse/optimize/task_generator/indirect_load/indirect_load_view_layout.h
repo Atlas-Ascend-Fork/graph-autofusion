@@ -131,11 +131,13 @@ void CollectUbBudgetModel(const NodeSet &ub_resident, const NodeSet &chain, int6
 // 真实用量同口径。
 void IncludeVectorizedSideTenants(const NodeSet &chain, const NodeSet &gm_direct_excluded, NodeSet &ub_resident);
 
-// [多分支 UB 预算收缩] 按平台 UB 预算求收缩后的列块宽（分母 = 脊 + vectorized 侧链租
-// 户，含 GM 直读排除与 tmp/dtype 口径）。返回收缩后的块宽；无解（预算容不下任何 ≥8
-// 的整除因子）返回 0，由 caller 放弃列分块走 fail-safe 回退。
+// 未拆列时，判断最小的单行窗口是否满足列宽上限和 UB 预算。
+bool CanKeepWholeColumn(int64_t col_size, int64_t ub_size, int64_t resident_count, int64_t dtype_bytes,
+                        const std::vector<int64_t> &tmp_orig_bytes);
+
+// 整列可驻留时返回 col_size；否则单 Store 保留原候选，多 Store 按预算收缩，无解返回 0。
 int64_t ShrinkTileByUbBudget(const NodeSet &chain, NodeSet &ub_resident, const af::AscNodePtr &indirect_load,
-                             int64_t col_size, int64_t col_tile);
+                             int64_t col_size, int64_t col_tile, size_t store_count);
 
 // [多分支 UB 预算求解] 在 usable 预算内求最大 8 对齐整除列块（需求 = 驻留集合的窗口
 // 行乘子总和 × w × dtype_bytes + 每块 tmp 占 max(固定值, w×4B)；1D 列块窗口行乘子
@@ -152,17 +154,21 @@ af::Status ApplyBoundaryFusionColumnTile(af::AscGraph &graph, const NodeSet &cha
                                          const ascir::AxisId col_axis_id, int64_t applied_col_tile,
                                          ascir::AxisId *col_outer_id = nullptr);
 
+enum class BroadcastWindowMode { kAdaptive, kFixed, kRejected };
+
 // [R5 列内轴预算再切分] 广播投影轴留窗口后窗口物化面 = 行数 × 列块宽（二维），
 // 1D 列块预算建出的块宽不被收缩会被静态 UB 过滤判死全部实现——按过滤器口径的
 // 保守包络需求（行乘子 ×2 双缓冲 × 32B 对齐 + IL 预留 + tmp）对列内轴（输出轴
-// 尾轴）再做一次固定切分：col_outer 并入 outer 子集、窗口宽收缩为 col_inner、
+// 尾轴）收缩。二维行 Gather 直接重建整除列块，kFixed 指示一次只处理一块，kRejected 表示候选不合法；
+// 其他布局保留原切分：col_outer 并入 outer 子集、窗口宽收缩为 col_inner、
 // boundary 覆写为切分后输出 rank-1。usable_ub_bytes 由 caller 注入（平台 UB 整
 // 池，预留由需求侧模型计入）；预算不可用/现块已满足/行乘子或列宽非常量/无解时
 // 不切（保持 R5 原布局，fail-safe，语义详见实现处注释）。
 af::Status ResplitBroadcastWindowColumnTile(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                             const af::AscNodePtr &output_store,
                                             const std::vector<af::AscNodePtr> &index_region, int64_t usable_ub_bytes,
-                                            std::vector<af::AxisId> &outer_subset, size_t &boundary);
+                                            std::vector<af::AxisId> &outer_subset, size_t &boundary,
+                                            BroadcastWindowMode &mode);
 
 }  // namespace indirect_load_detail
 }  // namespace optimize

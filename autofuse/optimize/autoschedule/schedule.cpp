@@ -217,14 +217,59 @@ void FindInnerAxes(vector<ascir::AxisId> &vectorize_axis, const std::vector<asci
     }
   }
 }
+
+void CollectAxisAndFromAxes(ascir::ImplGraph &graph, ascir::AxisId axis_id, std::set<ascir::AxisId> &axis_ids) {
+  if (!axis_ids.insert(axis_id).second) {
+    return;
+  }
+  auto axis = graph.FindAxis(axis_id);
+  if (axis == nullptr) {
+    return;
+  }
+  for (const auto from_axis_id : axis->from) {
+    CollectAxisAndFromAxes(graph, from_axis_id, axis_ids);
+  }
+}
+
+// 收集 reduce 节点输出视图上实际参与 A 维（repeat != 1）的轴及其来源轴。
+// 水平融合时 y_group 会包含其他分支广播出的轴，这类轴在 reduce 输出上 repeat=1/stride=0，
+// 不属于 reduce 的 A 维，不能计入 RCore phase-1/phase-2 交接使用的 A_org_size。
+// 返回图中是否存在 reduce 节点；不存在时由调用方保持原有全量累乘逻辑。
+bool CollectReduceAOrgAxes(ascir::ImplGraph &graph, std::set<ascir::AxisId> &a_axes) {
+  bool has_reduce = false;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (!optimize::ScheduleUtils::IsReduce(node)) {
+      continue;
+    }
+    has_reduce = true;
+    for (const auto &output : node->outputs()) {
+      const auto &attr = output->attr;
+      if (attr.axis.size() != attr.repeats.size()) {
+        continue;
+      }
+      for (size_t i = 0UL; i < attr.axis.size(); ++i) {
+        if (af::SymbolicUtils::StaticCheckEq(attr.repeats[i], af::sym::kSymbolOne) == af::TriBool::kTrue) {
+          continue;
+        }
+        CollectAxisAndFromAxes(graph, attr.axis[i], a_axes);
+      }
+    }
+  }
+  return has_reduce;
+}
 }  // namespace
 namespace optimize::autoschedule {
 Status Scheduler::ReduceBlockTiling(std::vector<ascir::AxisId> &tile_out_axes,
                                     const std::vector<ascir::AxisId> &reduce_outer_axes,
                                     const std::vector<ascir::AxisId> &non_reduce_outer_axes) {
   // 计算所有A轴大小
+  std::set<ascir::AxisId> reduce_a_axes;
+  const bool has_reduce = CollectReduceAOrgAxes(graph_, reduce_a_axes);
   tiling_case_.a_org_size = af::sym::kSymbolOne;
   for (auto y : axes_group_.y_group) {
+    if (has_reduce && reduce_a_axes.find(y) == reduce_a_axes.end()) {
+      continue;
+    }
     auto axis = graph_.FindAxis(y);
     GE_ASSERT_NOTNULL(axis, "Cannot find axis with id:[%ld].", y);
     tiling_case_.a_org_size = tiling_case_.a_org_size * axis->size;

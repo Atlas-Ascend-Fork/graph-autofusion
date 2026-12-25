@@ -21,9 +21,16 @@ class ReduceApiCall : public ApiCall {
                        const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                        const std::vector<std::reference_wrapper<const Tensor>> &outputs) const override;
   Status GenDimensionParam(const CodegenApiParam &api_param, const Tiler &tiler, std::stringstream &ss) const override;
+  bool MutatesInputInPlace() const override {
+    return mutates_input_in_place_;
+  }
+
+ protected:
+  Status ParseAttr(const ascir::NodeView &node) override;
 
  private:
   int64_t GetTmpBufIdByLifeTime(int64_t life_time, const std::string &api_name) const;
+  bool mutates_input_in_place_ = false;
 };
 }  // namespace codegen
 #endif  // __AUTOFUSE_REDUCE_API_CALL_H__

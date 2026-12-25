@@ -15,7 +15,6 @@
 
 namespace {
 constexpr size_t kDmaMaxLen = 2U;
-constexpr int64_t kDmaBlockBytes = 32;
 constexpr size_t kFourAxisNum = 4U;
 constexpr size_t kFiveAxisNum = 5U;
 constexpr char kNormalPddingMode[] = "AscendC::PaddingMode::Normal";
@@ -402,16 +401,21 @@ Status BuildDataCopyApiParamInNormal(const TPipe &tpipe, CodegenApiParam &api_pa
   // Keep the matching DMA layout instead of inserting a full-tile row pitch.
   if (padding_mode == kCompactPddingMode && !has_transpose) {
     const auto &row = data_copy_param.repeats.back();
-    const auto dtype_size = ge::GetSizeByDataType(src.dtype);
-    // A tile-dependent row can have a tail with a shorter block length but the same UB pitch.
-    // Aligned rows can use Normal Store to advance over the resulting UB gap.
+    // A tile-dependent row can have a tail whose runtime block length is shorter than the full UB
+    // row pitch. Compact advances each row by the runtime block length instead of the UB pitch, so
+    // any nonzero or statically unknown gap would misplace subsequent rows. Keep Compact only when
+    // the full-tile UB pitch and the actual row width are provably equal.
     // 该守卫对 Load 同样必须：Compact 在尾块(块长<行距)下按紧凑布局落盘，与按整块
     // stride 读取的消费方错位（tile 级行距判据 GetPaddingMode/hasCompactRows 对运行期
     // 尾块不可见），尾块输出语义错误。行距为常量(无尾块)时保留 Compact。
-    if (!row.IsConstExpr() && dtype_size > 0 &&
-        af::SymbolicUtils::StaticCheckEq(af::sym::Mod(row * af::Symbol(dtype_size), af::Symbol(kDmaBlockBytes)),
-                                         af::sym::kSymbolZero) == af::TriBool::kTrue) {
-      padding_mode = kNormalPddingMode;
+    if (!row.IsConstExpr() && data_copy_param.ub_strides.size() >= kDmaMaxLen) {
+      const auto &ub_row_stride = data_copy_param.ub_strides[data_copy_param.ub_strides.size() - kDmaMaxLen];
+      const auto row_actual = row.Replace(tpipe.tiler.actual_sizes).Replace(tpipe.tiler.sizes);
+      const auto ub_pitch = ub_row_stride.Replace(tpipe.tiler.sizes);
+      const auto gap = ub_pitch - row_actual;
+      if (af::SymbolicUtils::StaticCheckNe(gap, af::sym::kSymbolZero) != af::TriBool::kFalse) {
+        padding_mode = kNormalPddingMode;
+      }
     }
   }
   api_param.template_params.emplace_back(padding_mode);

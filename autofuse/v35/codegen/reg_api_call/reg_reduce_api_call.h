@@ -26,6 +26,9 @@ class RegReduceApiCall : public ApiCall {
                        const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                        const std::vector<std::reference_wrapper<const Tensor>> &outputs) const override;
   Status GenDimensionParam(const CodegenApiParam &api_param, const Tiler &tiler, std::stringstream &ss) const override;
+  bool MutatesInputInPlace() const override {
+    return mutates_input_in_place_;
+  }
   Status CallParseAttr(const ascir::NodeView &node) {
     return ParseAttr(node);
   }
@@ -35,6 +38,7 @@ class RegReduceApiCall : public ApiCall {
 
  private:
   std::string is_reuse_source_ = "false";
+  bool mutates_input_in_place_ = false;
 };
 }  // namespace codegen
 #endif  // __AUTOFUSE_REG_REDUCE_API_CALL_H__

@@ -117,6 +117,15 @@ int64_t ReduceApiCall::GetTmpBufIdByLifeTime(int64_t life_time, const std::strin
   return it->second;
 }
 
+Status ReduceApiCall::ParseAttr(const ascir::NodeView &node) {
+  const auto &in_attr = node->inputs[0].attr;
+  const auto &out_attr = node->outputs[0].attr;
+  // AR 归约的 ReduceInit 会原地改写输入 source buffer。
+  mutates_input_in_place_ = !in_attr.vectorized_strides.empty() && !out_attr.vectorized_strides.empty() &&
+                            in_attr.vectorized_strides.back() != 0 && out_attr.vectorized_strides.back() == 0;
+  return af::SUCCESS;
+}
+
 Status ReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
                                     const std::vector<std::reference_wrapper<const Tensor>> &inputs,
                                     const std::vector<std::reference_wrapper<const Tensor>> &outputs) const {

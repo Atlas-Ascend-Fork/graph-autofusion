@@ -208,6 +208,125 @@ void Construct_Reduce_AAAR(af::AscGraph &graph) {
   buf3.y.dtype = ge::DT_FLOAT;
 }
 
+struct HorizontalFusionAxes {
+  af::Expression s0;
+  af::Expression s1;
+  af::Expression s2;
+  std::vector<af::AxisId> axes;
+  af::AxisId vectorized_axis;
+};
+
+HorizontalFusionAxes InitHorizontalFusionAxes(af::AscGraph &graph) {
+  auto s0 = graph.CreateSizeVar("s0");
+  auto s1 = graph.CreateSizeVar("s1");
+  auto s2 = graph.CreateSizeVar("s2");
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  return {s0, s1, s2, {z0.id, z1.id, z2.id}, z2.id};
+}
+
+template <typename Op>
+void InitHorizontalNode(Op &op, const std::vector<af::AxisId> &axes, af::ComputeType compute_type, af::ApiType api_type,
+                        const std::vector<af::Expression> &repeats, const std::vector<af::Expression> &strides,
+                        const std::vector<af::AxisId> &vectorized_axis = {}) {
+  op.attr.sched.axis = axes;
+  op.attr.api.compute_type = compute_type;
+  op.attr.api.type = api_type;
+  op.y.dtype = ge::DT_FLOAT;
+  *op.y.axis = axes;
+  *op.y.repeats = repeats;
+  *op.y.strides = strides;
+  *op.y.vectorized_axis = vectorized_axis;
+}
+
+void ConstructHorizontalAddBranch(af::AscGraph &graph, const HorizontalFusionAxes &h, const af::AscOpOutput &load_y) {
+  const std::vector<af::Expression> full_repeats = {h.s0, h.s1, h.s2};
+  const std::vector<af::Expression> full_strides = {h.s1 * h.s2, h.s2, One};
+  const std::vector<af::AxisId> vec = {h.vectorized_axis};
+
+  Broadcast brc0("brc0");
+  brc0.x = load_y;
+  InitHorizontalNode(brc0, h.axes, af::ComputeType::kComputeBroadcast, af::ApiType::kAPITypeCompute, full_repeats,
+                     full_strides, vec);
+
+  Data data2("data2", graph);
+  data2.ir_attr.SetIndex(1);
+  InitHorizontalNode(data2, h.axes, af::ComputeType::kComputeInvalid, af::ApiType::kAPITypeBuffer, full_repeats,
+                     full_strides);
+
+  Load load2("load2");
+  load2.x = data2.y;
+  InitHorizontalNode(load2, h.axes, af::ComputeType::kComputeLoad, af::ApiType::kAPITypeCompute, full_repeats,
+                     full_strides, vec);
+
+  Add add0("add0");
+  add0.x1 = brc0.y;
+  add0.x2 = load2.y;
+  InitHorizontalNode(add0, h.axes, af::ComputeType::kComputeElewise, af::ApiType::kAPITypeCompute, full_repeats,
+                     full_strides, vec);
+
+  Store add_store("add_store");
+  add_store.x = add0.y;
+  InitHorizontalNode(add_store, h.axes, af::ComputeType::kComputeStore, af::ApiType::kAPITypeCompute, full_repeats,
+                     full_strides);
+
+  Output out0("out0");
+  out0.ir_attr.SetIndex(0);
+  out0.x = add_store.y;
+  out0.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  out0.attr.api.type = af::ApiType::kAPITypeBuffer;
+  out0.y.dtype = ge::DT_FLOAT;
+}
+
+void ConstructHorizontalReduceBranch(af::AscGraph &graph, const HorizontalFusionAxes &h,
+                                     const af::AscOpOutput &load_y) {
+  const std::vector<af::Expression> reduce_repeats = {One, One, h.s2};
+  const std::vector<af::Expression> reduce_strides = {Zero, Zero, One};
+  const std::vector<af::AxisId> vec = {h.vectorized_axis};
+
+  Max max0("max0");
+  max0.x = load_y;
+  InitHorizontalNode(max0, h.axes, af::ComputeType::kComputeReduce, af::ApiType::kAPITypeCompute, reduce_repeats,
+                     reduce_strides, vec);
+
+  Store max_store("max_store");
+  max_store.x = max0.y;
+  InitHorizontalNode(max_store, h.axes, af::ComputeType::kComputeStore, af::ApiType::kAPITypeCompute, reduce_repeats,
+                     reduce_strides);
+
+  Output out1("out1");
+  out1.ir_attr.SetIndex(1);
+  out1.x = max_store.y;
+  out1.attr.api.compute_type = af::ComputeType::kComputeInvalid;
+  out1.attr.api.type = af::ApiType::kAPITypeBuffer;
+  out1.y.dtype = ge::DT_FLOAT;
+}
+
+// 水平融合：Add 分支含 Broadcast(z0)，Reduce 分支 Max 归约 z1。
+// z0 在 Load/Max 视图上 repeat=1/stride=0（不参与 Max 的 A 维），但 Add 分支广播后
+// 全局轴 size 为 s0，因此 y_group 会包含 z0。ReduceBlockTiling 的 A_org_size 只能
+// 统计 Max 输出上实际参与 A 维的轴（z2），不能计入 z0。
+void Construct_HorizontalFusion_BroadcastAdd_ReduceMax(af::AscGraph &graph) {
+  const auto h = InitHorizontalFusionAxes(graph);
+  const std::vector<af::Expression> keep_repeats = {One, h.s1, h.s2};
+  const std::vector<af::Expression> keep_strides = {Zero, h.s2, One};
+  const std::vector<af::AxisId> vec = {h.vectorized_axis};
+
+  Data data0("data0", graph);
+  data0.ir_attr.SetIndex(0);
+  InitHorizontalNode(data0, h.axes, af::ComputeType::kComputeInvalid, af::ApiType::kAPITypeBuffer, keep_repeats,
+                     keep_strides);
+
+  Load load0("load0");
+  load0.x = data0.y;
+  InitHorizontalNode(load0, h.axes, af::ComputeType::kComputeLoad, af::ApiType::kAPITypeCompute, keep_repeats,
+                     keep_strides, vec);
+
+  ConstructHorizontalAddBranch(graph, h, load0.y);
+  ConstructHorizontalReduceBranch(graph, h, load0.y);
+}
+
 namespace optimize {
 class AutoSchedulerReduceUT : public ::testing::Test {
   void SetUp() override {}
@@ -361,6 +480,26 @@ TEST_F(AutoSchedulerReduceUT, Autoschedule_reduce_arar_fusion_rcore) {
   AutoSchedule autoschedule(graph, impl_graphs, true);
   autoschedule.DoAutoSchedule();
   EXPECT_EQ(impl_graphs.size(), 4);
+}
+
+TEST_F(AutoSchedulerReduceUT, HorizontalFusionReduceAOrgSizeExcludesBroadcastAxis) {
+  af::AscGraph graph("HorizontalFusion_BroadcastAdd_ReduceMax");
+  Construct_HorizontalFusion_BroadcastAdd_ReduceMax(graph);
+
+  std::vector<autoschedule::AutoScheduleOutput> impl_graphs;
+  AutoSchedule autoschedule(graph, impl_graphs, true);
+  autoschedule.DoAutoSchedule();
+
+  size_t rcore_case_count = 0UL;
+  for (const auto &impl_graph : impl_graphs) {
+    const auto iter = impl_graph.var_relations_.find("A_org_size");
+    if (iter == impl_graph.var_relations_.end()) {
+      continue;
+    }
+    ++rcore_case_count;
+    EXPECT_EQ(std::string(iter->second.Str().get()), "s2");
+  }
+  EXPECT_GT(rcore_case_count, 0UL);
 }
 
 TEST_F(AutoSchedulerReduceUT, reduceSorting) {

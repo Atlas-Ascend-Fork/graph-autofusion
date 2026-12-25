@@ -813,23 +813,29 @@ af::Status NormalizeSimtAxesForGroupTemplate(af::AscGraph &graph, const std::vec
 static af::Status SeedBroadcastWindowSplit(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
                                            const RewrittenGraphAnalysis &analysis, size_t &boundary,
                                            const std::vector<af::AxisId> *&broadcast_window_subset,
-                                           std::vector<af::AxisId> &broadcast_window_outer) {
+                                           std::vector<af::AxisId> &broadcast_window_outer, bool &solve_tile,
+                                           bool &is_candidate_legal) {
   broadcast_window_subset = nullptr;
   if (!TryExcludeBroadcastProjectionAxes(graph, indirect_load, broadcast_window_outer)) {
     return af::SUCCESS;
   }
   int64_t ub_size = 0L;
   if (TryGetIndirectLoadPlatformUbSize(ub_size)) {
-    GE_ASSERT_SUCCESS(ResplitBroadcastWindowColumnTile(
-        graph, indirect_load, analysis.output_store, analysis.index_region, ub_size, broadcast_window_outer, boundary));
+    BroadcastWindowMode mode = BroadcastWindowMode::kAdaptive;
+    GE_ASSERT_SUCCESS(ResplitBroadcastWindowColumnTile(graph, indirect_load, analysis.output_store,
+                                                       analysis.index_region, ub_size, broadcast_window_outer, boundary,
+                                                       mode));
+    // 块优先的 SIMT 与行优先的 VF 在单个窗口内顺序一致，不能再把多个列块合成一个 tile。
+    is_candidate_legal = mode != BroadcastWindowMode::kRejected;
+    solve_tile = mode != BroadcastWindowMode::kFixed;
   }
   broadcast_window_subset = &broadcast_window_outer;
   return af::SUCCESS;
 }
 
 af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
-                                 ascir::TemplateId template_id, const RewrittenGraphAnalysis &analysis,
-                                 size_t boundary) {
+                                 ascir::TemplateId template_id, const RewrittenGraphAnalysis &analysis, size_t boundary,
+                                 bool &is_candidate_legal) {
   const bool is_softmax_post =
       analysis.post_reduce != nullptr && af::ops::IsOps<af::ascir_op::Softmax>(analysis.post_reduce);
   if (template_id == ascir::TemplateId::kIndirectLoadSimd) {
@@ -915,7 +921,10 @@ af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indi
       // SeedBroadcastWindowSplit：前缀可折叠不启用、平台 UB 不可得/现块满足/无解
       // 时不切（fail-safe）。
       GE_ASSERT_SUCCESS(SeedBroadcastWindowSplit(graph, indirect_load, analysis, boundary, broadcast_window_subset,
-                                                 broadcast_window_outer));
+                                                 broadcast_window_outer, solve_tile, is_candidate_legal));
+      if (!is_candidate_legal) {
+        return af::SUCCESS;
+      }
     }
     GE_ASSERT_SUCCESS(
         NormalizeSimtAxesForTemplate(graph, indirect_load, boundary, solve_tile, broadcast_window_subset));

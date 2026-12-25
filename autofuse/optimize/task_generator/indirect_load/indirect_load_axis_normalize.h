@@ -123,8 +123,8 @@ af::Status NormalizeSimtAxesForGroupTemplate(af::AscGraph &graph, const std::vec
                                              size_t boundary_override = 0UL);
 
 af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
-                                 ascir::TemplateId template_id, const RewrittenGraphAnalysis &analysis,
-                                 size_t boundary);
+                                 ascir::TemplateId template_id, const RewrittenGraphAnalysis &analysis, size_t boundary,
+                                 bool &is_candidate_legal);
 
 }  // namespace indirect_load_detail
 }  // namespace optimize

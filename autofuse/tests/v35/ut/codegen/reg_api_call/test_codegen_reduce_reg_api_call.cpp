@@ -1279,6 +1279,36 @@ TEST_F(RegReduceApicallTest, RegReduceApicallTest_ParseAttr) {
   EXPECT_EQ(call.CallParseAttr(node_max), af::SUCCESS);
 }
 
+TEST_F(RegReduceApicallTest, ParseAttrMarksInputMutationFromReduceInitAndSourceReuse) {
+  af::Expression One = af::Symbol(1);
+  af::Expression Zero = af::Symbol(0);
+  auto build_and_check = [&](bool is_ar, bool exclusive_source) -> bool {
+    af::AscGraph graph("reduce_input_mutation");
+    af::ascir_op::Data x("x", graph);
+    x.y.dtype = af::DT_FLOAT;
+    if (!exclusive_source) {
+      af::ascir_op::Abs abs("abs");
+      abs.x = x.y;
+      abs.y.dtype = af::DT_FLOAT;
+    }
+    af::ascir_op::Sum sum("sum");
+    sum.x = x.y;
+    sum.y.dtype = af::DT_FLOAT;
+    auto sum_node = graph.FindNode("sum");
+    graph.FindNode("x")->outputs[0].attr.vectorized_strides = {One};
+    sum_node->outputs[0].attr.vectorized_strides = {is_ar ? Zero : One};
+    RegReduceApiCall call("ReduceSum");
+    EXPECT_EQ(call.CallParseAttr(sum_node), af::SUCCESS);
+    return call.MutatesInputInPlace();
+  };
+  // AR 归约的 ReduceInit 会原地改写输入 source。
+  EXPECT_TRUE(build_and_check(true, false));
+  // is_reuse_source 为 true 时允许复用输入 buffer。
+  EXPECT_TRUE(build_and_check(false, true));
+  // RA 且不复用 source 时不改写输入 buffer。
+  EXPECT_FALSE(build_and_check(false, false));
+}
+
 TEST_F(RegReduceApicallTest, ReduceSumInt8AndInt16DoNotRequireCast) {
   for (const auto dtype : {af::DT_INT8, af::DT_INT16}) {
     SCOPED_TRACE(::testing::Message() << "dtype=" << static_cast<int32_t>(dtype));
@@ -1461,6 +1491,7 @@ TEST_F(RegReduceApicallTest, ReduceProdUsesReuseSourceWhenSourceIsExclusive) {
   EXPECT_EQ(tpipe.AddTensor(output_tensor), 0);
 
   ASSERT_EQ(call.CallParseAttr(prod_node), af::SUCCESS);
+  EXPECT_TRUE(call.MutatesInputInPlace());
   call.unit = af::ComputeUnit::kUnitVector;
   call.type = "Prod";
   call.node = prod_node;
