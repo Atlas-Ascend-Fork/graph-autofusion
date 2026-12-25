@@ -85,6 +85,13 @@ struct LogicalTensorView {
   std::vector<af::Expression> strides;
 };
 
+// [动态视图判据] size 或 stride 任一含非常量表达式。Inductor 动态图里存在 size 全为常量、仅 stride
+// 含符号的视图（切片源张量的行距等于动态维），其非重叠性同样只能留到运行期判定。布局分类
+// （TryClassifyDynamicShapeLayout）与视图写回（ApplyIndirectLoadPathLayout）必须共用本判据，避免
+// “分类走动态分支判 kStrided、写回按静态处理”的分裂。
+bool IsSymbolicExpr(const af::Expression &expr);
+bool HasSymbolicExtent(const LogicalTensorView &view);
+
 enum class IndirectLoadLayoutKind : int64_t {
   kDense = 0,
   kZeroStrideCompact = 1,

@@ -2159,6 +2159,172 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesMixedZeroStrideAndPhysical
   EXPECT_EQ(layout.physical_repeats, view.sizes);
 }
 
+// 仅 stride 含符号、size 全常量的视图（Inductor 动态图：切片源张量行距等于动态维，索引沿 payload
+// 轴零步长广播）。静态证明对符号 stride 一律 kUnknown，此前落静态流程判 kUnsupported；按动态视图
+// 处理后证不出“stride == 已覆盖跨度”即 kStrided，零步长轴 physical_repeats 置 1，结论不依赖模板开关。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesSymbolicStrideZeroStrideLayoutAsStrided) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1}, {af::Symbol(128), af::Symbol(128)}, {af::Symbol("ks0"), af::Symbol(0)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats, (std::vector<af::Expression>{af::Symbol(128), af::Symbol(1)}));
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+}
+
+// 同上但无零步长轴：走动态分支的符号连续性判据，符号 stride 证不出“>= 已覆盖跨度”即 kStrided，
+// physical_repeats 保持逻辑 sizes。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesSymbolicStrideLayoutWithoutZeroStrideAsStrided) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1}, {af::Symbol(128), af::Symbol(128)}, {af::Symbol("ks0"), af::ops::One}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats, view.sizes);
+}
+
+// 对照：同一形态换成常量 stride 时仍走静态流程，默认（SIMD）维持 kUnsupported，仅
+// SIMT/SK 的 allow_non_overlapping_zero_stride 放行为 kStrided（既有行为不变）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, KeepsStaticPathForConstStrideZeroStrideLayout) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1}, {af::Symbol(128), af::Symbol(128)}, {af::Symbol(39), af::Symbol(0)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+}
+
+// 索引直接生产者为 Broadcast、索引源行距含符号（Inductor 动态图：切片源行距 = 动态维）。
+// symbolic_sizes=false：各维 size 取常量（仅 stride 含符号的形态）；true：取符号（既有动态形态），用于对照。
+af::AscGraph BuildSymbolicStrideIndexBroadcastGraph(const bool symbolic_sizes, af::Expression &rows,
+                                                    af::Expression &row_stride) {
+  af::AscGraph graph("symbolic_stride_index_broadcast_ut_graph");
+  const auto dim = [&graph, symbolic_sizes](const char *name, const int64_t value) {
+    return symbolic_sizes ? graph.CreateSizeVar(name) : af::Expression(af::Symbol(value));
+  };
+  const af::Expression input_rows = dim("ssib_input_rows", 100000);
+  const af::Expression columns = dim("ssib_columns", 1024);
+  rows = dim("ssib_rows", 1024);
+  row_stride = graph.CreateSizeVar("ssib_index_row_stride");
+  const std::vector<af::AxisId> input_axes = {graph.CreateAxis("ssib_x0", input_rows).id,
+                                              graph.CreateAxis("ssib_x1", columns).id};
+  const std::vector<af::AxisId> output_axes = {graph.CreateAxis("ssib_y0", rows).id,
+                                               graph.CreateAxis("ssib_y1", columns).id};
+  const std::vector<af::Expression> dense_strides = {columns, af::ops::One};
+  af::ascir_op::Data input("ssib_input", graph);
+  input.ir_attr.SetIndex(0);
+  SetNodeView(input, af::DT_FLOAT, input_axes, {input_rows, columns}, dense_strides);
+  af::ascir_op::Load input_load("ssib_input_load");
+  input_load.x = input.y;
+  SetNodeView(input_load, af::DT_FLOAT, input_axes, {input_rows, columns}, dense_strides);
+  af::ascir_op::Data index("ssib_index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT64, output_axes, {rows, af::ops::One}, {row_stride, af::ops::Zero});
+  af::ascir_op::Load index_load("ssib_index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT64, output_axes, {rows, af::ops::One}, {row_stride, af::ops::Zero});
+  af::ascir_op::Broadcast broadcast("ssib_index_broadcast");
+  broadcast.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  broadcast.x = index_load.y;
+  SetNodeView(broadcast, af::DT_INT64, output_axes, {rows, columns}, dense_strides);
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = broadcast.y;
+  indirect_load.ir_attr.SetAxis(0L);
+  SetNodeView(indirect_load, af::DT_FLOAT, output_axes, {rows, columns}, dense_strides);
+  af::ascir_op::Store store("ssib_store");
+  store.x = indirect_load.y;
+  SetNodeView(store, af::DT_FLOAT, output_axes, {rows, columns}, dense_strides);
+  af::ascir_op::Output output("ssib_output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, output_axes, {rows, columns}, dense_strides);
+  return graph;
+}
+
+// [视图写回与分类器共用动态判据] 路径上的 Broadcast 节点在 kStrided 布局下的归一：size 全常量、仅源
+// stride 含符号时，ApplyIndirectLoadPathLayout 必须与 size 含符号时行为一致——Broadcast 输出写回物理
+// 视图（零步长轴 physical_repeats 置 1、strides 取物理源）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SymbolicStrideStridedBroadcastPathIsNormalizedAsDynamic) {
+  for (const bool symbolic_sizes : {false, true}) {
+    SCOPED_TRACE(symbolic_sizes);
+    af::AscGraph graph("symbolic_stride_broadcast_path_ut_graph");
+    const af::Expression row_stride = graph.CreateSizeVar("ssbp_index_row_stride");
+    const af::Expression rows = symbolic_sizes ? graph.CreateSizeVar("ssbp_rows") : af::Expression(af::Symbol(128));
+    const std::vector<af::AxisId> axes = {graph.CreateAxis("ssbp_y0", rows).id,
+                                          graph.CreateAxis("ssbp_y1", af::Symbol(128)).id};
+    const std::vector<af::Expression> source_repeats = {rows, af::ops::One};
+    const std::vector<af::Expression> source_strides = {row_stride, af::ops::Zero};
+    af::ascir_op::Data source("ssbp_source", graph);
+    source.ir_attr.SetIndex(0);
+    SetNodeView(source, af::DT_INT64, axes, source_repeats, source_strides);
+    af::ascir_op::Load source_load("ssbp_source_load");
+    source_load.x = source.y;
+    SetNodeView(source_load, af::DT_INT64, axes, source_repeats, source_strides);
+    af::ascir_op::Broadcast broadcast("ssbp_broadcast");
+    broadcast.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+    broadcast.x = source_load.y;
+    SetNodeView(broadcast, af::DT_INT64, axes, {rows, af::Symbol(128)}, {af::Symbol(128), af::ops::One});
+    const auto node = graph.FindNode("ssbp_broadcast");
+    ASSERT_NE(node, nullptr);
+    ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+    layout.axis_ids = axes;
+    layout.sizes = {rows, af::Symbol(128)};
+    layout.strides = source_strides;
+    layout.kind = ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided;
+    layout.physical_repeats = source_repeats;
+    ASSERT_EQ(optimize::indirect_load_detail::ApplyIndirectLoadPathLayout(
+                  optimize::indirect_load_detail::NodePath{node}, layout, false),
+              af::SUCCESS);
+    EXPECT_EQ(node->outputs[0].attr.repeats, source_repeats);
+    EXPECT_EQ(node->outputs[0].attr.strides, source_strides);
+  }
+}
+
+// 同一张“索引直接生产者为 Broadcast、源行距含符号”的图：size 全常量与 size 含符号经 Generate 后一致——
+// 索引布局判 kStrided；保留 Broadcast 节点的模板（SIMD/SIMT）都把该节点写回物理视图，SK 折叠 Broadcast。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SymbolicStrideBroadcastDirectPathMatchesDynamicShapeTreatment) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  for (const bool symbolic_sizes : {false, true}) {
+    SCOPED_TRACE(symbolic_sizes);
+    af::Expression rows;
+    af::Expression row_stride;
+    auto graph = BuildSymbolicStrideIndexBroadcastGraph(symbolic_sizes, rows, row_stride);
+    optimize::IndirectLoadScheduleCaseGenerator generator;
+    std::vector<af::AscGraph> graphs;
+    std::vector<std::string> score_functions;
+    ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+    size_t checked = 0UL;
+    for (auto &candidate : graphs) {
+      const auto indirect_load = candidate.FindNode("indirect_load");
+      ASSERT_NE(indirect_load, nullptr);
+      ascgen_utils::indirect_load::TemplateLogicalView logical_view;
+      ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, logical_view), af::SUCCESS);
+      EXPECT_EQ(logical_view.index.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+      const auto broadcast = candidate.FindNode("ssib_index_broadcast");
+      if (ascir::GetTemplateIdOrDefault(*indirect_load) == ascir::TemplateId::kIndirectLoadSK) {
+        EXPECT_EQ(broadcast, nullptr);
+        continue;
+      }
+      ASSERT_NE(broadcast, nullptr);
+      EXPECT_EQ(broadcast->outputs[0].attr.repeats, (std::vector<af::Expression>{rows, af::ops::One}));
+      EXPECT_EQ(broadcast->outputs[0].attr.strides, (std::vector<af::Expression>{row_stride, af::ops::Zero}));
+      ++checked;
+    }
+    if (checked == 0UL) {
+      GTEST_SKIP() << "no template keeping the Broadcast node was generated (environment-sensitive)";
+    }
+  }
+}
+
 // 转置稠密 + 尾轴广播（如 index_select 源为转置视图再 expand）：仅 allow_transposed_
 // zero_stride_broadcast=true（SIMT）时按倍数链 + 零步长扫尾判 strided，
 // 广播轴 physical_repeats 置 1。纯转置回归由既有
