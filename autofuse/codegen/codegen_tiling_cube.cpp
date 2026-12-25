@@ -340,7 +340,8 @@ std::string TilingLib::GenTilingDataBlockDimAndWss() const {
   return GenTilingDataBlockDimAndWss(false);
 }
 
-std::string TilingLib::GenTilingDataBlockDimAndWss(bool exclude_system_workspace, bool cv_broadcast) const {
+std::string TilingLib::GenTilingDataBlockDimAndWss(bool exclude_system_workspace, bool cv_broadcast,
+                                                   bool cv_common) const {
   if (cv_broadcast) {
     return R"(
 extern "C" int GenTilingDataValueBlockDimAndWss(char *config_file, uint32_t aiv_num, uint32_t ub_size,
@@ -349,6 +350,17 @@ extern "C" int GenTilingDataValueBlockDimAndWss(char *config_file, uint32_t aiv_
   uint32_t selected_rows = 0U;
   if (SelectCvBroadcastTiling(config_file, aiv_num, ub_size, TilingDataValue,
                               *workspace_size, *block_dim, non_db, selected_rows) < 0) {
+    return -1;
+  }
+  return GetWorkspaceSize(TilingDataValue, *workspace_size) ? 0 : -1;
+}
+)";
+  }
+  if (cv_common) {
+    return R"(
+extern "C" int GenTilingDataValueBlockDimAndWss(char *config_file, uint32_t aiv_num, uint32_t ub_size,
+                                             uint64_t *workspace_size, uint32_t *block_dim) {
+  if (!SelectCvStaticTiling(config_file, aiv_num, ub_size, TilingDataValue, *workspace_size, *block_dim)) {
     return -1;
   }
   return GetWorkspaceSize(TilingDataValue, *workspace_size) ? 0 : -1;
@@ -837,7 +849,8 @@ std::map<std::string, std::string> TilingLib::GenerateCVFusionStatic(
                         UseCvNRowBatch(fused_schedule_result), HasOnlyBmmNBroadcast(fused_schedule_result),
                         GetStaticCvBroadcastN(fused_schedule_result));
   AppendCvUbFusionStageSizeName(elemwise_schedule_result, ss);
-  ss << GenTilingDataBlockDimAndWss(!ascgen_utils::IsConv2DFusedScheduled(fused_schedule_result), cv_broadcast);
+  const bool cv_common = !is_conv && ascgen_utils::IsCubeCommonFusedScheduled(elemwise_schedule_result);
+  ss << GenTilingDataBlockDimAndWss(!is_conv, cv_broadcast, cv_common);
   if (!ascgen_utils::IsConv2DFusedScheduled(fused_schedule_result)) {
     MatMulCubeInfo cube_info;
     GE_ASSERT_SUCCESS(ExtractMatMulCubeInfoFromFusedResult(fused_schedule_result, cube_info),

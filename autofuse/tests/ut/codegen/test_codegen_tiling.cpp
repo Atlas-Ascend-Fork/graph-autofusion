@@ -1873,6 +1873,77 @@ TEST_F(TestCodegenTiling, CubeCommonTilingAbiUsesUint64WorkspaceSize) {
   EXPECT_EQ(common_code.find("uint32_t* workspace_size"), std::string::npos);
 }
 
+namespace {
+constexpr char kGeStaticCvCommonSolver[] = R"(
+#include <cstdint>
+#include <string>
+struct ResLimit { uint32_t aiv_num; uint32_t ub_size; };
+struct AutofuseTilingData { uint32_t blocks; uint64_t user_workspace; } TilingDataValue;
+constexpr int32_t basen_basem_align = 256;
+constexpr int32_t basen_align = 32;
+constexpr int32_t cube_output_type_size = 4;
+int32_t alignment = 0;
+void set_g_basen_basem_align(int32_t value) { alignment = value; }
+bool fail_first_case = false;
+bool fail_fallback = false;
+int solver_calls = 0;
+int AutofuseTilingWithConfig(char *, AutofuseTilingData *data, uint64_t *workspace, uint32_t *blocks,
+                            ResLimit *limit, int32_t case_id = -1) {
+  ++solver_calls;
+  const bool large_ub = limit->ub_size == 385024U - 256U;
+  if (case_id == 0 && (fail_first_case || alignment != basen_basem_align)) { return -1; }
+  if (case_id == 1 && (fail_fallback || alignment != basen_align ||
+      limit->ub_size != 385024U - 256U - basen_basem_align * cube_output_type_size)) { return -1; }
+  *blocks = case_id == 1 ? 4U : large_ub ? (case_id == -1 ? 1U : 8U) : 20U;
+  data->blocks = *blocks;
+  data->user_workspace = 512U * *blocks;
+  *workspace = data->user_workspace + 16ULL * 1024 * 1024;
+  return 0;
+}
+bool GetWorkspaceSize(const AutofuseTilingData &data, uint64_t &workspace) {
+  workspace = data.user_workspace;
+  return true;
+}
+)";
+}  // namespace
+
+TEST_F(TestCodegenTiling, GeStaticCvCommonQueryMatchesConstTiling) {
+  const std::string checks = R"(
+  return std::to_string(TilingDataValue.blocks);
+}
+int main() {
+  uint64_t workspace = 0;
+  uint32_t blocks = 0;
+  const auto check = [&](uint32_t ub_size, uint32_t expected) {
+    const auto embedded_blocks = ConstBlocks(nullptr, 68, ub_size);
+    return GenTilingDataValueBlockDimAndWss(nullptr, 68, ub_size, &workspace, &blocks) == 0 &&
+           blocks == expected && std::to_string(blocks) == embedded_blocks && workspace == 512U * blocks;
+  };
+  if (!check(385024U, 8U) || !check(253952U, 20U)) { return 1; }
+  fail_first_case = true;
+  if (!check(385024U, 4U)) { return 2; }
+  fail_fallback = true;
+  if (!ConstBlocks(nullptr, 68, 385024U).empty() ||
+      GenTilingDataValueBlockDimAndWss(nullptr, 68, 385024U, &workspace, &blocks) != -1) { return 3; }
+  solver_calls = 0;
+  if (GenTilingDataValueBlockDimAndWss(nullptr, 68, 256U, &workspace, &blocks) != -1 ||
+      solver_calls != 0) { return 4; }
+  if (GenTilingDataValueBlockDimAndWss(nullptr, 68, 1024U, &workspace, &blocks) != -1 ||
+      solver_calls != 1) { return 5; }
+  return 0;
+}
+)";
+  const std::string const_entry = R"(
+std::string ConstBlocks(char *config_file, int aiv_num, int ub_size) {
+  uint64_t workspace_size;
+  uint32_t block_dim;
+)";
+  const auto const_body = codegen::TilingData("Autofuse").GenCVConstTilingData("TilingDataValue", false);
+  EXPECT_TRUE(CompileAndRunCode(kGeStaticCvCommonSolver + codegen::TilingData::GenCvStaticTilingSelector() +
+                                this->GenTilingDataBlockDimAndWss(true, false, true) + const_entry + const_body +
+                                checks));
+}
+
 TEST_F(TestCodegenTiling, CvGeStaticBroadcastSelectorChecksRemainingUb) {
   const std::string fixture = R"(
 #include <cstdint>

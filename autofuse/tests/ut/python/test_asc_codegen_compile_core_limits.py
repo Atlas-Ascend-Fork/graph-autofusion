@@ -172,7 +172,9 @@ def test_common_launch_uses_kernel_ratio_instead_of_fixed_two(module, monkeypatc
         [False],
         1,
     )
-    assert module._apply_safety_fusion(context) == "#define CUBE_BLOCK_DIM 5\n"
+    assert module._apply_safety_fusion(context) == (
+        "#define CUBE_BLOCK_DIM 5\n#define CV_AIV_NUM 5\n#define CV_VEC_WSS 0ULL\n"
+    )
 
 
 def test_session_platform_limits_are_normalized_without_operator_overrides(

@@ -2515,6 +2515,20 @@ std::string TilingLib::GenNonCubeFusionTilingBody(const ascir::FusedScheduledRes
   ss << "  if (ret != 0) {" << std::endl;
   ss << "    return ge::GRAPH_FAILED;" << std::endl;
   ss << "  }" << std::endl;
+  if (IsFrontendStaticSchedResult(fused_schedule_result) &&
+      ascgen_utils::IsCubeCommonFusedScheduled(fused_schedule_result)) {
+    ss << "#ifdef CV_AIV_NUM\n"
+          "  block_dim = CV_AIV_NUM;\n"
+          "#endif\n"
+          "#ifdef CV_VEC_WSS\n"
+          "  // The static kernel consumes the compiled Vector workspace layout.\n"
+          "  uint64_t static_workspace_size = 0U;\n"
+          "  if (!CheckedWorkspaceAdd(CV_VEC_WSS, 16ULL * 1024ULL * 1024ULL, static_workspace_size)) {\n"
+          "    return ge::GRAPH_FAILED;\n"
+          "  }\n"
+          "  workspace_size = std::max(workspace_size, static_workspace_size);\n"
+          "#endif\n";
+  }
   ss << "  context->SetBlockDim(block_dim);" << std::endl;
 
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) &&
