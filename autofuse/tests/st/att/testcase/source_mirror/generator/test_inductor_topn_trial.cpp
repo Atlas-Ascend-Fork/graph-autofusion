@@ -212,6 +212,117 @@ TEST_P(PgoTrialTest, ScheduleBaselineKeepsGroupCaseAndParametersTogether) {
   RunGeneratedSource("schedule_baseline", program.str());
 }
 
+constexpr char kTopnTrialPreamble[] = R"cpp(
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <new>
+#include <unordered_map>
+#include <vector>
+
+#define OP_LOGW(...)
+#define OP_LOGD(...)
+
+  struct SearchConfig {};
+  struct TilingData {
+    uint32_t key = 0;
+    uint32_t block_dim = 8;
+    uint32_t tile = 16;
+    int64_t width = 16384;
+    void set_tiling_key(uint32_t value) {
+      key = value;
+    }
+  };
+
+  struct AutofuseTilingData {
+    TilingData graph0_result0_g0_tiling_data;
+    TilingData graph0_result0_g1_tiling_data;
+  };
+
+  struct AutofuseTilingDataPerf {
+    AutofuseTilingData tiling_data;
+  };
+
+  struct TilingCaseImpl {
+    uint32_t corenum;
+    bool CheckInputConstraints(TilingData &trial) const {
+      return trial.width <= 16384;
+    }
+    bool ExecutePGOSolver(TilingData &trial, std::vector<AutofuseTilingDataPerf> &candidates,
+                          AutofuseTilingData *snapshot, void *, std::unordered_map<int64_t, uint64_t> &,
+                          const std::vector<uint32_t *> &, const SearchConfig *) {
+      // Emulate a solver that writes fields before checking its core budget.
+      trial.block_dim = trial.key == 0 ? 24 : 150;
+      trial.tile = trial.key == 0 ? 32 : 0;
+      if (trial.block_dim > corenum) {
+        return false;
+      }
+      auto &group = search_g1 ? snapshot->graph0_result0_g1_tiling_data : snapshot->graph0_result0_g0_tiling_data;
+      group = trial;
+      candidates.push_back({*snapshot});
+      return true;
+    }
+    static bool search_g1;
+  };
+
+  bool TilingCaseImpl::search_g1 = false;
+  struct TilingCase0Impl : TilingCaseImpl {
+    explicit TilingCase0Impl(uint32_t cores) : TilingCaseImpl{cores} {}
+  };
+  using TilingCase1Impl = TilingCase0Impl;
+)cpp";
+
+constexpr char kTopnTrialMain[] = R"cpp(
+  int main() {
+    constexpr uint32_t corenum = 50;
+    AutofuseTilingData base;
+    auto *output_tiling_data = &base;
+    AutofuseTilingData autofuse_tiling_data_tmp;
+    std::vector<AutofuseTilingDataPerf> tiling_data_list;
+    std::unordered_map<int64_t, uint64_t> workspace_map;
+    std::vector<uint32_t *> block_dim_vec;
+    const SearchConfig *effective_cfg = nullptr;
+    void *stream = nullptr;
+    alignas(TilingCase0Impl) unsigned char memory[sizeof(TilingCase0Impl)];
+    TilingCaseImpl *tilingCaseImplPtr;
+    bool ret = false;
+)cpp";
+
+constexpr char kTopnTrialInvalidInput[] = R"cpp(
+  TilingCase0Impl impl(corenum);
+  TilingData invalid;
+  invalid.width = 20480;
+  assert(!SearchAllTilingbyCaseId(&impl, invalid, tiling_data_list, 1, output_tiling_data, stream, workspace_map));
+  assert(invalid.key == 0 && invalid.tile == 16 && invalid.block_dim == 8 && tiling_data_list.empty());
+)cpp";
+
+constexpr char kTopnTrialGroup0[] = R"cpp(
+  {
+    [[maybe_unused]] auto &tiling_data = base.graph0_result0_g0_tiling_data;
+)cpp";
+
+constexpr char kTopnTrialGroup1[] = R"cpp(
+  }
+  assert(ret &&tiling_data_list.size() == 1);
+  const auto &g0_candidate = tiling_data_list[0].tiling_data.graph0_result0_g0_tiling_data;
+  assert(g0_candidate.key == 0 && g0_candidate.block_dim == 24 && g0_candidate.tile == 32);
+  // Keep the previous best as the base when the new G0 candidate does not beat it.
+  TilingCaseImpl::search_g1 = true;
+  ret = false;
+  {
+    [[maybe_unused]] auto &tiling_data = base.graph0_result0_g1_tiling_data;
+)cpp";
+
+constexpr char kTopnTrialAssertions[] = R"cpp(
+  }
+  assert(ret &&tiling_data_list.size() == 2);
+  const auto &inherited = tiling_data_list[1].tiling_data.graph0_result0_g0_tiling_data;
+  const auto &g1 = tiling_data_list[1].tiling_data.graph0_result0_g1_tiling_data;
+  assert(inherited.key == 0 && inherited.block_dim == 8 && inherited.tile == 16);
+  assert(g1.key == 0 && g1.block_dim == 24 && g1.tile == 32);
+  }
+)cpp";
+
 TEST_P(PgoTrialTest, FailedCaseDoesNotPolluteFollowingGroup) {
   TilingCodeGenConfig config{};
   config.is_autofuse = true;
@@ -233,105 +344,14 @@ TEST_P(PgoTrialTest, FailedCaseDoesNotPolluteFollowingGroup) {
   ASSERT_EQ(generator.GenPGOTilingCase(info), af::SUCCESS);
   const auto cases_g1 = generator.Source().substr(g1_start);
 
-  std::ofstream source(directory_ / "topn_trial.cpp");
-  ASSERT_TRUE(source.is_open());
-  source << R"cpp(
-#include <cassert>
-#include <cstdint>
-#include <cstdlib>
-#include <new>
-#include <unordered_map>
-#include <vector>
-
-#define OP_LOGW(...)
-#define OP_LOGD(...)
-
-        struct SearchConfig {};
-        struct TilingData {
-          uint32_t key = 0;
-          uint32_t block_dim = 8;
-          uint32_t tile = 16;
-          void set_tiling_key(uint32_t value) {
-            key = value;
-          }
-        };
-
-        struct AutofuseTilingData {
-          TilingData graph0_result0_g0_tiling_data;
-          TilingData graph0_result0_g1_tiling_data;
-        };
-
-        struct AutofuseTilingDataPerf {
-          AutofuseTilingData tiling_data;
-        };
-
-        struct TilingCaseImpl {
-          uint32_t corenum;
-          bool ExecutePGOSolver(TilingData &trial, std::vector<AutofuseTilingDataPerf> &candidates,
-                                AutofuseTilingData *snapshot, void *, std::unordered_map<int64_t, uint64_t> &,
-                                const std::vector<uint32_t *> &, const SearchConfig *) {
-            // Emulate a solver that writes fields before checking its core budget.
-            trial.block_dim = trial.key == 0 ? 24 : 150;
-            trial.tile = trial.key == 0 ? 32 : 0;
-            if (trial.block_dim > corenum) {
-              return false;
-            }
-            auto &group = search_g1 ? snapshot->graph0_result0_g1_tiling_data : snapshot->graph0_result0_g0_tiling_data;
-            group = trial;
-            candidates.push_back({*snapshot});
-            return true;
-          }
-          static bool search_g1;
-        };
-
-        bool TilingCaseImpl::search_g1 = false;
-        struct TilingCase0Impl : TilingCaseImpl {
-          explicit TilingCase0Impl(uint32_t cores) : TilingCaseImpl{cores} {}
-        };
-        using TilingCase1Impl = TilingCase0Impl;
-      )cpp"
-         << search << R"cpp(
-        int main() {
-          constexpr uint32_t corenum = 50;
-          AutofuseTilingData base;
-          auto *output_tiling_data = &base;
-          AutofuseTilingData autofuse_tiling_data_tmp;
-          std::vector<AutofuseTilingDataPerf> tiling_data_list;
-          std::unordered_map<int64_t, uint64_t> workspace_map;
-          std::vector<uint32_t *> block_dim_vec;
-          const SearchConfig *effective_cfg = nullptr;
-          void *stream = nullptr;
-          alignas(TilingCase0Impl) unsigned char memory[sizeof(TilingCase0Impl)];
-          TilingCaseImpl *tilingCaseImplPtr;
-          bool ret = false;
-          {
-            [[maybe_unused]] auto &tiling_data = base.graph0_result0_g0_tiling_data;
-      )cpp"
-         << cases_g0 << R"cpp(
-        }
-        assert(ret &&tiling_data_list.size() == 1);
-        const auto &g0_candidate = tiling_data_list[0].tiling_data.graph0_result0_g0_tiling_data;
-        assert(g0_candidate.key == 0 && g0_candidate.block_dim == 24 && g0_candidate.tile == 32);
-        // Keep the previous best as the base when the new G0 candidate does not beat it.
-        TilingCaseImpl::search_g1 = true;
-        ret = false;
-        {
-          [[maybe_unused]] auto &tiling_data = base.graph0_result0_g1_tiling_data;
-      )cpp"
-         << cases_g1 << R"cpp(
-    }
-    assert(ret &&tiling_data_list.size() == 2);
-    const auto &inherited = tiling_data_list[1].tiling_data.graph0_result0_g0_tiling_data;
-    const auto &g1 = tiling_data_list[1].tiling_data.graph0_result0_g1_tiling_data;
-    assert(inherited.key == 0 && inherited.block_dim == 8 && inherited.tile == 16);
-    assert(g1.key == 0 && g1.block_dim == 24 && g1.tile == 32);
-    }
-  )cpp";
-  source.close();
-  ASSERT_TRUE(source);
-  const auto path = directory_.string();
-  ASSERT_EQ(test::CompileGeneratedTiling("'" + path + "/topn_trial.cpp' -o '" + path + "/topn_trial'"), 0);
-  EXPECT_EQ(std::system(("'" + path + "/topn_trial'").c_str()), 0);
+  std::ostringstream program;
+  program << kTopnTrialPreamble << search << kTopnTrialMain;
+  if (!GetParam()) {
+    // 独立 PGO 直接进入求解器。失败的预检应在设置 key 或改写候选前返回。
+    program << kTopnTrialInvalidInput;
+  }
+  program << kTopnTrialGroup0 << cases_g0 << kTopnTrialGroup1 << cases_g1 << kTopnTrialAssertions;
+  RunGeneratedSource("topn_trial", program.str());
 }
 
 TEST_P(PgoTrialTest, WorkspaceSubCasesMustShareExpressions) {

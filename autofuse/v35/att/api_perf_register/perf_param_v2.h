@@ -12,6 +12,7 @@
 #define ATT_UTIL_PARAMS_V2_H_
 
 #include <string>
+#include "base/att_const_values.h"
 #include "base/base_types.h"
 #include "api_perf_register/perf_param.h"
 
@@ -229,6 +230,11 @@ class TilingScheduleConfigTableV2 : public TilingScheduleConfigTable {
   }
   [[nodiscard]] uint32_t GetVectorLenSize() const override {
     return arch_param::kV2ArchHardwareConfig.vector_len_size;
+  }
+  [[nodiscard]] uint32_t GetMaxInputInnerDim(const std::string &node_type) const override {
+    // SoftmaxAR 的 foldPoint 严格小于 ceil(R / VL_FP32)，SecondNormComputePost 最多处理 2 * VL_FP32。
+    constexpr uint32_t kFloatLanes = arch_param::kV2ArchHardwareConfig.vector_len_size / sizeof(float);
+    return node_type == kSoftmax ? 4U * kFloatLanes * kFloatLanes : 0U;
   }
   // 新增：V2形态使能Reduce分核惩罚
   [[nodiscard]] bool IsCoreNumThresholdPenaltyEnable() const override {

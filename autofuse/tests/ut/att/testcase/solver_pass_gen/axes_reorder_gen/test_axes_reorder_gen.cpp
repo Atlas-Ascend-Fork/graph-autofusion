@@ -1003,7 +1003,7 @@ TEST_F(TestAxesReorderSolverGen, GenUBThresholdFunc_WithUBAndVariables) {
   solver.hardware_use_map_ = hardware_use_map_;
   solver.SetEnableMulticoreUBTradeoff(true);
   std::string actual = solver.GenUBThresholdFunc();
-  EXPECT_TRUE(actual.find("return (ub_size - 0) > static_cast<uint32_t>(input_.ub_threshold * input_.ub_size);") !=
+  EXPECT_TRUE(actual.find("return (used_ub_size - 0) > static_cast<uint32_t>(input_.ub_threshold * input_.ub_size);") !=
               std::string::npos);
 }
 
@@ -1032,7 +1032,7 @@ TEST_F(TestAxesReorderSolverGen, GenUBThresholdFunc_WithUBAndVariablesNotFound) 
   solver.hardware_use_map_ = hardware_use_map_;
   solver.SetEnableMulticoreUBTradeoff(true);
   std::string actual = solver.GenUBThresholdFunc();
-  EXPECT_TRUE(actual.find("return ub_size > static_cast<uint32_t>(input_.ub_threshold * input_.ub_size);") ==
+  EXPECT_TRUE(actual.find("return used_ub_size > static_cast<uint32_t>(input_.ub_threshold * input_.ub_size);") ==
               std::string::npos);
 }
 
@@ -1355,7 +1355,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_UsesNamedExprForSemantic
   const size_t tensor_decl_end = actual.find('\n', tensor_decl);
   const std::string tensor_decl_line = actual.substr(tensor_decl, tensor_decl_end - tensor_decl);
   EXPECT_EQ(tensor_decl_line.find("common_size_"), std::string::npos) << actual;
-  EXPECT_NE(actual.find("ub_size = (32 * Ceiling((Rational(1,32) * tensor_size_0)))"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return (32 * Ceiling((Rational(1,32) * tensor_size_0)))"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, BuildNamedUbExprUsesCommonOriginExpr) {
@@ -1386,8 +1386,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_NamesExpandedUbExpr) {
   ExpectNoTempVars(actual);
   EXPECT_EQ(actual.find("auto common_size_"), std::string::npos) << actual;
   EXPECT_EQ(actual.find("auto que_size_"), std::string::npos) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = (32 * Ceiling(((Rational(1,8) * S2) * s1tt_size)));"), std::string::npos)
-      << actual;
+  EXPECT_NE(actual.find("return (32 * Ceiling(((Rational(1,8) * S2) * s1tt_size)));"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_ReusesDuplicateSemanticExpr) {
@@ -1408,7 +1407,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_ReusesDuplicateSemanticE
   ExpectNoTempVars(actual);
   EXPECT_EQ(CountSubstr(actual, "auto tensor_size_0 ="), 1U) << actual;
   EXPECT_EQ(actual.find("auto tmp_buffer_size_"), std::string::npos) << actual;
-  EXPECT_NE(actual.find("ub_size = Max(tensor_size_0,tensor_size_0);"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return Max(tensor_size_0,tensor_size_0);"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_NoUbKeepsReturnZero) {
@@ -1470,7 +1469,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_LeafUbExprDoesNotCreateI
   std::string actual = solver.GenGetUbSizeStaticFunc();
 
   ExpectNoTempVars(actual);
-  EXPECT_NE(actual.find("int64_t ub_size = var;"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return var;"), std::string::npos) << actual;
   EXPECT_EQ(actual.find("auto common_size_"), std::string::npos) << actual;
 }
 
@@ -1525,7 +1524,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_KeepsFirstKindWhenSemant
   ExpectNoTempVars(actual);
   EXPECT_EQ(CountSubstr(actual, "auto tensor_size_0 ="), 1U) << actual;
   EXPECT_EQ(actual.find("auto tmp_buffer_size_0 ="), std::string::npos) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = (tensor_size_0 + tensor_size_0);"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return (tensor_size_0 + tensor_size_0);"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_QueueAlignSupportsRightMultiply) {
@@ -1542,7 +1541,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_QueueAlignSupportsRightM
 
   ExpectNoTempVars(actual);
   EXPECT_EQ(actual.find("auto que_size_"), std::string::npos) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = (32 * Ceiling(tensor_size_0));"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return (32 * Ceiling(tensor_size_0));"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_KeepsShortCeilingInline) {
@@ -1559,7 +1558,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_KeepsShortCeilingInline)
 
   ExpectNoTempVars(actual);
   EXPECT_EQ(actual.find("auto que_size_"), std::string::npos) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = (1 + Ceiling(tensor_size_0));"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return (1 + Ceiling(tensor_size_0));"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_MaterializesRepeatedSubExpr) {
@@ -1578,7 +1577,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_MaterializesRepeatedSubE
 
   ExpectNoTempVars(actual);
   EXPECT_EQ(CountSubstr(actual, "auto tensor_size_0 = (4 * axis_size);"), 1U) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = (tensor_size_0 + tensor_size_0);"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return (tensor_size_0 + tensor_size_0);"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_MaterializesLongSubExpr) {
@@ -1596,7 +1595,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_MaterializesLongSubExpr)
 
   ExpectNoTempVars(actual);
   EXPECT_NE(actual.find("auto common_size_"), std::string::npos) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = (common_size_"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return (common_size_"), std::string::npos) << actual;
 }
 
 TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_UsesQueueSemanticName) {
@@ -1619,7 +1618,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_UsesQueueSemanticName) {
   EXPECT_NE(actual.find("auto q1_size ="), std::string::npos) << actual;
   EXPECT_NE(actual.find("auto q0_que_size ="), std::string::npos) << actual;
   EXPECT_NE(actual.find("auto q1_que_size ="), std::string::npos) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = (q0_que_size + q1_que_size);"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return (q0_que_size + q1_que_size);"), std::string::npos) << actual;
   EXPECT_EQ(actual.find("auto que_size_"), std::string::npos) << actual;
 }
 
@@ -1641,7 +1640,7 @@ TEST_F(TestAxesReorderSolverGen, GenGetUbSizeStaticFunc_UsesBufferSemanticName) 
   EXPECT_NE(actual.find("auto buffer_size_0 ="), std::string::npos) << actual;
   EXPECT_NE(actual.find("auto tmp_buffer_size ="), std::string::npos) << actual;
   EXPECT_NE(actual.find("auto tmp_buffer_size_max = Max(buffer_size_0"), std::string::npos) << actual;
-  EXPECT_NE(actual.find("int64_t ub_size = tmp_buffer_size_max;"), std::string::npos) << actual;
+  EXPECT_NE(actual.find("return tmp_buffer_size_max;"), std::string::npos) << actual;
   EXPECT_EQ(actual.find("auto tmp_buffer_size_0 ="), std::string::npos) << actual;
 }
 

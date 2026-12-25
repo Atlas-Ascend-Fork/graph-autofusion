@@ -362,6 +362,14 @@ void GetApiReservedBlockNum(const ascir::ImplGraph &graph, uint32_t &total_blk_n
 bool IsScalarNextNodeSupportBlkTensor(const af::AscNodePtr &node);
 bool IsUbScalarLoad(const af::AscNodePtr &node);
 bool IsStaticSchedResult(const ascir::FusedScheduledResult &fused_schedule_result);
+bool IsAxesReorderAlgorithm(const std::string &solver_type = "");
+
+// 仅作用于当前 impl graph 中原本双缓冲的队列，单缓冲队列仍按分配结果初始化。
+inline constexpr char kAdaptiveQueueBuffersAttr[] = "af.internal.adaptive_queue_buffers";
+inline constexpr char kQueueBufferNum[] = "queue_buffer_num";
+af::Status SetAdaptiveQueueBuffers(const af::AscGraph &graph, bool enabled);
+bool UsesAdaptiveQueueBuffers(const af::AscGraph &graph);
+bool HasQueueBufferField(const std::vector<af::AscGraph> &graphs);
 
 // Shared DataCopy axis rules. The caller owns the original loop state so the
 // codegen state machine remains unchanged while ATT can reuse the same rules.

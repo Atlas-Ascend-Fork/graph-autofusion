@@ -292,6 +292,20 @@ af::Status GenerateTilingExpr::GetAxisConstraints(std::map<std::string, std::vec
       }
     }
   }
+  const auto *config = tuning_space_->tiling_schedule_config_table;
+  if (config == nullptr) {
+    return af::SUCCESS;
+  }
+  for (const auto &node : tuning_space_->node_infos) {
+    const uint32_t max_width = config->GetMaxInputInnerDim(node.node_type);
+    if (max_width == 0U || node.skips_api_emit) {
+      continue;
+    }
+    GE_ASSERT_TRUE(!node.inputs.empty() && node.inputs.front() != nullptr);
+    const auto &axes = node.inputs.front()->dim_info;
+    GE_ASSERT_TRUE(!axes.empty() && axes.back() != nullptr);
+    leq_exprs[node.node_type].emplace_back(axes.back()->repeat - CreateExpr(max_width));
+  }
   return af::SUCCESS;
 }
 
@@ -704,7 +718,7 @@ af::Status GenerateTilingExpr::Generate(ModelInfo &model_info) {
   GE_ASSERT_SUCCESS(GetSubAxisArgs(model_info.arg_list), "Get args list failed.");
   SetPackedStoreProbe(*tuning_space_, GetCacheLineSize(), model_info.cache_line_config);
 
-  GetAxisConstraints(model_info.eq_exprs, model_info.leq_exprs);
+  GE_ASSERT_SUCCESS(GetAxisConstraints(model_info.eq_exprs, model_info.leq_exprs));
   GetOutputSize(model_info.output_size);
 
   // 如果已经因为 Reduce 分核使能了 trade_off，则不需要再更新

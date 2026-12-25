@@ -309,6 +309,35 @@ inline std::vector<std::string> GenScheduleResultBlockDimCode(
   return block_dim_code;
 }
 
+// 不依赖搜索轴的约束无法挂到任何待求解变量上。仅使用模型输入和常量，避免读取尚未求解的派生字段。
+void GenInputCutConstraints(ge::CodePrinter &printer, const ArgsManager &args_manager, const std::string &data_type) {
+  const auto inputs = args_manager.GetInputVars();
+  const auto constants = args_manager.GetConstVars();
+  std::string checks;
+  for (const auto &constraint : args_manager.GetTotalCutCons()) {
+    const auto symbols = constraint.FreeSymbols();
+    std::vector<std::pair<Expr, Expr>> replacements;
+    for (const auto &symbol : symbols) {
+      const auto it = constants.find(symbol);
+      if (it != constants.end()) {
+        replacements.emplace_back(symbol, CreateExpr(it->second));
+      } else if (std::find(inputs.begin(), inputs.end(), symbol) != inputs.end()) {
+        const auto getter = "static_cast<int64_t>(tiling_data.get_" + Str(symbol) + "())";
+        replacements.emplace_back(symbol, CreateExpr(getter.c_str()));
+      }
+    }
+    if (replacements.size() == symbols.size()) {
+      checks += "    if ((" + Str(constraint.Replace(replacements)) + ") > 0) { return false; }\n";
+    }
+  }
+  if (!checks.empty()) {
+    printer.AddLine("  bool CheckInputConstraints(" + data_type + " &tiling_data) const override {");
+    printer.AddLine("    (void)tiling_data;");
+    printer.AddLine(checks + "    return true;");
+    printer.AddLine("  }");
+  }
+}
+
 void GetRelatedInfo(const ArgsManager &args_manager, const Expr &expr, ExprExprMap &param_map, bool &related) {
   related = false;
   param_map.clear();
@@ -1321,6 +1350,9 @@ std::set<std::string> GetConsRelatedAncestors(HardwareDef hardware_def, const Ar
     auto hardware_expr = pair.second;
     auto hardware_args = hardware_expr.FreeSymbols();
     for (const auto &hardware_arg : hardware_args) {
+      if (Str(hardware_arg) == BaseTypeUtils::DumpHardware(hardware_def)) {
+        continue;
+      }
       auto ancestor_vars = args_manager.GetAncestorNames(hardware_arg);
       for (const auto &ancestor_var : ancestor_vars) {
         GELOGD("cons_related_ancestor_vars: %s", ancestor_var.c_str());
@@ -1401,7 +1433,9 @@ std::vector<Expr> ReorderHardwareArgs(const std::vector<Expr> &hardware_args, co
   auto const_vars = GetConstVarNames(args_manager.GetConstVars());
   std::vector<Expr> reordered_hardware_args;
   for (const auto &hardware_arg : hardware_args) {
-    if ((std::find(input_vars.begin(), input_vars.end(), Str(hardware_arg)) != input_vars.end()) ||
+    // 内存表达式可读取硬件容量，不能将其当作切分轴改写上界。
+    if (Str(hardware_arg) == BaseTypeUtils::DumpHardware(hardware_def) ||
+        (std::find(input_vars.begin(), input_vars.end(), Str(hardware_arg)) != input_vars.end()) ||
         (std::find(const_vars.begin(), const_vars.end(), Str(hardware_arg)) != const_vars.end())) {
       continue;
     }
@@ -1466,6 +1500,7 @@ af::Status TilingCodeGenImpl::GenSmallShapeTiling(const ModelInfo &model_info) {
 af::Status TilingCodeGenImpl::GenGetTiling() {
   tiling_func_.AddLine(std::string("  bool GetTiling(") + config_.tiling_data_type_name + " &tiling_data" +
                        (hardware_has_ub_ ? ", double &cur_ub_ratio" : "") + ") {");
+  tiling_func_.AddLine("    if (!CheckInputConstraints(tiling_data)) { return false; }");
   tiling_func_.AddLine("    OP_LOGD(OP_NAME, \"Execute DoTiling.\");");
   if (config_.enable_small_shape_strategy) {
     tiling_func_.AddLine("    if (!TrySmallShapeTiling(tiling_data)) {");
@@ -1480,6 +1515,10 @@ af::Status TilingCodeGenImpl::GenGetTiling() {
     tiling_func_.AddLine("    }");
   }
   tiling_func_.AddLine("    if (is_empty_tensor_) {");
+  if (!tiling_model_info_.empty() && tiling_model_info_.front().container_exprs.count(ascgen_utils::kQueueBufferNum)) {
+    // 空张量跳过内存参数计算，所有候选统一记为单槽，避免复用上一次试算的值。
+    tiling_func_.AddLine("      tiling_data.set_" + std::string(ascgen_utils::kQueueBufferNum) + "(1U);");
+  }
   tiling_func_.AddLine("      OP_LOGW(OP_NAME, \"Empty tensor, skip DoApiTiling and GeneralTiling.\");");
   tiling_func_.AddLine("      return true;");
   tiling_func_.AddLine("    }");
@@ -2192,6 +2231,7 @@ af::Status TilingCodeGenImpl::GenToolFuncs() {
 
 af::Status TilingCodeGenImpl::GenTilingImplPublicFunc() {
   std::string data_type = config_.tiling_data_type_name;
+  tiling_func_.AddLine("  virtual bool CheckInputConstraints(" + data_type + " &) const { return true; }");
   GE_ASSERT_SUCCESS(GenGetTiling(), "Generate get tiling failed.");
   tiling_func_.AddLine("  virtual double GetPerf(" + data_type + " &tiling_data) { (void)tiling_data; return 0.0; }");
   if (!is_uniq_group_) {
@@ -2346,6 +2386,7 @@ af::Status TilingCodeGenImpl::GenTilingCaseImpl(const ModelInfo &model_info) {
   tiling_func_.AddLine("  }");
   const std::string template_name =
       model_info.schedule_group_ident.GetItemPrefix() + "_" + model_info.sub_case_tag + tiling_id;
+  GenInputCutConstraints(tiling_func_, args_manager, config_.tiling_data_type_name);
   tiling_func_.AddLine("  const char *GetTemplateName() const override { return \"" + template_name + "\"; }");
   const std::string semantic_name = model_info.semantic_name.empty() ? "Unknown" : model_info.semantic_name;
   tiling_func_.AddLine("  const char *GetSemanticName() const override { return \"" + semantic_name + "\"; }");
@@ -3152,10 +3193,21 @@ af::Status TilingCodeGenImpl::GenSelectBetterTilingBasedOnObjAndUbRatio() {
     perf_effect_val = tiling_model_info_[0].tiling_schedule_config_table->GetPerfEffectVal();
     std::string perf_effect_val_str = std::to_string(perf_effect_val);
     const auto ub_preference_guard = BuildUbPreferenceGuard(*tiling_model_info_[0].tiling_schedule_config_table);
-    tiling_func_.AddLine("    if (obj < 0) {");
+    // 同组所有候选均写入槽数。优先保留双缓冲，槽数相同才比较成本和 UB 利用率。
+    const bool prefer_double = tiling_model_info_.size() > 1U &&
+                               tiling_model_info_.front().container_exprs.count(ascgen_utils::kQueueBufferNum) != 0U;
+    const std::string slots = std::string("get_") + ascgen_utils::kQueueBufferNum + "()";
+    const std::string more_slots = prefer_double ? " || tiling_data." + slots + " > tmp_tiling." + slots : "";
+    tiling_func_.AddLine("    if (obj < 0" + more_slots + ") {");
     tiling_func_.AddLine(GenCallUpdateBetterTiling(is_uniq_group_, hardware_has_ub_));
     tiling_func_.AddLine("      return true;");
     tiling_func_.AddLine("    }");
+    if (prefer_double) {
+      tiling_func_.AddLine("    if (tiling_data." + slots + " < tmp_tiling." + slots + ") {");
+      tiling_func_.AddLine("      tilingCaseImplPtr->GetTilingData(tmp_tiling, tiling_data);");
+      tiling_func_.AddLine("      return true;");
+      tiling_func_.AddLine("    }");
+    }
     tiling_func_.AddLine(
         "    double ub_ratio_diff = cur_ub_ratio > ub_ratio ? (cur_ub_ratio - ub_ratio) : (ub_ratio - cur_ub_ratio);");
     tiling_func_.AddLine("    if ((cur_obj - obj > " + perf_effect_val_str + ")) {\n");
@@ -3305,7 +3357,7 @@ af::Status TilingCodeGenImpl::GenFindPerfBetterTilingbyCaseId(bool enable_group_
   }
   tiling_func_.AddLine("  double cur_obj;");
   if (hardware_has_ub_) {
-    tiling_func_.AddLine("  double cur_ub_ratio;");
+    tiling_func_.AddLine("  double cur_ub_ratio = 0.0;");
     GE_ASSERT_SUCCESS(GenFindPerfBetterTilingbyCaseIdWithUb(enable_group_parallel_optimize, add_core_num_param,
                                                             group_num, is_uniq_group_),
                       "Gen FindPerfBetterTilingbyCaseId with ub failed.");
@@ -3332,6 +3384,10 @@ af::Status TilingCodeGenImpl::GenSearchAllTilingbyCaseId() {
                        "std::unordered_map<int64_t, uint64_t> &workspace_map, " +
                        "std::vector<uint32_t*> block_dim_vec={}, const SearchConfig *search_cfg=nullptr) {");
 
+  // Inductor 的 PGO 复用 GetTiling，独立 PGO 枚举则直接进入求解器。
+  if (!config_.is_inductor_scene) {
+    tiling_func_.AddLine("    if (!tilingCaseImplPtr->CheckInputConstraints(tiling_data)) { return false; }");
+  }
   tiling_func_.AddLine("    tiling_data.set_tiling_key(tiling_case_id);");
   tiling_func_.AddLine(
       "    if (!tilingCaseImplPtr->ExecutePGOSolver(tiling_data, tiling_data_list, output_tiling_data, "

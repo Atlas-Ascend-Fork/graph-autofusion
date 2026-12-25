@@ -2978,6 +2978,7 @@ std::string TPipe::SyncMte2ToVec(const Tensor in_tensor) const {
 }
 
 Status TPipe::CollectQues(const ascir::ImplGraph &graph) {
+  adaptive_queue_buffers = ascgen_utils::UsesAdaptiveQueueBuffers(graph);
   QueCollection collection;
   for (auto node : graph.GetAllNodes()) {
     if (node->attr.api.type == ge::ApiType::kAPITypeBuffer) {

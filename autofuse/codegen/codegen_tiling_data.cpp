@@ -704,6 +704,10 @@ af::Status codegen::TilingData::ProcessSingleGroup(const ascir::ScheduleGroup &s
     }
   }
   GenTqueTbufTmpBufFunc(q_ids, b_ids, ss);
+  if (HasQueueBufferField(schedule_group.impl_graphs)) {
+    ascir::SizeVar buffer_num{af::Symbol(kQueueBufferNum)};
+    ss << "  " << (const_mode_ ? DataFieldConstDefine(buffer_num) : DataFieldDefine(buffer_num)) << std::endl;
+  }
   return af::SUCCESS;
 }
 
@@ -720,37 +724,10 @@ af::Status codegen::TilingData::ProcessMultiGroup(uint64_t pos, const int graph_
         "graph" + std::to_string(graph_id) + "_" + CamelToLowerSneak(struct_name_tail.str() + this->class_name);
     ss1 << "  " << this->StructDataFiledDefine(struct_name.str() + this->class_name, filed_name) << std::endl;
     const_tiling_data_field.push_back(filed_name);
-    std::unordered_set<std::string> size_var_names;
     ss2 << this->ClassBegin(struct_name.str(), this->class_name) << std::endl;
     ss2 << GetCommonTilingField(true, ascir::FusedScheduledResult()) << std::endl;
 
-    std::set<int64_t> q_ids;
-    std::set<int64_t> b_ids;
-    for (uint32_t j = 0; j < schedule_groups[i].impl_graphs.size(); j++) {
-      auto &graph = schedule_groups[i].impl_graphs[j];
-      for (auto size : graph.GetAllSizeVar()) {
-        if (size->expr.IsConstExpr()) {
-          continue;
-        }
-        if (size_var_names.find(std::string(size->expr.Str().get())) == size_var_names.end()) {
-          std::string field_def = const_mode_ ? this->DataFieldConstDefine(*size) : this->DataFieldDefine(*size);
-          ss2 << "  " << field_def << std::endl;
-          size_var_names.emplace(std::string(size->expr.Str().get()));
-        }
-      }
-      GetTqueAndTbufId(graph, q_ids, b_ids);
-      GetTmpBufName(graph, b_ids);
-      GE_ASSERT_SUCCESS(AddApiTilingData(graph, ss2, j));
-      GELOGD("TilingCaseId:ProcessMultiGroup, i_%zu, i_num:%zu, j_%u, j_num:%zu", i, schedule_groups.size(), j,
-             schedule_groups[i].impl_graphs.size());
-    }
-    for (const auto &var : schedule_groups[i].runtime_shape_vars) {
-      if (size_var_names.emplace(std::string(var.Str().get())).second) {
-        ascir::SizeVar size(var);
-        ss2 << "  " << (const_mode_ ? DataFieldConstDefine(size) : DataFieldDefine(size)) << std::endl;
-      }
-    }
-    GenTqueTbufTmpBufFunc(q_ids, b_ids, ss2);
+    GE_ASSERT_SUCCESS(ProcessSingleGroup(schedule_groups[i], ss2));
     ss2 << this->ClassEnd() << std::endl;
     ConstTilingDataFieldPopBack();
     ss2 << std::endl;

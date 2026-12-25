@@ -32,6 +32,8 @@
 #undef private
 #include "ascir_ops_utils.h"
 #include "autoschedule/tiling_group.h"
+#include "autofuse_config/auto_fuse_config.h"
+#include "common_utils.h"
 #include "indirect_load_utils.h"
 #include "graph/utils/op_desc_utils.h"
 #include "schedule_utils.h"
@@ -577,6 +579,111 @@ TEST_F(BufQueAllocatorUT, QueueWithinLimitKeepsDoubleBuffer) {
     }
   }
   EXPECT_TRUE(has_double_buffer);
+}
+
+static ascir::FusedScheduledResult MakeAllLoadReduceResult(bool dynamic_shape = true) {
+  af::testing::AscGraphBuilder builder("all_load_reduce");
+  const auto rows = dynamic_shape ? builder.SizeVar("rows") : af::Symbol(8);
+  auto graph = builder.Loops({rows, af::Symbol(16)})
+                   .Data("input", 0)
+                   .Load("load", "input")
+                   .Sum("sum", "load", {1})
+                   .Store("store", "sum")
+                   .Output("out", "store", 0)
+                   .Build();
+  EXPECT_EQ(AscGraphInfoComplete::CompleteApiInfo(graph), af::SUCCESS);
+  auto result = MakeFusedScheduledResultWithGraphs({graph});
+  EXPECT_EQ(AscGraphInfoComplete::CollectFrontendShapeVars(graph, result.frontend_shape_vars), af::SUCCESS);
+  result.frontend_shape_vars_collected = true;
+  result.node_idx_to_scheduled_results[0][0].is_reduce_mem_reuse = true;
+  return result;
+}
+
+TEST_F(BufQueAllocatorUT, AdaptiveQueueBuffersOnlyForDynamicAllLoadReduce) {
+  for (const bool dynamic_shape : {false, true}) {
+    for (const bool all_load : {false, true}) {
+      for (const bool cv : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "dynamic=" << dynamic_shape << " all_load=" << all_load << " cv=" << cv);
+        auto result = MakeAllLoadReduceResult(dynamic_shape);
+        auto &scheduled = result.node_idx_to_scheduled_results[0][0];
+        scheduled.is_reduce_mem_reuse = all_load;
+        scheduled.cube_type = cv ? ascir::CubeTemplateType::kCommon : ascir::CubeTemplateType::kDefault;
+        auto &groups = scheduled.schedule_groups;
+        groups.emplace_back().impl_graphs.push_back(MakeDirectGmLoadGraph());
+        ASSERT_EQ(BufQueAllocator().PrepareImplGraphMemoryPlan(result), af::SUCCESS);
+        const auto &graph = groups[0].impl_graphs[0];
+        EXPECT_EQ(ascgen_utils::UsesAdaptiveQueueBuffers(graph), dynamic_shape && all_load && !cv);
+        EXPECT_FALSE(ascgen_utils::UsesAdaptiveQueueBuffers(groups[1].impl_graphs[0]));
+        ASSERT_NE(graph.FindNode("load"), nullptr);
+        EXPECT_EQ(graph.FindNode("load")->outputs[0].attr.que.buf_num, kDbBufNum);
+      }
+    }
+  }
+}
+
+TEST_F(BufQueAllocatorUT, AdaptiveQueueBuffersPreserveCachedSingleBuffers) {
+  for (const bool cache_sum : {false, true}) {
+    auto result = MakeAllLoadReduceResult();
+    const auto &graph = result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
+    const auto load = graph.FindNode("load");
+    const auto sum = graph.FindNode("sum");
+    ASSERT_NE(load, nullptr);
+    ASSERT_NE(sum, nullptr);
+    load->attr.sched.exec_condition = af::ExecuteCondition::kCacheBlockSplitFusedBroadcastAxis;
+    if (cache_sum) {
+      sum->attr.sched.exec_condition = load->attr.sched.exec_condition;
+    }
+    ASSERT_EQ(BufQueAllocator().PrepareImplGraphMemoryPlan(result), af::SUCCESS);
+    EXPECT_EQ(load->outputs[0].attr.que.buf_num, 1);
+    EXPECT_EQ(sum->outputs[0].attr.que.buf_num, cache_sum ? 1 : kDbBufNum);
+    EXPECT_EQ(ascgen_utils::UsesAdaptiveQueueBuffers(graph), !cache_sum);
+  }
+}
+
+TEST_F(BufQueAllocatorUT, AdaptiveQueueBuffersSkipScalarAndDirectGmPipelines) {
+  for (const bool scalar : {false, true}) {
+    auto result = MakeAllLoadReduceResult();
+    const auto &graph = result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
+    const auto load = graph.FindNode("load");
+    ASSERT_NE(load, nullptr);
+    if (scalar) {
+      load->outputs[0].attr.repeats = {af::ops::One, af::ops::One};
+    } else {
+      ASSERT_EQ(ascgen_utils::indirect_load::SetTemplateRole(
+                    load, ascgen_utils::indirect_load::TemplateRole::kSimtDirectGmBoundary),
+                af::SUCCESS);
+    }
+    ASSERT_EQ(BufQueAllocator().PrepareImplGraphMemoryPlan(result), af::SUCCESS);
+    EXPECT_FALSE(ascgen_utils::UsesAdaptiveQueueBuffers(graph));
+  }
+}
+
+TEST_F(BufQueAllocatorUT, AdaptiveQueueBuffersRequireLegacyAxesReorder) {
+  auto &config = att::AutoFuseConfig::MutableAttStrategyConfig();
+  const auto original_config = config;
+  const auto *flags = std::getenv("AUTOFUSE_DFX_FLAGS");
+  const bool had_flags = flags != nullptr;
+  const std::string original_flags = had_flags ? flags : "";
+  const auto check = [&](const char *options, bool expected) {
+    SCOPED_TRACE(options);
+    auto result = MakeAllLoadReduceResult();
+    config.Reset();
+    setenv("AUTOFUSE_DFX_FLAGS", options, 1);
+    EXPECT_EQ(BufQueAllocator().PrepareImplGraphMemoryPlan(result), af::SUCCESS);
+    const auto &graph = result.node_idx_to_scheduled_results[0][0].schedule_groups[0].impl_graphs[0];
+    EXPECT_EQ(ascgen_utils::UsesAdaptiveQueueBuffers(graph), expected);
+  };
+  check("--autofuse_att_algorithm=HighPerf", false);
+  EXPECT_EQ(config.tiling_algorithm, "HighPerf");
+  check("--mlir_codegen_config=mlir", false);
+  check("--mlir_codegen_config=fallback", false);
+  check("--mlir_codegen_config=none", true);
+  config = original_config;
+  if (had_flags) {
+    setenv("AUTOFUSE_DFX_FLAGS", original_flags.c_str(), 1);
+  } else {
+    unsetenv("AUTOFUSE_DFX_FLAGS");
+  }
 }
 
 TEST_F(BufQueAllocatorUT, PrepareImplGraphMemoryPlanDoesNotPopulateFusedIoNodes) {

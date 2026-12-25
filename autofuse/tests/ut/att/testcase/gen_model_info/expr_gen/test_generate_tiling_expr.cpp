@@ -14,6 +14,8 @@
 #include "parser/ascend_graph_parser.h"
 #include "expr_gen/arg_list_manager.h"
 #include "graph_construct_utils.h"
+#include "gen_model_info/api_perf_register/v1/perf_param_v1.h"
+#include "v35/att/api_perf_register/perf_param_v2.h"
 #define private public
 #include "expr_gen/generate_tiling_expr.h"
 #undef private
@@ -76,6 +78,42 @@ TEST_F(TestGenerateTilingExpr, case5) {
   std::map<std::string, Expr> tensor_exprs;
   GenerateTilingExpr generate_expr(tuning_space);
   EXPECT_EQ(generate_expr.GetTensorExpr(tensor_exprs), af::SUCCESS);
+}
+
+TEST(GenerateApiConstraintsTest, V35SoftmaxLimitsVectorizedWidthWithoutAdaptiveQueues) {
+  auto space = std::make_shared<TuningSpace>();
+  SubAxis original;
+  original.repeat = CreateExpr(20480);
+  SubAxis tile;
+  tile.repeat = CreateExpr("r_tile");
+  tile.orig_axis = {&original};
+  auto input = std::make_shared<Tensor>();
+  input->dim_info = {&tile};
+  input->data_type = kFloat16;
+  auto &node = space->node_infos.emplace_back();
+  node.node_type = kSoftmax;
+  node.inputs = {input};
+
+  TilingScheduleConfigTableV2 v2;
+  space->tiling_schedule_config_table = &v2;
+  GenerateTilingExpr generator(space);
+  ModelInfo model;
+  ASSERT_EQ(generator.GetAxisConstraints(model.eq_exprs, model.leq_exprs), af::SUCCESS);
+  ASSERT_EQ(model.leq_exprs[kSoftmax].size(), 1U);
+  const auto &constraint = model.leq_exprs[kSoftmax].front();
+  EXPECT_EQ(constraint.Replace({{tile.repeat, CreateExpr(16384)}}), CreateExpr(0));
+  EXPECT_EQ(constraint.Replace({{tile.repeat, CreateExpr(16385)}}), CreateExpr(1));
+
+  // 静态整行也需要满足同一约束，不允许根据 UB 容量放行。
+  input->dim_info = {&original};
+  model.leq_exprs.clear();
+  ASSERT_EQ(generator.GetAxisConstraints(model.eq_exprs, model.leq_exprs), af::SUCCESS);
+  ASSERT_EQ(model.leq_exprs[kSoftmax].size(), 1U);
+  EXPECT_EQ(model.leq_exprs[kSoftmax].front(), CreateExpr(4096));
+
+  TilingScheduleConfigTableV1 v1;
+  EXPECT_EQ(v1.GetMaxInputInnerDim(kSoftmax), 0U);
+  EXPECT_EQ(v2.GetMaxInputInnerDim(kReduceSum), 0U);
 }
 
 namespace {

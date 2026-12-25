@@ -25,6 +25,7 @@
 #include "ascir_register.h"
 #include "ascir_ops_utils.h"
 #include "common/ge_common/debug/log.h"
+#include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "graph/symbolizer/symbolic_utils.h"
 #include "common/platform_context.h"
 #include "common/codegen_api_param/codegen_api_param.h"
@@ -777,6 +778,33 @@ bool IsStaticSchedResult(const ascir::FusedScheduledResult &fused_schedule_resul
   return true;
 }
 
+bool IsAxesReorderAlgorithm(const std::string &solver_type) {
+  const auto res = att::AutoFuseConfig::MutableAttStrategyConfig().Init();
+  const auto &att_config = att::AutoFuseConfig::GetAttStrategyConfig();
+  if (res == af::SUCCESS && att_config.set_env_tiling_algorithm) {
+    return att_config.tiling_algorithm == "AxesReorder";
+  }
+  return solver_type != "HighPerf";
+}
+
+af::Status SetAdaptiveQueueBuffers(const af::AscGraph &graph, bool enabled) {
+  const auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  GE_ASSERT_NOTNULL(compute_graph);
+  if (enabled || compute_graph->TryGetExtAttr(kAdaptiveQueueBuffersAttr, false)) {
+    GE_ASSERT_TRUE(compute_graph->SetExtAttr(kAdaptiveQueueBuffersAttr, enabled));
+  }
+  return af::SUCCESS;
+}
+
+bool UsesAdaptiveQueueBuffers(const af::AscGraph &graph) {
+  const auto compute_graph = af::AscGraphUtils::GetComputeGraph(graph);
+  return compute_graph != nullptr && compute_graph->TryGetExtAttr(kAdaptiveQueueBuffersAttr, false);
+}
+
+bool HasQueueBufferField(const std::vector<af::AscGraph> &graphs) {
+  return std::any_of(graphs.begin(), graphs.end(), UsesAdaptiveQueueBuffers);
+}
+
 bool ShouldIgnoreDataCopyZeroAxis(bool has_non_zero_axis, size_t axis_pos,
                                   const std::vector<af::Expression> &ub_strides) {
   return has_non_zero_axis || axis_pos == 0U ||
@@ -1388,8 +1416,8 @@ bool IsJustCubeFixpip(const ascir::FusedScheduledResult &fused_schedule_result) 
 }
 
 bool IsCubeFusedScheduled(const ascir::FusedScheduledResult &fused_schedule_result) {
-  for (auto scheduled_results : fused_schedule_result.node_idx_to_scheduled_results) {
-    for (auto scheduled_result : scheduled_results) {
+  for (const auto &scheduled_results : fused_schedule_result.node_idx_to_scheduled_results) {
+    for (const auto &scheduled_result : scheduled_results) {
       if (scheduled_result.cube_type != ascir::CubeTemplateType::kDefault) {
         return true;
       }

@@ -537,6 +537,55 @@ TEST(GeneratorUT, AtomicHeaderKeysReplaceHistoricalSplitHeaders) {
   EXPECT_EQ(group_source.find("autofuse_tiling_func_tail.h"), std::string::npos);
 }
 
+TEST(GeneratorUT, AdaptiveQueueBuffersPreserveDoubleBufferCandidatesBeforeCostComparison) {
+  TilingScheduleConfigTableV2 table;
+  TilingModelInfo models{CreateModelInfo(), CreateModelInfo()};
+  for (auto &model : models) {
+    model.tiling_schedule_config_table = &table;
+    model.container_exprs["queue_buffer_num"] = CreateExpr(1);
+  }
+  const auto emit = [&]() {
+    MockHighPerfTilingCodeGenImpl generator("test", TilingCodeGenConfig(), models, {}, false);
+    EXPECT_EQ(generator.GenSelectBetterTilingBasedOnObjAndUbRatio(), af::SUCCESS);
+    return generator.tiling_func_.GetOutputStr();
+  };
+  models.back().container_exprs["queue_buffer_num"] = CreateExpr(2);
+  const auto source = emit();
+  const auto compare = source.find("double ub_ratio_diff");
+  ASSERT_NE(compare, std::string::npos);
+  EXPECT_LT(source.find("tiling_data.get_queue_buffer_num() > tmp_tiling.get_queue_buffer_num()"), compare);
+  EXPECT_LT(source.find("tiling_data.get_queue_buffer_num() < tmp_tiling.get_queue_buffer_num()"), compare);
+  for (auto &model : models) {
+    model.container_exprs.clear();
+  }
+  EXPECT_EQ(emit().find("queue_buffer_num"), std::string::npos);
+}
+
+TEST(GeneratorUT, AdaptiveQueueBuffersSurviveTilingCopiesAndFinalObservation) {
+  auto model = CreateModelInfo();
+  model.container_exprs["queue_buffer_num"] = CreateExpr(2);
+  model.container_exprs["q0_size"] = CreateExpr(32);
+  TilingModelInfo models{model};
+  ScoreFuncs scores;
+  TilingCodeGenConfig config;
+  config.tiling_data_type_name = "OpTestTilingData";
+  MockHighPerfTilingCodeGenImpl generator("test", config, models, scores, false);
+  ASSERT_EQ(generator.tiling_data_manager_.Init(), af::SUCCESS);
+  std::set<std::string> fields;
+  ASSERT_EQ(generator.CollectStructCopyVars(fields), af::SUCCESS);
+  EXPECT_EQ(fields.count("queue_buffer_num"), 1U);
+  fields.clear();
+  ASSERT_EQ(generator.CollectFinalTilingReprFields(fields), af::SUCCESS);
+  EXPECT_EQ(fields.count("queue_buffer_num"), 1U);
+  ASSERT_EQ(generator.GenGetSetTilingImpl(model), af::SUCCESS);
+  ASSERT_EQ(generator.GenGetTilingDataFromCopy(), af::SUCCESS);
+  ASSERT_EQ(generator.GenGetTiling(), af::SUCCESS);
+  const auto source = generator.tiling_func_.GetOutputStr();
+  EXPECT_EQ(CountSubstr(source, "to_tiling.set_queue_buffer_num(from_tiling.get_queue_buffer_num());"), 3U);
+  const auto empty = ExtractGuardBody(source, "if (is_empty_tensor_)");
+  EXPECT_NE(empty.find("tiling_data.set_queue_buffer_num(1U);"), std::string::npos);
+}
+
 TEST(GeneratorUT, TensorFlowFinalTilingIncludesCompleteTilingRepresentation) {
   auto model_info = CreateModelInfo();
   model_info.schedule_group_ident = {0UL, 0UL, 0UL};
@@ -1822,7 +1871,9 @@ TEST(GeneratorUT, TilingCodeGenImplPGO) {
   genImpl.config_.enable_autofuse_pgo = true;
   EXPECT_EQ(genImpl.GenTilingImplPublicFunc(), af::SUCCESS);
 
-  std::string expectCode = R"rawliteral(  bool GetTiling(TilingData &tiling_data) {
+  std::string expectCode = R"rawliteral(  virtual bool CheckInputConstraints(TilingData &) const { return true; }
+  bool GetTiling(TilingData &tiling_data) {
+    if (!CheckInputConstraints(tiling_data)) { return false; }
     OP_LOGD(OP_NAME, "Execute DoTiling.");
     if (!DoTiling(tiling_data)) {
       OP_LOGW(OP_NAME, "Failed to do tiling.");
@@ -2886,6 +2937,58 @@ TEST(GeneratorUT, GenHardwareJudgeSkipsRelatedCoreNumExpression) {
   ASSERT_EQ(gen_impl.GenHardwareJudge(model_infos.front()), af::SUCCESS);
   const std::string output = gen_impl.tiling_func_.GetOutputStr();
   EXPECT_EQ(output.find("block_dim expr"), std::string::npos);
+}
+
+TEST(GeneratorUT, HighPerfChecksInputCutsBeforeSmallShapeAndSearch) {
+  TilingCodeGenConfig config;
+  config.type = TilingImplType::HIGH_PERF;
+  config.tiling_data_type_name = "AutofuseTilingData";
+  config.enable_small_shape_strategy = true;
+  TilingModelInfo models{CreateModelInfo()};
+  models.front().leq_exprs["InputLimit"] = {CreateExpr("m_size") - CreateExpr(16384),
+                                            CreateExpr("Q1") - CreateExpr("n_size")};
+  MockHighPerfTilingCodeGenImpl generator(op_name, config, models, {}, true);
+  ASSERT_EQ(generator.GenGetTiling(), af::SUCCESS);
+  ASSERT_EQ(generator.GenTilingCaseImpl(models.front()), af::SUCCESS);
+
+  const auto code = generator.tiling_func_.GetOutputStr();
+  const auto entry = ExtractGuardBody(code, "bool GetTiling(");
+  ASSERT_NE(entry.find("TrySmallShapeTiling(tiling_data)"), std::string::npos);
+  EXPECT_LT(entry.find("!CheckInputConstraints(tiling_data)"), entry.find("TrySmallShapeTiling(tiling_data)"));
+  const auto guard = ExtractGuardBody(code, "bool CheckInputConstraints(");
+  EXPECT_NE(guard.find("static_cast<int64_t>(tiling_data.get_m_size())"), std::string::npos);
+  EXPECT_NE(guard.find("16384"), std::string::npos);
+  EXPECT_EQ(CountSubstr(guard, "> 0) { return false; }"), 1U);
+  EXPECT_EQ(guard.find("stepm_size"), std::string::npos);
+  EXPECT_EQ(guard.find("Q1"), std::string::npos);
+}
+
+TEST(GeneratorUT, AxesReorderAndPgoCheckInputAndConstantCuts) {
+  TilingCodeGenConfig config;
+  config.type = TilingImplType::AXES_REORDER;
+  config.tiling_data_type_name = "AutofuseTilingData";
+  config.enable_autofuse_pgo = true;
+  TilingModelInfo models{CreateModelInfo()};
+  models.front().leq_exprs["InputLimit"] = {CreateExpr("m_size") - CreateExpr(16384), CreateExpr(4096),
+                                            CreateExpr("k_size") - CreateExpr(121)};
+  AxesReorderTilingCodeGenImpl generator(op_name, config, models, {}, true);
+  ASSERT_EQ(generator.GenGetTiling(), af::SUCCESS);
+  ASSERT_EQ(generator.GenSearchAllTilingbyCaseId(), af::SUCCESS);
+  ASSERT_EQ(generator.GenTilingCaseImpl(models.front()), af::SUCCESS);
+
+  const auto code = generator.tiling_func_.GetOutputStr();
+  const auto entry = ExtractGuardBody(code, "bool GetTiling(");
+  ASSERT_NE(entry.find("!DoTiling(tiling_data)"), std::string::npos);
+  EXPECT_LT(entry.find("!CheckInputConstraints(tiling_data)"), entry.find("!DoTiling(tiling_data)"));
+  const auto pgo = ExtractGuardBody(code, "const SearchConfig *search_cfg=nullptr)");
+  ASSERT_NE(pgo.find("->ExecutePGOSolver("), std::string::npos);
+  EXPECT_LT(pgo.find("->CheckInputConstraints(tiling_data)"), pgo.find("->ExecutePGOSolver("));
+  const auto guard = ExtractGuardBody(code, "bool CheckInputConstraints(");
+  EXPECT_NE(guard.find("tiling_data.get_m_size()"), std::string::npos);
+  EXPECT_NE(guard.find("16384"), std::string::npos);
+  EXPECT_NE(guard.find("((4096) > 0)"), std::string::npos);
+  EXPECT_NE(guard.find("((7) > 0)"), std::string::npos);
+  EXPECT_EQ(guard.find("get_k_size()"), std::string::npos);
 }
 
 TEST(GeneratorUT, InductorTilingCasesGenerateSearchOverrideForSingleAndMultipleGroups) {

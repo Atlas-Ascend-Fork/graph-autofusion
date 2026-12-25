@@ -19,6 +19,7 @@
 #include "schedule_utils.h"
 #include "graph_utils.h"
 #include "common_utils.h"
+#include "common/autofuse_config/auto_fuse_config_parser.h"
 #include "indirect_load_utils.h"
 #include "attribute_group/attr_group_symbolic_desc.h"
 #include "platform/platform_factory.h"
@@ -193,20 +194,55 @@ Status BufQueAllocator::AllocBufQue(::ascir::FusedScheduledResult &fused_schedul
   return ge::GRAPH_SUCCESS;
 }
 
+static bool CanAdaptQueueBuffers(const af::AscGraph &graph) {
+  bool has_double_buffer = false;
+  for (const auto &node : graph.GetAllNodes()) {
+    if (IsOps<IndirectLoad>(node) || node->attr.api.compute_type == af::ComputeType::kComputeCube ||
+        ascgen_utils::indirect_load::GetTemplateBehavior(node).uses_direct_gm_pipeline) {
+      return false;
+    }
+    for (const auto &output : node->outputs()) {
+      const auto &attr = output->attr;
+      if (attr.mem.alloc_type != af::AllocType::kAllocTypeQueue || attr.que.buf_num != kDbBufNum) {
+        continue;
+      }
+      // UB scalar 的预填循环次数和合并域的 buffer 数仍由 codegen 在编译期确定。
+      if (attr.opt.merge_scope != af::kIdNone || ascgen_utils::IsScalarInput(attr.repeats)) {
+        return false;
+      }
+      has_double_buffer = true;
+    }
+  }
+  return has_double_buffer;
+}
+
 Status BufQueAllocator::PrepareImplGraphMemoryPlan(::ascir::FusedScheduledResult &fused_scheduled_result) {
   const auto &platform = PlatformFactory::GetInstance().GetPlatform();
   GE_CHECK_NOTNULL(platform, "Platform is not found.");
 
   const PlatformConfig config = platform->GetPlatformConfig();
   GE_CHK_STATUS_RET(AllocateForIoNodes(fused_scheduled_result), "AllocateForIoNodes failed");
+  // MLIR 和 fallback 在生成内核时仍读取静态队列槽数，必须与 ATT 的 UB 约束保持一致。
+  const bool can_adapt = !ascgen_utils::IsFrontendStaticSchedResult(fused_scheduled_result) &&
+                         !ascgen_utils::IsCubeFusedScheduled(fused_scheduled_result) &&
+                         ge::ReadMlirCodegenConfig() == "none";
   for (auto &scheduled_results : fused_scheduled_result.node_idx_to_scheduled_results) {
     for (auto &scheduled_result : scheduled_results) {
       cube_type = scheduled_result.cube_type;
+      // 仅 AllLoad 设置 is_reduce_mem_reuse，同一结果还可能包含不做归约的组。
+      const bool adaptive_all_load =
+          can_adapt && scheduled_result.is_reduce_mem_reuse && ascgen_utils::IsAxesReorderAlgorithm();
       for (auto &schedule_group : scheduled_result.schedule_groups) {
         for (auto &impl_graph : schedule_group.impl_graphs) {
+          // VF 分区可能隐藏 Reduce，先记录原图的归约类型。
+          const bool is_candidate =
+              adaptive_all_load && ScheduleUtils::HasComputeType(impl_graph, af::ComputeType::kComputeReduce);
           GE_CHK_STATUS_RET(
               ProcessSingleImplGraph(impl_graph, *platform, config.max_que_num, scheduled_result.is_reduce_mem_reuse));
           GE_CHK_STATUS_RET(HoistInvariantLoads(impl_graph), "HoistInvariantLoads failed");
+          // 超限降级和缓存 Load 外提后，再确认队列是否支持在运行期调整。
+          GE_ASSERT_SUCCESS(
+              ascgen_utils::SetAdaptiveQueueBuffers(impl_graph, is_candidate && CanAdaptQueueBuffers(impl_graph)));
         }
       }
     }
