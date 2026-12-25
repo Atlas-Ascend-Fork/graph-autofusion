@@ -1555,7 +1555,7 @@ static void BuildReduceKahanGraph(ReduceKahanTestEnv &env) {
 }
 
 // 设置 x/y 张量布局：y 仅沿 z2 保留（repeats/z2 stride），被减轴 z0 与多轮循环轴 z1 的
-// stride 置 Zero 标记——IsNeedMultiReduce 以 y 在循环轴上 stride==0 判定 MultiRound，
+// stride 置 Zero 标记——IsNeedMultiReduceInCodegen 以 y 在循环轴上 stride==0 判定 MultiRound，
 // 与 AR 用例（ReduceProd）中 repeat-1 轴置 Zero 的口径一致
 static void SetReduceKahanTensorLayout(ReduceKahanTestEnv &env) {
   af::AscTensor tensor_x = env.node_x->outputs[0];
@@ -1839,4 +1839,160 @@ TEST_F(RegReduceApicallTest, ReduceMeanArLoopAxisUsesReducedShapeAndPostProcess)
       << "Mean should use the per-loop reduction size directly";
   EXPECT_NE(result.find("SizeAlign(reduce_dim_a"), std::string::npos) << result;
   EXPECT_NE(result.find("uint32_t tmp_reduce_shape[] = {reduce_a_actual, last};"), std::string::npos) << result;
+}
+
+TEST_F(RegReduceApicallTest, ReduceSumMultiRoundMergesPartialSumsByBinaryAccumulate) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+  env.graph->CreateAxis(env.z0.name, env.z0.size);
+  env.graph->CreateAxis(env.z1.name, env.z1.size);
+  env.graph->CreateAxis(env.z2.name, env.z2.size);
+  env.sum_node->attr.sched.loop_axis = env.z1.id;
+
+  std::string result;
+  EmitReduceKahanSum(env, result);
+
+  EXPECT_EQ(std::count(result.begin(), result.end(), '{'), std::count(result.begin(), result.end(), '}')) << result;
+  EXPECT_NE(result.find("uint32_t bin_acc_id = 0;"), std::string::npos) << result;
+  EXPECT_NE(result.find("ReduceSumExtend<float, AscendC::Pattern::Reduce::RA, true>(tmp_reduce[temp_size * "
+                        "bin_acc_id], "),
+            std::string::npos)
+      << result;
+  EXPECT_NE(result.find("AscendC::Add(tmp_reduce[temp_size * bin_acc_id], tmp_reduce[temp_size * bin_acc_id], "
+                        "tmp_reduce[temp_size * bin_slot], temp_size);"),
+            std::string::npos)
+      << result;
+  EXPECT_EQ(result.find("DataCopyExtend(tmp_reduce["), std::string::npos) << result;
+  EXPECT_NE(result.find("for (uint32_t bin_slot = bin_acc_id + 1; bin_slot < bin_slot_count; ++bin_slot)"),
+            std::string::npos)
+      << result;
+  const auto api_param = CodegenApiParam::GetNodeApiParam(env.sum_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_EQ(api_param->semantic_feature, "RA/ReuseSrc/MultiRound/BinaryAccum");
+}
+
+TEST_F(RegReduceApicallTest, ReduceSumMultiRoundKeepsSerialMergeWhenLoopAxisDiffers) {
+  ReduceKahanTestEnv env;
+  BuildReduceKahanGraph(env);
+  SetReduceKahanTensorLayout(env);
+  env.sum_node->attr.sched.loop_axis = env.z0.id;
+
+  std::string result;
+  EmitReduceKahanSum(env, result);
+
+  EXPECT_EQ(result.find("bin_acc_id"), std::string::npos) << result;
+  EXPECT_NE(result.find("AscendC::Add("), std::string::npos) << result;
+  const auto api_param = CodegenApiParam::GetNodeApiParam(env.sum_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_EQ(api_param->semantic_feature, "RA/ReuseSrc/MultiRound");
+}
+
+TEST_F(RegReduceApicallTest, ReduceProdMultiRoundMergesPartialResultsByBinaryAccumulate) {
+  std::vector<ascir::AxisId> current_axis;
+  std::vector<std::reference_wrapper<const Tensor>> inputs;
+  std::vector<std::reference_wrapper<const Tensor>> outputs;
+
+  af::SizeVar s0(af::Symbol("s0"));
+  af::SizeVar s1(af::Symbol("s1"));
+  af::SizeVar s2(af::Symbol("s2"));
+  af::Axis z0{.id = 0, .name = "z0", .type = af::Axis::Type::kAxisTypeTileInner, .size = s0.expr};
+  af::Axis z1{.id = 1, .name = "z1", .type = af::Axis::Type::kAxisTypeTileOuter, .size = s1.expr};
+  af::Axis z2{.id = 2, .name = "z2", .type = af::Axis::Type::kAxisTypeTileInner, .size = s2.expr};
+
+  codegen::Tiler tiler;
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.AddSizeVar(af::SizeVar(s1));
+  tiler.AddSizeVar(af::SizeVar(s2));
+  tiler.AddAxis(z0);
+  tiler.AddAxis(z1);
+  tiler.AddAxis(z2);
+  current_axis.push_back(z1.id);
+
+  codegen::TPipe tpipe("tpipe", tiler);
+  af::AscGraph graph("reduce_prod_binary_accum");
+  graph.CreateAxis(z0.name, z0.size);
+  graph.CreateAxis(z1.name, z1.size);
+  graph.CreateAxis(z2.name, z2.size);
+
+  af::ascir_op::Data x("x", graph);
+  x.y.dtype = af::DT_FLOAT;
+
+  af::ascir_op::Prod prod("prod");
+  prod.x = x.y;
+  prod.y.dtype = af::DT_FLOAT;
+
+  auto prod_node = graph.FindNode("prod");
+  ASSERT_NE(prod_node, nullptr);
+  prod_node->attr.sched.loop_axis = z1.id;
+
+  auto node_x = graph.FindNode("x");
+  af::AscTensor tensor_x = node_x->outputs[0];
+  tensor_x.attr.axis = {z0.id, z1.id, z2.id};
+  tensor_x.attr.vectorized_axis = {z0.id, z2.id};
+  tensor_x.attr.repeats = {z0.size, z1.size, z2.size};
+  tensor_x.attr.strides = {z1.size * z2.size, z2.size, One};
+  tensor_x.attr.mem.tensor_id = 1;
+  tensor_x.attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  tensor_x.attr.mem.position = af::Position::kPositionVecIn;
+  tensor_x.attr.opt.merge_scope = af::kIdNone;
+  tensor_x.attr.buf.id = 2;
+  tensor_x.attr.dtype = af::DT_FLOAT;
+  tensor_x.attr.vectorized_strides = {One, One};
+
+  af::AscTensor tensor_y = prod_node->outputs[0];
+  tensor_y.attr.axis = {z0.id, z1.id, z2.id};
+  tensor_y.attr.vectorized_axis = {z0.id, z2.id};
+  tensor_y.attr.repeats = {z0.size, One, One};
+  tensor_y.attr.strides = {One, Zero, Zero};
+  tensor_y.attr.mem.tensor_id = 3;
+  tensor_y.attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  tensor_y.attr.mem.position = af::Position::kPositionVecOut;
+  tensor_y.attr.opt.merge_scope = af::kIdNone;
+  tensor_y.attr.buf.id = 4;
+  tensor_y.attr.dtype = af::DT_FLOAT;
+  tensor_y.attr.vectorized_strides = {One, Zero};
+
+  RegReduceApiCall call("ReduceProd");
+  std::string dtype_name;
+  Tensor::DtypeName(tensor_y.attr.dtype, dtype_name);
+  Tensor input_tensor(tensor_x, dtype_name);
+  Tensor output_tensor(tensor_y, dtype_name);
+  inputs.push_back(std::ref(input_tensor));
+  outputs.push_back(std::ref(output_tensor));
+
+  codegen::ApiTensor x_tensor;
+  codegen::ApiTensor y_tensor;
+  x_tensor.id = tensor_x.attr.mem.tensor_id;
+  y_tensor.id = tensor_y.attr.mem.tensor_id;
+  y_tensor.reuse_id = tensor_y.attr.mem.reuse_id;
+
+  EXPECT_EQ(tpipe.AddTensor(input_tensor), 0);
+  EXPECT_EQ(tpipe.AddTensor(output_tensor), 0);
+
+  ASSERT_EQ(call.CallParseAttr(prod_node), af::SUCCESS);
+  call.unit = af::ComputeUnit::kUnitVector;
+  call.type = "Prod";
+  call.node = prod_node;
+  call.node_name = prod_node->GetName();
+  y_tensor.write = &call;
+  call.inputs.push_back(&x_tensor);
+  call.outputs.push_back(y_tensor);
+
+  std::string result;
+  call.tmp_buf_id[-1] = 0;
+  call.tmp_buf_id[0] = 1;
+  ASSERT_EQ(call.Generate(tpipe, current_axis, result), af::SUCCESS) << result;
+  EXPECT_EQ(std::count(result.begin(), result.end(), '{'), std::count(result.begin(), result.end(), '}')) << result;
+  EXPECT_NE(result.find("ReduceProdExtend<float, AscendC::Pattern::Reduce::AR, true>(tmp_reduce[temp_size * "
+                        "bin_acc_id], "),
+            std::string::npos)
+      << result;
+  EXPECT_NE(result.find("AscendC::Mul(tmp_reduce[temp_size * bin_acc_id], tmp_reduce[temp_size * bin_acc_id], "
+                        "tmp_reduce[temp_size * bin_slot], temp_size);"),
+            std::string::npos)
+      << result;
+  const auto api_param = CodegenApiParam::GetNodeApiParam(prod_node);
+  ASSERT_NE(api_param, nullptr);
+  EXPECT_EQ(api_param->semantic_feature, "AR/ReuseSrc/MultiRound/BinaryAccum");
 }

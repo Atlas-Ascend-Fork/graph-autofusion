@@ -63,9 +63,12 @@ void AppendMultiReduceTmp(const TPipe &tpipe, const std::string &dtype_name, int
 
 void AppendReduceInputOutputParams(const TPipe &tpipe, const Tensor &x, const Tensor &y,
                                    const std::vector<ascir::AxisId> &current_axis, const std::string &input_name,
-                                   const std::string &output_name, bool need_multi_reduce, CodegenApiParam &api_param) {
+                                   const std::string &output_name, bool need_multi_reduce,
+                                   const std::string &tmp_reduce_offset, CodegenApiParam &api_param) {
   if (need_multi_reduce) {
-    api_param.output_params.emplace_back("tmp_reduce", true, CombinedExprFactory::Constant(0));
+    api_param.output_params.emplace_back("tmp_reduce", true,
+                                         tmp_reduce_offset.empty() ? CombinedExprFactory::Constant(0)
+                                                                   : CombinedExprFactory::SymbolVar(tmp_reduce_offset));
     api_param.input_params.emplace_back(
         input_name, true, CombinedExprFactory::SymbolVar(tpipe.tiler.TensorVectorizedOffset(current_axis, x)));
     return;
@@ -82,18 +85,61 @@ void AppendReduceMeanPostProcess(const TPipe &tpipe, const Tensor &x, const Tens
   ReduceMeanCodeGen(mutable_dtype_name, tpipe, x, y, post_process);
 }
 
-void AppendMultiReducePostProcess(const TPipe &tpipe, const Tensor &y, const std::vector<ascir::AxisId> &current_axis,
-                                  const std::string &output_name, const std::string &dtype_name,
+void AppendSerialMergePostProcess(const std::string &loop_var, const std::string &output_name,
                                   const std::string &instr_type, std::vector<std::string> &post_process) {
-  post_process.emplace_back("AscendC::PipeBarrier<PIPE_V>();\n");
-  post_process.emplace_back("uint32_t temp_size = " + KernelUtils::SizeAlign() + "(" + y.actual_size.Str() +
-                            ", 32/sizeof(" + dtype_name + "));\n");
-  post_process.emplace_back("if (" + tpipe.tiler.GetAxis(current_axis.back()).Str() + " == 0) {\n");
+  post_process.emplace_back("if (" + loop_var + " == 0) {\n");
   post_process.emplace_back("DataCopyExtend(" + output_name + "[0], tmp_reduce[0], temp_size);\n");
   post_process.emplace_back("} else {\n");
   post_process.emplace_back("AscendC::" + instr_type + "(" + output_name + "[0], tmp_reduce[0], " + output_name +
                             "[0], temp_size);\n");
   post_process.emplace_back("}\n");
+}
+
+void AppendBinaryAccumulatePreProcess(const std::string &loop_var, const Tensor &y, const std::string &dtype_name,
+                                      std::vector<std::string> &pre_process) {
+  pre_process.emplace_back("uint32_t temp_size = " + KernelUtils::SizeAlign() + "(" + y.actual_size.Str() +
+                           ", 32/sizeof(" + dtype_name + "));\n");
+  pre_process.emplace_back("uint32_t bin_acc_id = 0;\n");
+  pre_process.emplace_back("for (uint32_t bin_shift = static_cast<uint32_t>(" + loop_var +
+                           "); (bin_shift & 1U) != 0U; bin_shift >>= 1U) {\n");
+  pre_process.emplace_back("++bin_acc_id;\n");
+  pre_process.emplace_back("}\n");
+}
+
+void AppendBinaryAccumulatePostProcess(const std::string &loop_var, const std::string &loop_size,
+                                       const std::string &slot_count, const std::string &output_name,
+                                       const std::string &instr_type, std::vector<std::string> &post_process) {
+  const std::string cache_read = "tmp_reduce[temp_size * bin_slot]";
+  const std::string cache_write = "tmp_reduce[temp_size * bin_acc_id]";
+  post_process.emplace_back("for (uint32_t bin_slot = 0; bin_slot < bin_acc_id; ++bin_slot) {\n");
+  post_process.emplace_back("AscendC::" + instr_type + "(" + cache_write + ", " + cache_write + ", " + cache_read +
+                            ", temp_size);\n");
+  post_process.emplace_back("}\n");
+  post_process.emplace_back("if (" + loop_var + " == " + loop_size + " - 1) {\n");
+  post_process.emplace_back("const uint32_t bin_slot_count = " + slot_count + ";\n");
+  post_process.emplace_back("DataCopyExtend(" + output_name + "[0], " + cache_write + ", temp_size);\n");
+  post_process.emplace_back("for (uint32_t bin_slot = bin_acc_id + 1; bin_slot < bin_slot_count; ++bin_slot) {\n");
+  post_process.emplace_back("if (((" + loop_size + " >> bin_slot) & 1U) != 0U) {\n");
+  post_process.emplace_back("AscendC::" + instr_type + "(" + output_name + "[0], " + cache_read + ", " + output_name +
+                            "[0], temp_size);\n");
+  post_process.emplace_back("}\n");
+  post_process.emplace_back("}\n");
+  post_process.emplace_back("}\n");
+}
+
+void AppendMultiReducePostProcess(const TPipe &tpipe, const Tensor &y, const std::vector<ascir::AxisId> &current_axis,
+                                  const std::string &output_name, const std::string &dtype_name,
+                                  const std::string &instr_type, const std::string &loop_size,
+                                  const std::string &slot_count, std::vector<std::string> &post_process) {
+  const std::string loop_var = tpipe.tiler.GetAxis(current_axis.back()).Str();
+  post_process.emplace_back("AscendC::PipeBarrier<PIPE_V>();\n");
+  if (slot_count.empty()) {
+    post_process.emplace_back("uint32_t temp_size = " + KernelUtils::SizeAlign() + "(" + y.actual_size.Str() +
+                              ", 32/sizeof(" + dtype_name + "));\n");
+    AppendSerialMergePostProcess(loop_var, output_name, instr_type, post_process);
+    return;
+  }
+  AppendBinaryAccumulatePostProcess(loop_var, loop_size, slot_count, output_name, instr_type, post_process);
 }
 
 std::string BuildReduceSemanticFeature(bool is_ar, bool is_reuse_source, bool need_multi_reduce) {
@@ -168,17 +214,30 @@ Status PrepareReduceApiParam(const TPipe &tpipe, const Tensor &x, const Tensor &
   return af::SUCCESS;
 }
 
+struct MultiReduceMergeInfo {
+  std::string loop_size;
+  std::string slot_count;
+  std::string tmp_reduce_offset;
+};
+
+bool IsBinaryAccumulateReduce(const af::AscNodePtr &node, const std::string &instr_type, ascir::AxisId loop_axis) {
+  if (instr_type != "Add" && instr_type != "Mul") {
+    return false;
+  }
+  return node != nullptr && node->attr.sched.loop_axis == loop_axis && af::ascir::IsBinaryAccumEnabled(*node);
+}
+
 void AppendReducePostProcess(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &x,
                              const Tensor &y, const std::string &api_name, const std::string &output_name,
                              const std::string &dtype_name, const std::string &instr_type, bool need_multi_reduce,
-                             CodegenApiParam &api_param) {
+                             const MultiReduceMergeInfo &merge, CodegenApiParam &api_param) {
   if (!need_multi_reduce && api_name == "ReduceMean") {
     // Mean算子在非multi_reduce时需要额外的后处理（除法）
     AppendReduceMeanPostProcess(tpipe, x, y, dtype_name, api_param.api_post_process);
   }
   if (need_multi_reduce) {
-    AppendMultiReducePostProcess(tpipe, y, current_axis, output_name, dtype_name, instr_type,
-                                 api_param.api_post_process);
+    AppendMultiReducePostProcess(tpipe, y, current_axis, output_name, dtype_name, instr_type, merge.loop_size,
+                                 merge.slot_count, api_param.api_post_process);
   }
 }
 
@@ -292,7 +351,8 @@ Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<asc
   const std::string input_name = is_bool_logical_reduce ? x.Str() + "_exec" : x.Str();
   const std::string output_name = is_bool_logical_reduce ? y.Str() + "_exec" : y.Str();
 
-  const bool need_multi_reduce = IsNeedMultiReduce(tpipe.tiler, x, y, current_axis.back());
+  const bool need_multi_reduce = IsNeedMultiReduceInCodegen(tpipe.tiler, x, y, current_axis.back());
+  MultiReduceMergeInfo merge;
   ascir::AxisId loop_axis = af::kIdNone;
   if (!need_multi_reduce && x.isAr && node != nullptr && IsAxisInFirstGroup(x, y, node->attr.sched.loop_axis)) {
     loop_axis = node->attr.sched.loop_axis;
@@ -308,10 +368,18 @@ Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<asc
     int64_t tmp_reduce_id = -1L;
     GE_CHK_STATUS_RET(GetReduceTmpBufferId(this->tmp_buf_id, life_time_axis_id, "tmp_reduce_id", tmp_reduce_id));
     AppendMultiReduceTmp(tpipe, dtype_name, tmp_reduce_id, api_param->api_pre_process);
+    const auto &round_loop_axis = tpipe.tiler.GetAxis(current_axis.back());
+    merge.loop_size = round_loop_axis.loop_size.Str();
+    if (IsBinaryAccumulateReduce(node, instr_type, current_axis.back())) {
+      AppendBinaryAccumulatePreProcess(round_loop_axis.Str(), y, dtype_name, api_param->api_pre_process);
+      merge.slot_count = std::to_string(af::ascir::kBinaryAccMaxSlots) + "U";
+      merge.tmp_reduce_offset = "temp_size * bin_acc_id";
+    }
   }
 
   // need_multi_reduce 时输出到 tmp_reduce[0]
-  AppendReduceInputOutputParams(tpipe, x, y, current_axis, input_name, output_name, need_multi_reduce, *api_param);
+  AppendReduceInputOutputParams(tpipe, x, y, current_axis, input_name, output_name, need_multi_reduce,
+                                merge.tmp_reduce_offset, *api_param);
 
   const bool needs_widened_tmp = x.dtype == ge::DT_INT8 && api_name_ == "ReduceSum";
   if (is_reuse_source_ != "true" || needs_widened_tmp) {
@@ -322,9 +390,12 @@ Status RegReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<asc
   api_param->cal_count = CombinedExprFactory::SymbolVar("tmp_reduce_shape");
 
   AppendReducePostProcess(tpipe, current_axis, x, y, this->api_name_, output_name, dtype_name, instr_type,
-                          need_multi_reduce, *api_param);
+                          need_multi_reduce, merge, *api_param);
 
   api_param->semantic_feature = BuildReduceSemanticFeature(x.isAr, is_reuse_source_ == "true", need_multi_reduce);
+  if (!merge.slot_count.empty()) {
+    api_param->semantic_feature += "/" + std::string(semantic::kBinaryAccum);
+  }
 
   // 结束代码块（与ReduceMergedSizeCodeGen生成的 { 对应）
   api_param->api_post_process.emplace_back("}\n");

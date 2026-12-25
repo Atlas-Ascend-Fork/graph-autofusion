@@ -366,7 +366,7 @@ Status RegArgReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<
 
   BuildArgReducePreProcess(tpipe, x, y, api_param->api_pre_process, nullptr, physical_last);
 
-  const bool need_multi_reduce = IsNeedMultiReduce(tpipe.tiler, x, y, current_axis.back());
+  const bool need_multi_reduce = IsNeedMultiReduceInCodegen(tpipe.tiler, x, y, current_axis.back());
   const bool need_cast = NeedIndexCast(y);
   GE_ASSERT_SUCCESS(FillArgReduceNodeParams(this->node, tpipe, x, y, y, false, need_multi_reduce, need_multi_reduce,
                                             nullptr, need_multi_reduce && !x.isAr, physical_last,
@@ -641,7 +641,7 @@ Status RegArgReduceWithValueApiCall::BuildApiParam(
 
   BuildArgReducePreProcess(tpipe, x, y_value, api_param->api_pre_process, nullptr, physical_last);
 
-  multi_reduce_ = IsNeedMultiReduce(tpipe.tiler, x, y_value, current_axis.back());
+  multi_reduce_ = IsNeedMultiReduceInCodegen(tpipe.tiler, x, y_value, current_axis.back());
   const bool need_cast = NeedIndexCast(y_index);
   GE_ASSERT_SUCCESS(FillArgReduceNodeParams(this->node, tpipe, x, y_value, y_index, false, true, multi_reduce_, nullptr,
                                             false, physical_last, has_valid_a_ ? One : Zero));

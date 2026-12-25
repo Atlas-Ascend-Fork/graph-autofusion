@@ -190,6 +190,7 @@ struct ShareGraph {
   static af::ComputeGraphPtr LoadAllReduceStoreFusedGraph(af::DataType dtype);
   static af::ComputeGraphPtr LoadProdReduceStoreFusedGraph(af::DataType dtype);
   static af::ComputeGraphPtr LoadProdReduceStoreRaFusedGraph(af::DataType dtype);
+  static af::ComputeGraphPtr LoadSumReduceStoreFusedGraph(af::DataType dtype);
   static af::ComputeGraphPtr LoadWhereReduceStoreFusedGraph(size_t dims_size, bool x2_scalar, bool x3_scalar);
   static af::ComputeGraphPtr LoadCompareStoreFusedGraph(size_t dims_size);
   static af::ComputeGraphPtr LoadLeBoolStoreFusedGraph(size_t dims_size);

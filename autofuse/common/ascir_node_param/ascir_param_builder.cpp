@@ -420,7 +420,7 @@ const AxisParamView *FindLoopAxis(const AscirParamBuildContext &ctx) {
   return iter == ctx.loop_axes.end() ? nullptr : &(*iter);
 }
 
-bool IsNeedMultiReduce(const AscirParamBuildContext &ctx) {
+bool IsNeedMultiReduceInCodegen(const AscirParamBuildContext &ctx) {
   const auto *loop_axis = FindLoopAxis(ctx);
   if (loop_axis == nullptr || ctx.inputs.empty() || ctx.outputs.empty()) {
     return true;
@@ -511,7 +511,7 @@ af::Status BuildReduceInput(const AscirParamBuildContext &ctx, codegen::ReduceSp
   input.output_strides = ctx.outputs[0].vectorized_strides;
   input.dtype_size = ctx.inputs[0].dtype_size;
   input.pattern = GetReducePattern(ctx);
-  input.need_multi_reduce = IsNeedMultiReduce(ctx);
+  input.need_multi_reduce = IsNeedMultiReduceInCodegen(ctx);
   input.merge_times = input.need_multi_reduce ? GetReduceMergeTimes(ctx) : ge::Symbol(1U);
   if (ctx.node != nullptr) {
     GE_ASSERT_SUCCESS(FillReduceReuseSource(ctx.node, input.reuse));

@@ -5151,6 +5151,60 @@ static void CreateLoadAllReduceStoreAscGraph(af::AscGraph &graph, af::DataType d
   y.ir_attr.SetIndex(0);
 }
 
+static void CreateLoadSumReduceStoreAscGraph(af::AscGraph &graph, af::DataType dtype) {
+  auto s0 = graph.CreateSizeVar("s0");
+  auto s1 = graph.CreateSizeVar("s1");
+  auto One = Symbol(1);
+  auto Zero = Symbol(0);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+
+  af::ascir_op::Data x("data0", graph);
+  x.ir_attr.SetIndex(0);
+  x.y.dtype = dtype;
+  x.attr.sched.axis = {z0.id, z1.id};
+  *x.y.axis = {z0.id, z1.id};
+  *x.y.repeats = {s0, s1};
+  *x.y.strides = {s1, One};
+
+  af::ascir_op::Load load("load0");
+  load.x = x.y;
+  load.attr.api.compute_type = ComputeType::kComputeLoad;
+  load.attr.api.type = af::ApiType::kAPITypeCompute;
+  load.attr.sched.axis = {z0.id, z1.id};
+  *load.y.axis = {z0.id, z1.id};
+  *load.y.repeats = {s0, s1};
+  *load.y.strides = {s1, One};
+  load.attr.api.unit = ComputeUnit::kUnitMTE2;
+  load.y.dtype = dtype;
+
+  af::ascir_op::Sum sum("sum0");
+  sum.x = load.y;
+  sum.attr.sched.axis = {z0.id, z1.id};
+  *sum.y.axis = {z0.id, z1.id};
+  *sum.y.repeats = {s0, One};
+  *sum.y.strides = {One, Zero};
+  sum.y.dtype = dtype;
+
+  af::ascir_op::Store store("store0");
+  store.x = sum.y;
+  store.attr.api.compute_type = ComputeType::kComputeStore;
+  store.attr.api.type = af::ApiType::kAPITypeCompute;
+  store.attr.sched.axis = {z0.id, z1.id};
+  *store.y.axis = {z0.id, z1.id};
+  *store.y.repeats = {s0, One};
+  *store.y.strides = {One, Zero};
+  store.attr.api.unit = ComputeUnit::kUnitMTE3;
+  store.y.dtype = dtype;
+
+  af::ascir_op::Output y("output0");
+  y.x = store.y;
+  y.attr.api.compute_type = ComputeType::kComputeInvalid;
+  y.attr.api.type = af::ApiType::kAPITypeBuffer;
+  y.y.dtype = dtype;
+  y.ir_attr.SetIndex(0);
+}
+
 static void CreateLoadProdReduceStoreAscGraph(af::AscGraph &graph, af::DataType dtype) {
   auto s0 = graph.CreateSizeVar("s0");
   auto s1 = graph.CreateSizeVar("s1");
@@ -11380,6 +11434,30 @@ af::ComputeGraphPtr ShareGraph::LoadProdReduceStoreRaFusedGraph(af::DataType dty
   auto ascbc_node = compute_graph->FindNode("ascbc");
   af::AscGraph sub_graph("load_prod_reduce_store_ra");
   CreateLoadProdReduceStoreRaAscGraph(sub_graph, dtype);
+
+  std::string sub_graph_str;
+  af::AscGraphUtils::SerializeToReadable(sub_graph, sub_graph_str);
+  af::AttrUtils::SetStr(ascbc_node->GetOpDescBarePtr(), "ascgraph", sub_graph_str);
+  return compute_graph;
+}
+
+af::ComputeGraphPtr ShareGraph::LoadSumReduceStoreFusedGraph(af::DataType dtype) {
+  auto builder = GraphBuilder("load_sum_reduce_store_test");
+  auto data0 = builder.AddNode("data0", "Data", 0, 1);
+  af::AttrUtils::SetInt(data0->GetOpDescBarePtr(), "_parent_node_index", 0);
+
+  auto ascbc = builder.AddNode("ascbc", "AscGraph", 1, 1);
+  auto netoutput = builder.AddNode("netoutput1", af::NETOUTPUT, 1, 0);
+
+  builder.AddDataEdge(data0, 0, ascbc, 0);
+  builder.AddDataEdge(ascbc, 0, netoutput, 0);
+  ComputeGraphPtr compute_graph = builder.GetGraph();
+  if (compute_graph == nullptr) {
+    return nullptr;
+  }
+  auto ascbc_node = compute_graph->FindNode("ascbc");
+  af::AscGraph sub_graph("load_sum_reduce_store");
+  CreateLoadSumReduceStoreAscGraph(sub_graph, dtype);
 
   std::string sub_graph_str;
   af::AscGraphUtils::SerializeToReadable(sub_graph, sub_graph_str);

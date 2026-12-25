@@ -645,6 +645,28 @@ if (x.isAr) {
 ss << "UpdateMaxIndexAndValue<dtype>(tmp_index, tmp_value, y[0], saved_value, offset, tmp_buf);";
 ```
 
+#### 6. 多轮累加的合并方式
+
+R 轴在一个核内被切成 N 个 UB 块时，每轮规约得到一个部分和，需要在轮与轮之间合并。
+
+| 平台 / 算子 | 合并方式 |
+|-------------|---------|
+| Atlas A3系列产品，全部算子 | 串行累加：`y = y + 本轮部分和` |
+| Ascend 950PR&950DT系列产品，Max / Min / All / Any | 串行合并（结果与顺序无关） |
+| Ascend 950PR&950DT系列产品，Sum / Mean / Prod | 二分累加（进位合并） |
+
+Ascend 950PR&950DT系列产品 上 Sum / Mean / Prod 的进位合并规则：
+
+1. 循环变量为 r 时，计算 `cacheId`，即 r 的二进制末尾连续 1 的个数。
+2. 本轮部分和依次与 `cache[0]` 到 `cache[cacheId-1]` 相加，结果写入 `cache[cacheId]`。
+3. 最后一轮把 N 的二进制中为 1 的位对应的槽相加，写入输出。
+
+该方式等价于把部分和补 0 到 2 的幂后做对半求和，向量加法总次数仍为 N - 1。cache 复用规约的 round 结果缓冲，槽数固定为 20，支持到 2^20 - 1 块。规约结果直接写入本轮的目标槽，再把低槽累加进去，不需要额外的拷贝。
+
+槽数目前不随循环次数变化。缓冲大小会影响 tile 大小，tile 大小又决定循环次数，ATT 求解暂不支持这种相互依赖；后续支持后再按循环次数确定槽数。
+
+对应的模板语义 feature 为 `BinaryAccum`，追加在该规约 API feature 的 `MultiRound` 之后，例如 `RA|ReuseSrc|MultiRound|BinaryAccum`。
+
 ---
 
 ### ATT模块

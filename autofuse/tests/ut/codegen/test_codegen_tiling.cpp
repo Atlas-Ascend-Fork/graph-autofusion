@@ -11605,7 +11605,7 @@ TEST_F(TestCodegenTiling, SemanticE2eLoadToNddma) {
   ASSERT_NE(impl.FindNode("load0"), nullptr);
   EXPECT_EQ(impl.FindNode("load0")->GetType(), "Load");
   ExpectCandidateApi(schedule, models, kernel, 0U, 0U, 2U, "load1", "DataCopyNddma", "",
-                     "Reduce/Common#RA|ReuseSrc|MultiRound+NDDMA.Broadcast");
+                     "Reduce/Common#RA|ReuseSrc|MultiRound|BinaryAccum+NDDMA.Broadcast");
 }
 
 namespace {
