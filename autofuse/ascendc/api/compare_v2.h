@@ -48,7 +48,11 @@ inline __aicore__ void CompareNormalNoLoop(const AscendC::LocalTensor<uint8_t> &
     event_t eventid_s_to_v = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
     SetFlag<HardEvent::S_V>(eventid_s_to_v);
     WaitFlag<HardEvent::S_V>(eventid_s_to_v);
-    scalar_is_nan = scalar_value != scalar_value;
+    if constexpr ((AscendC::IsSameType<T, float>::value || AscendC::IsSameType<T, half>::value) &&
+                  mode == CMPMODE::NE) {
+      // half在aicore内不支持标量运算，先转float再判NaN；该值仅NE的NaN修正分支使用
+      scalar_is_nan = static_cast<float>(scalar_value) != static_cast<float>(scalar_value);
+    }
   }
   // 处理 float/half 数据类型输入tensor存在NaN场景
   // NE模式下，Compare对NaN总是返回0，但期望NaN与任何值做NE比较返回1
@@ -173,7 +177,11 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
         event_t eventid_s_to_v = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
         SetFlag<HardEvent::S_V>(eventid_s_to_v);
         WaitFlag<HardEvent::S_V>(eventid_s_to_v);
-        scalar_is_nan = scalar_value != scalar_value;
+        if constexpr ((AscendC::IsSameType<T, float>::value || AscendC::IsSameType<T, half>::value) &&
+                      mode == CMPMODE::NE) {
+          // half在aicore内不支持标量运算，先转float再判NaN；该值仅NE的NaN修正分支使用
+          scalar_is_nan = static_cast<float>(scalar_value) != static_cast<float>(scalar_value);
+        }
       }
 
       for (uint32_t outer_for = 0; outer_for < element_extent; outer_for++) {
@@ -374,7 +382,11 @@ inline __aicore__ void CompareNormal(const AscendC::LocalTensor<uint8_t> &dst,  
         event_t eventid_s_to_v = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
         SetFlag<HardEvent::S_V>(eventid_s_to_v);
         WaitFlag<HardEvent::S_V>(eventid_s_to_v);
-        scalar_is_nan = scalar_value != scalar_value;
+        if constexpr ((AscendC::IsSameType<T, float>::value || AscendC::IsSameType<T, half>::value) &&
+                      mode == CMPMODE::NE) {
+          // half在aicore内不支持标量运算，先转float再判NaN；该值仅NE的NaN修正分支使用
+          scalar_is_nan = static_cast<float>(scalar_value) != static_cast<float>(scalar_value);
+        }
       }
 
       for (uint8_t row = 0; row < repeat_times; row++) {
