@@ -801,8 +801,9 @@ std::string TilingLib::ProcessCubeKernelTilingFromFusedResult(const ascir::Fused
   std::vector<AttrInfo> attrs;
   PrepareMatMulAttrs(cube_info, attrs);
 
-  return GenerateMatMulTilingCode(compile_info, inputs, outputs, attrs, cube_info.is_batch,
-                                  GetKernelTaskType(fused_schedule_result) != kKernelTaskTypeAICOnly);
+  return GenerateMatMulTilingCode(
+      compile_info, inputs, outputs, attrs, cube_info.is_batch,
+      GetKernelTaskType(fused_schedule_result, enable_input_view) != kKernelTaskTypeAICOnly);
 }
 
 std::map<std::string, std::string> TilingLib::GenerateCVFusionStatic(

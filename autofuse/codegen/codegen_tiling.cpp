@@ -1756,7 +1756,7 @@ std::string TilingLib::GenCallCubeTilingForInductor(const ascir::FusedScheduledR
   ss << "using namespace ge::autofuse;" << std::endl;
   AppendCvBaseAlignHelperDefs(ss);
   AppendCvSafetyMixModeHelperDefs(ss, cube_info.is_batch);
-  AppendCvCoreLimitHelperDefs(ss, fused_schedule_result);
+  AppendCvCoreLimitHelperDefs(ss, fused_schedule_result, true);
   AppendCvUbSupportedKeyHelperDef(ss, (!cube_info.is_batch && cube_info.type_size == sizeof(float)) ? "true" : "false",
                                   false, cube_info.is_batch && ascir::HasCvBroadcast(fused_schedule_result));
 

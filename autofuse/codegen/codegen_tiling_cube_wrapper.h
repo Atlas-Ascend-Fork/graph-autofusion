@@ -1309,6 +1309,9 @@ bool GetCubePlatformCoreLimits(const CompileInfo &compile_info, uint32_t &aic_nu
   }
   aic_num = GetPlatformCoreNum(platform_info, "AiCore", "cube_core_cnt");
   aiv_num = GetPlatformCoreNum(platform_info, "VectorCore", "vector_core_cnt");
+  if (aic_num == 0U) {
+    OP_LOGE(OP_NAME, "AutoFuse CV tiling requires Cube >= 1, got Cube=0, Vector=%u.", aiv_num);
+  }
   return aic_num != 0U;
 }
 

@@ -95,7 +95,7 @@ bool CvBasicMatMulNeedsVectorRelu(const ascir::FusedScheduledResult &fused) {
   std::string output_type;
   // FP32 Basic without full load can split K on device even when the key says BASIC.
   return ascgen_utils::GetCubeInfo(fused, is_batch, is_conv, input_type, output_type) != af::SUCCESS ||
-         (!is_batch && !is_conv && (input_type.empty() || input_type == "float"));
+         (!is_conv && (input_type.empty() || input_type == "float"));
 }
 
 std::string GenCvFixpipeReluKeyExpr(const ascir::FusedScheduledResult &fused) {
@@ -216,8 +216,15 @@ bool CanPackBmmInput(const ge::AscNodePtr &view) {
 using namespace ascgen_utils;
 
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &schedule_results) {
+  return GetKernelTaskType(schedule_results, false);
+}
+
+std::string GetKernelTaskType(const ascir::FusedScheduledResult &schedule_results, bool is_inductor) {
   if (ascgen_utils::IsJustCubeFixpip(schedule_results)) {
-    return kKernelTaskTypeAICOnly;
+    // A non-contiguous B input needs an AIV materialization prologue even
+    // when the epilogue itself consists only of the native Cube kernel.
+    return is_inductor && FindBmmInputView(schedule_results) != nullptr ? kKernelTaskTypeMixAICOneTwo
+                                                                        : kKernelTaskTypeAICOnly;
   } else if (ascgen_utils::IsCubeFusedScheduled(schedule_results)) {
     if (ascgen_utils::IsConv2DFusedScheduled(schedule_results)) {
       std::string npu_arch;
@@ -235,7 +242,7 @@ std::string GetKernelTaskType(const ascir::FusedScheduledResult &schedule_result
 }
 
 namespace {
-void AppendCvCoreLimitNormalizer(std::stringstream &ss, const std::string &kernel_type, bool is_conv) {
+void AppendCvCoreLimitNormalizer(std::stringstream &ss, bool aic_only, bool is_conv) {
   ss << R"(
 // Resource limits are resolved before either tiler assigns work.
 inline bool NormalizeCvCoreLimit(uint32_t &aic_num, uint32_t &aiv_num,
@@ -246,18 +253,23 @@ inline bool NormalizeCvCoreLimit(uint32_t &aic_num, uint32_t &aiv_num,
   const uint32_t aic_limit = aic_num == 0U ? platform_aic : std::min(aic_num, platform_aic);
   const uint32_t aiv_limit = aiv_num == 0U ? platform_aiv : std::min(aiv_num, platform_aiv);
 )";
-  if (kernel_type == kKernelTaskTypeAICOnly) {
+  if (aic_only) {
     ss << "  (void)mixed;\n  aic_num = aic_limit;\n  aiv_num = aiv_limit;\n  return aic_num != 0U;\n}\n";
-    return;
-  }
-  ss << R"(
+  } else {
+    ss << R"(
   if (!mixed) {
     aic_num = aic_limit;
     aiv_num = aiv_limit;
-    return aic_num != 0U && aiv_num != 0U;
+    if (aic_num == 0U || aiv_num == 0U) {
+      OP_LOGE(OP_NAME, "Invalid AutoFuse CV tiling core limits, got Cube=%u, Vector=%u.", aic_num, aiv_num);
+      return false;
+    }
+    return true;
   }
   const uint32_t groups = std::min(aic_limit, aiv_limit / kCvTaskRatio);
   if (groups == 0U) {
+    OP_LOGE(OP_NAME, "AutoFuse MIX_1_%u requires Cube >= 1 and Vector >= %u, got Cube=%u, Vector=%u.",
+            kCvTaskRatio, kCvTaskRatio, aic_limit, aiv_limit);
     return false;
   }
   aic_num = groups;
@@ -265,26 +277,19 @@ inline bool NormalizeCvCoreLimit(uint32_t &aic_num, uint32_t &aiv_num,
   return true;
 }
 )";
-}
-}  // namespace
-
-void AppendCvCoreLimitHelperDefs(std::stringstream &ss, const ascir::FusedScheduledResult &result) {
-  const auto kernel_type = GetKernelTaskType(result);
-  const bool is_conv = ascgen_utils::IsConv2DFusedScheduled(result);
-  const uint32_t task_ratio = kernel_type == kKernelTaskTypeMixAICOneOne ? 1U : 2U;
-  ss << "#include <mutex>\n";
-  ss << "constexpr uint32_t kCvTaskRatio = " << task_ratio << "U;\n";
-  AppendCvCoreLimitNormalizer(ss, kernel_type, is_conv);
-  if (kernel_type == kKernelTaskTypeAICOnly) {
-    return;
   }
+}
+
+void AppendCvCoreLimitExport(std::stringstream &ss, bool aic_only, bool is_conv) {
   ss << R"(
 
 // GE also tiles static CV nodes after compilation. Export the actual kernel ratio
 // so that its Cube and Vector tilers use the same resource budget.
 extern "C" bool GetCvCoreLimits(uint32_t *aic_num, uint32_t *aiv_num, uint32_t *task_ratio) {
 )";
-  if (!is_conv) {
+  if (aic_only) {
+    ss << "  const bool mixed = false;\n";
+  } else if (!is_conv) {
     ss << "#ifdef CUBE_TILING_KEY\n"
           "  const bool mixed = !is_cv_safety_aiv_only_mode(CUBE_TILING_KEY);\n"
           "#else\n  const bool mixed = false;\n#endif\n";
@@ -310,6 +315,18 @@ extern "C" bool GetCvCoreLimits(uint32_t *aic_num, uint32_t *aiv_num, uint32_t *
   return true;
 }
 )";
+}
+}  // namespace
+
+void AppendCvCoreLimitHelperDefs(std::stringstream &ss, const ascir::FusedScheduledResult &result, bool is_inductor) {
+  const auto kernel_type = GetKernelTaskType(result, is_inductor);
+  const bool aic_only = kernel_type == kKernelTaskTypeAICOnly;
+  const bool is_conv = ascgen_utils::IsConv2DFusedScheduled(result);
+  const uint32_t task_ratio = kernel_type == kKernelTaskTypeMixAICOneOne ? 1U : 2U;
+  ss << "#include <mutex>\n";
+  ss << "constexpr uint32_t kCvTaskRatio = " << task_ratio << "U;\n";
+  AppendCvCoreLimitNormalizer(ss, aic_only, is_conv);
+  AppendCvCoreLimitExport(ss, aic_only, is_conv);
 }
 
 namespace {

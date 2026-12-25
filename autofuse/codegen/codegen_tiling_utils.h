@@ -58,9 +58,11 @@ __attribute__((visibility("hidden"))) bool CanPackBmmInput(const ge::AscNodePtr 
 // would request zero cores at launch and is never a valid tiling result.
 void AppendTilingBlockDimExportGuard(std::stringstream &ss);
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &result);
+std::string GetKernelTaskType(const ascir::FusedScheduledResult &result, bool is_inductor);
 bool IsCvSafetyAivOnlyKey(int64_t tiling_key, bool is_batch);
 __attribute__((visibility("hidden"))) void AppendCvCoreLimitHelperDefs(std::stringstream &ss,
-                                                                       const ascir::FusedScheduledResult &result);
+                                                                       const ascir::FusedScheduledResult &result,
+                                                                       bool is_inductor = false);
 
 __attribute__((visibility("hidden"))) void AppendCvBaseAlignHelperDefs(std::stringstream &ss);
 __attribute__((visibility("hidden"))) void AppendCvPlatformSelectionDefs(std::stringstream &ss,

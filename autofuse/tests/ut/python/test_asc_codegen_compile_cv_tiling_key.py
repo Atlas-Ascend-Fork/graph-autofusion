@@ -84,6 +84,7 @@ def test_matmul_host_key_preserves_native_kernel_entry(
     "cube_key,is_batch,has_relu,expected",
     [
         (65, False, True, True),  # Legacy Basic, B transposed.
+        (1, True, True, True),  # FP16 BMM Basic.
         (2, False, True, True),  # Tensor Basic.
         (82, False, True, True),  # Tensor Basic, both inputs transposed.
         (2, True, True, True),  # Tensor Basic, for-batch iteration.
@@ -118,7 +119,10 @@ def test_matmul_fixpipe_mode_reaches_device_header(
     [
         (1, False, False),
         (0x51, False, False),
-        (1, True, True),
+        (1, True, False),
+        (0x51, True, False),
+        (2, True, True),
+        (0x20001, True, True),
         (2, False, True),
         (0x10001, False, True),
     ],
@@ -256,3 +260,35 @@ def test_matmul_host_headers_include_native_workspace(
         header = (directory / "autofuse_cube_tiling_data.h").read_text()
         assert f"#define CUBE_WORKSPACE_SIZE {workspace_size}ULL\n" in header
         assert "#define CUBE_TILING_KEY 65\n" in header
+
+
+@pytest.mark.parametrize("wrapper", [list, tuple])
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+def test_bmm_basic_relu_wrapped_inputs(compile_module, monkeypatch, wrapper, dtype):
+    compile_module.AscendCLogLevel.LOG_INFO = "info"
+    info = SimpleNamespace(tiling_key=1, tiling_data=[], file_content="")
+    monkeypatch.setattr(compile_module, "_process_tiling_info", lambda *args: (info, 1))
+
+    def check_tiling(context, tiling, cube_info, **kwargs):
+        assert compile_module.is_matmul_relu_fixpip(tiling, cube_info) == (
+            dtype == "float16"
+        )
+        assert cube_info[5][-1]["dtype"] == dtype
+
+    monkeypatch.setattr(compile_module, "create_matmul_tiling_data", check_tiling)
+    compile_module.ascbc_matmul_kernel_tiling_pro(
+        (
+            dict(shape=(2, 64, 2048), dtype=dtype),
+            wrapper([dict(shape=(2, 2048, 127), dtype=dtype)]),
+            dict(shape=(2, 64, 127), dtype=dtype),
+            "kernel",
+        ),
+        temp_dir="unused",
+        graph_name="graph",
+        kernel_name="kernel",
+        input_num=2,
+        output_num=1,
+        use_list_tensor_desc=False,
+        cube_attrs={"cube_attributes": dict(input_num=2, is_batch=True, has_relu=True)},
+        tiling_key_list=[-1],
+    )
