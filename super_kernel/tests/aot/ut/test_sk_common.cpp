@@ -557,6 +557,22 @@ TEST_F(SkCommonTest, KernelCompatMode_IsolatesFunctionsInSharedBinary) {
   EXPECT_EQ(GetKernelCompatMode(data, elf.size() - 1U, "MixProbeNative"), SkCompatModeResult::UNKNOWN);
 }
 
+TEST_F(SkCommonTest, KernelCompatModeCache_BuildsOneIndexAndUsesExactFunction) {
+  const auto enabled = BuildCompatTlv({1U, 0U, 0U, 0U});
+  auto sections = BuildMixMeta(enabled, enabled);
+  sections.emplace_back(".ascend.meta.MixProbeNative_mix_aic", BuildCompatTlv({0U, 0U, 0U, 0U}));
+  sections.emplace_back(".ascend.meta.MixProbeNative_mix_aiv", std::vector<uint8_t>{});
+  const auto elf = BuildElfWithMetaSections(sections);
+  const auto *data = reinterpret_cast<const char *>(elf.data());
+  auto binHdl = reinterpret_cast<aclrtBinHandle>(static_cast<uintptr_t>(1));
+  SkKernelCompatModeCache cache;
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "MixProbe"), SkCompatModeResult::COMPATIBLE);
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "MixProbeNative"), SkCompatModeResult::NATIVE);
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "Missing"), SkCompatModeResult::UNKNOWN);
+  cache.Clear();
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "MixProbe"), SkCompatModeResult::COMPATIBLE);
+}
+
 TEST_F(SkCommonTest, KernelCompatMode_HandlesReadFailure) {
   auto elf = BuildElfWithMetaSections(BuildMixMeta({}, BuildCompatTlv({1U, 0U, 0U, 0U})));
   const auto *data = reinterpret_cast<const char *>(elf.data());
@@ -607,10 +623,10 @@ TEST_F(SkCommonTest, KernelCompatMode_RejectsMalformedMetadata) {
   EXPECT_EQ(GetKernelCompatMode(nullptr, 0, "MixProbe"), SkCompatModeResult::UNKNOWN);
 }
 
-TEST_F(SkCommonTest, KernelCompatModeCheck_OnlyRequiredOnDav9201) {
+TEST_F(SkCommonTest, KernelCompatModeCheck_RequiredOnA6) {
   EXPECT_TRUE(NeedsSkCompatModeCheck(SkKernelArch::DAV_9201));
+  EXPECT_TRUE(NeedsSkCompatModeCheck(SkKernelArch::DAV_9202));
   EXPECT_FALSE(NeedsSkCompatModeCheck(SkKernelArch::DAV_3510));
-  EXPECT_FALSE(NeedsSkCompatModeCheck(SkKernelArch::DAV_9202));
   EXPECT_FALSE(NeedsSkCompatModeCheck(SkKernelArch::DAV_2201));
   EXPECT_FALSE(NeedsSkCompatModeCheck(SkKernelArch::UNKNOWN));
 }

@@ -202,6 +202,7 @@ class SuperKernelGraph {
       needUpdateNodes;  ///< event nodes that need to be marked with scope bit flags after scope processing
   bool needUpdate = false;
   const SuperKernelOptionsManager *opts_ = nullptr;
+  SkKernelCompatModeCache compatModeCache_;
 };
 
 #endif  // __SK_GRAPH_H__

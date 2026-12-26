@@ -19,6 +19,7 @@
 #include <string>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <acl/acl.h>
 
 // Forward declaration for aclmdlRI
@@ -86,7 +87,22 @@ inline bool SupportsSkMix12(SkKernelArch arch) {
 
 const char *GetSkKernelArchSymbolSuffix(SkKernelArch arch);
 enum class SkCompatModeResult : uint8_t { NATIVE, COMPATIBLE, UNKNOWN };
-inline bool NeedsSkCompatModeCheck(SkKernelArch arch) { return arch == SkKernelArch::DAV_9201; }
+inline bool NeedsSkCompatModeCheck(SkKernelArch arch) {
+  return arch == SkKernelArch::DAV_9201 || arch == SkKernelArch::DAV_9202;
+}
+class SkKernelCompatModeCache {
+ public:
+  SkCompatModeResult Get(aclrtBinHandle binHdl, const char *binAddr, size_t binSize, const std::string &funcName);
+  void Clear();
+
+ private:
+  struct BinaryEntry {
+    size_t binSize = 0;
+    bool valid = false;
+    std::unordered_map<std::string, SkCompatModeResult> functionModes;
+  };
+  std::unordered_map<aclrtBinHandle, BinaryEntry> entries_;
+};
 SkCompatModeResult GetKernelCompatMode(const char *binAddr, size_t binSize, const std::string &funcName);
 
 enum class SkNodeType : uint32_t {

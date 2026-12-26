@@ -1137,6 +1137,7 @@ bool SuperKernelGraph::InitStreamsFromModelRI(std::vector<uint32_t> &streamTaskN
  * @return false Processing failed
  */
 bool SuperKernelGraph::ProcessAllStreamsAndTasks(const std::vector<uint32_t> &streamTaskNums) {
+  compatModeCache_.Clear();
   const uint32_t streamNum = static_cast<uint32_t>(streams.size());
   headNodes.assign(streamNum, INVALID_TASK_ID);
   tailNodes.assign(streamNum, INVALID_TASK_ID);
@@ -1211,6 +1212,11 @@ bool SuperKernelGraph::ProcessSingleTask(aclmdlRITask &task, uint32_t streamIdx,
 
   auto node = SuperKernelNodeFactory::CreateNode(std::make_unique<aclmdlRITask>(task), taskType, taskIdx, streamIdx,
                                                  realStreamId, preNodeId);
+  if (NeedsSkCompatModeCheck(GetCurrentSkKernelArch())) {
+    if (auto *kernelNode = dynamic_cast<SuperKernelKernelNode *>(node.get()); kernelNode != nullptr) {
+      kernelNode->SetCompatModeCache(&compatModeCache_);
+    }
+  }
   if (!node->InitNode(opts_)) {
     SK_LOGE("Failed to initialize node for task %u in stream %u (taskType=%u, nodeId=%lu)", taskIdx, streamIdx,
             taskType, node->GetNodeId());

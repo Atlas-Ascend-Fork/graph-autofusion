@@ -1109,8 +1109,11 @@ bool SuperKernelKernelNode::InitNode(const SuperKernelOptionsManager *opts) {
       SetFusionFailReason(FusionFailReason::MIX_COMPAT_CHECK_FAILED);
       return true;
     }
-    const auto compat = GetKernelCompatMode(static_cast<const char *>(binHostAddr), binHostSize,
-                                            nodeInfos.kernelInfos.funcName);
+    const auto compat =
+        compatModeCache_ == nullptr
+            ? GetKernelCompatMode(static_cast<const char *>(binHostAddr), binHostSize, nodeInfos.kernelInfos.funcName)
+            : compatModeCache_->Get(nodeInfos.kernelInfos.binHdl, static_cast<const char *>(binHostAddr), binHostSize,
+                                    nodeInfos.kernelInfos.funcName);
     if (compat == SkCompatModeResult::UNKNOWN) {
       isFusible = false;
       SetFusionFailReason(FusionFailReason::MIX_COMPAT_CHECK_FAILED);

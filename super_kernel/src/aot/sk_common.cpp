@@ -132,6 +132,17 @@ static bool ValidateElfSectionRange(size_t binSize, uint64_t offset, uint64_t si
   return offset <= binSize && size <= binSize - offset;
 }
 
+struct CompatMetaSections {
+  bool hasAic = false;
+  bool hasAiv = false;
+  bool invalidAic = false;
+  bool invalidAiv = false;
+  size_t aicOffset = 0;
+  size_t aicSize = 0;
+  size_t aivOffset = 0;
+  size_t aivSize = 0;
+};
+
 struct MetaTlvHeader {
   uint16_t type;
   uint16_t length;
@@ -169,6 +180,90 @@ static SkCompatModeResult ParseCompatSection(const char *data, size_t size) {
     pos += header.length;
   }
   return compatMode == COMPAT_MODE_ENABLED ? SkCompatModeResult::COMPATIBLE : SkCompatModeResult::NATIVE;
+}
+
+static bool BuildCompatModeIndex(const char *binAddr, size_t binSize,
+                                 std::unordered_map<std::string, SkCompatModeResult> &functionModes) {
+  if (binAddr == nullptr || binSize < sizeof(Elf64_Ehdr)) {
+    return false;
+  }
+  const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(binAddr);
+  if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+      ehdr->e_ident[EI_DATA] != ELFDATA2LSB || ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shnum == 0 ||
+      ehdr->e_shoff > binSize ||
+      static_cast<uint64_t>(ehdr->e_shnum) > (binSize - ehdr->e_shoff) / sizeof(Elf64_Shdr) ||
+      ehdr->e_shstrndx >= ehdr->e_shnum) {
+    return false;
+  }
+  const auto *sections = reinterpret_cast<const Elf64_Shdr *>(binAddr + ehdr->e_shoff);
+  const auto &namesHdr = sections[ehdr->e_shstrndx];
+  if (!ValidateElfSectionRange(binSize, namesHdr.sh_offset, namesHdr.sh_size)) {
+    return false;
+  }
+  const char *names = binAddr + namesHdr.sh_offset;
+  constexpr char META_PREFIX[] = ".ascend.meta.";
+  constexpr char AIC_SUFFIX[] = "_mix_aic";
+  constexpr char AIV_SUFFIX[] = "_mix_aiv";
+  std::unordered_map<std::string, CompatMetaSections> sectionsByFunction;
+  for (uint16_t i = 0; i < ehdr->e_shnum; ++i) {
+    if (sections[i].sh_name >= namesHdr.sh_size) {
+      return false;
+    }
+    const size_t nameAvail = namesHdr.sh_size - sections[i].sh_name;
+    const size_t nameLength = strnlen(names + sections[i].sh_name, nameAvail);
+    if (nameLength == nameAvail) {
+      return false;
+    }
+    const std::string sectionName(names + sections[i].sh_name, nameLength);
+    if (sectionName.compare(0, sizeof(META_PREFIX) - 1U, META_PREFIX) != 0) {
+      continue;
+    }
+    const bool isAic =
+        sectionName.size() >= sizeof(META_PREFIX) - 1U + sizeof(AIC_SUFFIX) - 1U &&
+        sectionName.compare(sectionName.size() - (sizeof(AIC_SUFFIX) - 1U), sizeof(AIC_SUFFIX) - 1U, AIC_SUFFIX) == 0;
+    const bool isAiv =
+        sectionName.size() >= sizeof(META_PREFIX) - 1U + sizeof(AIV_SUFFIX) - 1U &&
+        sectionName.compare(sectionName.size() - (sizeof(AIV_SUFFIX) - 1U), sizeof(AIV_SUFFIX) - 1U, AIV_SUFFIX) == 0;
+    if (!isAic && !isAiv) {
+      continue;
+    }
+    const size_t suffixSize = isAic ? sizeof(AIC_SUFFIX) - 1U : sizeof(AIV_SUFFIX) - 1U;
+    const size_t funcOffset = sizeof(META_PREFIX) - 1U;
+    const size_t funcSize = sectionName.size() - funcOffset - suffixSize;
+    const std::string funcName = sectionName.substr(funcOffset, funcSize);
+    auto &metaSections = sectionsByFunction[funcName];
+    bool &hasSection = isAic ? metaSections.hasAic : metaSections.hasAiv;
+    bool &invalidSection = isAic ? metaSections.invalidAic : metaSections.invalidAiv;
+    size_t &sectionOffset = isAic ? metaSections.aicOffset : metaSections.aivOffset;
+    size_t &sectionSize = isAic ? metaSections.aicSize : metaSections.aivSize;
+    if (hasSection) {
+      invalidSection = true;
+      continue;
+    }
+    hasSection = true;
+    sectionOffset = sections[i].sh_offset;
+    sectionSize = sections[i].sh_size;
+    if (sections[i].sh_type == SHT_NOBITS ||
+        !ValidateElfSectionRange(binSize, sections[i].sh_offset, sections[i].sh_size)) {
+      invalidSection = true;
+    }
+  }
+  for (const auto &entry : sectionsByFunction) {
+    const auto &metaSections = entry.second;
+    if (!metaSections.hasAic || !metaSections.hasAiv || metaSections.invalidAic || metaSections.invalidAiv) {
+      functionModes[entry.first] = SkCompatModeResult::UNKNOWN;
+      continue;
+    }
+    const auto aicMode = ParseCompatSection(binAddr + metaSections.aicOffset, metaSections.aicSize);
+    const auto aivMode = ParseCompatSection(binAddr + metaSections.aivOffset, metaSections.aivSize);
+    functionModes[entry.first] =
+        aicMode == SkCompatModeResult::UNKNOWN || aivMode == SkCompatModeResult::UNKNOWN
+            ? SkCompatModeResult::UNKNOWN
+            : (aicMode == SkCompatModeResult::COMPATIBLE || aivMode == SkCompatModeResult::COMPATIBLE
+                   ? SkCompatModeResult::COMPATIBLE
+                   : SkCompatModeResult::NATIVE);
+  }
+  return true;
 }
 
 static bool FindElfSymbolTables(const char *binAddr, size_t binSize, ElfSymbolTables &tables) {
@@ -283,62 +378,32 @@ SkFuncSymbolTable BuildFuncSymbolTable(const char *binAddr, size_t binSize) {
 }  // namespace
 
 SkCompatModeResult GetKernelCompatMode(const char *binAddr, size_t binSize, const std::string &funcName) {
-  if (binAddr == nullptr || binSize < sizeof(Elf64_Ehdr)) {
+  std::unordered_map<std::string, SkCompatModeResult> functionModes;
+  if (!BuildCompatModeIndex(binAddr, binSize, functionModes)) {
     return SkCompatModeResult::UNKNOWN;
   }
-  const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(binAddr);
-  if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
-      ehdr->e_ident[EI_DATA] != ELFDATA2LSB || ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shnum == 0 ||
-      ehdr->e_shoff > binSize ||
-      static_cast<uint64_t>(ehdr->e_shnum) > (binSize - ehdr->e_shoff) / sizeof(Elf64_Shdr) ||
-      ehdr->e_shstrndx >= ehdr->e_shnum) {
+  const auto it = functionModes.find(funcName);
+  return it == functionModes.end() ? SkCompatModeResult::UNKNOWN : it->second;
+}
+
+SkCompatModeResult SkKernelCompatModeCache::Get(aclrtBinHandle binHdl, const char *binAddr, size_t binSize,
+                                                const std::string &funcName) {
+  auto it = entries_.find(binHdl);
+  if (it == entries_.end() || it->second.binSize != binSize) {
+    BinaryEntry entry;
+    entry.binSize = binSize;
+    entry.valid = BuildCompatModeIndex(binAddr, binSize, entry.functionModes);
+    it = entries_.insert_or_assign(binHdl, std::move(entry)).first;
+  }
+  if (!it->second.valid) {
     return SkCompatModeResult::UNKNOWN;
   }
-  const auto *sections = reinterpret_cast<const Elf64_Shdr *>(binAddr + ehdr->e_shoff);
-  const auto &namesHdr = sections[ehdr->e_shstrndx];
-  if (!ValidateElfSectionRange(binSize, namesHdr.sh_offset, namesHdr.sh_size)) {
-    return SkCompatModeResult::UNKNOWN;
-  }
-  const char *names = binAddr + namesHdr.sh_offset;
-  const std::string prefix = ".ascend.meta." + funcName;
-  const std::string aicName = prefix + "_mix_aic";
-  const std::string aivName = prefix + "_mix_aiv";
-  const Elf64_Shdr *aicSection = nullptr;
-  const Elf64_Shdr *aivSection = nullptr;
-  for (uint16_t i = 0; i < ehdr->e_shnum; ++i) {
-    if (sections[i].sh_name >= namesHdr.sh_size) {
-      return SkCompatModeResult::UNKNOWN;
-    }
-    const size_t nameAvail = namesHdr.sh_size - sections[i].sh_name;
-    const size_t nameLength = strnlen(names + sections[i].sh_name, nameAvail);
-    if (nameLength == nameAvail) {
-      return SkCompatModeResult::UNKNOWN;
-    }
-    const std::string sectionName(names + sections[i].sh_name, nameLength);
-    if (sectionName != aicName && sectionName != aivName) {
-      continue;
-    }
-    if (sections[i].sh_type == SHT_NOBITS ||
-        !ValidateElfSectionRange(binSize, sections[i].sh_offset, sections[i].sh_size)) {
-      return SkCompatModeResult::UNKNOWN;
-    }
-    const Elf64_Shdr **target = sectionName == aicName ? &aicSection : &aivSection;
-    if (*target != nullptr) {
-      return SkCompatModeResult::UNKNOWN;
-    }
-    *target = &sections[i];
-  }
-  if (aicSection == nullptr || aivSection == nullptr) {
-    return SkCompatModeResult::UNKNOWN;
-  }
-  const auto aicMode = ParseCompatSection(binAddr + aicSection->sh_offset, aicSection->sh_size);
-  const auto aivMode = ParseCompatSection(binAddr + aivSection->sh_offset, aivSection->sh_size);
-  if (aicMode == SkCompatModeResult::UNKNOWN || aivMode == SkCompatModeResult::UNKNOWN) {
-    return SkCompatModeResult::UNKNOWN;
-  }
-  return aicMode == SkCompatModeResult::COMPATIBLE || aivMode == SkCompatModeResult::COMPATIBLE
-             ? SkCompatModeResult::COMPATIBLE
-             : SkCompatModeResult::NATIVE;
+  const auto modeIt = it->second.functionModes.find(funcName);
+  return modeIt == it->second.functionModes.end() ? SkCompatModeResult::UNKNOWN : modeIt->second;
+}
+
+void SkKernelCompatModeCache::Clear() {
+  entries_.clear();
 }
 
 bool GetFuncSymbolInfo(aclrtBinHandle binHdl, const char *binAddr, size_t binSize, uint64_t funcAddr,
