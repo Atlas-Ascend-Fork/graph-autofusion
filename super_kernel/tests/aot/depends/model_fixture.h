@@ -35,6 +35,7 @@ struct BinaryBinding {
 };
 // Set before the binary is first consumed; production caches binary metadata.
 void SetKernelBindings(aclmdlRITask task, const std::vector<BinaryBinding> &bindings);
+void SetMixKernelElf(aclmdlRITask task, const std::vector<uint8_t> &elf);
 struct TaskSnapshot {
   uint32_t id = 0;
   aclmdlRITaskType type = ACL_MODEL_RI_TASK_DEFAULT;

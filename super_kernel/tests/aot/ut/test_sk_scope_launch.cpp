@@ -91,3 +91,9 @@ TEST_F(SkScopeLaunchTest, ScopeBeginAndEndReturnConsistentResult) {
   EXPECT_EQ(retBegin, retEnd);
   EXPECT_EQ(retBegin, ACL_SUCCESS);
 }
+
+TEST_F(SkScopeLaunchTest, Dav9202DoesNotFallBackToLegacyScopeMarkers) {
+  MOCKER(GetCurrentSkKernelArch).stubs().will(returnValue(SkKernelArch::DAV_9202));
+  EXPECT_EQ(aclskScopeBegin("scope", nullptr), ACL_ERROR_FEATURE_UNSUPPORTED);
+  EXPECT_EQ(aclskScopeEnd("scope", nullptr), ACL_ERROR_FEATURE_UNSUPPORTED);
+}

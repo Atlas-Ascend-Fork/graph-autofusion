@@ -22,6 +22,8 @@
 #include <cstring>
 #include <elf.h>
 #include <mutex>
+#include "runtime/rt_external_kernel.h"
+#include "securec.h"
 #include "sk_log.h"
 
 namespace {
@@ -130,37 +132,43 @@ static bool ValidateElfSectionRange(size_t binSize, uint64_t offset, uint64_t si
   return offset <= binSize && size <= binSize - offset;
 }
 
+struct MetaTlvHeader {
+  uint16_t type;
+  uint16_t length;
+};
+static_assert(sizeof(MetaTlvHeader) == sizeof(uint16_t) + sizeof(uint16_t));
+
 static SkCompatModeResult ParseCompatSection(const char *data, size_t size) {
-  constexpr uint16_t COMPAT_MODE_TYPE = 21U;
+  constexpr uint32_t COMPAT_MODE_ENABLED = 1U;
   bool foundCompatMode = false;
   uint32_t compatMode = 0U;
   size_t pos = 0;
   while (pos < size) {
-    if (size - pos < 4U) {
+    MetaTlvHeader header{};
+    if (size - pos < sizeof(header) || memcpy_s(&header, sizeof(header), data + pos, sizeof(header)) != 0) {
       return SkCompatModeResult::UNKNOWN;
     }
-    uint16_t type = 0, length = 0;
-    std::memcpy(&type, data + pos, sizeof(type));
-    std::memcpy(&length, data + pos + 2, sizeof(length));
-    pos += 4U;
-    if (length > size - pos) {
+    pos += sizeof(header);
+    if (header.length > size - pos) {
       return SkCompatModeResult::UNKNOWN;
     }
-    if (type == COMPAT_MODE_TYPE) {
-      if (length < sizeof(uint32_t)) {
+    if (header.type == RT_FUNCTION_TYPE_COMPAT_MODE) {
+      if (header.length < sizeof(uint32_t)) {
         return SkCompatModeResult::UNKNOWN;
       }
       uint32_t value = 0;
-      std::memcpy(&value, data + pos, sizeof(value));
-      if (value > 1U || (foundCompatMode && value != compatMode)) {
+      if (memcpy_s(&value, sizeof(value), data + pos, sizeof(value)) != 0) {
+        return SkCompatModeResult::UNKNOWN;
+      }
+      if (value > COMPAT_MODE_ENABLED || (foundCompatMode && value != compatMode)) {
         return SkCompatModeResult::UNKNOWN;
       }
       foundCompatMode = true;
       compatMode = value;
     }
-    pos += length;
+    pos += header.length;
   }
-  return compatMode == 1U ? SkCompatModeResult::COMPATIBLE : SkCompatModeResult::NATIVE;
+  return compatMode == COMPAT_MODE_ENABLED ? SkCompatModeResult::COMPATIBLE : SkCompatModeResult::NATIVE;
 }
 
 static bool FindElfSymbolTables(const char *binAddr, size_t binSize, ElfSymbolTables &tables) {
