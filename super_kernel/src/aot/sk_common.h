@@ -346,8 +346,6 @@ struct SkCounterInfo {
 struct SkDfxInfo {
   uint64_t binHdl;
   uint64_t funcHdlOri;
-  uint32_t aicSize;
-  uint32_t aivSize;
   uint64_t entryAic[4];
   uint64_t entryAiv[4];
   uint32_t numBlocks;         // 算子所需的 block 数量
@@ -356,6 +354,8 @@ struct SkDfxInfo {
   uint32_t padding;           // 保留对齐
   uint64_t aicFuncOffset[4];  // AIC function offset within bin for each split
   uint64_t aivFuncOffset[4];  // AIV function offset within bin for each split
+  uint32_t aicSizes[4];       // AIC function size for each split
+  uint32_t aivSizes[4];       // AIV function size for each split
 };
 
 struct SkDeviceEntryArgs {

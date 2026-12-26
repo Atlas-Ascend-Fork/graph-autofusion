@@ -58,7 +58,7 @@ static SkKernelArch FakeGetCurrentSkKernelArch_Dav3510() {
 // ==================== Helper Functions for Test Setup ====================
 
 // Helper: Set up single-node DFX info on stack buffer for IdentifyErrorNodeByPC tests
-static void SetupSingleDfxNode(uint8_t *buffer, uint32_t aicSize, uint32_t aivSize, const uint32_t entryAic[4],
+static void SetupSingleDfxNode(uint8_t *buffer, uint32_t aicFuncSize, uint32_t aivFuncSize, const uint32_t entryAic[4],
                                const uint32_t entryAiv[4], SkHeaderInfo &headerInfo, SkDeviceEntryArgs *&deviceArgs,
                                SkDfxInfo *&dfxInfo, SuperKernelExceptionHandler *h) {
   headerInfo = {};
@@ -71,11 +71,11 @@ static void SetupSingleDfxNode(uint8_t *buffer, uint32_t aicSize, uint32_t aivSi
   dfxInfo = reinterpret_cast<SkDfxInfo *>(buffer + headerInfo.dfxOffset);
   dfxInfo->binHdl = 0xAAA;
   dfxInfo->funcHdlOri = 0xBBB;
-  dfxInfo->aicSize = aicSize;
-  dfxInfo->aivSize = aivSize;
   for (int i = 0; i < 4; i++) {
     dfxInfo->entryAic[i] = entryAic[i];
     dfxInfo->entryAiv[i] = entryAiv[i];
+    dfxInfo->aicSizes[i] = entryAic[i] == 0 ? 0 : aicFuncSize;
+    dfxInfo->aivSizes[i] = entryAiv[i] == 0 ? 0 : aivFuncSize;
   }
 
   h->skDeviceEntryArgsHost = deviceArgs;
@@ -584,6 +584,26 @@ TEST_F(SkDfxExceptionHandlerTest, IdentifyErrorNodeByPC_MatchAIVEntry) {
   SUCCEED();
 }
 
+TEST_F(SkDfxExceptionHandlerTest, IdentifyErrorNodeByPC_UsesPerEntryFunctionSize) {
+  uint8_t buffer[2048] = {0};
+  SkHeaderInfo headerInfo;
+  SkDeviceEntryArgs *deviceArgs;
+  SkDfxInfo *dfxInfo;
+
+  uint32_t entryAic[4] = {0, 0, 0, 0};
+  uint32_t entryAiv[4] = {0x1000, 0x2000, 0, 0};
+  SetupSingleDfxNode(buffer, 0, 0x3c, entryAic, entryAiv, headerInfo, deviceArgs, dfxInfo, handler.get());
+  // DAV_3510 can generate split variants with different sizes. The legacy
+  // scalar size must not mask the larger first split when matching the PC.
+  dfxInfo->aivSizes[0] = 0x16c;
+  dfxInfo->aivSizes[1] = 0x3c;
+
+  MOCKER(aclrtGetFunctionName).stubs().will(invoke(Fake_aclrtGetFunctionName_sk_entry));
+
+  handler->IdentifyErrorNodeByPC(30, RT_CORE_TYPE_AIV, 0x1000, 0x1100);
+  EXPECT_EQ(handler->GetErrorNodeIdx(), 0);
+}
+
 TEST_F(SkDfxExceptionHandlerTest, IdentifyErrorNodeByPC_NoMatch_ShouldLogNoSubKernelMatched) {
   // Setup: one node with AIC entry at 0x1000, size 0x100
   uint8_t buffer[1024] = {0};
@@ -963,14 +983,13 @@ TEST_F(SkDfxExceptionHandlerTest, IdentifyErrorNodeByPC_ModelIdIndexAndSkScopeId
   deviceArgs->skHeader = headerInfo;
 
   SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(buffer + headerInfo.dfxOffset);
-  dfxInfo->aicSize = 0x100;
-  dfxInfo->aivSize = 0;
   dfxInfo->funcHdlOri = 0xDEAD0001;
   for (int i = 0; i < 4; i++) {
     dfxInfo->entryAic[i] = 0;
     dfxInfo->entryAiv[i] = 0;
   }
   dfxInfo->entryAic[0] = 0x1000;
+  dfxInfo->aicSizes[0] = 0x100;
 
   handler->skDeviceEntryArgsHost = deviceArgs;
   handler->skHeaderInfoHost = &headerInfo;
@@ -1388,10 +1407,10 @@ TEST_F(SkDfxExceptionHandlerTest, IdentifyErrorNodeByPC_MatchEntry1_CallsSubFunc
   SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(buffer + headerInfo.dfxOffset);
   dfxInfo->binHdl = 0xAAA;
   dfxInfo->funcHdlOri = 0xBBB;
-  dfxInfo->aicSize = 0x200;
-  dfxInfo->aivSize = 0;
   dfxInfo->entryAic[0] = 0x1000;
   dfxInfo->entryAic[1] = 0x2000;
+  dfxInfo->aicSizes[0] = 0x200;
+  dfxInfo->aicSizes[1] = 0x200;
   dfxInfo->entryAic[2] = 0;
   dfxInfo->entryAic[3] = 0;
   dfxInfo->aicFuncOffset[0] = 0x100;
@@ -1423,7 +1442,7 @@ TEST_F(SkDfxExceptionHandlerTest, IdentifyErrorNodeByPC_NoMatch_CallsPrintNoMatc
 
   SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(buffer + headerInfo.dfxOffset);
   dfxInfo->entryAic[0] = 0x1000;
-  dfxInfo->aicSize = 0x100;
+  dfxInfo->aicSizes[0] = 0x100;
 
   handler->skDeviceEntryArgsHost = deviceArgs;
   handler->skHeaderInfoHost = &headerInfo;
@@ -2555,7 +2574,7 @@ TEST_F(SkDfxExceptionHandlerTest, FillExceptionDumpInfo_CallsIdentifyErrorNodeBy
 
   SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(buffer + headerInfo->dfxOffset);
   dfxInfo->entryAic[0] = 0x1000;
-  dfxInfo->aicSize = 0x200;
+  dfxInfo->aicSizes[0] = 0x200;
 
   handler->skDeviceEntryArgsHost = deviceArgs;
   handler->skHeaderInfoHost = headerInfo;
@@ -2593,7 +2612,7 @@ TEST_F(SkDfxExceptionHandlerTest, GetErrorNodeIdx_AfterIdentifyErrorNode_Matches
 
   SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(buffer + headerInfo.dfxOffset);
   dfxInfo->entryAic[0] = 0x1000;
-  dfxInfo->aicSize = 0x200;
+  dfxInfo->aicSizes[0] = 0x200;
 
   handler->skDeviceEntryArgsHost = deviceArgs;
   handler->skHeaderInfoHost = &headerInfo;
@@ -2680,7 +2699,7 @@ TEST_F(SkDfxExceptionHandlerTest, ExceptionDumpInfoCallBack_SuperKernelException
   dfxInfo[0].binHdl = 0xAAAA;
   dfxInfo[0].funcHdlOri = 0xBBBB;
   dfxInfo[0].entryAic[0] = 0x1000;
-  dfxInfo[0].aicSize = 0x200;
+  dfxInfo[0].aicSizes[0] = 0x200;
 
   TaskQue *aicTaskQue = reinterpret_cast<TaskQue *>(buffer + headerInfo.aicQueOffset);
   aicTaskQue->taskCnt = 1;
@@ -2763,11 +2782,11 @@ TEST_F(SkDfxExceptionHandlerTest, ExceptionDumpInfoCallBack_SameBinHandle_Return
   dfxInfo[0].binHdl = 0xAAAA;
   dfxInfo[0].funcHdlOri = 0xBBBB;
   dfxInfo[0].entryAic[0] = 0x1000;
-  dfxInfo[0].aicSize = 0x200;
+  dfxInfo[0].aicSizes[0] = 0x200;
   dfxInfo[1].binHdl = 0xAAAA;
   dfxInfo[1].funcHdlOri = 0xCCCC;
   dfxInfo[1].entryAic[0] = 0x2000;
-  dfxInfo[1].aicSize = 0x200;
+  dfxInfo[1].aicSizes[0] = 0x200;
 
   TaskQue *aicTaskQue = reinterpret_cast<TaskQue *>(buffer + headerInfo.aicQueOffset);
   aicTaskQue->taskCnt = 2;
@@ -2826,7 +2845,7 @@ TEST_F(SkDfxExceptionHandlerTest, ExceptionDumpInfoCallBack_NoMatch_DoesNotPrint
 
   SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(buffer + headerInfo.dfxOffset);
   dfxInfo[0].entryAic[0] = 0x1000;
-  dfxInfo[0].aicSize = 0x200;
+  dfxInfo[0].aicSizes[0] = 0x200;
 
   g_mockDeviceBuffer = buffer;
   g_mockDeviceBufferSize = bufferSize;
