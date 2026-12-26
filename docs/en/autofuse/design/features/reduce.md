@@ -645,28 +645,6 @@ if (x.isAr) {
 ss << "UpdateMaxIndexAndValue<dtype>(tmp_index, tmp_value, y[0], saved_value, offset, tmp_buf);";
 ```
 
-#### 6. Merging Across Multi-Round Accumulation
-
-When the R axis is split into N UB tiles within one core, each round produces one partial sum that must be merged across rounds.
-
-| Platform / Operator | Merge strategy |
-|---------------------|----------------|
-| Atlas A3 series products, all operators | Serial accumulation: `y = y + partial sum of this round` |
-| Ascend 950PR&950DT series products, Max / Min / All / Any | Serial merge (the result is order-independent) |
-| Ascend 950PR&950DT series products, Sum / Mean / Prod | Binary accumulation (carry merge) |
-
-Carry merge rules for Sum / Mean / Prod on Ascend 950PR&950DT series products:
-
-1. For loop variable r, compute `cacheId`, the number of trailing 1 bits in the binary form of r.
-2. Add the partial sum of this round to `cache[0]` through `cache[cacheId-1]` in order and store the result in `cache[cacheId]`.
-3. In the last round, add the slots corresponding to the 1 bits of N and write the result to the output.
-
-This is equivalent to halving summation after padding the partial sums with zeros up to a power of two, and the total number of vector additions is still N - 1. The cache reuses the round result buffer of the reduce with a fixed slot count of 20, supporting up to 2^20 - 1 tiles. The reduce result is written directly into the target slot of the current round and the lower slots are then accumulated into it, so no extra copy is needed.
-
-The slot count currently does not vary with the loop count. The buffer size affects the tile size, and the tile size determines the loop count; the ATT solver does not yet support this mutual dependency. The slot count will be derived from the loop count once that is supported.
-
-The corresponding template semantic feature is `BinaryAccum`, appended after `MultiRound` in the API feature of the reduce, for example `RA|ReuseSrc|MultiRound|BinaryAccum`.
-
 ---
 
 ### ATT Module

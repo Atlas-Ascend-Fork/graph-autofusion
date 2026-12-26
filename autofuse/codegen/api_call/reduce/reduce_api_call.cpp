@@ -156,7 +156,7 @@ Status ReduceApiCall::BuildApiParam(const TPipe &tpipe, const std::vector<ascir:
 
   ReduceDimACodeGen(x, this->api_name_, api_param->api_pre_process);
 
-  const bool need_multi_reduce = IsNeedMultiReduceInCodegen(tpipe.tiler, x, y, current_axis.back());
+  const bool need_multi_reduce = IsNeedMultiReduce(tpipe.tiler, x, y, current_axis.back());
   const std::string new_api_name = PrepareReduceApiParam(tpipe, this->node, this->api_name_, x, y, need_multi_reduce,
                                                          type_value, dtype_name, *api_param);
 

@@ -59,7 +59,7 @@ void GetIsArAndPattern(const Tensor &x, const Tensor &y, bool &isAr, std::string
 void CheckReduceSpecificParamsForCodegen(const ReduceCodegenShadowCheckInput &input);
 void ReduceMergedSizeCodeGen(const TPipe &tpipe, std::vector<std::string> &lines, const Tensor &src, const Tensor &dst,
                              bool is_tail = false);
-bool IsNeedMultiReduceInCodegen(const Tiler &tiler, const Tensor &input, const Tensor &output, ascir::AxisId axis_id);
+bool IsNeedMultiReduce(const Tiler &tiler, const Tensor &input, const Tensor &output, ascir::AxisId axis_id);
 void ReduceMeanCodeGen(std::string &dtype_name, const TPipe &tpipe, const Tensor &src, const Tensor &dst,
                        std::vector<std::string> &lines);
 void ReduceInitCodeGen(const Tensor &x, const Tensor &y, const int &type_value, std::vector<std::string> &lines,

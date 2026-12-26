@@ -1147,7 +1147,6 @@ build_backend() {
                       le_bool_store_test_e2e_v2 \
                       bitwise_bool_store_test_e2e_v2 \
                       load_compare_cast_sum_store_test_e2e_v2 \
-                      load_sum_multiround_store_test_e2e_v2 \
                       matmul_elemwise_brc_test_e2e_v2 \
                       matmul_compare_scalar_test_e2e_v2 \
                       abs_bf16_test_e2e_v2 \

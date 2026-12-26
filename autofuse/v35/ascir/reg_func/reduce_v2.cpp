@@ -34,6 +34,13 @@ static Expression GetByteSize(Expression in, ge::DataType dtype = ge::DT_FLOAT) 
   return sym::Mul(in, Symbol(GetSizeByDataType(dtype)));
 }
 
+static bool IsNeedAccumulation(const AscNode &node) {
+  if (node.GetType() == "Sum" || node.GetType() == "Mean" || node.GetType() == "Prod") {
+    return true;
+  }
+  return false;
+}
+
 static void CalcReduceTileSize(const AscNode &node, bool needs_widened_tmp, Expression &a_in_ub_exp,
                                Expression &r_in_ub_exp) {
   AscNodeInputs node_inputs = node.inputs;
@@ -100,23 +107,6 @@ static void AppendNonAccumulationLoopBuffers(const AscNode &node, ge::DataType d
   }
 }
 
-static Expression GetAccumulationApiSize(const AscNode &node, ge::DataType dtype, bool is_ar,
-                                         const Expression &a_in_ub_exp, const Expression &r_in_ub_exp) {
-  Expression api_size = GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), dtype);
-  if (node.GetType() == "Prod") {
-    api_size = sym::Add(api_size, Symbol(kPerformanceOptimization));
-  }
-  if (is_ar) {
-    api_size = sym::Add(api_size, Symbol(kBlockSize));
-  }
-  if (dtype == ge::DT_INT8 && node.GetType() == "Sum") {
-    const auto widened_input = sym::Align(GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), ge::DT_INT16), kBlockSize);
-    const auto widened_output = sym::Align(GetByteSize(a_in_ub_exp, ge::DT_INT16), kBlockSize);
-    api_size = sym::Max(api_size, sym::Add(widened_input, widened_output));
-  }
-  return api_size;
-}
-
 std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSizeV2(const AscNode &node) {
   std::vector<std::unique_ptr<TmpBufDesc>> tmp_buf_desc;
   AscNodeInputs node_inputs = node.inputs;
@@ -141,9 +131,20 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSizeV2(const AscNode &node
   const bool needs_widened_tmp = dtype == ge::DT_INT8 && node.GetType() == "Sum";
   CalcReduceTileSize(node, needs_widened_tmp, a_in_ub_exp, r_in_ub_exp);
   const auto output_size = isAr ? GetAlignSize(a_in_ub_exp) : a_in_ub_exp;
-  if (IsAccumulationReduce(node)) {
+  if (IsNeedAccumulation(node)) {
     // 高阶API使用  a.UB * r.UB， ar场景需要加一个block，生命周期为-1
-    const Expression api_size = GetAccumulationApiSize(node, dtype, isAr, a_in_ub_exp, r_in_ub_exp);
+    Expression api_size = GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), dtype);
+    if (node.GetType() == "Prod") {
+      api_size = sym::Add(api_size, Symbol(kPerformanceOptimization));
+    }
+    if (isAr) {
+      api_size = sym::Add(api_size, Symbol(kBlockSize));
+    }
+    if (needs_widened_tmp) {
+      const auto widened_input = sym::Align(GetByteSize(sym::Mul(a_in_ub_exp, r_in_ub_exp), ge::DT_INT16), kBlockSize);
+      const auto widened_output = sym::Align(GetByteSize(a_in_ub_exp, ge::DT_INT16), kBlockSize);
+      api_size = sym::Max(api_size, sym::Add(widened_input, widened_output));
+    }
     if (!is_reuse_source || needs_widened_tmp) {
       TmpBufDesc desc2 = {api_size, -1};
       tmp_buf_desc.emplace_back(std::make_unique<TmpBufDesc>(desc2));
@@ -151,9 +152,6 @@ std::vector<std::unique_ptr<TmpBufDesc>> CalcReduceTmpSizeV2(const AscNode &node
 
     // UB 间
     Expression a_size = GetByteSize(output_size, dtype);
-    if (IsBinaryAccumEnabled(node)) {
-      a_size = GetByteSize(sym::Mul(Symbol(kBinaryAccMaxSlots), GetAlignSize(a_in_ub_exp)), dtype);
-    }
     TmpBufDesc desc3 = {a_size, 0};
     tmp_buf_desc.emplace_back(std::make_unique<TmpBufDesc>(desc3));
   } else {

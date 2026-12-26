@@ -395,44 +395,6 @@ TEST_F(CalcReduceTmpSizeV2Test, SumInt8TmpBuffersUseWidenedMaxSize) {
   EXPECT_TRUE(sym::AssertSymbolEq(result[1]->size, expected_a_size, __FILE__, __LINE__));
 }
 
-// 循环轴为纯 R 轴的累加型 reduce：round 结果缓冲按固定的槽数申请（20 个槽），每行按 32B 对齐。
-// 槽数暂不随循环次数变化：UB 大小会影响 tile 大小，进而影响循环次数，ATT 求解目前不支持这种依赖
-TEST_F(CalcReduceTmpSizeV2Test, AccumulateRoundBufferExtendsWhenLoopAxisIsReduceAxis) {
-  af::AscGraph graph("acc_binary_accum");
-  af::Expression One = af::Symbol(1);
-  af::Expression Zero = af::Symbol(0);
-  Expression s1;
-  Expression s2;
-  CreateGraphReduceAccWithInputMultiRefs<af::DT_FLOAT>(graph, s1, s2);
-  auto node = graph.FindNode("prod0");
-  node->inputs[0].attr.vectorized_strides = {s2, One};
-  node->outputs[0].attr.vectorized_strides = {One, Zero};
-  const int64_t reduce_axis_id = node->outputs[0].attr.axis.back();
-  node->attr.sched.loop_axis = reduce_axis_id;
-
-  const auto result = CalcReduceTmpSizeV2(*node);
-  ASSERT_EQ(result.size(), 2U);
-  const auto expected_round_size = af::Symbol(20) * sym::Align(s1, 8) * af::Symbol(4);
-  EXPECT_TRUE(sym::AssertSymbolEq(result[1]->size, expected_round_size, __FILE__, __LINE__));
-  EXPECT_EQ(result[1]->life_time_axis_id, 0);
-}
-
-TEST_F(CalcReduceTmpSizeV2Test, AccumulateRoundBufferKeepsSingleRowWhenLoopAxisIsNotReduceAxis) {
-  af::AscGraph graph("acc_no_binary_accum");
-  af::Expression One = af::Symbol(1);
-  af::Expression Zero = af::Symbol(0);
-  Expression s1;
-  Expression s2;
-  CreateGraphReduceAccWithInputMultiRefs<af::DT_FLOAT>(graph, s1, s2);
-  auto node = graph.FindNode("prod0");
-  node->inputs[0].attr.vectorized_strides = {s2, One};
-  node->outputs[0].attr.vectorized_strides = {One, Zero};
-
-  const auto result = CalcReduceTmpSizeV2(*node);
-  ASSERT_EQ(result.size(), 2U);
-  EXPECT_TRUE(sym::AssertSymbolEq(result[1]->size, sym::Align(s1, 8) * af::Symbol(4), __FILE__, __LINE__));
-}
-
 TEST_F(CalcReduceTmpSizeV2Test, HasUpstreamBroadcastOnReduceAxis_ReturnsTrue_WhenAllBranchesHaveBroadcast) {
   af::AscGraph graph("test_all_broadcast");
   Expression s1;
