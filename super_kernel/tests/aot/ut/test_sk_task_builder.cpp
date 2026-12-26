@@ -784,6 +784,26 @@ TEST_F(SkTaskBuilderTest, EarlyStartEmitsMaskedSyncTasks) {
   EXPECT_TRUE(result.launchInfo.isScheModeOn);
 }
 
+TEST_F(SkTaskBuilderTest, EarlyStartSkipsWaitSyncForFullVectorTask) {
+  for (const auto vectorBlocks : {2U, 4U}) {
+    SCOPED_TRACE(vectorBlocks);
+    auto input = MakeInput(SkKernelType::MIX_AIC_1_2);
+    input.tasks = {MakeKernelTask(42, SkKernelType::AIC_ONLY, 2),
+                   MakeKernelTask(43, SkKernelType::AIV_ONLY, vectorBlocks)};
+    input.tasks[0].successorIds = {43};
+    SetConfig(input, SkTaskAttributeId::CONFIG_EARLY_START_ENABLED);
+    SetKernelBool(input.tasks[1], SkTaskAttributeId::EARLY_START_WAIT);
+
+    const auto result = builder.Build(input);
+    ASSERT_NE(result.launchInfo.devArgs.Get(), nullptr);
+    const auto *queue = GetQueue(result, SkQueueType::AIV);
+    const auto *func = FindTask(queue, SkTaskType::TYPE_FUNC);
+    ASSERT_NE(func, nullptr);
+    EXPECT_NE(func->extraInfo & static_cast<uint32_t>(SkEarlyStartMask::AIC_TO_AIV_WAIT), 0U);
+    EXPECT_EQ(CountSyncs(queue, SkCoreSyncType::INTER_SYNC_WAIT_AIC_TO_AIV), vectorBlocks == 4U ? 0U : 1U);
+  }
+}
+
 TEST_F(SkTaskBuilderTest, EarlyStartFirstAicQueueTaskAbsorbsReceiveSync) {
   auto input = MakeInput(SkKernelType::MIX_AIC_1_1);
   input.tasks = {MakeKernelTask(42, SkKernelType::AIV_ONLY), MakeKernelTask(43, SkKernelType::AIC_ONLY)};
