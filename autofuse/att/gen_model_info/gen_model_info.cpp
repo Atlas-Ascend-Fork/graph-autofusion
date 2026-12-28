@@ -28,6 +28,7 @@
 #include "base/att_const_values.h"
 #include "util/thread_local_context.h"
 #include "gen_model_info/expr_gen/arg_list_reorder.h"
+#include "generator/preprocess/args_manager.h"
 #include "reuse_group_utils/reuse_group_utils.h"
 #include "schedule_result.h"
 #include "l2_cache_hint_manager.h"
@@ -189,6 +190,50 @@ void ApplyCommonUbExprContext(const ascir::UbExprContext &context, ModelInfo &mo
   }
 }
 
+// 队列槽数是内存派生字段。仅替换切分变量和常量，保留动态输入及运行时 UB 预算。
+af::Status SetQueueBufferExpr(const af::AscGraph &graph, bool axes_reorder, ModelInfo &model) {
+  const auto name = ascgen_utils::kQueueBufferNum;
+  const auto slots = af::Symbol(name);
+  const auto two = CreateExpr(2U);
+  if (!ascgen_utils::UsesAdaptiveQueueBuffers(graph)) {
+    // 同组固定候选也必须覆盖共享字段，取该图实际使用的最大队列槽数。
+    int64_t max_slots = 1;
+    for (const auto &node : graph.GetAllNodes()) {
+      for (const auto &output : node->outputs()) {
+        if (output->attr.mem.alloc_type == af::AllocType::kAllocTypeQueue) {
+          max_slots = std::max<int64_t>(max_slots, output->attr.que.buf_num);
+        }
+      }
+    }
+    model.container_exprs[name] = CreateExpr(max_slots);
+    return af::SUCCESS;
+  }
+  Expr count = two;
+  if (axes_reorder) {
+    ArgsManager args(model);
+    GE_ASSERT_TRUE(args.Process(false));
+    const auto hardware = args.GetTotalHardwareCons();
+    const auto ub = hardware.find(HardwareDef::UB);
+    GE_ASSERT_TRUE(ub != hardware.end());
+    const auto &one = af::sym::kSymbolOne;
+    std::vector<std::pair<Expr, Expr>> minimum{{slots, two}};
+    for (const auto &var : args.GetSearchableVars()) {
+      minimum.emplace_back(var, af::sym::Max(one, args.GetVarAlignValue(var)));
+    }
+    for (const auto &var : args.GetConstVars()) {
+      minimum.emplace_back(var.first, CreateExpr(var.second));
+    }
+    // 最小对齐 tile 的双缓冲用量能放进物理 UB 时保留双缓冲，单缓冲仍需通过正常的 UB 校验。
+    const auto double_bytes = ub->second.Replace(minimum);
+    const auto budget = CreateExpr(BaseTypeUtils::DumpHardware(HardwareDef::UB).c_str());
+    count = one + af::sym::Min(one, af::sym::Floor(budget / af::sym::Max(one, double_bytes)));
+  }
+  model.container_exprs[name] = count;
+  model.variable_expr_map[slots] = count;
+  model.variable_name_map[slots] = name;
+  return af::SUCCESS;
+}
+
 af::Status RefreshCommonUbExprContext(const af::AscGraph &graph, ModelInfo &model_info, bool is_cv_ub_fusion) {
   ascir::UbExprContext context;
   GE_ASSERT_SUCCESS(ascir::AscGraphUbExprBuilder().Build(graph, context, is_cv_ub_fusion),
@@ -265,7 +310,11 @@ static af::Status GenerateSingleModelInfoWithContext(const af::AscGraph &graph, 
 
 af::Status GenerateModelInfo(const af::AscGraph &graph, ModelInfo &model_info, TuningSpacePtr &tuning_space,
                              const uint32_t tiling_case_id) {
-  return GenerateSingleModelInfoWithContext(graph, model_info, tuning_space, tiling_case_id, false);
+  GE_ASSERT_SUCCESS(GenerateSingleModelInfoWithContext(graph, model_info, tuning_space, tiling_case_id, false));
+  if (ascgen_utils::UsesAdaptiveQueueBuffers(graph)) {
+    return SetQueueBufferExpr(graph, ascgen_utils::IsAxesReorderAlgorithm(), model_info);
+  }
+  return af::SUCCESS;
 }
 
 af::Status CheckKeyValid(const std::vector<af::AscGraph> &graph_list) {
@@ -286,13 +335,17 @@ af::Status CheckKeyValid(const std::vector<af::AscGraph> &graph_list) {
 af::Status GenerateModelInfo(const std::vector<af::AscGraph> &graph_list, std::vector<ModelInfo> &model_info_list) {
   GE_ASSERT_SUCCESS(ValidateSocPerfEntry(), "Validate SoC performance target failed.");
   GE_ASSERT_SUCCESS(CheckKeyValid(graph_list));
+  const bool has_queue_field = ascgen_utils::HasQueueBufferField(graph_list);
   uint32_t tiling_key = 0U;
   for (auto &graph : graph_list) {
     tiling_key = graph.GetTilingKey() >= 0 ? graph.GetTilingKey() : tiling_key;
     ModelInfo model_info;
     TuningSpacePtr tuning_space = af::MakeShared<TuningSpace>();
     GE_ASSERT_NOTNULL(tuning_space, "Make tuning space failed.");
-    GE_ASSERT_SUCCESS(GenerateModelInfo(graph, model_info, tuning_space, tiling_key), "Generate model info failed.");
+    GE_ASSERT_SUCCESS(GenerateSingleModelInfoWithContext(graph, model_info, tuning_space, tiling_key, false));
+    if (has_queue_field) {
+      GE_ASSERT_SUCCESS(SetQueueBufferExpr(graph, ascgen_utils::IsAxesReorderAlgorithm(), model_info));
+    }
     model_info_list.emplace_back(model_info);
     tiling_key++;
   }
@@ -456,18 +509,6 @@ void ProcessGraphOriginalSizeVar(const af::AscGraph &graph, ModelInfo &model_inf
   }
 }
 
-inline bool IsAxesReorderAlgorithm() {
-  const auto res = AutoFuseConfig::MutableAttStrategyConfig().Init();
-  if (res == af::SUCCESS) {
-    // 环境变量无配置则默认使用轴排序算法
-    const auto &att_config = AutoFuseConfig::GetAttStrategyConfig();
-    if (att_config.set_env_tiling_algorithm) {
-      return att_config.tiling_algorithm == "AxesReorder";
-    }
-  }
-  return true;
-}
-
 struct ModelGenerationContext {
   // 一次 schedule result 内所有 tiling case 共享的内部上下文，避免为 Codegen 路径门禁扩展公开
   // GenerateModelInfo 接口。
@@ -498,12 +539,47 @@ af::Status GenerateModelInfo(const std::vector<af::AscGraph> &graph_list, std::v
                                       {enable_gather_reduce_penalty, false, false}, "");
 }
 
+static af::Status GenerateGraphTilingInfo(const af::AscGraph &graph, const std::map<std::string, std::string> &options,
+                                          const ModelGenerationContext &context, bool axes_reorder,
+                                          ModelInfo &model_info, std::vector<AttAxisPtr> &tiling_R_arg_list) {
+  TuningSpacePtr tuning_space = af::MakeShared<TuningSpace>();
+  GE_ASSERT_NOTNULL(tuning_space, "Make tuning space failed.");
+  if (context.enable_gather_reduce_penalty) {
+    tuning_space->penalty_cache_line_size = kGatherReducePenaltyCacheLineSize;
+  }
+  GELOGD("[DFX] GatherReducePenalty config: graph=%s, enabled=%d, penalty_cache_line_size=%u", graph.GetName().c_str(),
+         context.enable_gather_reduce_penalty, tuning_space->penalty_cache_line_size);
+  tuning_space->cache_line_config = &model_info.cache_line_config;
+  GetThreadLocalContext().SetOption(options);
+  GE_ASSERT_SUCCESS(GenerateSingleModelInfoWithContext(graph, model_info, tuning_space, model_info.tiling_case_id,
+                                                       context.is_cv_ub_fusion, context.gm_sizes),
+                    "General model info failed.");
+  if (axes_reorder) {
+    ArgListReorder arg_list_reorder(tuning_space);
+    GE_ASSERT_SUCCESS(
+        arg_list_reorder.SortArgList(model_info.arg_list, tiling_R_arg_list, &model_info.runtime_reorder_rules),
+        "Sort arg list failed.");
+  }
+  const auto iter = options.find(kTilingDataTypeName);
+  const std::string tiling_data_type = (iter != options.cend()) ? iter->second : "";
+  ApiTilingParams params{graph, tiling_data_type};
+  GE_ASSERT_SUCCESS(GetApiTilingInfo(model_info.tiling_case_id, params, model_info.node_name_to_api_code),
+                    "Generate api tiling info failed.");
+  // 获取所有的原始size_var
+  ProcessGraphOriginalSizeVar(graph, model_info);
+  return af::SUCCESS;
+}
+
 static af::Status GenerateModelInfoWithContext(const std::vector<af::AscGraph> &graph_list,
                                                std::vector<ModelInfo> &model_info_list,
                                                const std::map<std::string, std::string> &options,
                                                bool enable_group_parallel, const ModelGenerationContext &context,
                                                const std::string &base_semantic_name) {
   GE_ASSERT_SUCCESS(CheckKeyValid(graph_list));
+  const bool has_queue_field = ascgen_utils::HasQueueBufferField(graph_list);
+  // 规划后仍可通过 solver_type 指定 HighPerf。此时按原有双槽建模，原图仍可供其他求解复用。
+  const auto solver = has_queue_field ? options.find(kGenConfigType) : options.end();
+  const bool axes_reorder = ascgen_utils::IsAxesReorderAlgorithm(solver == options.end() ? "" : solver->second);
   uint32_t tiling_key = 0U;
   for (auto &graph : graph_list) {
     tiling_key = graph.GetTilingKey() >= 0 ? graph.GetTilingKey() : tiling_key;
@@ -515,31 +591,10 @@ static af::Status GenerateModelInfoWithContext(const std::vector<af::AscGraph> &
     model_info.enable_group_parallel = enable_group_parallel;
     model_info.enable_workspace_alignment = context.enable_workspace_alignment;
     std::vector<AttAxisPtr> tiling_R_arg_list;
-    TuningSpacePtr tuning_space = af::MakeShared<TuningSpace>();
-    GE_ASSERT_NOTNULL(tuning_space, "Make tuning space failed.");
-    if (context.enable_gather_reduce_penalty) {
-      tuning_space->penalty_cache_line_size = kGatherReducePenaltyCacheLineSize;
+    GE_ASSERT_SUCCESS(GenerateGraphTilingInfo(graph, options, context, axes_reorder, model_info, tiling_R_arg_list));
+    if (has_queue_field) {
+      GE_ASSERT_SUCCESS(SetQueueBufferExpr(graph, axes_reorder, model_info));
     }
-    GELOGD("[DFX] GatherReducePenalty config: graph=%s, enabled=%d, penalty_cache_line_size=%u",
-           graph.GetName().c_str(), context.enable_gather_reduce_penalty, tuning_space->penalty_cache_line_size);
-    tuning_space->cache_line_config = &model_info.cache_line_config;
-    GetThreadLocalContext().SetOption(options);
-    GE_ASSERT_SUCCESS(GenerateSingleModelInfoWithContext(graph, model_info, tuning_space, tiling_key,
-                                                         context.is_cv_ub_fusion, context.gm_sizes),
-                      "General model info failed.");
-    if (IsAxesReorderAlgorithm()) {
-      ArgListReorder arg_list_reorder(tuning_space);
-      GE_ASSERT_SUCCESS(
-          arg_list_reorder.SortArgList(model_info.arg_list, tiling_R_arg_list, &model_info.runtime_reorder_rules),
-          "Sort arg list failed.");
-    }
-    const auto iter = options.find(kTilingDataTypeName);
-    const std::string tiling_data_type = (iter != options.cend()) ? iter->second : "";
-    ApiTilingParams params{graph, tiling_data_type};
-    GE_ASSERT_SUCCESS(GetApiTilingInfo(model_info.tiling_case_id, params, model_info.node_name_to_api_code),
-                      "Generate api tiling info failed.");
-    // 获取所有的原始size_var
-    ProcessGraphOriginalSizeVar(graph, model_info);
     ProcessTilingR(model_info_list, model_info, tiling_R_arg_list);
     model_info_list.emplace_back(model_info);
     tiling_key++;

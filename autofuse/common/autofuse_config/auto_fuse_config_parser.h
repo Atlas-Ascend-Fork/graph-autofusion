@@ -48,6 +48,16 @@ class AutoFuseEnvConfigParser : public AutoFuseConfigParser {
   std::vector<std::string> flags_config_keys_;
   std::vector<std::string> dfx_flags_config_keys_;
 };
+
+inline constexpr char kMlirCodegenConfigOptionName[] = "mlir_codegen_config";
+
+// 内存规划与 MLIR 接管必须使用同一选项和默认值。保持公共读取入口不依赖 LLVM。
+inline std::string ReadMlirCodegenConfig() {
+  AutoFuseEnvConfigParser parser({}, {kMlirCodegenConfigOptionName});
+  const auto flags = parser.Parse();
+  const auto config = flags.find(kMlirCodegenConfigOptionName);
+  return config == flags.end() ? "none" : config->second;
+}
 }  // namespace ge
 
 #endif  // COMMON_AUTOFUSE_CONFIG_AUTO_FUSE_CONFIG_PARSER_H_

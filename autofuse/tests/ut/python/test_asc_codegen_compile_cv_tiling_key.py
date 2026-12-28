@@ -224,7 +224,10 @@ def test_common_cube_limit_matches_scheduler(
     )
     assert f"#define CUBE_BLOCK_DIM {expected_launch}\n" in header
     assert f"#define CV_AIC_NUM {expected_aic}\n" in device_header
+    assert f"#define CV_AIV_NUM {vector_blocks}\n" in header
     assert f"#define CV_AIV_NUM {vector_blocks}\n" in device_header
+    assert "#define CV_VEC_WSS 1024ULL\n" in header
+    assert "#define CV_VEC_WSS 1024ULL\n" in device_header
     assert "#define CV_SAFETY_FUSION_AIV_ONLY 1\n" not in device_header
 
 

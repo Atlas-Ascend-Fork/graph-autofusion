@@ -27,6 +27,15 @@
 #include "utils/extern_math_util.h"
 
 namespace ascgen_utils::indirect_load {
+bool IsSymbolicExpr(const af::Expression &expr) {
+  return !expr.IsConstExpr();
+}
+
+bool HasSymbolicExtent(const LogicalTensorView &view) {
+  return std::any_of(view.sizes.begin(), view.sizes.end(), IsSymbolicExpr) ||
+         std::any_of(view.strides.begin(), view.strides.end(), IsSymbolicExpr);
+}
+
 namespace {
 constexpr char kTemplateOuterAxisAttr[] = "af.internal.indirect_load.outer_axis";
 constexpr char kTemplateInnerAxisAttr[] = "af.internal.indirect_load.inner_axis";
@@ -58,9 +67,10 @@ TensorDimKind ClassifyTensorDim(const af::Expression &size, const af::Expression
 }
 
 bool TryClassifyDynamicShapeLayout(const LogicalTensorView &logical, IndirectLoadTensorLayout &layout) {
-  const bool has_dynamic_shape = std::any_of(logical.sizes.begin(), logical.sizes.end(),
-                                             [](const af::Expression &size) { return !size.IsConstExpr(); });
-  if (!has_dynamic_shape) {
+  // 动态判据见 HasSymbolicExtent（size 或 stride 含符号）：Inductor 动态图里 size 全为常量、仅 stride
+  // 含符号的视图（如切片源张量的行距等于动态维），静态证明对符号 stride 一律 kUnknown，走静态流程
+  // 会被判 kUnsupported；其非重叠性同样只能留到运行期，按动态视图处理（证不出即 kStrided）。
+  if (!HasSymbolicExtent(logical)) {
     return false;
   }
   // A dynamic outer dimension does not prevent proving a compact zero-stride

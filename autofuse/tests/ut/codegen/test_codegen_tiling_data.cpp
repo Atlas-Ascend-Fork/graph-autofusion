@@ -14,6 +14,7 @@
 #include "ascir_ops_utils.h"
 #include "codegen_kernel.h"
 #include "codegen_tiling_data.h"
+#include "common_utils.h"
 #include "tests/common/codegen_workspace_test_utils.h"
 
 namespace {
@@ -170,6 +171,29 @@ struct AutofuseTilingDataPerf {
 #endif
 )rawliteral";
   EXPECT_EQ(WithoutFinalTilingMetadata(this->Generate(fused_schedule_result)), test_res);
+}
+
+TEST_F(TestCodegenTilingData, AdaptiveQueueBuffersDeclareOneFieldPerEligibleGroup) {
+  ascir::ScheduleGroup adaptive;
+  adaptive.impl_graphs.emplace_back("first");
+  adaptive.impl_graphs.emplace_back("second");
+  for (const auto &graph : adaptive.impl_graphs) {
+    ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(graph, true), af::SUCCESS);
+  }
+  adaptive.impl_graphs.emplace_back("fixed_in_mixed_group");
+  ascir::ScheduleGroup fixed;
+  fixed.impl_graphs.emplace_back("fixed");
+  const std::string field = "TILING_DATA_FIELD_DEF_T(uint32_t, queue_buffer_num);";
+  std::stringstream single;
+  ASSERT_EQ(ProcessSingleGroup(adaptive, single), af::SUCCESS);
+  EXPECT_NE(single.str().find(field), std::string::npos);
+  EXPECT_EQ(single.str().find(field), single.str().rfind(field));
+  std::stringstream root;
+  std::stringstream groups;
+  ASSERT_EQ(ProcessMultiGroup(0, 0, {fixed, adaptive}, root, groups), af::SUCCESS);
+  ASSERT_NE(groups.str().find(field), std::string::npos);
+  EXPECT_GT(groups.str().find(field), groups.str().find("AscGraph0ScheduleResult0G1"));
+  EXPECT_EQ(groups.str().find(field), groups.str().rfind(field));
 }
 
 TEST_F(TestCodegenTilingData, GenerateFrontendKsSizeVarUsesInt64) {

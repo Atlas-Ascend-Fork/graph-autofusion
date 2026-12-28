@@ -194,11 +194,14 @@ UbExpr ContainerSlotBytes(const ContainerState &state) {
   return size;
 }
 
-UbExpr QueueTotalBytes(const ContainerState &state, const UbExpr &slot_bytes) {
+UbExpr QueueTotalBytes(const ContainerState &state, const UbExpr &slot_bytes, bool adaptive_buffers) {
   if (!slot_bytes.IsValid()) {
     return {};
   }
   const uint32_t buf_num = state.buf_num == 0U ? 1U : state.buf_num;
+  if (adaptive_buffers && buf_num == 2U) {
+    return slot_bytes * af::Symbol(ascgen_utils::kQueueBufferNum);
+  }
   return buf_num == 1U ? slot_bytes : slot_bytes * af::Symbol(buf_num);
 }
 
@@ -440,11 +443,16 @@ af::Status AscGraphUbExprBuilder::Build(const af::AscGraph &graph, UbExprContext
                         has_boundary_fusion_il ? kBoundaryFusionMinTmpBufferSize : kMinTmpBufferSize);
   }
 
+  const bool adaptive_buffers = ascgen_utils::UsesAdaptiveQueueBuffers(graph);
+  if (adaptive_buffers) {
+    // 模板预筛取单缓冲下界。每个 q*_size 仍是单槽字节数，求解时所有双缓冲队列共用同一系数。
+    context.var_min_values[af::Symbol(ascgen_utils::kQueueBufferNum)] = af::sym::kSymbolOne;
+  }
   for (const auto &item : queue_bytes) {
     const auto name = item.second.name.empty() ? MakeQueueName(item.first) : item.second.name;
     const auto symbol = af::Symbol(name.c_str());
     const auto slot_bytes = ContainerSlotBytes(item.second);
-    AddContainer(context, name, slot_bytes, QueueTotalBytes(item.second, symbol));
+    AddContainer(context, name, slot_bytes, QueueTotalBytes(item.second, symbol, adaptive_buffers));
   }
   for (const auto &item : buffer_bytes) {
     const auto name = item.second.name.empty() ? MakeBufferName(item.first) : item.second.name;

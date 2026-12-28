@@ -43,7 +43,7 @@ void AppendCVAutofuseCommonTilingFields(std::stringstream &ss) {
 }
 
 // 生成 GenConstTilingData 入口签名、workspace/block_dim 声明以及 ResLimit 初始化代码。
-void AppendConstGenEntryCode(std::stringstream &const_gen_ss, bool cv_inductor, bool ge_cv_broadcast) {
+void AppendConstGenEntryCode(std::stringstream &const_gen_ss, bool cv_inductor, bool cv_uses_selector) {
   if (cv_inductor) {
     const_gen_ss << "extern \"C\" const char* GenConstTilingDataWithCoreLimits(char* config_file, int aic_num, "
                     "int aiv_num, int ub_size) {\n";
@@ -53,7 +53,7 @@ void AppendConstGenEntryCode(std::stringstream &const_gen_ss, bool cv_inductor, 
   }
   const_gen_ss << "  uint64_t workspace_size;" << std::endl;
   const_gen_ss << "  uint32_t block_dim;" << std::endl;
-  if (!ge_cv_broadcast) {
+  if (!cv_uses_selector) {
     const_gen_ss << "  ResLimit limit;" << std::endl;
     const_gen_ss << "  limit.aiv_num = aiv_num;" << std::endl;
     if (cv_inductor) {
@@ -704,6 +704,10 @@ af::Status codegen::TilingData::ProcessSingleGroup(const ascir::ScheduleGroup &s
     }
   }
   GenTqueTbufTmpBufFunc(q_ids, b_ids, ss);
+  if (HasQueueBufferField(schedule_group.impl_graphs)) {
+    ascir::SizeVar buffer_num{af::Symbol(kQueueBufferNum)};
+    ss << "  " << (const_mode_ ? DataFieldConstDefine(buffer_num) : DataFieldDefine(buffer_num)) << std::endl;
+  }
   return af::SUCCESS;
 }
 
@@ -720,37 +724,10 @@ af::Status codegen::TilingData::ProcessMultiGroup(uint64_t pos, const int graph_
         "graph" + std::to_string(graph_id) + "_" + CamelToLowerSneak(struct_name_tail.str() + this->class_name);
     ss1 << "  " << this->StructDataFiledDefine(struct_name.str() + this->class_name, filed_name) << std::endl;
     const_tiling_data_field.push_back(filed_name);
-    std::unordered_set<std::string> size_var_names;
     ss2 << this->ClassBegin(struct_name.str(), this->class_name) << std::endl;
     ss2 << GetCommonTilingField(true, ascir::FusedScheduledResult()) << std::endl;
 
-    std::set<int64_t> q_ids;
-    std::set<int64_t> b_ids;
-    for (uint32_t j = 0; j < schedule_groups[i].impl_graphs.size(); j++) {
-      auto &graph = schedule_groups[i].impl_graphs[j];
-      for (auto size : graph.GetAllSizeVar()) {
-        if (size->expr.IsConstExpr()) {
-          continue;
-        }
-        if (size_var_names.find(std::string(size->expr.Str().get())) == size_var_names.end()) {
-          std::string field_def = const_mode_ ? this->DataFieldConstDefine(*size) : this->DataFieldDefine(*size);
-          ss2 << "  " << field_def << std::endl;
-          size_var_names.emplace(std::string(size->expr.Str().get()));
-        }
-      }
-      GetTqueAndTbufId(graph, q_ids, b_ids);
-      GetTmpBufName(graph, b_ids);
-      GE_ASSERT_SUCCESS(AddApiTilingData(graph, ss2, j));
-      GELOGD("TilingCaseId:ProcessMultiGroup, i_%zu, i_num:%zu, j_%u, j_num:%zu", i, schedule_groups.size(), j,
-             schedule_groups[i].impl_graphs.size());
-    }
-    for (const auto &var : schedule_groups[i].runtime_shape_vars) {
-      if (size_var_names.emplace(std::string(var.Str().get())).second) {
-        ascir::SizeVar size(var);
-        ss2 << "  " << (const_mode_ ? DataFieldConstDefine(size) : DataFieldDefine(size)) << std::endl;
-      }
-    }
-    GenTqueTbufTmpBufFunc(q_ids, b_ids, ss2);
+    GE_ASSERT_SUCCESS(ProcessSingleGroup(schedule_groups[i], ss2));
     ss2 << this->ClassEnd() << std::endl;
     ConstTilingDataFieldPopBack();
     ss2 << std::endl;
@@ -812,28 +789,8 @@ std::string codegen::TilingData::GenCVConstTilingData(const std::string &tiling_
     ss << "  std::memcpy(g_matmul_tiling_bytes.data(), &" << tiling_data_struct_name << ".matmul_tiling_data, sizeof("
        << tiling_data_struct_name << ".matmul_tiling_data));" << std::endl;
   } else {
-    // 非Inductor场景：原有逻辑，调用AutofuseTilingWithConfig
-    ss << "  set_g_basen_basem_align(basen_basem_align);" << std::endl;
-    ss << "  OP_LOGI(OP_NAME, \"basen_basem_align=%d, basen_align=%d, set_g_basen_basem_align=%d\", ";
-    ss << "basen_basem_align, basen_align, get_g_basen_basem_align());" << std::endl;
-    ss << "  auto ret = AutofuseTilingWithConfig(config_file, &" << tiling_data_struct_name;
-    ss << ", &workspace_size, &block_dim, ";
-    ss << "&limit, 0);" << std::endl;
-    ss << "  if (ret == -1) {" << std::endl;
-    ss << "    uint32_t basen_basem_align_tmp = (uint32_t)basen_basem_align;" << std::endl;
-    ss << "    // ub_size must be greater than basen_basem_align_tmp" << std::endl;
-    ss << "    limit.ub_size = limit.ub_size - basen_basem_align_tmp * cube_output_type_size;" << std::endl;
-    ss << "    set_g_basen_basem_align(basen_align);" << std::endl;
-    ss << "    OP_LOGI(OP_NAME, \"set_g_basen_basem_align=%d, ub_size=%u\", get_g_basen_basem_align(), ub_size);"
-       << std::endl;
-    ss << "    ret = AutofuseTilingWithConfig(config_file, &" << tiling_data_struct_name;
-    ss << ", &workspace_size, &block_dim, ";
-    ss << "&limit, 1);" << std::endl;
-    ss << "    if (ret == -1) {" << std::endl;
-    ss << "      OP_LOGE(OP_NAME, \"AutofuseTilingWithConfig fallback failed: %ld\", ret);" << std::endl;
-    ss << "      return \"\";" << std::endl;
-    ss << "    }" << std::endl;
-    ss << "  }" << std::endl;
+    ss << "  if (!SelectCvStaticTiling(config_file, aiv_num, ub_size, " << tiling_data_struct_name
+       << ", workspace_size, block_dim)) {return \"\";}\n";
   }
 
   return ss.str();
@@ -899,6 +856,35 @@ std::string codegen::TilingData::GenCVConstReplace(const std::string &tiling_dat
   return ss.str();
 }
 
+// The block/workspace query and const serialization must use the same candidate and limits.
+std::string codegen::TilingData::GenCvStaticTilingSelector() {
+  return R"(
+static bool SelectCvStaticTiling(char *config_file, uint32_t aiv_num, int64_t ub_size,
+                                 AutofuseTilingData &data, uint64_t &workspace_size, uint32_t &block_dim) {
+  if (ub_size <= 256) {
+    return false;
+  }
+  ResLimit limit;
+  limit.aiv_num = aiv_num;
+  limit.ub_size = ub_size - 256;
+  set_g_basen_basem_align(basen_basem_align);
+  if (AutofuseTilingWithConfig(config_file, &data, &workspace_size, &block_dim, &limit, 0) == 0) {
+    return true;
+  }
+  if (basen_basem_align <= 0 || cube_output_type_size <= 0) {
+    return false;
+  }
+  const uint64_t cube_reserve = static_cast<uint64_t>(basen_basem_align) * cube_output_type_size;
+  if (cube_reserve >= limit.ub_size) {
+    return false;
+  }
+  limit.ub_size -= cube_reserve;
+  set_g_basen_basem_align(basen_align);
+  return AutofuseTilingWithConfig(config_file, &data, &workspace_size, &block_dim, &limit, 1) == 0;
+}
+)";
+}
+
 // 按场景生成 tiling 调用主体代码：CV 广播、Cube 融合、普通场景三分支。
 void codegen::TilingData::AppendConstGenSceneBody(std::stringstream &global_pre_def_ss, std::stringstream &const_gen_ss,
                                                   const ascir::FusedScheduledResult &fused_schedule_result,
@@ -914,6 +900,9 @@ void codegen::TilingData::AppendConstGenSceneBody(std::stringstream &global_pre_
                  << tiling_data_struct_name << ", workspace_size, block_dim, non_db, selected_rows);\n"
                  << "  if (selected_case < 0) {return \"\";}\n";
   } else if (IsCubeFusedScheduled(fused_schedule_result)) {
+    if (!is_inductor_scene) {
+      global_pre_def_ss << GenCvStaticTilingSelector();
+    }
     const_gen_ss << GenCVConstTilingData(tiling_data_struct_name, is_inductor_scene);
   } else {
     // A dynamic-shape graph takes its frontend shape vars as leading uint32 parameters of
@@ -987,7 +976,8 @@ std::string codegen::TilingData::GenerateConst(const ascir::FusedScheduledResult
 
   const bool cv_inductor = IsCubeFusedScheduled(fused_schedule_result) && is_inductor_scene;
   const bool ge_cv_broadcast = !is_inductor_scene && ascir::HasCvBroadcast(fused_schedule_result);
-  AppendConstGenEntryCode(const_gen_ss, cv_inductor, ge_cv_broadcast);
+  const bool ge_cv_static = !is_inductor_scene && IsCubeFusedScheduled(fused_schedule_result);
+  AppendConstGenEntryCode(const_gen_ss, cv_inductor, ge_cv_broadcast || ge_cv_static);
   AppendConstGenSceneBody(global_pre_def_ss, const_gen_ss, fused_schedule_result, is_inductor_scene, ge_cv_broadcast,
                           tiling_data_struct_name);
 

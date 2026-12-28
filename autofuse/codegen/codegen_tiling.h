@@ -466,7 +466,8 @@ class TilingLib {
   std::string GenCVTilingFunc(const std::vector<bool> &broadcast_policies = {}, bool batch_n_rows = false,
                               bool bmm_n_rows = false, int64_t full_n = 0) const;
   std::string GenTilingDataBlockDimAndWss() const;
-  std::string GenTilingDataBlockDimAndWss(bool exclude_system_workspace, bool cv_broadcast = false) const;
+  std::string GenTilingDataBlockDimAndWss(bool exclude_system_workspace, bool cv_broadcast = false,
+                                          bool cv_common = false) const;
   std::map<std::string, std::string> GenerateCVFusionStatic(
       const ::ascir::FusedScheduledResult &fused_schedule_result,
       const ::ascir::FusedScheduledResult &elemwise_schedule_result,

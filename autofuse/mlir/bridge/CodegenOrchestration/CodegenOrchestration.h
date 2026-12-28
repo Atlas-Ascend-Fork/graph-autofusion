@@ -30,12 +30,13 @@
 #include <string>
 
 #include "codegen.h"
+#include "common/autofuse_config/auto_fuse_config_parser.h"
 #include "schedule_result.h"  // ascir::FusedScheduledResult
 #include "llvm/ADT/StringRef.h"
 
 namespace mlir::bridge {
 
-inline constexpr llvm::StringLiteral kMlirCodegenConfigOptionName = "mlir_codegen_config";
+inline constexpr llvm::StringLiteral kMlirCodegenConfigOptionName = ge::kMlirCodegenConfigOptionName;
 
 enum class MlirCodegenConfig {
   kNone,

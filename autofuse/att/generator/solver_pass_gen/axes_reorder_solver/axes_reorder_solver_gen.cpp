@@ -467,7 +467,6 @@ std::string AxesReorderSolverGen::GenGetUbSizeStaticFunc() {
   std::string codes;
   codes += "int64_t AxesReorderSolver" + tiling_case_id_ + "::GetUbSizeStatic(" +
            GenGetStaticInputParam(HardwareDef::UB) + ") {\n";
-  bool ub_exist = false;
   auto ub_iter = hardware_use_map_.find(HardwareDef::UB);
   if (ub_iter != hardware_use_map_.end()) {
     ascir::UbExprContext context;
@@ -482,13 +481,9 @@ std::string AxesReorderSolverGen::GenGetUbSizeStaticFunc() {
     std::string tmp_def = tmp_func_pair.first;
     std::string func_return_expr = tmp_func_pair.second;
     codes += tmp_def;
-    codes += "  int64_t ub_size = " + func_return_expr + ";\n";
-    ub_exist = true;
-  }
-  if (!ub_exist) {
-    codes += "  return 0;\n";
+    codes += "  return " + func_return_expr + ";\n";
   } else {
-    codes += "  return ub_size;\n";
+    codes += "  return 0;\n";
   }
   codes += "}\n";
   codes += "\n";
@@ -769,8 +764,8 @@ std::string AxesReorderSolverGen::GenUBThresholdFunc() {
     codes += "  double " + Str(local_buffer_tiling_vars_[i]) + " = static_cast<double>(input_.local_buffer_vars[" +
              std::to_string(i) + "]->value);\n";
   }
-  codes += "  uint32_t ub_size = GetUbSizeStatic(" + GenGetStaticInputParam(HardwareDef::UB, true) + ");\n";
-  codes += "  return (ub_size - " + Str(reserved_ub_size_) +
+  codes += "  uint32_t used_ub_size = GetUbSizeStatic(" + GenGetStaticInputParam(HardwareDef::UB, true) + ");\n";
+  codes += "  return (used_ub_size - " + Str(reserved_ub_size_) +
            ") > static_cast<uint32_t>(input_.ub_threshold * input_.ub_size);\n";
   codes += "}\n";
   codes += "\n";
@@ -1006,9 +1001,10 @@ std::string AxesReorderSolverGen::InitiateArgs() {
     std::string arg_string = arg.Str().get();
     strs += "    Variable " + arg_string + ";\n";
     auto input_align_expr = input_align_[arg];
-    if (IsValid(arg) && (!input_align_expr.IsConstExpr() ||
-                         (input_align_expr.IsConstExpr() &&
-                          af::SymbolicUtils::StaticCheckNe(input_align_expr, af::Symbol(1)) == af::TriBool::kTrue))) {
+    if (IsValid(input_align_expr) &&
+        (!input_align_expr.IsConstExpr() ||
+         (input_align_expr.IsConstExpr() &&
+          af::SymbolicUtils::StaticCheckNe(input_align_expr, af::Symbol(1)) == af::TriBool::kTrue))) {
       std::string input_align = "std::max(1, " + RuntimeAlignExprToCode(Str(input_align_expr)) + ")";
       strs += "    " + arg_string + ".value = (tiling_data.get_" + arg_string + "() + " + input_align + " - 1) / " +
               input_align + " * " + input_align + ";\n";
@@ -1077,7 +1073,6 @@ std::string AxesReorderSolverGen::InitiateBufferConsArgs(uint32_t cons_idx, Hard
   std::string strs;
   std::string hardware_name = BaseTypeUtils::DumpHardware(hardware);
   auto rel_vars = SortConsArgs(cons, is_mc_mixed);
-  strs += "    int64_t " + hardware_name + " = tiling_data.get_" + hardware_name + "();\n";
   strs += "    Constraint cons" + std::to_string(cons_idx) + ";\n";
   if (hardware == HardwareDef::UB) {
     strs += GenConsUbFunc(cons_idx, rel_vars.first, rel_vars.second);
@@ -1085,7 +1080,7 @@ std::string AxesReorderSolverGen::InitiateBufferConsArgs(uint32_t cons_idx, Hard
     strs += GenConsFunc(cons_idx, ConsType::BUFFER, cons, rel_vars.first, rel_vars.second);
   }
   strs += GenRelatedVars(cons_idx, rel_vars.first, rel_vars.second);
-  strs += "    cons" + std::to_string(cons_idx) + ".rel_hw_spec = " + hardware_name + ";\n";
+  strs += "    cons" + std::to_string(cons_idx) + ".rel_hw_spec = tiling_data.get_" + hardware_name + "();\n";
   strs += "    cons" + std::to_string(cons_idx) + ".type = ConstraintType::LOCAL_BUFFER;\n";
   strs += "    cons" + std::to_string(cons_idx) + ".eval = cons" + std::to_string(cons_idx) + "Eval;\n";
   return strs;

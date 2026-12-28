@@ -827,7 +827,7 @@ TEST_F(TestAxesReorderSolverGen, GenUBThresholdFunc_WithUBAndVariables) {
   solver.hardware_use_map_ = hardware_use_map_;
   solver.SetEnableMulticoreUBTradeoff(true);
   std::string actual = solver.GenUBThresholdFunc();
-  EXPECT_TRUE(actual.find("return (ub_size - 0) > static_cast<uint32_t>(input_.ub_threshold * input_.ub_size);") !=
+  EXPECT_TRUE(actual.find("return (used_ub_size - 0) > static_cast<uint32_t>(input_.ub_threshold * input_.ub_size);") !=
               std::string::npos);
 }
 

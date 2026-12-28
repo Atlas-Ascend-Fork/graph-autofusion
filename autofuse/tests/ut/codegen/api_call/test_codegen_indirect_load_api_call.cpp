@@ -3897,11 +3897,14 @@ af::Status SetL2FusedMergeInfo(const ILTestGraph &g, const af::AscNodePtr &prima
 
 // [UB 中转] 融合组发射特征：policy 在前导段落 TBuf（向量侧、每 kernel 一次），FusedCtx 只携带
 // __ubuf__ 指针，FusedEval 带提升字段参数。MakePolicy 不得出现在 FusedEval 体内（每元素重算
-// magic/shift 是 354 的根因）。
+// magic/shift 是 354 的根因）。本文件的小形态组按栈帧阈值判为不开 volatile（生成文本与引入阈值前
+// 相同，见 SimtFusedNeedVolatilePolicy）。
 void ExpectFusedUbTransitEmission(const std::string &generated, const std::string &preamble) {
   EXPECT_NE(preamble.find("AscendC::TBuf<AscendC::TPosition::VECCALC> fused_pol_tbuf"), std::string::npos);
   EXPECT_NE(preamble.find("::MakePolicy({"), std::string::npos);
   EXPECT_NE(preamble.find("AscendC::Internal::IndirectLoadSimtStorePolicyUb("), std::string::npos);
+  EXPECT_NE(generated.find("// simt fused policy volatile: 0"), std::string::npos)
+      << "small fused groups stay below the SIMT stack budget and must not pay the volatile re-read.";
   EXPECT_NE(generated.find("__ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase0>::Policy "
                            "*policy0;"),
             std::string::npos);
@@ -3913,7 +3916,15 @@ void ExpectFusedUbTransitEmission(const std::string &generated, const std::strin
   EXPECT_NE(generated.find("OutputPack FusedEval(OffsetType output_index, const FusedCtx& context, "
                            "const HoistedPolicy &hoisted)"),
             std::string::npos);
-  EXPECT_NE(generated.find("IndirectLoadSimtGetAddressUb(context.policy0, output_index)"), std::string::npos);
+  // 分层共享：层1 坐标分解 + 层3 input_base——递归族走 Coords 入口、structured 三档走 OuterInner 入口，
+  // 按成员策略二选一；整链 GetAddressUb 不得再出现。
+  const auto has = [&generated](const char *text) { return generated.find(text) != std::string::npos; };
+  const bool recursive_staged = has("IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)") &&
+                                has("IndirectLoadSimtInputBaseFromCoordsUb(context.policy0, coords0)");
+  const bool structured_staged = has("IndirectLoadSimtDecomposeOuterInnerUb(context.policy0, output_index)") &&
+                                 has("IndirectLoadSimtInputBaseFromOuterInnerUb(context.policy0, coords0)");
+  EXPECT_TRUE(recursive_staged || structured_staged) << "fused group must decode through the staged entries";
+  EXPECT_FALSE(has("IndirectLoadSimtGetAddressUb(context.policy"));
   const auto fused_eval_pos = generated.find("OutputPack FusedEval(OffsetType output_index, const FusedCtx& context");
   ASSERT_NE(fused_eval_pos, std::string::npos);
   const auto eval_body_end = generated.find("__simt_callee__ __aicore__ inline static void Store");
@@ -4655,6 +4666,149 @@ TEST_F(IndirectLoadSimtFusedUbMergeTest, KeepsUbMergeStoreRowWidthConstInlineFor
 // wide_type 契约提升为 uint64 求值后截断回 offset_type（与 Load 侧同法），否则生成 kernel
 // 编译失败（deduced conflicting types for parameter 'T'）。单 gather 边界化形态被
 // SimtSupportsDualOffsetBody 排除双发，不覆盖该路径，须以 fused 组变体验证。
+// [分层共享·层键] 生成 2 成员融合组（L2 寄存器归并、Store 直写 GM）的内核文本，供层键用例复用。
+af::Status GenerateSimtFusedPairKernel(ILTestGraph &g, std::string &generated) {
+  const auto il0 = g.graph.FindNode("indirect_load0");
+  if (il0 == nullptr) {
+    return af::FAILED;
+  }
+  Tiler tiler;
+  SetupTiler(g.graph, tiler);
+  TPipe tpipe("tpipe", tiler);
+  tpipe.CollectQues(g.graph);
+  IndirectLoadRegApiCall call("IndirectLoadRegApiCall");
+  if (call.Init(il0) != af::SUCCESS) {
+    return af::FAILED;
+  }
+  ApiTensor x1;
+  ApiTensor x2;
+  x1.id = il0->inputs[0].attr.mem.tensor_id;
+  x2.id = il0->inputs[1].attr.mem.tensor_id;
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  for (const char *name : {"x_load0", "idx_load0", "x_load1", "idx_load1", "indirect_load0", "indirect_load1"}) {
+    const auto node = g.graph.FindNode(name);
+    if (node == nullptr) {
+      return af::FAILED;
+    }
+    tpipe.AddTensor(*node->outputs()[0]);
+  }
+  for (const auto &axis : g.graph.GetAllAxis()) {
+    if (axis != nullptr && axis->name == "z2z3Tb") {
+      return call.Generate(tpipe, {axis->id}, generated);
+    }
+  }
+  return af::FAILED;
+}
+
+// [分层共享·层键] 把融合组成员改成"稠密 index + 动态跨度"的 structured 形态：表首维与输出首维同符号，index /
+// 输出的内维取 inner；节点的物理视图与模板视图一起换（index Load 的物理视图是列分块的三维视图
+// [行 × 列 / (Tb × t), Tb, t]，首维随行内总长换）。
+void MakeSimtFusedMemberStructured(ILTestGraph &g, const char *name, const char *index_load_name,
+                                   const af::Expression &inner) {
+  const af::Expression One = af::sym::kSymbolOne;
+  const auto node = g.graph.FindNode(name);
+  const auto index_load = g.graph.FindNode(index_load_name);
+  ASSERT_NE(node, nullptr);
+  ASSERT_NE(index_load, nullptr);
+  ASSERT_EQ(index_load->outputs[0].attr.repeats.size(), 3UL);
+  const af::Expression tile = index_load->outputs[0].attr.repeats[1] * index_load->outputs[0].attr.repeats[2];
+  index_load->outputs[0].attr.repeats[0] = g.s2 * inner / tile;
+  node->outputs[0].attr.repeats[1] = inner;
+  node->outputs[0].attr.strides[0] = inner;
+  TemplateLogicalView view;
+  ASSERT_EQ(GetTemplateLogicalView(node, view), af::SUCCESS);
+  view.input.sizes[0] = g.s2;
+  view.input.strides = {g.s1, One};
+  view.index.sizes[1] = inner;
+  view.index.strides = {inner, One};
+  view.output = view.index;
+  ASSERT_EQ(ClassifyIndirectLoadLayout(view.input, view.input), af::SUCCESS);
+  ASSERT_EQ(ClassifyIndirectLoadLayout(view.index, view.index), af::SUCCESS);
+  ASSERT_EQ(SetTemplateLogicalView(node, view), af::SUCCESS);
+  bool metadata_supported = false;
+  ASSERT_EQ(FinalizeLoweringMetadata(node, metadata_supported), af::SUCCESS);
+  ASSERT_TRUE(metadata_supported);
+}
+
+// [分层共享·层键] structured 成员的跨度可以是运行期量（元数据里为 0），层1 键以 runtime 参数的 inner / 轴
+// 跨度入键：两成员 runtime 跨度不同（成员 1 的内维换成另一符号）时各解各的坐标（coords0 / coords1），不得
+// 折成一个层1 组让成员 1 用组首的跨度。调度侧成组会拒绝 output 视图不等价的成员，本用例在 codegen 层
+// 直接改写成员视图，锁住键自身不依赖该不变量。
+TEST_F(IndirectLoadConstructFromNodesTest, SimtFusedLayerKeysSplitStructuredMembersWithDistinctRuntimeSpans) {
+  ILTestGraph g("simt_fused_group_distinct_spans");
+  BuildSimtFusedGroupGraph(g);
+  AnnotateSimtFusedGroupTemplate(g);
+  const af::Expression One = af::sym::kSymbolOne;
+  auto store_node = g.graph.FindNode("store");
+  ASSERT_NE(store_node, nullptr);
+  store_node->outputs[0].attr.repeats = {g.s2, g.s3};
+  store_node->outputs[0].attr.strides = {g.s3, One};
+  const af::Expression inner1 = g.graph.CreateSizeVar("s4");
+  (void)g.graph.CreateAxis("z4", inner1);
+  MakeSimtFusedMemberStructured(g, "indirect_load0", "idx_load0", g.s3);
+  MakeSimtFusedMemberStructured(g, "indirect_load1", "idx_load1", inner1);
+  for (const char *name : {"indirect_load0", "indirect_load1"}) {
+    IndirectLoadLoweringMetadata meta;
+    ASSERT_EQ(GetLoweringMetadata(g.graph.FindNode(name), meta), af::SUCCESS);
+    // 动态跨度：两个成员都是 kStructuredMagic，元数据里的跨度为 0。
+    EXPECT_EQ(meta.simt.policy.policy, SimtAddressPolicy::kStructuredMagic);
+    EXPECT_EQ(meta.simt.policy.inner_span, 0ULL);
+    EXPECT_EQ(meta.simt.policy.output_axis_span, 0ULL);
+  }
+
+  std::string generated;
+  ASSERT_EQ(GenerateSimtFusedPairKernel(g, generated), af::SUCCESS);
+  const std::string decompose0 = "coords0 = AscendC::Internal::IndirectLoadSimtDecomposeOuterInnerUb(context.policy0";
+  const std::string decompose1 = "coords1 = AscendC::Internal::IndirectLoadSimtDecomposeOuterInnerUb(context.policy1";
+  EXPECT_NE(generated.find(decompose0), std::string::npos);
+  EXPECT_NE(generated.find(decompose1), std::string::npos);
+}
+
+// [分层共享·层键] 尺寸表达式含 ", "（多参函数，如 Max）：层键 token 逐个 runtime 参数生成，不再对参数串按
+// ", " 回切——回切会把一个实参切成两段、token 数对不上而 codegen 失败（整链回退已删除）。两个成员的
+// 表达式相同，仍共享层1。
+TEST_F(IndirectLoadConstructFromNodesTest, SimtFusedLayerKeysTolerateCommaInSizeExpression) {
+  ILTestGraph g("simt_fused_embedding_comma_size");
+  BuildSimtFusedEmbeddingGraph(g);
+  // 内维整体换成 Max(s3, 16)：轴尺寸与各节点的物理视图一起换，输出尺寸是 kEmbedding 的 runtime
+  // 参数（坐标分解的除数）。
+  const af::Expression inner = af::sym::Max(g.s3, af::Symbol(16L));
+  g.graph.FindAxis(g.z3.id)->size = inner;
+  for (const char *name : {"indirect_load0", "indirect_load1"}) {
+    const auto node = g.graph.FindNode(name);
+    ASSERT_NE(node, nullptr);
+    for (af::Expression &size : node->outputs[0].attr.repeats) {
+      if (size == g.s3) {
+        size = inner;
+      }
+    }
+    for (af::Expression &stride : node->outputs[0].attr.strides) {
+      if (stride == g.s3) {
+        stride = inner;
+      }
+    }
+  }
+  AnnotateSimtFusedEmbeddingTemplate(g);
+  const af::Expression One = af::sym::kSymbolOne;
+  auto store_node = g.graph.FindNode("store");
+  ASSERT_NE(store_node, nullptr);
+  store_node->outputs[0].attr.repeats = {g.s2, inner};
+  store_node->outputs[0].attr.strides = {inner, One};
+
+  std::string generated;
+  ASSERT_EQ(GenerateSimtFusedPairKernel(g, generated), af::SUCCESS);
+  // 带逗号的表达式确实进了内核（层键的 token 路径确实经过了它）：Max(...) 的实参之间是 ", "。
+  const size_t max_pos = generated.find("Max(");
+  ASSERT_NE(max_pos, std::string::npos);
+  const size_t max_end = generated.find(')', max_pos);
+  ASSERT_NE(max_end, std::string::npos);
+  EXPECT_LT(generated.find(", ", max_pos), max_end);
+  const std::string decompose0 = "coords0 = AscendC::Internal::IndirectLoadSimtDecomposeCoordsUb(context.policy0";
+  EXPECT_NE(generated.find(decompose0), std::string::npos);
+  EXPECT_EQ(generated.find("coords1 ="), std::string::npos);
+}
+
 TEST_F(IndirectLoadConstructFromNodesTest, DynamicAlignedUbTargetU32BodyKeepsUintDivArgsConsistent) {
   ILTestGraph g("simt_fused_embedding_dynamic_ub_merge_aligned");
   BuildSimtFusedEmbeddingGraph(g);

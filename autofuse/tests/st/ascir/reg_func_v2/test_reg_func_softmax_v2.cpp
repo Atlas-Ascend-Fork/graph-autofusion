@@ -95,12 +95,10 @@ TEST_F(CalcSoftmaxTmpSizeV2Test, CalcSoftmaxTmpSizeV2_ShouldReturnCorrectSize_Wh
   std::shared_ptr<af::AscNode> node = CreateSoftmaxTestNode(graph, s0);
   std::vector<std::unique_ptr<af::TmpBufDesc>> result = CalcSoftmaxTmpSizeV2(*node);
   ASSERT_EQ(result.size(), 1);
-  const uint32_t align_size = 32U / 4U;  // kAlignWidth / sizeof(float)
-  Expression a_exp = Symbol(1);
-  Expression r_exp = sym::Align(s0, align_size);
-  Expression element_size = sym::Add(sym::Mul(a_exp, r_exp), sym::Mul(a_exp, Symbol(8)));
-  ASSERT_EQ(result[0]->size, sym::Mul(element_size, Symbol(4)));
-  // (Align(s0, 8) + 8) * 4 bytes, mirrored from impl
+  const auto &bytes = result[0]->size;
+  EXPECT_EQ(bytes.Replace({{s0, Symbol(129)}}), Symbol((136 + 8) * 4));
+  EXPECT_EQ(bytes.Replace({{s0, Symbol(8193)}}), Symbol((8200 + 136) * 4));
+  EXPECT_EQ(bytes.Replace({{s0, Symbol(16384)}}), Symbol((16384 + 256) * 4));
   ASSERT_EQ(result[0]->life_time_axis_id, -1);
 }
 

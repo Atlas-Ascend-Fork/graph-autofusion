@@ -85,6 +85,13 @@ struct LogicalTensorView {
   std::vector<af::Expression> strides;
 };
 
+// [动态视图判据] size 或 stride 任一含非常量表达式。Inductor 动态图里存在 size 全为常量、仅 stride
+// 含符号的视图（切片源张量的行距等于动态维），其非重叠性同样只能留到运行期判定。布局分类
+// （TryClassifyDynamicShapeLayout）与视图写回（ApplyIndirectLoadPathLayout）必须共用本判据，避免
+// “分类走动态分支判 kStrided、写回按静态处理”的分裂。
+bool IsSymbolicExpr(const af::Expression &expr);
+bool HasSymbolicExtent(const LogicalTensorView &view);
+
 enum class IndirectLoadLayoutKind : int64_t {
   kDense = 0,
   kZeroStrideCompact = 1,
@@ -302,6 +309,176 @@ inline uint32_t SimtFusedThreadTier(const uint64_t register_demand) {
     return 512U;
   }
   return 256U;
+}
+
+// [SIMT 融合组 policy 读 volatile 阈值] 融合组的 policy 落 UB 后，编译器把元素循环内读取的
+// policy 字段外提到循环外，逐成员常量以 spill 形式驻留每线程 SIMT 栈（预算 1152B，超限运行期
+// errcode 354）。policy 指针声明为 volatile 可禁止外提，但每次迭代重读 UB，板级有性能代价；
+// 故只在"不禁止就逼近预算"的形态上禁止。
+// 成员按共享结构分三类：
+//   D：独占坐标分组——index 互异（所在 index 共享组只有它自己），或 index 链含多个加载（index 由多张
+//      表相加：策略里的 index 步长只是最终视图的，各成员的加载链并不相同，按互异计），或组里没有同层
+//      成员的 structured / kRecursive 成员（按 kStrided 的 D 表计权，偏保守）；
+//   S：只共享 index（index 共享组有别人，完全共享组只有它自己）；
+//   F：完全共享（全部策略参数相同，共享整条地址解码，栈帧很小）。
+// 六种地址策略的融合组全部走分层共享解码（嵌套发射），成员按所属的层分组归入上述三类；structured
+// 三档与 kRecursive 没有 index 步长层（层2 组 = 层1 组），非孪生成员与同层成员共用坐标分解的按 S 计。
+// 判定为线性预算（T 为各类单独出现时的阈值成员数）：
+//   D / T_d + S / T_s + F / T_f + (G - 1) / T_d ≥ 1 即开 volatile，
+// G 为 S 成员所在的 index 共享组数——每多一个组多一份 index 步长解码，按 1 个互异成员计。
+// 阈值标定（离线 bisheng，分层形态、不带 volatile，int64 index、负索引开；T 取"栈帧到预算 90%"
+// 的最小成员数"，两侧各有实测点或相邻两点线性插值），按策略分表：
+//   D：只有 kStrided 有合法的 index 互异形态（取数轴在尾轴、每成员独立 index、表行距互异），rank 2–16 ×
+//      1–30 路；其它策略的 D 成员（index 多表相加）按此表取；
+//   S：kStrided（index 共享、表行距互异）rank 2–16、kEmbedding（全维表 + index 向量、表行数互异）
+//      rank 2–16、kRecursive（宽表 + 逐元素 index、表行数互异）rank 2–9 各自标定；rank 10 以上的
+//      kRecursive 融合组调度期无法生成，取 kStrided 同 rank 的值（帧更大，偏保守）；
+//   structured 三档表行数互异 30 路内最大 432B，永不到阈值；
+//   F：全孪生组 30 路实测 kStrided 304B–608B、kEmbedding 144B–504B、kRecursive 136B–344B。
+// 表下标 = rank（16 表示 ≥16），单位：成员数。线程档 ≥1024 按 512 档取。256 档的表值是该档实测栈帧的临界
+// 路数，对不足 12 路却落在 256 档的组（成对归并树、side load 把寄存器需求抬过档位）同样适用：同一形态在
+// 256 档的栈帧比 512 档小，但高 rank 的组 8–11 路就过线（kStrided rank 12 的 8 路 1128B、rank 11 的 9 路插值
+// 1096B、rank 10 的 10 路 1056B；kEmbedding rank 12 的 9 路 1144B）。
+// 档内成员上限（512 档 11 路、256 档 30 路）够不着阈值的格子（512 档 rank 低的 D 与 S、256 档 rank 2 的 S）
+// 不取"永不到阈值"：单独出现时判定不变（表值大于档内成员上限），但与其它类混合时这类成员照样占栈，按
+// 外推值计——T = Nmax + ceil((预算 90% − f(Nmax)) / slope)，f 为不带 volatile 的实测栈帧，slope 取档内
+// 最大两个成员数的帧差，与零基斜率 f(Nmax) / Nmax 的结果取小，并随 rank 不增。
+constexpr uint64_t kSimtFusedVolatileNever = 64U;  // 超过融合组成员上限（30），表示单独出现不到阈值
+constexpr size_t kSimtFusedVolatileRankSlots = 17UL;
+struct SimtFusedVolatileTierThresholds {
+  uint64_t tier_512;
+  uint64_t tier_256;
+};
+constexpr SimtFusedVolatileTierThresholds kVolatileNeverTier = {kSimtFusedVolatileNever, kSimtFusedVolatileNever};
+// D 类（index 互异）阈值。
+constexpr SimtFusedVolatileTierThresholds kSimtFusedVolatileDistinct[kSimtFusedVolatileRankSlots] = {
+    kVolatileNeverTier,  // rank 0
+    kVolatileNeverTier,  // rank 1
+    {18U, 22U},          // rank 2
+    {13U, 18U},          // rank 3
+    {12U, 15U},          // rank 4
+    {10U, 10U},          // rank 5
+    {8U, 8U},            // rank 6
+    {7U, 7U},            // rank 7
+    {6U, 6U},            // rank 8
+    {5U, 5U},            // rank 9
+    {5U, 5U},            // rank 10
+    {4U, 4U},            // rank 11
+    {4U, 4U},            // rank 12
+    {3U, 3U},            // rank 13
+    {3U, 3U},            // rank 14
+    {2U, 2U},            // rank 15
+    {2U, 2U}};           // rank 16 及以上
+// S 类（index 共享、表互异）阈值，按成员策略分表。
+constexpr SimtFusedVolatileTierThresholds kSimtFusedVolatileSharedStrided[kSimtFusedVolatileRankSlots] = {
+    kVolatileNeverTier,  // rank 0
+    kVolatileNeverTier,  // rank 1
+    {19U, 36U},          // rank 2
+    {19U, 28U},          // rank 3
+    {17U, 23U},          // rank 4
+    {15U, 21U},          // rank 5
+    {14U, 18U},          // rank 6
+    {12U, 16U},          // rank 7
+    {10U, 13U},          // rank 8
+    {9U, 12U},           // rank 9
+    {7U, 10U},           // rank 10
+    {6U, 9U},            // rank 11
+    {5U, 8U},            // rank 12
+    {5U, 5U},            // rank 13
+    {4U, 4U},            // rank 14
+    {3U, 3U},            // rank 15
+    {3U, 3U}};           // rank 16 及以上
+constexpr SimtFusedVolatileTierThresholds kSimtFusedVolatileSharedEmbedding[kSimtFusedVolatileRankSlots] = {
+    kVolatileNeverTier,  // rank 0
+    kVolatileNeverTier,  // rank 1
+    {26U, 38U},          // rank 2
+    {20U, 29U},          // rank 3
+    {18U, 24U},          // rank 4
+    {16U, 21U},          // rank 5
+    {14U, 19U},          // rank 6
+    {12U, 16U},          // rank 7
+    {11U, 14U},          // rank 8
+    {9U, 12U},           // rank 9
+    {8U, 11U},           // rank 10
+    {7U, 10U},           // rank 11
+    {6U, 9U},            // rank 12
+    {5U, 7U},            // rank 13
+    {5U, 7U},            // rank 14
+    {4U, 6U},            // rank 15
+    {4U, 5U}};           // rank 16 及以上
+constexpr SimtFusedVolatileTierThresholds kSimtFusedVolatileSharedRecursive[kSimtFusedVolatileRankSlots] = {
+    kVolatileNeverTier,  // rank 0
+    kVolatileNeverTier,  // rank 1
+    {29U, 38U},          // rank 2
+    {21U, 29U},          // rank 3
+    {18U, 24U},          // rank 4
+    {16U, 22U},          // rank 5
+    {14U, 19U},          // rank 6
+    {13U, 16U},          // rank 7
+    {12U, 14U},          // rank 8
+    {10U, 12U},          // rank 9
+    {7U, 10U},           // rank 10
+    {6U, 9U},            // rank 11
+    {5U, 8U},            // rank 12
+    {5U, 5U},            // rank 13
+    {4U, 4U},            // rank 14
+    {3U, 3U},            // rank 15
+    {3U, 3U}};           // rank 16 及以上
+constexpr uint64_t kSimtFusedVolatileFullShared = 40U;
+
+constexpr size_t SimtFusedVolatileRankSlot(const size_t rank) {
+  return rank < kSimtFusedVolatileRankSlots ? rank : kSimtFusedVolatileRankSlots - 1UL;
+}
+
+constexpr uint64_t SimtFusedVolatilePick(const SimtFusedVolatileTierThresholds &thresholds,
+                                         const uint32_t thread_tier) {
+  return thread_tier >= 512U ? thresholds.tier_512 : thresholds.tier_256;
+}
+
+// D 类阈值：按 rank 与线程档查表。
+constexpr uint64_t SimtFusedVolatileDistinctThreshold(const size_t rank, const uint32_t thread_tier) {
+  return SimtFusedVolatilePick(kSimtFusedVolatileDistinct[SimtFusedVolatileRankSlot(rank)], thread_tier);
+}
+
+// S 类阈值：按成员自己的策略、rank 与线程档查表；structured 三档永不到阈值。
+constexpr uint64_t SimtFusedVolatileIndexSharedThreshold(const SimtAddressPolicy policy, const size_t rank,
+                                                         const uint32_t thread_tier) {
+  const size_t slot = SimtFusedVolatileRankSlot(rank);
+  if (policy == SimtAddressPolicy::kStrided) {
+    return SimtFusedVolatilePick(kSimtFusedVolatileSharedStrided[slot], thread_tier);
+  }
+  if (policy == SimtAddressPolicy::kEmbedding) {
+    return SimtFusedVolatilePick(kSimtFusedVolatileSharedEmbedding[slot], thread_tier);
+  }
+  if (policy == SimtAddressPolicy::kRecursive) {
+    return SimtFusedVolatilePick(kSimtFusedVolatileSharedRecursive[slot], thread_tier);
+  }
+  return kSimtFusedVolatileNever;
+}
+
+// 形态输入（codegen 由分层共享分组结果统计；见 CountSimtFusedVolatileShape）。
+struct SimtFusedVolatileShape {
+  size_t rank_max = 0U;                                   // 成员最大 rank
+  size_t index_distinct = 0U;                             // D
+  size_t index_shared = 0U;                               // S
+  size_t index_shared_groups = 0U;                        // G（S 成员所在的 index 共享组数）
+  size_t full_shared = 0U;                                // F
+  uint32_t thread_tier = 256U;                            // 调度线程档（≥1024 按 512 档取，偏保守）
+  uint64_t distinct_threshold = kSimtFusedVolatileNever;  // T_d：D 成员阈值的最小值（无 D 成员时取 rank_max 处的值）
+  uint64_t index_shared_threshold = kSimtFusedVolatileNever;  // T_s：S 成员各自策略阈值的最小值
+};
+
+// 判定为线性预算：D / T_d + S / T_s + F / T_f + (G - 1) / T_d ≥ 1 即开 volatile。
+// T_d、T_s 取本组成员里最早到阈值的那个（同类多策略取最小），G 为 S 成员所在的 index 共享组数——
+// 每多一个组多一份 index 步长解码，按 1 个互异成员计。
+constexpr bool SimtFusedNeedVolatilePolicy(const SimtFusedVolatileShape &shape) {
+  const uint64_t budget = kSimtFusedVolatileFullShared;
+  const uint64_t groups_extra = shape.index_shared > 0UL ? shape.index_shared_groups - 1UL : 0UL;
+  const uint64_t distinct = shape.index_distinct + groups_extra;
+  const uint64_t used =
+      (distinct * shape.index_shared_threshold + shape.index_shared * shape.distinct_threshold) * budget +
+      shape.full_shared * shape.distinct_threshold * shape.index_shared_threshold;
+  return used >= shape.distinct_threshold * shape.index_shared_threshold * budget;
 }
 
 enum class SimtLoadAddressSource : int64_t {

@@ -22,6 +22,7 @@ class TilingData {
  public:
   explicit TilingData(const std::string &kernel, const std::string &name_class = "TilingData");
   std::string Generate(const ascir::FusedScheduledResult &fused_schedule_result, bool is_inductor = false);
+  static std::string GenCvStaticTilingSelector();
   std::string GenCVConstTilingData(const std::string &tiling_data_struct_name, bool is_inductor_scene);
   std::string GenCVConstReplace(const std::string &tiling_data_struct_name);
   std::string GenerateConst(const ascir::FusedScheduledResult &fused_schedule_result, bool is_inductor_scene = true);

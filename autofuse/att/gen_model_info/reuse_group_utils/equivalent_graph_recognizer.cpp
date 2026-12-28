@@ -9,6 +9,7 @@
  */
 #include "equivalent_graph_recognizer.h"
 #include "base/att_const_values.h"
+#include "common_utils.h"
 #include "l2_cache_hint_manager.h"
 #include "graph/ascendc_ir/utils/asc_tensor_utils.h"
 #include "graph_metadef/common/ge_common/util.h"
@@ -473,6 +474,9 @@ bool EquivalentGraphRecognizer::AreGraphNodesEquivalent(const std::vector<af::As
 }
 
 bool EquivalentGraphRecognizer::IsEquivalent() {
+  if (ascgen_utils::UsesAdaptiveQueueBuffers(graph_to_) != ascgen_utils::UsesAdaptiveQueueBuffers(graph_from_)) {
+    return false;
+  }
   std::vector<af::AscNodePtr> graph1_nodes = GetAllNodes(graph_to_);
   std::vector<af::AscNodePtr> graph2_nodes = GetAllNodes(graph_from_);
   if (graph1_nodes.size() != graph2_nodes.size()) {

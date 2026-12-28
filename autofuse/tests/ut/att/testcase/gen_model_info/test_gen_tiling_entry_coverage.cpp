@@ -12,7 +12,10 @@
 #include <gtest/gtest.h>
 #include "autofuse_config/auto_fuse_config.h"
 #include "base/att_const_values.h"
+#include "common_utils.h"
+#include "gen_model_info.h"
 #include "gen_tiling_impl.h"
+#include "generator/preprocess/args_manager.h"
 #include "graph_construct_utils.h"
 #include "test_fa_ascir_graph.h"
 #include "util/duration.h"
@@ -169,6 +172,87 @@ TEST_F(GenTilingEntryCoverageTest, TailFailureDoesNotPublishPartialSources) {
   const auto original = generated;
   EXPECT_FALSE(GenTilingImplAutoFuseV3("Entry", schedules, options, generated, false));
   EXPECT_EQ(generated, original);
+}
+
+TEST_F(GenTilingEntryCoverageTest, MixedQueueGroupOverwritesSlotsForEveryCandidate) {
+  auto fixed = MakeGraph();
+  for (const auto &node : fixed.GetAllNodes()) {
+    for (const auto &output : node->outputs()) {
+      if (output->attr.mem.alloc_type == af::AllocType::kAllocTypeQueue) {
+        output->attr.que.buf_num = 1;
+      }
+    }
+  }
+  auto adaptive = MakeGraph();
+  ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(adaptive, true), af::SUCCESS);
+  const auto name = ascgen_utils::kQueueBufferNum;
+  const auto slots = CreateExpr(name);
+  const auto budget = CreateExpr("ub_size");
+  TilingModelInfo models;
+  ASSERT_EQ(GenerateModelInfo({fixed, adaptive, MakeGraph()}, models, {}), af::SUCCESS);
+  ASSERT_EQ(models.size(), 3U);
+  EXPECT_EQ(models[0].container_exprs.at(name), CreateExpr(1));
+  EXPECT_EQ(models[2].container_exprs.at(name), CreateExpr(2));
+  const auto &count = models[1].container_exprs.at(name);
+  EXPECT_TRUE(count.ContainVar(budget));
+  EXPECT_FALSE(count.ContainVar(slots));
+  ArgsManager args(models[1]);
+  ASSERT_TRUE(args.Process(false));
+  const auto used = args.GetTotalHardwareCons().at(HardwareDef::UB);
+  EXPECT_FALSE(used.ContainVar(slots));
+  std::vector<std::pair<Expr, Expr>> tile;
+  for (const auto &axis : args.GetSearchableVars()) {
+    EXPECT_FALSE(count.ContainVar(axis));
+    tile.emplace_back(axis, args.GetMinValue(axis));
+  }
+  for (const auto &var : args.GetConstVars()) {
+    tile.emplace_back(var.first, CreateExpr(var.second));
+  }
+  std::vector<std::pair<Expr, Expr>> inputs;
+  for (const auto &input : args.GetInputVars()) {
+    inputs.emplace_back(input, CreateExpr(64));
+  }
+  // 同一个最小 tile，预算恰好等于双槽占用时可用双槽，少一字节时必须降为单槽。
+  const auto bytes = used.Replace(tile).Replace(inputs);
+  const auto full = bytes.Replace({{budget, CreateExpr(1U << 30U)}}).Simplify();
+  ASSERT_TRUE(full.IsConstExpr());
+  const auto selected = count.Replace(inputs);
+  EXPECT_EQ(selected.Replace({{budget, full}}).Simplify(), CreateExpr(2));
+  EXPECT_EQ(selected.Replace({{budget, full - CreateExpr(1)}}).Simplify(), CreateExpr(1));
+}
+
+TEST_F(GenTilingEntryCoverageTest, AdaptiveQueueUsesRuntimeBudgetWithoutOverwritingIt) {
+  auto graph = MakeGraph();
+  ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(graph, true), af::SUCCESS);
+  const auto schedules = Schedule(graph);
+  std::map<std::string, std::string> options{{kGenConfigType, "AxesReorder"}, {kTilingDataTypeName, "EntryTilingData"}};
+  std::map<std::string, std::string> generated;
+  ASSERT_TRUE(GenTilingImplAutoFuseV3("DerivedBuffers", schedules, options, generated, false));
+  std::string code;
+  for (const auto &entry : generated) {
+    code += entry.second;
+  }
+  EXPECT_NE(code.find("tiling_data.set_queue_buffer_num("), std::string::npos);
+  EXPECT_NE(code.find("ub_size.value = tiling_data.get_ub_size();"), std::string::npos);
+  EXPECT_EQ(code.find("Variable queue_buffer_num;"), std::string::npos);
+  EXPECT_EQ(code.find("int64_t ub_size = tiling_data.get_ub_size();"), std::string::npos);
+  EXPECT_EQ(code.find("set_ub_size(ub_size_upper_bound)"), std::string::npos);
+}
+
+TEST_F(GenTilingEntryCoverageTest, LateHighPerfOverrideKeepsDoubleBufferAndGraphReusable) {
+  auto graph = MakeGraph();
+  ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(graph, true), af::SUCCESS);
+  const auto schedules = Schedule(graph);
+  std::map<std::string, std::string> options{{kGenConfigType, "HighPerf"}, {kTilingDataTypeName, "EntryTilingData"}};
+  std::map<std::string, std::string> generated;
+  ASSERT_TRUE(GenTilingImplAutoFuseV3("FixedBuffers", schedules, options, generated, false));
+  std::string code;
+  for (const auto &entry : generated) {
+    code += entry.second;
+  }
+  EXPECT_NE(code.find("tiling_data.set_queue_buffer_num(static_cast<uint32_t>(2"), std::string::npos);
+  EXPECT_EQ(code.find("queue_buffer_num.value"), std::string::npos);
+  EXPECT_TRUE(ascgen_utils::UsesAdaptiveQueueBuffers(graph));
 }
 
 TEST_F(GenTilingEntryCoverageTest, HighPerfWithoutPgoGeneratesCode) {

@@ -118,6 +118,73 @@ mlir_tests_requested() {
   [[ "${MODEL_NAME:-}" = "mlir" ]]
 }
 
+# CMake Unix Makefiles 顶层 Makefile 含有 .NOTPARALLEL:，
+# `make -jN t1 t2 ...` 会退化为逐目标串行构建。
+# 当存在 CMakeFiles/Makefile2 且目标数 > 1 时，先执行一次 cmake_check_build_system，
+# 再把各目标解析为 `<subdir>/CMakeFiles/<target>.dir/all` 交给单次 Makefile2 并发构建，
+# 避免共享依赖竞态并跑满 THREAD_NUM 核；若无法解析则安全回退原生 make。
+make_targets_parallel() {
+  local build_dir="$1"
+  shift
+  local targets=("$@")
+  local make_dir_args=()
+  local makefile2="CMakeFiles/Makefile2"
+
+  if [ -n "${build_dir}" ]; then
+    make_dir_args=(-C "${build_dir}")
+    makefile2="${build_dir}/CMakeFiles/Makefile2"
+  fi
+
+  if [ "${#targets[@]}" -le 1 ] || [ ! -f "${makefile2}" ]; then
+    make "${make_dir_args[@]}" -j"${THREAD_NUM}" "${targets[@]}"
+    return $?
+  fi
+
+  make "${make_dir_args[@]}" cmake_check_build_system || return $?
+
+  local resolved_output
+  if resolved_output=$(awk -v want="${targets[*]}" '
+    BEGIN {
+      n = split(want, arr, /[ \t\n]+/)
+      for (i = 1; i <= n; i++) {
+        if (arr[i] != "") {
+          need[arr[i]] = 1
+        }
+      }
+    }
+    NF == 2 && $1 ~ /:$/ && $2 ~ /\/rule$/ {
+      t = $1
+      sub(/:$/, "", t)
+      if (t in need) {
+        r = $2
+        sub(/\/rule$/, "/all", r)
+        found[t] = r
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        t = arr[i]
+        if (t == "") {
+          continue
+        }
+        if (!(t in found)) {
+          exit 2
+        }
+        print found[t]
+      }
+    }
+  ' "${makefile2}"); then
+    local resolved_targets=()
+    mapfile -t resolved_targets <<< "${resolved_output}"
+    if [ "${#resolved_targets[@]}" -eq "${#targets[@]}" ]; then
+      make "${make_dir_args[@]}" -f CMakeFiles/Makefile2 -j"${THREAD_NUM}" "${resolved_targets[@]}"
+      return $?
+    fi
+  fi
+
+  make "${make_dir_args[@]}" -j"${THREAD_NUM}" "${targets[@]}"
+}
+
 # print usage message
 usage() {
   echo "Usage:"
@@ -349,7 +416,7 @@ build_test_ascendc_api_test() {
   MAKE_TEST_TARGET="test_ascendc_api
                     test_ascendc_api_v35"
   echo "[UT AUTOFUSE ASCENDC API] make -j${THREAD_NUM} start"
-  make -j${THREAD_NUM} $MAKE_TEST_TARGET
+  make_targets_parallel "" $MAKE_TEST_TARGET
   if [ $? -ne 0 ]; then
     env
     echo "[UT AUTOFUSE ASCENDC API] make failed."
@@ -375,7 +442,7 @@ build_test_ascendc_api_test() {
 
 build_codegen_e2e_ut() {
   echo "create build directory and build codegen e2e ut"
-  make -C "${BUILD_PATH}" -j${THREAD_NUM} \
+  make_targets_parallel "${BUILD_PATH}" \
     test_load_broadcast_store_codegen test_load_broadcast_multi_axis_store_codegen || return 1
   ctest --output-on-failure -j${THREAD_NUM} --test-dir "${AUTOFUSE_BUILD_PATH}/tests/ut/e2e" --no-tests=error \
     -O "${BUILD_PATH}/ctest_ut_e2e.log"
@@ -910,7 +977,7 @@ codegen_e2e_st() {
   CTEST_E2E_TEST2_REGEX=$(build_backend_test_regex ${MAKE_TARGET_LIST})
   echo "MAKE_TARGET_LIST_CODEGEN"
   echo $MAKE_TARGET_LIST_CODEGEN
-  make -j${THREAD_NUM} $MAKE_TARGET_LIST_CODEGEN
+  make_targets_parallel "" $MAKE_TARGET_LIST_CODEGEN
   if [ $? -ne 0 ]
   then
     echo "execute command: make codegen_e2e_st_test1 failed."
@@ -934,7 +1001,7 @@ codegen_e2e_st() {
     return 1
   fi
 
-  make -j${THREAD_NUM} $MAKE_TARGET_LIST
+  make_targets_parallel "" $MAKE_TARGET_LIST
   if [ $? -ne 0 ]
   then
     echo "execute command: make codegen_e2e_st_test2 failed."
@@ -1206,7 +1273,7 @@ build_backend() {
   CTEST_BACKEND_TEST2_REGEX=$(build_backend_test_regex ${MAKE_TARGET_LIST})
   echo "MAKE_TARGET_LIST_CODEGEN"
   echo $MAKE_TARGET_LIST_CODEGEN
-  make -j${THREAD_NUM} $MAKE_TARGET_LIST_CODEGEN
+  make_targets_parallel "" $MAKE_TARGET_LIST_CODEGEN
   if [ $? -ne 0 ]
   then
     echo "execute command: make build_backend_test1 failed."
@@ -1222,7 +1289,7 @@ build_backend() {
     return 1
   fi
 
-  make -j${THREAD_NUM} $MAKE_TARGET_LIST
+  make_targets_parallel "" $MAKE_TARGET_LIST
   if [ $? -ne 0 ]
   then
     echo "execute command: make build_backend_test2 failed."
@@ -1374,6 +1441,176 @@ build_st_att() {
   echo "$(date '+%F %T') att_st test successfully!"
 }
 
+run_ut_framework_parallel() {
+  echo "$(date '+%F %T') build and run framework UT suites in parallel"
+  cd "${BUILD_PATH}" || return 1
+
+  CMAKE_ARGS="-D CMAKE_C_COMPILER=${C_COMPILER} \
+              -D CMAKE_CXX_COMPILER=${CXX_COMPILER} \
+              -D ASCEND_3RD_LIB_PATH=${ASCEND_3RD_LIB_PATH} \
+              -D CANN_3RD_LIB_PATH=${ASCEND_3RD_LIB_PATH} \
+              -D ASCEND_INSTALL_PATH=${ASCEND_INSTALL_PATH} \
+              -D CMAKE_INSTALL_PREFIX=${OUTPUT_PATH} \
+              -D ASCEND_INSTALL_LIB_PATH=${ASCEND_INSTALL_LIB_PATH} \
+              -D ENABLE_OPEN_SRC=True \
+              -D ENABLE_SYMENGINE=True \
+              -D BUILD_METADEF=ON \
+              -D RUN_TEST=1 \
+              -D RUN_ATT_TEST=1 \
+              -D ENABLE_PKG=${ENABLE_PKG} \
+              -D ENABLE_TEST=True \
+              -D ENABLE_GE_UT=on \
+              -D ENABLE_LLT_PKG=ON \
+              ${AUTOFUSE_NON_MLIR_CMAKE_ARGS}"
+  cmake $CMAKE_ARGS .. || return 1
+
+  make_targets_parallel "" att_ut optimize_ut test_common test_main pyautofuse
+  if [ $? -ne 0 ]; then
+    echo "execute command: make framework UT targets failed."
+    return 1
+  fi
+  echo "$(date '+%F %T') build framework UT targets success!"
+
+  cp "${AUTOFUSE_BUILD_PATH}/tests/ut/att/att_ut" "${OUTPUT_PATH}"
+  ldd -r "${OUTPUT_PATH}/att_ut"
+  cp "${AUTOFUSE_BUILD_PATH}/tests/ut/optimize/optimize_ut" "${OUTPUT_PATH}"
+  cp "${AUTOFUSE_BUILD_PATH}/tests/ut/common/test_common" "${OUTPUT_PATH}"
+
+  local suites=(att_ut optimize_ut test_common test_main py_module_ut)
+  local pids=()
+  local suite log_file rc failed=0
+  rm -f "${BUILD_PATH}"/ut_framework_*.log
+
+  (
+    ctest --output-on-failure -j"${THREAD_NUM}" \
+      --test-dir "${AUTOFUSE_BUILD_PATH}/tests/ut/att" --no-tests=error
+  ) >"${BUILD_PATH}/ut_framework_att_ut.log" 2>&1 &
+  pids+=($!)
+
+  (
+    ctest --output-on-failure -j"${THREAD_NUM}" \
+      --test-dir "${AUTOFUSE_BUILD_PATH}/tests/ut/optimize" --no-tests=error
+  ) >"${BUILD_PATH}/ut_framework_optimize_ut.log" 2>&1 &
+  pids+=($!)
+
+  (
+    ctest --output-on-failure -j"${THREAD_NUM}" \
+      --test-dir "${AUTOFUSE_BUILD_PATH}/tests/ut/common" --no-tests=error
+  ) >"${BUILD_PATH}/ut_framework_test_common.log" 2>&1 &
+  pids+=($!)
+
+  (
+    ctest --output-on-failure -j"${THREAD_NUM}" -R '^test_main_ut_aggregate$' \
+      --test-dir "${AUTOFUSE_BUILD_PATH}/tests/ut" --no-tests=error
+  ) >"${BUILD_PATH}/ut_framework_test_main.log" 2>&1 &
+  pids+=($!)
+
+  (
+    run_py_module_test "${AUTOFUSE_PATH}/tests/ut/python/"
+  ) >"${BUILD_PATH}/ut_framework_py_module_ut.log" 2>&1 &
+  pids+=($!)
+
+  local i
+  for i in "${!suites[@]}"; do
+    suite="${suites[$i]}"
+    log_file="${BUILD_PATH}/ut_framework_${suite}.log"
+    rc=0
+    wait "${pids[$i]}" || rc=$?
+    echo "===== [UT framework] ${suite} (rc=${rc}) ====="
+    cat "${log_file}"
+    if [ "${rc}" -ne 0 ]; then
+      echo "ERROR: framework UT suite ${suite} failed with exit code ${rc}."
+      failed=1
+    fi
+  done
+
+  if [ "${failed}" -ne 0 ]; then
+    return 1
+  fi
+  echo "$(date '+%F %T') framework UT suites all passed!"
+}
+
+run_st_framework_parallel() {
+  echo "$(date '+%F %T') build and run framework ST suites in parallel"
+  cd "${BUILD_PATH}" || return 1
+
+  CMAKE_ARGS="-D CMAKE_C_COMPILER=${C_COMPILER} \
+              -D CMAKE_CXX_COMPILER=${CXX_COMPILER} \
+              -D ASCEND_3RD_LIB_PATH=${ASCEND_3RD_LIB_PATH} \
+              -D CANN_3RD_LIB_PATH=${ASCEND_3RD_LIB_PATH} \
+              -D ASCEND_INSTALL_PATH=${ASCEND_INSTALL_PATH} \
+              -D CMAKE_INSTALL_PREFIX=${OUTPUT_PATH} \
+              -D ASCEND_INSTALL_LIB_PATH=${ASCEND_INSTALL_LIB_PATH} \
+              -D ENABLE_OPEN_SRC=True \
+              -D ENABLE_SYMENGINE=True \
+              -D BUILD_METADEF=ON \
+              -D RUN_TEST=1 \
+              -D RUN_ATT_TEST=1 \
+              -D ENABLE_PKG=${ENABLE_PKG} \
+              -D ENABLE_TEST=True \
+              -D ENABLE_GE_ST=on \
+              -D ENABLE_LLT_PKG=ON \
+              ${AUTOFUSE_NON_MLIR_CMAKE_ARGS}"
+  cmake $CMAKE_ARGS .. || return 1
+
+  make_targets_parallel "" att_st test_common_st optimize_st pyautofuse
+  if [ $? -ne 0 ]; then
+    echo "execute command: make framework ST targets failed."
+    return 1
+  fi
+  echo "$(date '+%F %T') build framework ST targets success!"
+
+  local suites=(att_st test_common_st optimize_st py_module_st)
+  local pids=()
+  local suite log_file rc failed=0
+  rm -f "${BUILD_PATH}"/st_framework_*.log
+
+  (
+    ctest --output-on-failure -j"${THREAD_NUM}" -L st -L att_st \
+      --test-dir "${AUTOFUSE_BUILD_PATH}/tests" --no-tests=error \
+      -O "${BUILD_PATH}/att_st.log"
+  ) >"${BUILD_PATH}/st_framework_att_st.log" 2>&1 &
+  pids+=($!)
+
+  (
+    ctest --output-on-failure -j"${THREAD_NUM}" -L st -L test_common_st \
+      --test-dir "${AUTOFUSE_BUILD_PATH}/tests" --no-tests=error \
+      -O "${BUILD_PATH}/test_common_st.log"
+  ) >"${BUILD_PATH}/st_framework_test_common_st.log" 2>&1 &
+  pids+=($!)
+
+  (
+    ctest --output-on-failure -j"${THREAD_NUM}" -L st -L optimize_st \
+      --test-dir "${AUTOFUSE_BUILD_PATH}/tests" --no-tests=error \
+      -O "${BUILD_PATH}/optimize_st.log"
+  ) >"${BUILD_PATH}/st_framework_optimize_st.log" 2>&1 &
+  pids+=($!)
+
+  (
+    run_py_module_test "${AUTOFUSE_PATH}/tests/st/python/"
+  ) >"${BUILD_PATH}/st_framework_py_module_st.log" 2>&1 &
+  pids+=($!)
+
+  local i
+  for i in "${!suites[@]}"; do
+    suite="${suites[$i]}"
+    log_file="${BUILD_PATH}/st_framework_${suite}.log"
+    rc=0
+    wait "${pids[$i]}" || rc=$?
+    echo "===== [ST framework] ${suite} (rc=${rc}) ====="
+    cat "${log_file}"
+    if [ "${rc}" -ne 0 ]; then
+      echo "ERROR: framework ST suite ${suite} failed with exit code ${rc}."
+      failed=1
+    fi
+  done
+
+  if [ "${failed}" -ne 0 ]; then
+    return 1
+  fi
+  echo "$(date '+%F %T') framework ST suites all passed!"
+}
+
 build_ut() {
   echo "build_ut start, mode = ${MODEL_NAME}."
   case ${MODEL_NAME} in
@@ -1394,11 +1631,7 @@ build_ut() {
       build_test_ascendc_api_test || { echo "failed to build and run ascendc_api ."; exit 1; }
       ;;
     "framework")
-      build_ut_att || { echo "failed to build and run att ut."; exit 1; }
-      build_ut_optimize || { echo "failed to build and run optimize ut."; exit 1; }
-      build_ut_common || { echo "test ut common failed."; exit 1; }
-      build_test || { echo "test build failed."; exit 1; }
-      py_module_ut || { echo "run py module ut failed."; exit 1; }
+      run_ut_framework_parallel || { echo "failed to build and run framework ut."; exit 1; }
       # MLIR 已拆至独立套件(--module=autofuse_mlir / -m mlir)
       ;;
     "all")
@@ -1463,10 +1696,7 @@ build_st() {
       build_kernel_tool || { echo "test kernel tool failed."; exit 1; }
       ;;
     "framework")
-      build_st_att || { echo "failed to build and run att st."; exit 1; }
-      build_st_common || { echo "run common st failed."; exit 1; }
-      build_st_optimize || { echo "run optimize st failed."; exit 1; }
-      py_module_st || { echo "run py module st failed."; exit 1; }
+      run_st_framework_parallel || { echo "failed to build and run framework st."; exit 1; }
       # MLIR 已拆至独立套件(--module=autofuse_mlir / -m mlir)
       ;;
     "all")

@@ -86,7 +86,7 @@ class ApiCall {
     (void)node;
     return af::SUCCESS;
   }
-  // 调用执行时是否原地改写输入张量（如 ReduceInit 改写 Reduce 的 source buffer）。
+  // 调用执行时是否会原地覆盖输入的有效数据（如 Reduce 通过 isReuseSource 复用输入 buffer）。
   virtual bool MutatesInputInPlace() const {
     return false;
   }

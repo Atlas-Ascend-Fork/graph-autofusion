@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "ascir_ops.h"
+#include "common_utils.h"
 #include "common/ub_expr/asc_graph_ub_expr_builder.h"
 #include "indirect_load_utils.h"
 #include "common/ub_expr/ub_expr_utils.h"
@@ -241,6 +242,29 @@ TEST(AscGraphUbExprBuilderTest, BuildKeepsQueueContainerExprAsSingleBufferSlot) 
   auto min_expr = ReplaceContainers(context);
   EXPECT_TRUE(min_expr.GetConstValue(ub_usage)) << min_expr.Str().get();
   EXPECT_EQ(ub_usage, 64);
+}
+
+TEST(AscGraphUbExprBuilderTest, AdaptiveQueueBuffersChangeOnlyDoubleBufferedQueueTotals) {
+  af::AscGraph graph("adaptive_queue");
+  const auto &axis = graph.CreateAxis("s0", af::Symbol(16));
+  for (int64_t id = 0; id < 3; ++id) {
+    auto node = BuildLoadNode(graph, "load" + std::to_string(id));
+    ASSERT_NE(node, nullptr);
+    SetUbQueueOutputAttr(
+        node->outputs[0].attr,
+        {ge::DT_FLOAT16, {axis.size}, {axis.id}, {af::Symbol(1)}, af::Position::kPositionVecIn, id, id == 0 ? 1 : 2});
+  }
+  ascir::UbExprContext fixed;
+  ASSERT_EQ(ascir::AscGraphUbExprBuilder().Build(graph, fixed), af::SUCCESS);
+  ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(graph, true), af::SUCCESS);
+  ascir::UbExprContext adaptive;
+  ASSERT_EQ(ascir::AscGraphUbExprBuilder().Build(graph, adaptive), af::SUCCESS);
+  const auto slots = af::Symbol(ascgen_utils::kQueueBufferNum);
+  EXPECT_EQ(adaptive.var_min_values.at(slots), af::Symbol(1));
+  EXPECT_EQ(adaptive.container_expr, fixed.container_expr);
+  const auto total = ReplaceContainers(adaptive);
+  EXPECT_EQ(total.Replace({{slots, af::Symbol(2)}}).Simplify(), ReplaceContainers(fixed));
+  EXPECT_EQ(total.Replace({{slots, af::Symbol(1)}}).Simplify(), af::Symbol(96));
 }
 
 TEST(AscGraphUbExprBuilderTest, BuildKeepsUserDefinedContainerNames) {

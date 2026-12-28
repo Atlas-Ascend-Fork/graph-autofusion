@@ -1279,7 +1279,7 @@ TEST_F(RegReduceApicallTest, RegReduceApicallTest_ParseAttr) {
   EXPECT_EQ(call.CallParseAttr(node_max), af::SUCCESS);
 }
 
-TEST_F(RegReduceApicallTest, ParseAttrMarksInputMutationFromReduceInitAndSourceReuse) {
+TEST_F(RegReduceApicallTest, ParseAttrMarksInputMutationOnlyForSourceReuse) {
   af::Expression One = af::Symbol(1);
   af::Expression Zero = af::Symbol(0);
   auto build_and_check = [&](bool is_ar, bool exclusive_source) -> bool {
@@ -1301,11 +1301,12 @@ TEST_F(RegReduceApicallTest, ParseAttrMarksInputMutationFromReduceInitAndSourceR
     EXPECT_EQ(call.CallParseAttr(sum_node), af::SUCCESS);
     return call.MutatesInputInPlace();
   };
-  // AR 归约的 ReduceInit 会原地改写输入 source。
-  EXPECT_TRUE(build_and_check(true, false));
-  // is_reuse_source 为 true 时允许复用输入 buffer。
+  // AR 的 ReduceInit 只写 padding，不复用 source 时不覆盖有效数据。
+  EXPECT_FALSE(build_and_check(true, false));
+  // 独占 source 时 is_reuse_source=true，Reduce 会原地复用输入 buffer。
+  EXPECT_TRUE(build_and_check(true, true));
   EXPECT_TRUE(build_and_check(false, true));
-  // RA 且不复用 source 时不改写输入 buffer。
+  // RA 且不复用 source 时不改写输入有效数据。
   EXPECT_FALSE(build_and_check(false, false));
 }
 

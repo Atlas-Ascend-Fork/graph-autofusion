@@ -818,14 +818,7 @@ def static_shape_compile(
     if is_cross_compile_flag:
         host_so = get_native_host_so_path(host_build_dir, kernel_name)
     if not trial_compile:
-        pgo_config_path = os.path.join(
-            get_pgo_dir(temp_dir), f"{graph_name}_config.txt"
-        )
-        if os.path.isfile(pgo_config_path):
-            from .compile_adapter import pgo_read_config
-
-            if not pgo_read_config(pgo_config_path):
-                pgo_config_path = ""
+        pgo_config_path = _get_static_pgo_config_path(temp_dir, graph_name)
 
     import ctypes
 
@@ -1039,6 +1032,16 @@ def get_cv_ub_fusion_stage_size_name(kernel_name, temp_dir, graph_name, host_so)
     return stage_size_name
 
 
+def _get_static_pgo_config_path(temp_dir, graph_name):
+    config_path = os.path.join(get_pgo_dir(temp_dir), f"{graph_name}_config.txt")
+    if os.path.isfile(config_path):
+        from .compile_adapter import pgo_read_config
+
+        if pgo_read_config(config_path):
+            return config_path
+    return ""
+
+
 def static_shape_cv_common_compile(
     kernel_name,
     temp_dir,
@@ -1048,9 +1051,10 @@ def static_shape_cv_common_compile(
     cube_tiling_key=0,
 ):
     host_build_dir = os.path.join(temp_dir, "host", "cv_common")
-    lib, pgo_config_path = _compile_and_load_cv_host_so(
+    lib, _ = _compile_and_load_cv_host_so(
         kernel_name, graph_name, host_build_dir, temp_dir, cross_info=cross_info
     )
+    pgo_config_path = _get_static_pgo_config_path(temp_dir, graph_name)
     vec_block_dim = -1
     wss = -1
     is_aiv_only = False
@@ -1061,25 +1065,29 @@ def static_shape_cv_common_compile(
         # 创建变量接收返回值
         workspace_size = ctypes.c_uint64()
         block_dim = ctypes.c_uint32()
+        aiv_num = get_static_compile_vector_core_num(vector_core_num)
         ret = lib.GenTilingDataValueBlockDimAndWss(
             ctypes.c_char_p(pgo_config_path.encode("utf-8")),
-            ctypes.c_uint32(get_static_compile_vector_core_num(vector_core_num)),
+            ctypes.c_uint32(aiv_num),
             ctypes.c_uint32(int(get_soc_spec("ub_size"))),
             ctypes.byref(workspace_size),
             ctypes.byref(block_dim),
         )
 
-        if ret != -1:
-            vec_block_dim = block_dim.value
-            wss = workspace_size.value
-            lib.IsCVSafetyAivOnly.argtypes = [ctypes.c_int64]
-            lib.IsCVSafetyAivOnly.restype = ctypes.c_bool
-            is_aiv_only = bool(lib.IsCVSafetyAivOnly(ctypes.c_int64(cube_tiling_key)))
-            lib.IsCVSafetyBlockIdxScheduled.argtypes = [ctypes.c_int64]
-            lib.IsCVSafetyBlockIdxScheduled.restype = ctypes.c_bool
-            use_launch_aic_num = bool(
-                lib.IsCVSafetyBlockIdxScheduled(ctypes.c_int64(cube_tiling_key))
-            )
+        if ret != 0:
+            raise RuntimeError("CV Common tiling query failed")
+        if not 0 < block_dim.value <= aiv_num:
+            raise RuntimeError("CV Common tiling returned an invalid block count")
+        vec_block_dim = block_dim.value
+        wss = workspace_size.value
+        lib.IsCVSafetyAivOnly.argtypes = [ctypes.c_int64]
+        lib.IsCVSafetyAivOnly.restype = ctypes.c_bool
+        is_aiv_only = bool(lib.IsCVSafetyAivOnly(ctypes.c_int64(cube_tiling_key)))
+        lib.IsCVSafetyBlockIdxScheduled.argtypes = [ctypes.c_int64]
+        lib.IsCVSafetyBlockIdxScheduled.restype = ctypes.c_bool
+        use_launch_aic_num = bool(
+            lib.IsCVSafetyBlockIdxScheduled(ctypes.c_int64(cube_tiling_key))
+        )
     return vec_block_dim, wss, is_aiv_only, use_launch_aic_num
 
 
@@ -2333,14 +2341,16 @@ def _apply_safety_fusion(ctx):
         str(vec_block_dim),
         str(wss),
     )
-    for name, value in [
-        ("CV_AIC_NUM", cv_aic_num),
-        ("CV_AIV_NUM", vec_block_dim),
-        ("CV_VEC_WSS", wss),
-    ]:
-        if value >= 0:
-            tiling_info.file_content += f"\n#define {name} {value}\n"
-    return f"#define CUBE_BLOCK_DIM {new_block_dim}\n"
+    if cv_aic_num >= 0:
+        tiling_info.file_content += f"\n#define CV_AIC_NUM {cv_aic_num}\n"
+    vector_macros = ""
+    if vec_block_dim >= 0:
+        vector_macros += f"#define CV_AIV_NUM {vec_block_dim}\n"
+    if wss >= 0:
+        vector_macros += f"#define CV_VEC_WSS {wss}ULL\n"
+    if vector_macros:
+        tiling_info.file_content += "\n" + vector_macros
+    return f"#define CUBE_BLOCK_DIM {new_block_dim}\n" + vector_macros
 
 
 def _apply_ub_fusion(tiling_info, tiling_key, cube_block_dim):

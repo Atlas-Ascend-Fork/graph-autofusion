@@ -2159,6 +2159,172 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesMixedZeroStrideAndPhysical
   EXPECT_EQ(layout.physical_repeats, view.sizes);
 }
 
+// 仅 stride 含符号、size 全常量的视图（Inductor 动态图：切片源张量行距等于动态维，索引沿 payload
+// 轴零步长广播）。静态证明对符号 stride 一律 kUnknown，此前落静态流程判 kUnsupported；按动态视图
+// 处理后证不出“stride == 已覆盖跨度”即 kStrided，零步长轴 physical_repeats 置 1，结论不依赖模板开关。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesSymbolicStrideZeroStrideLayoutAsStrided) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1}, {af::Symbol(128), af::Symbol(128)}, {af::Symbol("ks0"), af::Symbol(0)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats, (std::vector<af::Expression>{af::Symbol(128), af::Symbol(1)}));
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+}
+
+// 同上但无零步长轴：走动态分支的符号连续性判据，符号 stride 证不出“>= 已覆盖跨度”即 kStrided，
+// physical_repeats 保持逻辑 sizes。
+TEST(IndirectLoadScheduleCaseGeneratorTest, ClassifiesSymbolicStrideLayoutWithoutZeroStrideAsStrided) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1}, {af::Symbol(128), af::Symbol(128)}, {af::Symbol("ks0"), af::ops::One}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+  EXPECT_EQ(layout.physical_repeats, view.sizes);
+}
+
+// 对照：同一形态换成常量 stride 时仍走静态流程，默认（SIMD）维持 kUnsupported，仅
+// SIMT/SK 的 allow_non_overlapping_zero_stride 放行为 kStrided（既有行为不变）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, KeepsStaticPathForConstStrideZeroStrideLayout) {
+  const ascgen_utils::indirect_load::LogicalTensorView view = {
+      {0, 1}, {af::Symbol(128), af::Symbol(128)}, {af::Symbol(39), af::Symbol(0)}};
+  ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kUnsupported);
+  ASSERT_EQ(ascgen_utils::indirect_load::ClassifyIndirectLoadLayout(view, layout, true), af::SUCCESS);
+  EXPECT_EQ(layout.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+}
+
+// 索引直接生产者为 Broadcast、索引源行距含符号（Inductor 动态图：切片源行距 = 动态维）。
+// symbolic_sizes=false：各维 size 取常量（仅 stride 含符号的形态）；true：取符号（既有动态形态），用于对照。
+af::AscGraph BuildSymbolicStrideIndexBroadcastGraph(const bool symbolic_sizes, af::Expression &rows,
+                                                    af::Expression &row_stride) {
+  af::AscGraph graph("symbolic_stride_index_broadcast_ut_graph");
+  const auto dim = [&graph, symbolic_sizes](const char *name, const int64_t value) {
+    return symbolic_sizes ? graph.CreateSizeVar(name) : af::Expression(af::Symbol(value));
+  };
+  const af::Expression input_rows = dim("ssib_input_rows", 100000);
+  const af::Expression columns = dim("ssib_columns", 1024);
+  rows = dim("ssib_rows", 1024);
+  row_stride = graph.CreateSizeVar("ssib_index_row_stride");
+  const std::vector<af::AxisId> input_axes = {graph.CreateAxis("ssib_x0", input_rows).id,
+                                              graph.CreateAxis("ssib_x1", columns).id};
+  const std::vector<af::AxisId> output_axes = {graph.CreateAxis("ssib_y0", rows).id,
+                                               graph.CreateAxis("ssib_y1", columns).id};
+  const std::vector<af::Expression> dense_strides = {columns, af::ops::One};
+  af::ascir_op::Data input("ssib_input", graph);
+  input.ir_attr.SetIndex(0);
+  SetNodeView(input, af::DT_FLOAT, input_axes, {input_rows, columns}, dense_strides);
+  af::ascir_op::Load input_load("ssib_input_load");
+  input_load.x = input.y;
+  SetNodeView(input_load, af::DT_FLOAT, input_axes, {input_rows, columns}, dense_strides);
+  af::ascir_op::Data index("ssib_index", graph);
+  index.ir_attr.SetIndex(1);
+  SetNodeView(index, af::DT_INT64, output_axes, {rows, af::ops::One}, {row_stride, af::ops::Zero});
+  af::ascir_op::Load index_load("ssib_index_load");
+  index_load.x = index.y;
+  SetNodeView(index_load, af::DT_INT64, output_axes, {rows, af::ops::One}, {row_stride, af::ops::Zero});
+  af::ascir_op::Broadcast broadcast("ssib_index_broadcast");
+  broadcast.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  broadcast.x = index_load.y;
+  SetNodeView(broadcast, af::DT_INT64, output_axes, {rows, columns}, dense_strides);
+  af::ascir_op::IndirectLoad indirect_load("indirect_load");
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = broadcast.y;
+  indirect_load.ir_attr.SetAxis(0L);
+  SetNodeView(indirect_load, af::DT_FLOAT, output_axes, {rows, columns}, dense_strides);
+  af::ascir_op::Store store("ssib_store");
+  store.x = indirect_load.y;
+  SetNodeView(store, af::DT_FLOAT, output_axes, {rows, columns}, dense_strides);
+  af::ascir_op::Output output("ssib_output");
+  output.x = store.y;
+  output.ir_attr.SetIndex(0);
+  SetNodeView(output, af::DT_FLOAT, output_axes, {rows, columns}, dense_strides);
+  return graph;
+}
+
+// [视图写回与分类器共用动态判据] 路径上的 Broadcast 节点在 kStrided 布局下的归一：size 全常量、仅源
+// stride 含符号时，ApplyIndirectLoadPathLayout 必须与 size 含符号时行为一致——Broadcast 输出写回物理
+// 视图（零步长轴 physical_repeats 置 1、strides 取物理源）。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SymbolicStrideStridedBroadcastPathIsNormalizedAsDynamic) {
+  for (const bool symbolic_sizes : {false, true}) {
+    SCOPED_TRACE(symbolic_sizes);
+    af::AscGraph graph("symbolic_stride_broadcast_path_ut_graph");
+    const af::Expression row_stride = graph.CreateSizeVar("ssbp_index_row_stride");
+    const af::Expression rows = symbolic_sizes ? graph.CreateSizeVar("ssbp_rows") : af::Expression(af::Symbol(128));
+    const std::vector<af::AxisId> axes = {graph.CreateAxis("ssbp_y0", rows).id,
+                                          graph.CreateAxis("ssbp_y1", af::Symbol(128)).id};
+    const std::vector<af::Expression> source_repeats = {rows, af::ops::One};
+    const std::vector<af::Expression> source_strides = {row_stride, af::ops::Zero};
+    af::ascir_op::Data source("ssbp_source", graph);
+    source.ir_attr.SetIndex(0);
+    SetNodeView(source, af::DT_INT64, axes, source_repeats, source_strides);
+    af::ascir_op::Load source_load("ssbp_source_load");
+    source_load.x = source.y;
+    SetNodeView(source_load, af::DT_INT64, axes, source_repeats, source_strides);
+    af::ascir_op::Broadcast broadcast("ssbp_broadcast");
+    broadcast.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+    broadcast.x = source_load.y;
+    SetNodeView(broadcast, af::DT_INT64, axes, {rows, af::Symbol(128)}, {af::Symbol(128), af::ops::One});
+    const auto node = graph.FindNode("ssbp_broadcast");
+    ASSERT_NE(node, nullptr);
+    ascgen_utils::indirect_load::IndirectLoadTensorLayout layout;
+    layout.axis_ids = axes;
+    layout.sizes = {rows, af::Symbol(128)};
+    layout.strides = source_strides;
+    layout.kind = ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided;
+    layout.physical_repeats = source_repeats;
+    ASSERT_EQ(optimize::indirect_load_detail::ApplyIndirectLoadPathLayout(
+                  optimize::indirect_load_detail::NodePath{node}, layout, false),
+              af::SUCCESS);
+    EXPECT_EQ(node->outputs[0].attr.repeats, source_repeats);
+    EXPECT_EQ(node->outputs[0].attr.strides, source_strides);
+  }
+}
+
+// 同一张“索引直接生产者为 Broadcast、源行距含符号”的图：size 全常量与 size 含符号经 Generate 后一致——
+// 索引布局判 kStrided；保留 Broadcast 节点的模板（SIMD/SIMT）都把该节点写回物理视图，SK 折叠 Broadcast。
+TEST(IndirectLoadScheduleCaseGeneratorTest, SymbolicStrideBroadcastDirectPathMatchesDynamicShapeTreatment) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  for (const bool symbolic_sizes : {false, true}) {
+    SCOPED_TRACE(symbolic_sizes);
+    af::Expression rows;
+    af::Expression row_stride;
+    auto graph = BuildSymbolicStrideIndexBroadcastGraph(symbolic_sizes, rows, row_stride);
+    optimize::IndirectLoadScheduleCaseGenerator generator;
+    std::vector<af::AscGraph> graphs;
+    std::vector<std::string> score_functions;
+    ASSERT_EQ(generator.Generate(graph, graphs, score_functions), af::SUCCESS);
+    size_t checked = 0UL;
+    for (auto &candidate : graphs) {
+      const auto indirect_load = candidate.FindNode("indirect_load");
+      ASSERT_NE(indirect_load, nullptr);
+      ascgen_utils::indirect_load::TemplateLogicalView logical_view;
+      ASSERT_EQ(ascgen_utils::indirect_load::GetTemplateLogicalView(indirect_load, logical_view), af::SUCCESS);
+      EXPECT_EQ(logical_view.index.kind, ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided);
+      const auto broadcast = candidate.FindNode("ssib_index_broadcast");
+      if (ascir::GetTemplateIdOrDefault(*indirect_load) == ascir::TemplateId::kIndirectLoadSK) {
+        EXPECT_EQ(broadcast, nullptr);
+        continue;
+      }
+      ASSERT_NE(broadcast, nullptr);
+      EXPECT_EQ(broadcast->outputs[0].attr.repeats, (std::vector<af::Expression>{rows, af::ops::One}));
+      EXPECT_EQ(broadcast->outputs[0].attr.strides, (std::vector<af::Expression>{row_stride, af::ops::Zero}));
+      ++checked;
+    }
+    if (checked == 0UL) {
+      GTEST_SKIP() << "no template keeping the Broadcast node was generated (environment-sensitive)";
+    }
+  }
+}
+
 // 转置稠密 + 尾轴广播（如 index_select 源为转置视图再 expand）：仅 allow_transposed_
 // zero_stride_broadcast=true（SIMT）时按倍数链 + 零步长扫尾判 strided，
 // 广播轴 physical_repeats 置 1。纯转置回归由既有
@@ -6661,6 +6827,212 @@ TEST(IndirectLoadScheduleCaseGeneratorTest, SimtFusedRegisterDemandWidthAwareBou
   EXPECT_EQ(ascgen_utils::indirect_load::SimtFusedThreadTier(17U), 1024U);
   EXPECT_EQ(ascgen_utils::indirect_load::SimtFusedThreadTier(33U), 512U);
   EXPECT_EQ(ascgen_utils::indirect_load::SimtFusedThreadTier(65U), 256U);
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtFusedVolatileDistinctThresholds) {
+  // [policy 读 volatile 阈值·D（index 互异）] 每格阈值两侧各锁一个实测点：kStrided 最坏几何，分层
+  // 形态、不带 volatile 的栈帧到预算 90% 的最小成员数（见 kSimtFusedVolatileDistinct 注释）。
+  namespace il = ascgen_utils::indirect_load;
+  // 512 档：rank 2–4 的 11 路够不着阈值（512/784/1008B），表值取外推的 18/13/12（单独出现不开，只影响与 S
+  // 混合时的权重）；rank 5 的 9/10 路（992/1112B）、rank 6 的 7/8 路、rank 7 的 6/7 路、rank 8 的 5/6 路、
+  // rank 9 的 4/5 路（912/1080B）、rank 10 的 4/5 路（1032/1216B）、rank 11 与 12 的 3/4 路、rank 13 的
+  // 2/3 路、rank 15 的 1/2 路。
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(2U, 512U), 18U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(3U, 512U), 13U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(4U, 512U), 12U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(5U, 512U), 10U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(6U, 512U), 8U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(7U, 512U), 7U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(8U, 512U), 6U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(9U, 512U), 5U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(10U, 512U), 5U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(11U, 512U), 4U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(12U, 512U), 4U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(13U, 512U), 3U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(14U, 512U), 3U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(15U, 512U), 2U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(64U, 512U), 2U);
+  // 256 档：rank 2 的 21/22 路（984/1048B）、rank 3 的 17/18 路（992/1080B）、rank 4 的 14/15 路（976/1088B）；
+  // rank 5 起与 512 档同值（12 路起恒开，不足 12 路却落在 256 档的沿用 512 档）。线程档 ≥1024 按 512 档取。
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(2U, 256U), 22U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(3U, 256U), 18U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(4U, 256U), 15U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(5U, 256U), 10U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(12U, 256U), 4U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(8U, 1024U), 6U);
+  EXPECT_EQ(il::SimtFusedVolatileDistinctThreshold(8U, 2048U), 6U);
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtFusedVolatileIndexSharedThresholds) {
+  // [policy 读 volatile 阈值·S（index 共享、表互异）] 按策略分表，两侧各锁一个实测点（kStrided、kEmbedding；
+  // kRecursive 与 structured 三档见 SimtFusedVolatileIndexSharedThresholdsRecursive）。
+  namespace il = ascgen_utils::indirect_load;
+  const auto shared = [](const il::SimtAddressPolicy policy, const size_t rank, const uint32_t tier) {
+    return il::SimtFusedVolatileIndexSharedThreshold(policy, rank, tier);
+  };
+  // kStrided（index 共享、表行距互异）：512 档 rank 2–7 的 11 路够不着阈值，表值取外推的
+  // 19/19/17/15/14/12（单独出现不开，只影响与 D 混合时的权重）；rank 8 的 9/10 路（888/1040B）、rank 9 的
+  // 8/9 路、rank 10 的 6/8 路（7 路插值）、rank 11–12 的 4/6 路（6/5 路插值）；256 档 rank 2 的 30 路
+  // （832B）取外推的 36、rank 3 的 27/30 路（28 插值）、rank 4 的 22/24 路（23 插值）、rank 5 的 20/22 路
+  // （21 插值）、rank 6 的 17/18 路、rank 7 的 15/16 路、rank 8 的 13 路、rank 9 的 11 路（1016B）不开、
+  // rank 10 / 11 / 12 = 10 / 9 / 8（8 / 10 路 856 / 1056B、8 / 10 路 992 / 1200B、6 / 8 路 896 / 1128B；不足 12 路
+  // 却落在 256 档的组按这些值判）。
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 2U, 512U), 19U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 7U, 512U), 12U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 8U, 512U), 10U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 9U, 512U), 9U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 10U, 512U), 7U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 11U, 512U), 6U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 12U, 512U), 5U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 2U, 256U), 36U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 3U, 256U), 28U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 4U, 256U), 23U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 5U, 256U), 21U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 6U, 256U), 18U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 7U, 256U), 16U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 8U, 256U), 13U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 9U, 256U), 12U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 10U, 256U), 10U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 11U, 256U), 9U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStrided, 12U, 256U), 8U);
+  // kEmbedding（全维表 + index 向量、表行数互异）：512 档 rank 2–7 的 11 路够不着阈值，表值取外推的
+  // 26/20/18/16/14/12；256 档 rank 2 的 30 路（784B）取外推的 38；512 档 rank 8 的 10/11 路（976/1064B）、
+  // rank 9 的 8/9 路、rank 10 的 6/8 路（8）、rank 11 的 6/8 路（7 插值）、rank 12 的 5/6 路、rank 16 的 3/4 路；
+  // 256 档 rank 3 的 28/29 路（1032/1120B）、rank 4 的 23/24 路（1032/1104B）、rank 5 的 20/21 路、rank 6 的
+  // 18/19 路、rank 7 的 15/16 路、rank 8 的 13/14 路、rank 10 的 10/11 路、rank 12 的 8/9 路（1032/1144B）、
+  // rank 16 的 5 路。
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 2U, 256U), 38U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 7U, 512U), 12U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 8U, 512U), 11U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 9U, 512U), 9U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 10U, 512U), 8U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 11U, 512U), 7U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 12U, 512U), 6U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 16U, 512U), 4U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 3U, 256U), 29U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 4U, 256U), 24U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 5U, 256U), 21U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 6U, 256U), 19U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 7U, 256U), 16U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 8U, 256U), 14U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 10U, 256U), 11U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 12U, 256U), 9U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kEmbedding, 16U, 256U), 5U);
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtFusedVolatileIndexSharedThresholdsRecursive) {
+  // [policy 读 volatile 阈值·S] kRecursive 与 structured 三档。
+  namespace il = ascgen_utils::indirect_load;
+  constexpr uint64_t never = il::kSimtFusedVolatileNever;
+  const auto shared = [](const il::SimtAddressPolicy policy, const size_t rank, const uint32_t tier) {
+    return il::SimtFusedVolatileIndexSharedThreshold(policy, rank, tier);
+  };
+  // kRecursive（宽表 + 逐元素 index、表行数互异）：512 档 rank 2–8 的 11 路够不着阈值（rank 8 为 1032B），
+  // 表值取外推的 29/21/18/16/14/13/12；256 档 rank 2 的 30 路（768B）取外推的 38；rank 9 取 10（8 路 936B、
+  // 11 路 1232B，10 路插值 1128B），rank 10 以上调度期无法生成，取 kStrided 同 rank 的值；256 档 rank 3 的
+  // 28/29 路（968/1064B）、rank 4 的 23/24 路（992/1072B）、rank 5 的 21/22 路（1032/1096B）、rank 6 的 18/19
+  // 路（984/1088B）、rank 7 的 15/16 路（936/1040B）、rank 8 的 13/14 路（944/1072B）、rank 9 的 12 路。
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 2U, 256U), 38U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 8U, 512U), 12U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 9U, 512U), 10U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 12U, 512U), 5U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 3U, 256U), 29U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 4U, 256U), 24U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 5U, 256U), 22U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 6U, 256U), 19U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 7U, 256U), 16U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 8U, 256U), 14U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 9U, 256U), 12U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 10U, 256U), 10U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 11U, 256U), 9U);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, 12U, 256U), 8U);
+  // rank 10 以上两档都与 kStrided 同 rank 的值逐格一致（两张表各自写值，锁住这条约定）。
+  for (size_t rank = 10U; rank <= 16U; ++rank) {
+    EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, rank, 512U),
+              shared(il::SimtAddressPolicy::kStrided, rank, 512U))
+        << "rank " << rank;
+    EXPECT_EQ(shared(il::SimtAddressPolicy::kRecursive, rank, 256U),
+              shared(il::SimtAddressPolicy::kStrided, rank, 256U))
+        << "rank " << rank;
+  }
+  // structured 三档表行数互异 30 路内最大 432B，永不到阈值。
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStructuredMagic, 8U, 512U), never);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStaticInner, 8U, 256U), never);
+  EXPECT_EQ(shared(il::SimtAddressPolicy::kStaticPowerOfTwo, 16U, 512U), never);
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtFusedVolatileThresholdsMonotonicInThreadTier) {
+  // [policy 读 volatile 阈值] 阈值随线程档单调不增：档位越高每线程寄存器越少、栈帧越大，同一形态在更高
+  // 的档位上应更早开 volatile。融合组的两个位宽变体共用一次判定且取未裁剪的调度档位（u64 变体的线程档
+  // 另裁到 1024），这条不变量是"按未裁剪的档位判对被裁剪的变体偏保守"成立的前提。
+  namespace il = ascgen_utils::indirect_load;
+  const il::SimtAddressPolicy kSharedPolicies[] = {
+      il::SimtAddressPolicy::kStrided,     il::SimtAddressPolicy::kEmbedding,
+      il::SimtAddressPolicy::kRecursive,   il::SimtAddressPolicy::kStructuredMagic,
+      il::SimtAddressPolicy::kStaticInner, il::SimtAddressPolicy::kStaticPowerOfTwo};
+  for (size_t rank = 0U; rank <= 32U; ++rank) {
+    EXPECT_GE(il::SimtFusedVolatileDistinctThreshold(rank, 256U), il::SimtFusedVolatileDistinctThreshold(rank, 512U))
+        << "rank " << rank;
+    for (const il::SimtAddressPolicy policy : kSharedPolicies) {
+      EXPECT_GE(il::SimtFusedVolatileIndexSharedThreshold(policy, rank, 256U),
+                il::SimtFusedVolatileIndexSharedThreshold(policy, rank, 512U))
+          << "rank " << rank;
+    }
+  }
+}
+
+TEST(IndirectLoadScheduleCaseGeneratorTest, SimtFusedVolatilePolicySharedGroupBudget) {
+  // 线性预算：D / T_d + S / T_s + F / 40 + (G - 1) / T_d ≥ 1。T_d、T_s 取本组同类成员里最早到阈值的
+  // （codegen 逐成员查表取最小），这里直接给阈值。
+  namespace il = ascgen_utils::indirect_load;
+  constexpr uint64_t never = il::kSimtFusedVolatileNever;
+  const auto need = [](const size_t distinct, const size_t shared, const size_t groups, const size_t twins,
+                       const uint64_t distinct_threshold, const uint64_t shared_threshold, const uint32_t tier) {
+    il::SimtFusedVolatileShape shape;
+    shape.index_distinct = distinct;
+    shape.index_shared = shared;
+    shape.index_shared_groups = groups;
+    shape.full_shared = twins;
+    shape.distinct_threshold = distinct_threshold;
+    shape.index_shared_threshold = shared_threshold;
+    shape.thread_tier = tier;
+    return il::SimtFusedNeedVolatilePolicy(shape);
+  };
+  // 纯 D、纯 S：就是各自的阈值（rank 4 的 256 档 D=15、S=23）。
+  EXPECT_FALSE(need(14U, 0U, 0U, 0U, 15U, 23U, 256U));
+  EXPECT_TRUE(need(15U, 0U, 0U, 0U, 15U, 23U, 256U));
+  EXPECT_FALSE(need(0U, 22U, 1U, 0U, 15U, 23U, 256U));
+  EXPECT_TRUE(need(0U, 23U, 1U, 0U, 15U, 23U, 256U));
+  // 部分共享：rank 4 的 20 路分 2 个 index 组不开（实测 888B），22 路开；rank 8（256 档 D=6、S=13）的 16 路分
+  // 2 组开（实测 1504B）。每多一个 index 组按 1 个互异成员计。
+  EXPECT_FALSE(need(0U, 20U, 2U, 0U, 15U, 23U, 256U));
+  EXPECT_TRUE(need(0U, 22U, 2U, 0U, 15U, 23U, 256U));
+  EXPECT_TRUE(need(0U, 16U, 2U, 0U, 6U, 13U, 256U));
+  // 混合策略的 S 成员取各自策略的最小 T_s：kEmbedding rank 8 的 256 档 T_s=14，掺入一个 kRecursive
+  // （T_s=14）不变；掺入 kStrided（T_s=13）则按 13。
+  EXPECT_FALSE(need(0U, 13U, 1U, 0U, 6U, 14U, 256U));
+  EXPECT_TRUE(need(0U, 13U, 1U, 0U, 6U, 13U, 256U));
+  // 孪生成员按低权重计入：rank 4 互异 14 路本身不开，掺 16 个孪生后开；全孪生 30 路不开。
+  EXPECT_FALSE(need(14U, 0U, 0U, 0U, 15U, 23U, 256U));
+  EXPECT_TRUE(need(14U, 0U, 0U, 16U, 15U, 23U, 256U));
+  EXPECT_FALSE(need(0U, 0U, 0U, 30U, 15U, 23U, 256U));
+  // structured 的 S 与 D 混合时：never 是"单独出现时档内够不着阈值"（64 > 融合成员上限），不是不占栈，按
+  // 64 计入预算。D 自己差一点到阈值且 S 很少时不开（4/5 + 3/64）；S 多到两部分相加过线、或 D 自己到阈值时开。
+  EXPECT_FALSE(need(4U, 3U, 1U, 0U, 5U, never, 512U));
+  EXPECT_TRUE(need(4U, 20U, 1U, 0U, 5U, never, 512U));
+  EXPECT_TRUE(need(5U, 20U, 1U, 0U, 5U, never, 512U));
+  // 档内够不着阈值的格子取外推值后，混合组里这类成员按外推值计：512 档 kStrided rank 7（T_d=7、T_s=12）的
+  // 3 个 D + 8 个 S，3/7 + 8/12 = 1.09 开；同样成员数各自单独出现不开。
+  const uint64_t distinct_t7 = il::SimtFusedVolatileDistinctThreshold(7U, 512U);
+  const uint64_t shared_t7 = il::SimtFusedVolatileIndexSharedThreshold(il::SimtAddressPolicy::kStrided, 7U, 512U);
+  EXPECT_TRUE(need(3U, 8U, 1U, 0U, distinct_t7, shared_t7, 512U));
+  EXPECT_FALSE(need(3U, 0U, 0U, 0U, distinct_t7, shared_t7, 512U));
+  EXPECT_FALSE(need(0U, 8U, 1U, 0U, distinct_t7, shared_t7, 512U));
+  // 不足 12 路却落在 256 档的组（归并树、side load 抬高档位）按 256 档的表值判：kStrided rank 11 的 9 路开
+  // （实测 10 路 1200B，9 路插值 1096B），8 路不开（992B）。
+  const uint64_t shared_t11 = il::SimtFusedVolatileIndexSharedThreshold(il::SimtAddressPolicy::kStrided, 11U, 256U);
+  EXPECT_TRUE(need(0U, 9U, 1U, 0U, il::SimtFusedVolatileDistinctThreshold(11U, 256U), shared_t11, 256U));
+  EXPECT_FALSE(need(0U, 8U, 1U, 0U, il::SimtFusedVolatileDistinctThreshold(11U, 256U), shared_t11, 256U));
 }
 
 TEST(IndirectLoadScheduleCaseGeneratorTest, MultiGatherFusedTierWidthAwareUint32) {

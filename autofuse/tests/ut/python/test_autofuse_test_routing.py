@@ -375,3 +375,125 @@ def test_configuration_failure_does_not_build_stale_targets(tmp_path):
     assert "TRACE make " not in result.stdout
     assert "TRACE ctest " not in result.stdout
     assert "[autofuse resources][exit]" in result.stdout
+
+
+def test_make_targets_parallel_resolves_makefile2_all_targets(tmp_path):
+    build_dir = tmp_path / "build"
+    makefile2 = build_dir / "CMakeFiles" / "Makefile2"
+    makefile2.parent.mkdir(parents=True)
+    makefile2.write_text(
+        "t1_codegen: sub/t1/CMakeFiles/t1_codegen.dir/rule\n"
+        "t2_codegen: sub/t2/CMakeFiles/t2_codegen.dir/rule\n"
+    )
+    setup = """
+main() {
+  cd "$BUILD_PATH"
+  make_targets_parallel "" t1_codegen t2_codegen
+}
+"""
+    result = run_shell_main(ROOT / "scripts/test/run_autofuse_test.sh", setup, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    make_calls = [
+        line for line in result.stdout.splitlines() if line.startswith("TRACE make ")
+    ]
+    assert make_calls == [
+        "TRACE make cmake_check_build_system",
+        (
+            "TRACE make -f CMakeFiles/Makefile2 -j8 "
+            "sub/t1/CMakeFiles/t1_codegen.dir/all "
+            "sub/t2/CMakeFiles/t2_codegen.dir/all"
+        ),
+    ]
+
+
+def test_make_targets_parallel_falls_back_when_target_missing_in_makefile2(tmp_path):
+    build_dir = tmp_path / "build"
+    makefile2 = build_dir / "CMakeFiles" / "Makefile2"
+    makefile2.parent.mkdir(parents=True)
+    makefile2.write_text("t1_codegen: sub/t1/CMakeFiles/t1_codegen.dir/rule\n")
+    setup = """
+main() {
+  make_targets_parallel "$BUILD_PATH" t1_codegen missing_target
+}
+"""
+    result = run_shell_main(ROOT / "scripts/test/run_autofuse_test.sh", setup, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    make_calls = [
+        line for line in result.stdout.splitlines() if line.startswith("TRACE make ")
+    ]
+    assert make_calls == [
+        f"TRACE make -C {build_dir} cmake_check_build_system",
+        f"TRACE make -C {build_dir} -j8 t1_codegen missing_target",
+    ]
+
+
+def test_make_targets_parallel_keeps_single_target_direct(tmp_path):
+    build_dir = tmp_path / "build"
+    makefile2 = build_dir / "CMakeFiles" / "Makefile2"
+    makefile2.parent.mkdir(parents=True)
+    makefile2.write_text("t1_codegen: sub/t1/CMakeFiles/t1_codegen.dir/rule\n")
+    setup = """
+main() {
+  cd "$BUILD_PATH"
+  make_targets_parallel "" t1_codegen
+}
+"""
+    result = run_shell_main(ROOT / "scripts/test/run_autofuse_test.sh", setup, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    make_calls = [
+        line for line in result.stdout.splitlines() if line.startswith("TRACE make ")
+    ]
+    assert make_calls == ["TRACE make -j8 t1_codegen"]
+
+
+def test_framework_ut_builds_once_and_runs_all_suites_in_parallel(tmp_path):
+    setup = autofuse_setup("framework", "on", "off")
+    setup += r"""
+ldd() { printf 'TRACE ldd %s\n' "$*"; }
+run_py_module_test() { printf 'TRACE pytest %s\n' "$1"; }
+"""
+    result = run_shell_main(ROOT / "scripts/test/run_autofuse_test.sh", setup, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    make_calls = [
+        line for line in result.stdout.splitlines() if line.startswith("TRACE make ")
+    ]
+    assert make_calls == [
+        "TRACE make -j8 att_ut optimize_ut test_common test_main pyautofuse"
+    ]
+    assert "===== [UT framework] att_ut (rc=0) =====" in result.stdout
+    assert "===== [UT framework] optimize_ut (rc=0) =====" in result.stdout
+    assert "===== [UT framework] test_common (rc=0) =====" in result.stdout
+    assert "===== [UT framework] test_main (rc=0) =====" in result.stdout
+    assert "===== [UT framework] py_module_ut (rc=0) =====" in result.stdout
+    assert "TRACE pytest " in result.stdout
+    assert "TRACE coverage" in result.stdout
+
+
+def test_framework_ut_propagates_parallel_suite_failure(tmp_path):
+    setup = autofuse_setup("framework", "on", "off")
+    setup += r"""
+ldd() { printf 'TRACE ldd %s\n' "$*"; }
+run_py_module_test() { printf 'TRACE pytest fail\n'; return 23; }
+"""
+    result = run_shell_main(ROOT / "scripts/test/run_autofuse_test.sh", setup, tmp_path)
+    assert result.returncode != 0
+    assert "===== [UT framework] py_module_ut (rc=23) =====" in result.stdout
+    assert "TRACE coverage" not in result.stdout
+
+
+def test_framework_st_builds_once_and_runs_all_suites_in_parallel(tmp_path):
+    setup = autofuse_setup("framework", "off", "on")
+    setup += r"""
+run_py_module_test() { printf 'TRACE pytest %s\n' "$1"; }
+"""
+    result = run_shell_main(ROOT / "scripts/test/run_autofuse_test.sh", setup, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    make_calls = [
+        line for line in result.stdout.splitlines() if line.startswith("TRACE make ")
+    ]
+    assert make_calls == ["TRACE make -j8 att_st test_common_st optimize_st pyautofuse"]
+    assert "===== [ST framework] att_st (rc=0) =====" in result.stdout
+    assert "===== [ST framework] test_common_st (rc=0) =====" in result.stdout
+    assert "===== [ST framework] optimize_st (rc=0) =====" in result.stdout
+    assert "===== [ST framework] py_module_st (rc=0) =====" in result.stdout
+    assert "TRACE coverage" in result.stdout

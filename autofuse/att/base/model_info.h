@@ -305,6 +305,11 @@ class TilingScheduleConfigTable {
   [[nodiscard]] virtual bool EnableBalancedCoreProbe() const {
     return false;
   }
+
+  // 单次 API 调用的首个输入最内向量轴上限（元素数），0 表示无限制。
+  [[nodiscard]] virtual uint32_t GetMaxInputInnerDim([[maybe_unused]] const std::string &node_type) const {
+    return 0U;
+  }
 };
 
 struct TilingCaseIdent {

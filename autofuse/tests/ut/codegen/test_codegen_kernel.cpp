@@ -2085,6 +2085,35 @@ TEST(CodegenKernel, TPipe_LocalTQueAlloc) {
                                 "tpipe.InitBuffer(q1, q1_buf_num, t->q1_size);\n"});
 }
 
+TEST(CodegenKernel, AdaptiveQueueBuffersKeepCachedQueueAndTQueDepthFixed) {
+  af::AscGraph graph("adaptive_queue");
+  af::ascir_op::Data cached("cached", graph);
+  af::ascir_op::Data input("input", graph);
+  ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(graph, true), af::SUCCESS);
+  codegen::Tiler tiler;
+  codegen::TPipe pipe("tpipe", tiler);
+  for (const auto &node : graph.GetAllNodes()) {
+    auto &attr = node->outputs[0].attr;
+    const int64_t id = node->GetName() == "cached" ? 0 : 1;
+    attr.dtype = ge::DT_FLOAT;
+    attr.mem.tensor_id = id;
+    attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+    attr.mem.position = af::Position::kPositionVecIn;
+    attr.que.id = id;
+    attr.que.buf_num = id + 1;
+  }
+  ASSERT_EQ(pipe.CollectQues(graph), af::SUCCESS);
+  for (const auto &node : graph.GetAllNodes()) {
+    ASSERT_EQ(pipe.AddTensor(node->outputs[0]), af::SUCCESS);
+  }
+  std::string result;
+  ASSERT_EQ(pipe.LocalTQueAlloc(result), af::SUCCESS);
+  EXPECT_NE(result.find("q0_buf_num = KernelUtils::Max(1);"), std::string::npos);
+  EXPECT_NE(result.find("q1_buf_num = KernelUtils::Max(t->queue_buffer_num);"), std::string::npos);
+  EXPECT_NE(result.find("TQue<TPosition::VECIN, 1> q1;"), std::string::npos);
+  EXPECT_NE(result.find("tpipe.InitBuffer(q1, q1_buf_num, t->q1_size);"), std::string::npos);
+}
+
 TEST(CodegenKernel, TPipe_LocalTQueAllocForCvUbFuseShouldAlignSharedTensorSlices) {
   af::AscGraph graph("test");
   af::ascir_op::Data x("x", graph);

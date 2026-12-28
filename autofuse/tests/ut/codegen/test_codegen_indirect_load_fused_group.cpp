@@ -627,13 +627,16 @@ TEST(IndirectLoadCodegenFusedGroupTest, GeneratesFusedSimtGroupKernel) {
   codegen::CodegenResult result;
   ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
   EXPECT_NE(result.kernel.find("// IndirectLoad SIMT Fused"), std::string::npos);
-  // [UB 中转统一] 2 路静态小 Policy（kStaticPowerOfTwo）同几何组不再走按值 FusedCtx：
-  // policy 落 TBuf、ctx 只携带 __ubuf__ 指针，热循环内走整链解码 GetAddressUb；同组成员
-  // 复用组首 input_offset。按值形态的特征文本（成员版 GetAddress 调用、值字段读）不得
-  // 出现。判"无按值"必须用发射特有形态：中转函数定义随公共头内嵌进每个生成内核，
-  // 用函数名判 absence 必然误报。
+  // [UB 中转统一 + 分层共享] 2 路静态小 Policy（kStaticPowerOfTwo）同几何组不再走按值 FusedCtx：
+  // policy 落 TBuf、ctx 只携带 __ubuf__ 指针，热循环内走分层共享解码（structured 三档只有层1 外层商/
+  // 内层余与层3 input_base，没有 index 步长层）；同组成员复用组首 input_offset。按值形态的特征文本
+  // （成员版 GetAddress 调用、值字段读）不得出现。判"无按值"必须用发射特有形态：中转函数定义随
+  // 公共头内嵌进每个生成内核，用函数名判 absence 必然误报。
   EXPECT_NE(result.kernel.find("fused_pol_ub"), std::string::npos);
-  EXPECT_NE(result.kernel.find("IndirectLoadSimtGetAddressUb(context.policy0, output_index)"), std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtDecomposeOuterInnerUb(context.policy0, output_index)"),
+            std::string::npos);
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtInputBaseFromOuterInnerUb(context.policy0, coords0)"),
+            std::string::npos);
   EXPECT_NE(result.kernel.find("value1 = context.in1[input_offset0];"), std::string::npos);
   EXPECT_EQ(result.kernel.find("context.policy0.GetAddress(output_index)"), std::string::npos);
   EXPECT_EQ(result.kernel.find("context.policy0.input_axis_stride"), std::string::npos);
@@ -1666,4 +1669,122 @@ TEST(IndirectLoadCodegenFusedGroupTest, PolicyByteLayoutCoversAllAddressPolicyCa
   EXPECT_FALSE(dual(Policy::kEmbedding, Width::kUint64, 2U, 1L));
   EXPECT_TRUE(dual(Policy::kEmbedding, Width::kUint64, 2U, 0L));
   EXPECT_FALSE(dual(Policy::kEmbedding, Width::kUint32, 2U, 0L));
+}
+
+namespace {
+// rank-5 形态（sizes [2,2,2,2,16]、gather 轴 4）的公共视图几何。
+struct RankFiveGeometry {
+  std::vector<af::AxisId> axes;
+  std::vector<af::Expression> sizes;
+  std::vector<af::Expression> output_strides;
+  std::vector<af::Expression> table_sizes;
+  std::vector<af::Expression> table_strides;
+};
+
+RankFiveGeometry MakeRankFiveGeometry(af::AscGraph &graph) {
+  RankFiveGeometry geometry;
+  for (size_t i = 0UL; i < kRankFive; ++i) {
+    geometry.sizes.push_back(graph.CreateSizeVar(i + 1UL == kRankFive ? 16L : 2L));
+    geometry.axes.push_back(graph.CreateAxis("q" + std::to_string(i), geometry.sizes.back()).id);
+  }
+  geometry.output_strides = RowMajorStrides(geometry.sizes);
+  geometry.table_sizes = geometry.sizes;
+  geometry.table_sizes.back() = graph.CreateSizeVar(1LL << 33);
+  geometry.table_strides = RowMajorStrides(geometry.table_sizes);
+  return geometry;
+}
+
+// [policy 读 volatile 阈值] 自带一张 index 张量的成员 k（index 首维步长乘 k+1，值表首维步长乘
+// 2×(k+1)）：每个成员 index 互异（D 类），最坏几何。成员节点名沿用 p_ 前缀，归并链与输出复用
+// AddChainStoreOutput。
+void AddRankFiveOwnIndexMember(af::AscGraph &graph, const RankFiveGeometry &geometry, const size_t k,
+                               const size_t member_count) {
+  const std::string suffix = std::to_string(k);
+  std::vector<af::Expression> index_strides = geometry.output_strides;
+  index_strides.front() = af::sym::Mul(geometry.output_strides.front(), af::Symbol(static_cast<int64_t>(k + 1UL)));
+  af::ascir_op::Data indices(("p_own_indices" + suffix).c_str(), graph);
+  indices.ir_attr.SetIndex(static_cast<int32_t>(member_count + k));
+  SetOpView(indices, ge::DT_INT64, geometry.axes, geometry.sizes, index_strides);
+  af::ascir_op::Load index_load(("p_own_index_load" + suffix).c_str());
+  graph.AddNode(index_load);
+  index_load.x = indices.y;
+  SetOpView(index_load, ge::DT_INT64, geometry.axes, geometry.sizes, index_strides);
+  std::vector<af::Expression> member_strides = geometry.table_strides;
+  member_strides.front() =
+      af::sym::Mul(geometry.table_strides.front(), af::Symbol(static_cast<int64_t>(2UL * (k + 1UL))));
+  af::ascir_op::Data input(("p_own_input" + suffix).c_str(), graph);
+  input.ir_attr.SetIndex(static_cast<int32_t>(k));
+  SetOpView(input, ge::DT_FLOAT16, geometry.axes, geometry.table_sizes, member_strides);
+  af::ascir_op::Load input_load(("p_own_input_load" + suffix).c_str());
+  graph.AddNode(input_load);
+  input_load.x = input.y;
+  SetOpView(input_load, ge::DT_FLOAT16, geometry.axes, geometry.table_sizes, member_strides);
+  af::Operator index_op =
+      af::OpDescUtils::CreateOperatorFromNode(graph.FindNode(("p_own_index_load" + suffix).c_str()));
+  af::ascir_op::IndirectLoad indirect_load(("p_indirect_load" + suffix).c_str());
+  graph.AddNode(indirect_load);
+  indirect_load.x1 = input_load.y;
+  indirect_load.x2 = af::AscOpOutput(&index_op, 0U);
+  indirect_load.ir_attr.SetAxis(static_cast<int64_t>(kRankFive - 1UL));
+  indirect_load.ir_attr.SetNegative_index_support(true);
+  indirect_load.ir_attr.SetNeed_check_bound(true);
+  indirect_load.ir_attr.SetMax(geometry.table_sizes.back());
+  SetOpView(indirect_load, ge::DT_FLOAT16, geometry.axes, geometry.sizes, geometry.output_strides);
+}
+
+std::shared_ptr<af::AscGraph> BuildRankFiveDistinctIndexGraph(const size_t member_count) {
+  auto graph = std::make_shared<af::AscGraph>("fused_group_policy_volatile_ut_graph");
+  const RankFiveGeometry geometry = MakeRankFiveGeometry(*graph);
+  for (size_t k = 0UL; k < member_count; ++k) {
+    AddRankFiveOwnIndexMember(*graph, geometry, k, member_count);
+  }
+  AddChainStoreOutput(*graph, geometry.axes, geometry.sizes, geometry.output_strides, member_count);
+  return graph;
+}
+
+// 生成内核里是否出现单次 fused 调用、线程档、policy 指针字段的出现次数（字段声明 + 回填强转各一次）。
+codegen::CodegenResult GenerateDistinctIndexKernel(const size_t members, const uint32_t tier,
+                                                   const size_t policy_fields) {
+  std::vector<af::DataType> input_dtypes(members, ge::DT_FLOAT16);
+  input_dtypes.insert(input_dtypes.end(), members, ge::DT_INT64);
+  codegen::CodegenResult result;
+  EXPECT_TRUE(GenerateFusedKernel("fused_group_policy_volatile_ut_host", input_dtypes,
+                                  BuildRankFiveDistinctIndexGraph(members), result));
+  EXPECT_NE(result.kernel.find("AscendC::IndirectLoadSimtFused<FusedBody>(ftgt, fctx"), std::string::npos)
+      << result.kernel;
+  EXPECT_NE(result.kernel.find("kMaxThreadTier = " + std::to_string(tier) + "U"), std::string::npos) << result.kernel;
+  EXPECT_NE(result.kernel.find("IndirectLoadSimtDecomposeCoordsUb(context.policy0, output_index)"), std::string::npos)
+      << result.kernel;
+  const std::string field = "__ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<FusedCase";
+  EXPECT_EQ(CountOccurrences(result.kernel, field), policy_fields) << result.kernel;
+  return result;
+}
+}  // namespace
+
+// [policy 读 volatile 阈值] 同一最坏几何（rank 5、index 互异；链形归并使线程档为 256，该档 T_d = 10）下，
+// 成员数跨过阈值即切换发射形态：9 路不开——与 develop 的内核逐字节相同（热字段手动提升到循环外、ctx
+// 指针字段不带 volatile）；10 路开——不做手动提升、ctx 指针字段带 volatile（policy 读不得被外提）。
+TEST(IndirectLoadCodegenFusedGroupTest, PolicyVolatileFollowsStackFrameThreshold) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  const std::string volatile_prefix = "volatile __ubuf__ const AscendC::Internal::IndirectLoadSimtCaseSelector<";
+
+  const codegen::CodegenResult small = GenerateDistinctIndexKernel(9UL, 256U, 18UL);
+  EXPECT_NE(small.kernel.find("// simt fused policy volatile: 0"), std::string::npos) << small.kernel;
+  EXPECT_NE(small.kernel.find("enum : bool { kHasHoistedPolicy = true }"), std::string::npos) << small.kernel;
+  EXPECT_NE(small.kernel.find("struct HoistedPolicy {"), std::string::npos) << small.kernel;
+  EXPECT_NE(small.kernel.find("static_cast<OffsetType>(hoisted.input_axis_stride0)"), std::string::npos);
+  EXPECT_EQ(CountOccurrences(small.kernel, volatile_prefix), 0UL) << small.kernel;
+
+  const codegen::CodegenResult large = GenerateDistinctIndexKernel(10UL, 256U, 20UL);
+  EXPECT_NE(large.kernel.find("// simt fused policy volatile: 1"), std::string::npos) << large.kernel;
+  EXPECT_NE(large.kernel.find("enum : bool { kHasHoistedPolicy = false }"), std::string::npos) << large.kernel;
+  EXPECT_EQ(large.kernel.find("struct HoistedPolicy {"), std::string::npos) << large.kernel;
+  EXPECT_NE(large.kernel.find("static_cast<OffsetType>(context.policy0->input_axis_stride)"), std::string::npos);
+  EXPECT_EQ(CountOccurrences(large.kernel, volatile_prefix), 20UL) << large.kernel;
 }

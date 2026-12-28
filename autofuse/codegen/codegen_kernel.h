@@ -386,6 +386,7 @@ class TPipe : public Variable {
   bool IsCvNarrowTensor(const Tensor &tensor) const;
   ascir::TensorId cube_output_tensor_id = af::kIdNone;
   ascir::TensorId cube_output_que_id = af::kIdNone;
+  bool adaptive_queue_buffers = false;
   std::vector<ascir::BufId> contiguous_buf_ids;
 
   TPipe(const std::string &tpipe_name, const Tiler &tpipe_tiler);

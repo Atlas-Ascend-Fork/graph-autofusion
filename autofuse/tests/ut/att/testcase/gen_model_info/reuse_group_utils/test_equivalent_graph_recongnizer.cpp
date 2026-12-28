@@ -11,6 +11,7 @@
 #include <iostream>
 #include "gtest/gtest.h"
 #include "ascir_ops.h"
+#include "common_utils.h"
 #include "gen_tiling_impl.h"
 #include "graph_construct_utils.h"
 #define private public
@@ -606,6 +607,21 @@ TEST_F(EquivalentGraphRecongnizerUnitTest, GroupGraphScheduleAxisNotEqual3) {
   ReuseScheduleGroupInfo group_info1;
   ReuseScheduleGroupInfo group_info2;
   EXPECT_FALSE(ReuseGroupUtils::IsGroupGraphsEquivalent(group_graphs1, group_graphs2, group_info1, group_info2));
+}
+
+TEST_F(EquivalentGraphRecongnizerUnitTest, AdaptiveQueueBuffersMustMatchForReuse) {
+  af::AscGraph graph1("graph1");
+  af::AscGraph graph2("graph2");
+  ASSERT_EQ(af::ascir::cg::BuildAscendGraphTest1(graph1), af::SUCCESS);
+  ASSERT_EQ(af::ascir::cg::BuildAscendGraphTest1(graph2), af::SUCCESS);
+  ReuseScheduleGroupInfo info;
+  info.reuse_input_axes = {"ND"};
+  info.reuse_search_axes = {"ndb_size", "ndbt_size"};
+  auto other_info = info;
+  ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(graph1, true), af::SUCCESS);
+  EXPECT_FALSE(ReuseGroupUtils::IsGroupGraphsEquivalent({graph1}, {graph2}, info, other_info));
+  ASSERT_EQ(ascgen_utils::SetAdaptiveQueueBuffers(graph2, true), af::SUCCESS);
+  EXPECT_TRUE(ReuseGroupUtils::IsGroupGraphsEquivalent({graph1}, {graph2}, info, other_info));
 }
 
 TEST_F(EquivalentGraphRecongnizerUnitTest, GroupGraphEqual1) {

@@ -288,8 +288,9 @@ af::Status ApplyIndirectLoadPathLayout(const NodePath &path,
   // Use the rewritten path as the source of truth; Broadcast may have been folded before this point.
   const auto broadcast =
       std::find_if(path.begin(), path.end(), [](const af::AscNodePtr &node) { return IsBroadcastNode(node); });
-  const bool has_dynamic_shape = std::any_of(layout.sizes.begin(), layout.sizes.end(),
-                                             [](const af::Expression &size) { return !size.IsConstExpr(); });
+  // 与布局分类共用动态视图判据 HasSymbolicExtent（size 或 stride 含符号）：仅 stride 含符号的 kStrided
+  // 视图同样只归一 producer→Broadcast 段。
+  const bool has_dynamic_shape = ascgen_utils::indirect_load::HasSymbolicExtent(layout);
   if (layout.kind == ascgen_utils::indirect_load::IndirectLoadLayoutKind::kStrided && has_dynamic_shape &&
       broadcast != path.end()) {
     // Keep the upstream producer view intact; only the rewritten producer-to-Broadcast segment is normalized.

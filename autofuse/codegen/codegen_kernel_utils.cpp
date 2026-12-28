@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <utility>
 #include "common/checker.h"
+#include "common_utils.h"
 #include "common/ub_expr/asc_graph_ub_expr_builder.h"
 #include "ascir_ops_utils.h"
 
@@ -223,7 +224,12 @@ Status AppendNotMergeTensorMaxTerms(const TPipe &tpipe, const TQue &que, std::st
     tensor_size_max << tensor->second.size << " * sizeof(" << dtype_name << ")";
     tensor_buf_num_max_val = std::max(tensor_buf_num_max_val, tensor->second.que_buf_num_value);
   }
-  tensor_bufnum_max << (que.merge_scopes.empty() ? "" : ", ") << tensor_buf_num_max_val;
+  tensor_bufnum_max << (que.merge_scopes.empty() ? "" : ", ");
+  if (tpipe.adaptive_queue_buffers && tensor_buf_num_max_val == 2U) {
+    tensor_bufnum_max << "t->" << ascgen_utils::kQueueBufferNum;
+  } else {
+    tensor_bufnum_max << tensor_buf_num_max_val;
+  }
   return af::SUCCESS;
 }
 

@@ -58,14 +58,12 @@ namespace mlir::bridge {
 
 MlirCodegenOptions ReadMlirCodegenOptions() {
   MlirCodegenOptions options;
-  ge::AutoFuseEnvConfigParser parser({}, {kMlirCodegenConfigOptionName.str()});
-  const auto flags = parser.Parse();
-  const auto config = flags.find(kMlirCodegenConfigOptionName.str());
-  if (config == flags.end() || config->second == "none") {
+  const auto config = ge::ReadMlirCodegenConfig();
+  if (config == "none") {
     options.config = MlirCodegenConfig::kNone;
-  } else if (config->second == "mlir") {
+  } else if (config == "mlir") {
     options.config = MlirCodegenConfig::kMlir;
-  } else if (config->second == "fallback") {
+  } else if (config == "fallback") {
     options.config = MlirCodegenConfig::kFallback;
   } else {
     options.config = MlirCodegenConfig::kInvalid;
