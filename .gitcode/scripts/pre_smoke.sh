@@ -15,6 +15,16 @@ echo "start run test case, please wait ..."
 cd ${WORKSPACE}
 : "${NPU_ARCH:?NPU_ARCH is required}"
 
+run_sk=${PRESMOKE_RUN_SK-1}
+run_modelspec=${PRESMOKE_RUN_MODELSPEC-1}
+case "$run_sk:$run_modelspec" in
+  1:1|1:0|0:1) ;;
+  *)
+    echo "[PreSmoke] Invalid component selection: SuperKernel=$run_sk ModelSpec=$run_modelspec" >&2
+    exit 1
+    ;;
+esac
+
 export ASCEND_GLOBAL_LOG_LEVEL=2
 export ASCEND_SLOG_PRINT_TO_STDOUT=0
 source /usr/local/Ascend/cann/set_env.sh
@@ -73,12 +83,25 @@ chmod 777 "${arm_package}"
 /opt/conda/envs/python39/bin/python3 -m pip install pyyaml numpy decorator sympy scipy attrs psutil
 chmod +x ${arm_package}
 echo 'y' | bash ${arm_package} --full --quiet --pylocal
-echo "bash super_kernel/examples/run_example.sh --npu-arch=${NPU_ARCH}"
-source /opt/conda/bin/activate python39
-pip3 install build
-source /usr/local/Ascend/cann/set_env.sh && \
-  bash super_kernel/examples/run_example.sh --npu-arch="${NPU_ARCH}" 2>&1 | tee -a ./run_test.log
-source /opt/conda/bin/deactivate
+
+smoke_failed=0
+
+if [ "$run_sk" = 1 ]; then
+  echo "bash super_kernel/examples/run_example.sh --npu-arch=${NPU_ARCH}"
+  source /opt/conda/bin/activate python39
+  pip3 install build
+  source /usr/local/Ascend/cann/set_env.sh && \
+    bash super_kernel/examples/run_example.sh --npu-arch="${NPU_ARCH}" 2>&1 | tee -a ./run_test.log || smoke_failed=1
+  source /opt/conda/bin/deactivate
+fi
+
+if [ "$run_modelspec" = 1 ]; then
+  specialization_examples_dir="$WORKSPACE/model_specialization/examples"
+  source /usr/local/Ascend/cann/set_env.sh && \
+    bash "$specialization_examples_dir/run_example.sh" --npu-arch="$NPU_ARCH" \
+      "$ASCEND_HOME_PATH/lib64/libmodel_specialization.so" "${DEVICE_ID:-0}" \
+      2>&1 | tee -a ./run_test.log || smoke_failed=1
+fi
 
 # ==============================
 # 打包log
@@ -100,7 +123,9 @@ npu-smi info  2>&1 | tee ./npu_log/npu_info.log
 log "checking test results ..."
 
 date_time=`date +%Y%m%d`"."`date +%H%M%S`
-if grep -w -e "Run all examples success" "./run_test.log"; then
+if [ "$smoke_failed" = 0 ] && \
+   { [ "$run_sk" = 0 ] || grep -Fq "[SuperKernel] Run all examples success" "./run_test.log"; } && \
+   { [ "$run_modelspec" = 0 ] || grep -Fq "[ModelSpec] Run all examples success" "./run_test.log"; }; then
   echo "$date_time : run test case success"
 else
   echo "$date_time : run test case failed"

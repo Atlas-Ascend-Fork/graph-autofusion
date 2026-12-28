@@ -76,4 +76,4 @@ else
     exit 1
 fi
 
-echo "Run all examples success"
+echo "[SuperKernel] Run all examples success"
