@@ -6609,6 +6609,157 @@ af::ComputeGraphPtr ShareGraph::LoadBrcFusedGraph(size_t dims_size) {
   return compute_graph;
 }
 
+// 外轴连续广播链: Data -> Load(紧凑形态) -> Broadcast(z2) -> Broadcast(z1) -> Broadcast(z0) -> Add -> Store
+// 供 CyclicExternalLiftPass 将 Broadcast 链外提到 Store 前的 ST 场景使用
+namespace {
+struct CyclicLiftGraphCtx {
+  std::vector<int64_t> axes;
+  Expression s0;
+  Expression s1;
+  Expression s2;
+  Expression s3;
+  Expression s4;
+  Expression one;
+  Expression zero;
+};
+
+AscOpOutput CreateCyclicLiftBroadcastChain(const AscOpOutput &src, const CyclicLiftGraphCtx &ctx) {
+  ascir_op::Broadcast brc2("brc2");
+  brc2.x = src;
+  brc2.attr.api.compute_type = ComputeType::kComputeBroadcast;
+  brc2.attr.api.type = ApiType::kAPITypeCompute;
+  brc2.attr.sched.axis = ctx.axes;
+  *brc2.y.axis = ctx.axes;
+  *brc2.y.repeats = {ctx.one, ctx.one, ctx.s2, ctx.s3, ctx.s4};
+  *brc2.y.strides = {ctx.zero, ctx.zero, ctx.s3 * ctx.s4, ctx.s4, ctx.one};
+  brc2.y.dtype = DT_FLOAT;
+  brc2.attr.api.unit = ComputeUnit::kUnitVector;
+
+  ascir_op::Broadcast brc1("brc1");
+  brc1.x = brc2.y;
+  brc1.attr.api.compute_type = ComputeType::kComputeBroadcast;
+  brc1.attr.api.type = ApiType::kAPITypeCompute;
+  brc1.attr.sched.axis = ctx.axes;
+  *brc1.y.axis = ctx.axes;
+  *brc1.y.repeats = {ctx.one, ctx.s1, ctx.s2, ctx.s3, ctx.s4};
+  *brc1.y.strides = {ctx.zero, ctx.s2 * ctx.s3 * ctx.s4, ctx.s3 * ctx.s4, ctx.s4, ctx.one};
+  brc1.y.dtype = DT_FLOAT;
+  brc1.attr.api.unit = ComputeUnit::kUnitVector;
+
+  ascir_op::Broadcast brc0("brc0");
+  brc0.x = brc1.y;
+  brc0.attr.api.compute_type = ComputeType::kComputeBroadcast;
+  brc0.attr.api.type = ApiType::kAPITypeCompute;
+  brc0.attr.sched.axis = ctx.axes;
+  *brc0.y.axis = ctx.axes;
+  *brc0.y.repeats = {ctx.s0, ctx.s1, ctx.s2, ctx.s3, ctx.s4};
+  *brc0.y.strides = {ctx.s1 * ctx.s2 * ctx.s3 * ctx.s4, ctx.s2 * ctx.s3 * ctx.s4, ctx.s3 * ctx.s4, ctx.s4, ctx.one};
+  brc0.y.dtype = DT_FLOAT;
+  brc0.attr.api.unit = ComputeUnit::kUnitVector;
+
+  return brc0.y;
+}
+
+void CreateCyclicLiftComputeTail(const AscOpOutput &src, const CyclicLiftGraphCtx &ctx) {
+  ascir_op::Add add0("add0");
+  add0.x1 = src;
+  add0.x2 = src;
+  add0.attr.api.compute_type = ComputeType::kComputeElewise;
+  add0.attr.api.type = ApiType::kAPITypeCompute;
+  add0.attr.sched.axis = ctx.axes;
+  *add0.y.axis = ctx.axes;
+  *add0.y.repeats = {ctx.s0, ctx.s1, ctx.s2, ctx.s3, ctx.s4};
+  *add0.y.strides = {ctx.s1 * ctx.s2 * ctx.s3 * ctx.s4, ctx.s2 * ctx.s3 * ctx.s4, ctx.s3 * ctx.s4, ctx.s4, ctx.one};
+  add0.y.dtype = DT_FLOAT;
+  add0.attr.api.unit = ComputeUnit::kUnitVector;
+
+  ascir_op::Store store0("store0");
+  store0.x = add0.y;
+  store0.attr.api.compute_type = ComputeType::kComputeStore;
+  store0.attr.api.type = ApiType::kAPITypeCompute;
+  store0.attr.sched.axis = ctx.axes;
+  *store0.y.axis = ctx.axes;
+  *store0.y.repeats = {ctx.s0, ctx.s1, ctx.s2, ctx.s3, ctx.s4};
+  *store0.y.strides = {ctx.s1 * ctx.s2 * ctx.s3 * ctx.s4, ctx.s2 * ctx.s3 * ctx.s4, ctx.s3 * ctx.s4, ctx.s4, ctx.one};
+  store0.y.dtype = DT_FLOAT;
+  store0.attr.api.unit = ComputeUnit::kUnitMTE3;
+
+  ascir_op::Output y0("y");
+  y0.x = store0.y;
+  y0.attr.api.compute_type = ComputeType::kComputeInvalid;
+  y0.attr.api.type = ApiType::kAPITypeBuffer;
+  y0.y.dtype = DT_FLOAT;
+  y0.ir_attr.SetIndex(0);
+}
+}  // namespace
+
+static void CreateCyclicExternalLiftAscGraph(af::AscGraph &graph, size_t dims_size) {
+  CyclicLiftGraphCtx ctx;
+  ctx.s0 = graph.CreateSizeVar(4);
+  ctx.s1 = graph.CreateSizeVar(4);
+  ctx.s2 = graph.CreateSizeVar(8);
+  ctx.s3 = graph.CreateSizeVar(2);
+  ctx.s4 = graph.CreateSizeVar(4);
+  ctx.one = Symbol(1);
+  ctx.zero = Symbol(0);
+  auto z0 = graph.CreateAxis("z0", ctx.s0);
+  auto z1 = graph.CreateAxis("z1", ctx.s1);
+  auto z2 = graph.CreateAxis("z2", ctx.s2);
+  auto z3 = graph.CreateAxis("z3", ctx.s3);
+  auto z4 = graph.CreateAxis("z4", ctx.s4);
+  ctx.axes = {z0.id, z1.id, z2.id, z3.id, z4.id};
+
+  ascir_op::Data x0("x", graph);
+  x0.attr.api.compute_type = ComputeType::kComputeInvalid;
+  x0.attr.api.type = ApiType::kAPITypeBuffer;
+  x0.ir_attr.SetIndex(0);
+  x0.y.dtype = DT_FLOAT;
+
+  ascir_op::Load load0("load0");
+  load0.x = x0.y;
+  load0.attr.api.compute_type = ComputeType::kComputeLoad;
+  load0.attr.api.type = ApiType::kAPITypeCompute;
+  load0.attr.sched.axis = ctx.axes;
+  *load0.y.axis = ctx.axes;
+  *load0.y.repeats = {ctx.one, ctx.one, ctx.one, ctx.s3, ctx.s4};
+  *load0.y.strides = {ctx.zero, ctx.zero, ctx.zero, ctx.s4, ctx.one};
+  load0.y.dtype = DT_FLOAT;
+  load0.attr.api.unit = ComputeUnit::kUnitMTE2;
+
+  CreateCyclicLiftComputeTail(CreateCyclicLiftBroadcastChain(load0.y, ctx), ctx);
+}
+
+/**
+ *      NetOutput
+ *         |
+ *       AscBc
+ *         |
+ *       data0
+ */
+af::ComputeGraphPtr ShareGraph::CyclicExternalLiftFusedGraph(size_t dims_size) {
+  auto builder = GraphBuilder("cyclic_external_lift_test");
+  auto data0 = builder.AddNode("data0", "Data", 0, 1);
+  af::AttrUtils::SetInt(data0->GetOpDescBarePtr(), "_parent_node_index", 0);
+
+  auto ascbc = builder.AddNode("ascbc", "AscGraph", 1, 1);
+  auto netoutput = builder.AddNode("netoutput1", af::NETOUTPUT, 1, 0);
+
+  builder.AddDataEdge(data0, 0, ascbc, 0);
+  builder.AddDataEdge(ascbc, 0, netoutput, 0);
+  ComputeGraphPtr compute_graph = builder.GetGraph();
+  if (compute_graph == nullptr) {
+    return nullptr;
+  }
+  auto ascbc_node = compute_graph->FindNode("ascbc");
+  af::AscGraph sub_graph("cyclic_external_lift");
+  CreateCyclicExternalLiftAscGraph(sub_graph, dims_size);
+
+  std::string sub_graph_str;
+  af::AscGraphUtils::SerializeToReadable(sub_graph, sub_graph_str);
+  af::AttrUtils::SetStr(ascbc_node->GetOpDescBarePtr(), "ascgraph", sub_graph_str);
+  return compute_graph;
+}
+
 static void CreateScalarBrcAscGraph(af::AscGraph &graph, size_t dims_size) {
   const Expression s0 = graph.CreateSizeVar(2);
   const Expression s1 = graph.CreateSizeVar(8);

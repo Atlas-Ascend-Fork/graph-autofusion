@@ -16,6 +16,7 @@
 #include "optimize/graph_pass/broadcast_backward_pass.h"
 #include "optimize/graph_pass/redundant_broadcast_eliminate_pass.h"
 #include "optimize/graph_pass/broadcast_const_to_store.h"
+#include "optimize/graph_pass/cyclic_external_lift_pass.h"
 #include "optimize/graph_pass/duplicate_elewise_cse_pass.h"
 #include "optimize/graph_pass/scalar_to_1d_tensor.h"
 #include "optimize/graph_pass/scalar_broadcast_optimization.h"
@@ -35,6 +36,7 @@ class PassRunnerV1 final : public BasePassRunner {
     this->RegisterPass<ScalarTo1DTensorPass>();
     this->RegisterPass<DuplicateElewiseCsePass>();
     this->RegisterPass<RedundantBroadcastEliminatePass>();
+    this->RegisterPass<CyclicExternalLiftPass>();
     this->RegisterPass<BroadcastBackwardPass>();
     this->RegisterPass<ScalarBroadcastOptimizationPass>();
     this->RegisterPass<MaskedFillInputReorderPass>();
