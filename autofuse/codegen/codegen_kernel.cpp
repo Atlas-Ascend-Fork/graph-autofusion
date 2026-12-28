@@ -4119,6 +4119,13 @@ __aicore__ inline void CvMaterializeBmmInput(GM_ADDR source, GM_ADDR destination
             if (observe_input_api) {
               RecordBmmInputPackApi(node, register_pack);
             }
+            // Inductor includes individual API headers, not kernel_operator.h. Declare the assertion
+            // before embedding the checked device helpers, without changing unchecked kernels.
+            if (node->GetType() == ascgen_utils::template_semantic::kIndirectLoad &&
+                ascgen_utils::indirect_load::GetNeedCheckBound(node) &&
+                api_header_list.insert("utils/debug/asc_assert.h").second) {
+              ss << "#include \"utils/debug/asc_assert.h\"\n";
+            }
             for (const auto &header_str : impl->IncludeApiHeaderFiles()) {
               if (api_header_list.count(header_str) == 0) {
                 api_header_list.insert(header_str);

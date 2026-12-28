@@ -1107,12 +1107,23 @@ TEST(IndirectLoadApiCallTest, FactoryCreatesIndirectLoadRegApiCall) {
   delete handler;
 }
 
+void EnableBoundsCheck(ILTestGraph &g) {
+  const auto il = g.graph.FindNode("indirect_load");
+  ASSERT_NE(il, nullptr);
+  auto *attr = il->attr.ir_attr->DownCastTo<af::ascir_op::IndirectLoad::AscIndirectLoadIrAttrDef>();
+  ASSERT_NE(attr, nullptr);
+  attr->SetNeed_check_bound(true);
+}
+
 // ==================== SIMD Init + Generate =============
 void GenerateSimdCallFromGraph(ILTestGraph &g, af::DataType input_dtype, Implementation implementation,
                                std::string &result, ge::DataType output_dtype = ge::DT_UNDEFINED,
                                bool expect_success = true, bool padded_views = false, bool delayed_padding = false,
-                               bool negative_index_support = false, int64_t axis = 1) {
+                               bool negative_index_support = false, int64_t axis = 1, bool check_bound = false) {
   BuildSimdGraph(g, input_dtype, padded_views, negative_index_support, axis);
+  if (check_bound) {
+    ASSERT_NO_FATAL_FAILURE(EnableBoundsCheck(g));
+  }
   AnnotateSimdTemplate(g.graph, implementation);
   auto il_node = g.graph.FindNode("indirect_load");
   ASSERT_NE(il_node, nullptr);
@@ -1203,6 +1214,17 @@ TEST(IndirectLoadApiCallTest, GenerateSimdDenseSelectsDenseApi) {
   EXPECT_NE(result.find("IndirectLoadSimdFallback>(0), false>"), std::string::npos);
   EXPECT_NE(result.find("IndirectLoadSimdParams<IndirectLoadSimdCase, 2> indirect_load_simd_params"),
             std::string::npos);
+}
+
+TEST(IndirectLoadApiCallTest, GenerateSimdCheckedCaseRequiresActiveAssertion) {
+  for (const bool padded : {false, true}) {
+    ILTestGraph g("simd_checked", 2, 8, 2, 8);
+    std::string result;
+    GenerateSimdCallFromGraph(g, ge::DT_FLOAT16, Implementation::kDefault, result, ge::DT_UNDEFINED, true, padded,
+                              false, true, 1, true);
+    EXPECT_NE(result.find(", true, true>;"), std::string::npos) << result;
+    EXPECT_NE(result.find("!defined(ascendc_assert)"), std::string::npos);
+  }
 }
 
 // [负索引支持] dense 路径开关：NegativeSupport 经 CaseTag 第三模板实参传递，调用形态不变
@@ -2119,15 +2141,31 @@ TEST(IndirectLoadApiCallTest, GenerateSimtNegativeIndexSupportEmitsContextField)
   ILTestGraph g("simt_negative_def");
   std::string def;
   GenerateSimtFuncDefinition(g, def, false, false, true);
+  EXPECT_EQ(def.find("kNeedCheckBound"), std::string::npos);
 
   EXPECT_NE(def.find("uint64_t input_axis_size;"), std::string::npos)
       << "the wrap-around size must be carried by the SIMT Context struct.";
+}
+
+TEST(IndirectLoadApiCallTest, GenerateSimtCheckedContextReusesAxisSize) {
+  SimtCodegenContext context;
+  ILTestGraph g("simt_checked");
+  BuildSimtGraph(g, false, false, true);
+  ASSERT_NO_FATAL_FAILURE(EnableBoundsCheck(g));
+  AnnotateSimtTemplate(g.graph);
+  std::string def;
+  GenerateSimtFuncDefinitionFromGraph(g, def);
+  EXPECT_NE(def.find("kNeedCheckBound = true"), std::string::npos);
+  const auto pos = def.find("uint64_t input_axis_size;");
+  ASSERT_NE(pos, std::string::npos);
+  EXPECT_EQ(def.find("uint64_t input_axis_size;", pos + 1U), std::string::npos);
 }
 
 TEST(IndirectLoadApiCallTest, GenerateSimtNegativeIndexSupportDisabledOmitsContextField) {
   ILTestGraph g("simt_negative_def_off");
   std::string def;
   GenerateSimtFuncDefinition(g, def, false, false, false);
+  EXPECT_EQ(def.find("kNeedCheckBound"), std::string::npos);
 
   EXPECT_EQ(def.find("uint64_t input_axis_size;"), std::string::npos);
 }

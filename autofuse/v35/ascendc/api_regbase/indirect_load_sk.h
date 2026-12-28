@@ -98,8 +98,9 @@ __aicore__ inline void CopyIndirectLoadSkInput(const GlobalTensor<X> &x, const L
   }
 }
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false>
-__aicore__ inline void BuildIndirectLoadSkOffsets(const LocalTensor<Index> &index, const LocalTensor<uint32_t> &offsets,
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false,
+          bool NeedCheckBound = false>
+__aicore__ inline bool BuildIndirectLoadSkOffsets(const LocalTensor<Index> &index, const LocalTensor<uint32_t> &offsets,
                                                   const IndirectLoadSkParams &params, uint32_t actual_size,
                                                   int64_t output_offset) {
   int64_t index_window_base = 0;
@@ -124,6 +125,16 @@ __aicore__ inline void BuildIndirectLoadSkOffsets(const LocalTensor<Index> &inde
     // [负索引支持] GetValue 后、计算 src_idx 前回绕（设计文档）：输入窗口按 input_slice_count
     // 覆盖 gather 轴完整跨度，回绕后仍落在已装载窗口内，无需扩大窗口或改可行性判定。
     int64_t index_value = static_cast<int64_t>(index.GetValue(index_offset));
+    if constexpr (NeedCheckBound) {
+      const int64_t axis_size = params.input_axis_size;
+      if (axis_size <= 0 || index_value < (NegativeSupport ? -axis_size : 0) || index_value >= axis_size) {
+#if defined(ascendc_assert)
+        ascendc_assert(false, "[AutoFuse] Gather index out of bounds: index=%lld, axis_size=%lld\n",
+                       static_cast<long long>(index_value), static_cast<long long>(axis_size));
+#endif
+        return false;
+      }
+    }
     if constexpr (NegativeSupport) {
       if (index_value < 0) {
         index_value += params.input_axis_size;
@@ -137,28 +148,47 @@ __aicore__ inline void BuildIndirectLoadSkOffsets(const LocalTensor<Index> &inde
         outer_local * params.input_slice_count + index_value * params.input_axis_stride + input_inner_offset;
     offsets.SetValue(i, static_cast<uint32_t>(src_idx * sizeof(X)));
   }
+  return true;
 }
 }  // namespace Internal
 
-template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false, typename... ShapeArgs>
+template <typename X, typename Index, int32_t Rank, int32_t Axis, bool NegativeSupport = false,
+          bool NeedCheckBound = false, typename... ShapeArgs>
 __aicore__ inline void IndirectLoadSk(const GlobalTensor<X> &x, const LocalTensor<Index> &index,
                                       const LocalTensor<X> &y, const LocalTensor<uint8_t> &tmp, uint32_t actual_size,
                                       int64_t output_offset, int64_t input_axis, ShapeArgs... shape_args) {
   static_assert(Rank > 0 && Axis >= 0 && Axis < Rank, "IndirectLoad SK rank or axis is invalid.");
   static_assert(sizeof...(ShapeArgs) == static_cast<size_t>(3 * Rank), "IndirectLoad SK shape is invalid.");
+  if constexpr (NeedCheckBound) {
+    if (actual_size == 0U) {
+      return;
+    }
+  }
   const int64_t shape[] = {static_cast<int64_t>(shape_args)...};
   const auto params = Internal::MakeIndirectLoadSkParams<Rank, Axis>(shape, actual_size, output_offset, input_axis);
   constexpr int64_t kBlockBytes = 32;
   const int64_t input_bytes =
-      (params.outer_count * params.input_slice_count * sizeof(X) + kBlockBytes - 1) / kBlockBytes * kBlockBytes;
+      (NeedCheckBound && input_axis <= 0)
+          ? 0
+          : (params.outer_count * params.input_slice_count * sizeof(X) + kBlockBytes - 1) / kBlockBytes * kBlockBytes;
   LocalTensor<X> input = tmp.template ReinterpretCast<X>();
+  LocalTensor<uint32_t> offsets = tmp[input_bytes].template ReinterpretCast<uint32_t>();
+  if constexpr (NeedCheckBound) {
+    // Validate before issuing the GM copy: an empty source axis has no safe input window.
+    PipeBarrier<PIPE_ALL>();
+    if (!Internal::BuildIndirectLoadSkOffsets<X, Index, Rank, Axis, NegativeSupport, true>(
+            index, offsets, params, actual_size, output_offset)) {
+      return;
+    }
+  }
   Internal::CopyIndirectLoadSkInput<X, Rank, Axis>(x, input, params);
   int32_t event_id = static_cast<int32_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
   AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event_id);
   AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event_id);
-  LocalTensor<uint32_t> offsets = tmp[input_bytes].template ReinterpretCast<uint32_t>();
-  Internal::BuildIndirectLoadSkOffsets<X, Index, Rank, Axis, NegativeSupport>(index, offsets, params, actual_size,
-                                                                              output_offset);
+  if constexpr (!NeedCheckBound) {
+    Internal::BuildIndirectLoadSkOffsets<X, Index, Rank, Axis, NegativeSupport>(index, offsets, params, actual_size,
+                                                                                output_offset);
+  }
   int32_t offset_event_id = static_cast<int32_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V));
   AscendC::SetFlag<AscendC::HardEvent::S_V>(offset_event_id);
   AscendC::WaitFlag<AscendC::HardEvent::S_V>(offset_event_id);

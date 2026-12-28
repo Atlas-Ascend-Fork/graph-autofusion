@@ -184,6 +184,7 @@ class IndirectLoadRegApiCall final : public ApiCall {
   // 开启时 SIMT/SIMD/SK 三路模板在索引参与寻址前做一次回绕（idx < 0 ? idx + dim : idx），
   // dim 取 logical_view_.input.sizes[axis_]；关闭或缺失时零行为变化。
   bool negative_index_support_{false};
+  bool need_check_bound_{false};
   // 行写回布局无法解析时是否按对齐行回退（post-Reduce / 组员共享 Reduce / 边界化+Reduce）。
   bool prefer_aligned_row_fallback_{false};
   std::vector<af::AscNodePtr> index_nodes_;

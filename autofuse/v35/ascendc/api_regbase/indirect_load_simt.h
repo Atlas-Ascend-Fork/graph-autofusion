@@ -1312,6 +1312,52 @@ __aicore__ inline void IndirectLoadSimtStorePolicyUb(__ubuf__ PolicyT *dst, cons
 template <typename...>
 using IndirectLoadVoidT = void;
 
+template <typename Context, typename = void>
+struct IndirectLoadSimtNeedCheckBound {
+  static constexpr bool kValue = false;
+};
+
+template <typename Context>
+struct IndirectLoadSimtNeedCheckBound<Context, IndirectLoadVoidT<decltype(Context::kNeedCheckBound)>> {
+  static constexpr bool kValue = Context::kNeedCheckBound;
+};
+
+// 在地址转换前按原始下标检查。即便断言桩返回，调用方也必须跳过该次访问。
+template <bool NegativeSupport = true>
+__simt_callee__ __aicore__ inline bool IndirectLoadSimtCheckBound(int64_t index, uint64_t axis_size) {
+  const int64_t size = static_cast<int64_t>(axis_size);
+  if (size <= 0 || index < (NegativeSupport ? -size : 0) || index >= size) {
+#if defined(ascendc_assert)
+    ascendc_assert(false, "[AutoFuse] Gather index out of bounds: index=%lld, axis_size=%lld\n",
+                   static_cast<long long>(index), static_cast<long long>(axis_size));
+#endif
+    return false;
+  }
+  return true;
+}
+
+template <bool NegativeSupport, bool UsesInputAxis, typename Index, typename Context, typename OffsetT>
+__simt_callee__ __aicore__ inline bool IndirectLoadSimtResolveIndex(Index index, const Context &context,
+                                                                    OffsetT &offset) {
+  if constexpr (IndirectLoadSimtNeedCheckBound<Context>::kValue) {
+    if (!IndirectLoadSimtCheckBound<NegativeSupport>(index, context.input_axis_size)) {
+      return false;
+    }
+    if constexpr (NegativeSupport && UsesInputAxis) {
+      offset = static_cast<OffsetT>(IndirectLoadSimtNormalizeNegativeIndex(
+          static_cast<int64_t>(index), static_cast<int64_t>(context.input_axis_size)));
+    } else {
+      offset = static_cast<OffsetT>(index);
+    }
+  } else if constexpr (NegativeSupport && UsesInputAxis) {
+    offset = static_cast<OffsetT>(
+        IndirectLoadSimtNormalizeNegativeIndex(index, static_cast<Index>(context.input_axis_size)));
+  } else {
+    offset = static_cast<OffsetT>(index);
+  }
+  return true;
+}
+
 template <typename FusedBody, typename = void>
 struct IndirectLoadHasAicoreIndex {
   static constexpr bool kValue = false;
@@ -1429,16 +1475,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtKerne
   for (uint32_t i = threadIdx.x; i < actual_size; i += blockDim.x) {
     const OffsetT output_index = output_offset + static_cast<OffsetT>(i);
     const auto address = address_policy.GetAddress(output_index);
-    // [负索引支持] Index() 返回索引有符号类型（int32_t/int64_t）；先在有符号域回绕再转
-    // 无符号 OffsetT。kUsesInputAxis 为 false 时索引不参与输入轴寻址，转正无意义，跳过
-    // （NegativeSupport 关闭时不访问 context.input_axis_size，Context 布局保持现状）。
+    // 零 stride 也要检查逻辑下标；关闭检查时保留原来的有符号回绕路径。
     const auto raw_index = FusedBody::Index(output_index, address.index_offset, context);
-    auto signed_index = raw_index;
-    if constexpr (NegativeSupport && AddressPolicy::kUsesInputAxis) {
-      signed_index = Internal::IndirectLoadSimtNormalizeNegativeIndex(
-          raw_index, static_cast<decltype(raw_index)>(context.input_axis_size));
+    OffsetT indirect_index;
+    if (!Internal::IndirectLoadSimtResolveIndex<NegativeSupport, AddressPolicy::kUsesInputAxis>(raw_index, context,
+                                                                                                indirect_index)) {
+      continue;
     }
-    const OffsetT indirect_index = static_cast<OffsetT>(signed_index);
     OffsetT input_offset = address.input_base;
     if constexpr (AddressPolicy::kUsesInputAxis) {
       input_offset += indirect_index * address_policy.input_axis_stride;
@@ -1744,10 +1787,9 @@ __simt_callee__ __aicore__ inline void CopyIndirectLoadSimtRow(__gm__ X *x, type
   constexpr uint32_t full_parts = Payload == 0U ? 5U : Payload / threads;
   const OffsetT row_begin = row * width;
   const auto raw_index = FusedBody::Index(row_begin, row, context);
-  OffsetT index = static_cast<OffsetT>(raw_index);
-  if constexpr (NegativeSupport) {
-    index = static_cast<OffsetT>(Internal::IndirectLoadSimtNormalizeNegativeIndex(
-        raw_index, static_cast<decltype(raw_index)>(context.input_axis_size)));
+  OffsetT index;
+  if (!Internal::IndirectLoadSimtResolveIndex<NegativeSupport, true>(raw_index, context, index)) {
+    return;
   }
 #pragma unroll
   for (uint32_t part = 0U; part < full_parts; ++part) {
@@ -1833,15 +1875,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtEmbedding
     // （索引视图 [gather 轴, 尾轴] 稠密、沿 payload 值不变），均为形态门控保证的布局。
     const uint32_t row_head = group * (payload * tail_size) + lookup;
     const uint32_t index_offset = group * tail_size + lookup;
-    // [负索引支持] Index() 返回索引的有符号类型：先在有符号域回绕（加表行数），再转无符号，
-    // 与通用 SIMT kernel 一致。NegativeSupport 关闭时不访问 context.input_axis_size。
     const auto raw_index = FusedBody::Index(row_head, index_offset, context);
-    auto signed_index = raw_index;
-    if constexpr (NegativeSupport) {
-      signed_index = Internal::IndirectLoadSimtNormalizeNegativeIndex(
-          raw_index, static_cast<decltype(raw_index)>(context.input_axis_size));
+    uint32_t input_row;
+    if (!Internal::IndirectLoadSimtResolveIndex<NegativeSupport, true>(raw_index, context, input_row)) {
+      continue;
     }
-    const uint32_t input_row = static_cast<uint32_t>(signed_index);
     const float4 value = *reinterpret_cast<__gm__ float4 *>(x + input_row * payload + column);
     *reinterpret_cast<__ubuf__ float4 *>(ub_window + row * payload + column) = value;
   }
@@ -1982,12 +2020,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ThreadNum) inline void IndirectLoadSimtCache
     const auto address = address_policy.GetAddress(output_index);
     // 与 IndirectLoadSimtKernel 一致：负索引先在有符号域回绕再转无符号 OffsetT。
     const auto raw_index = FusedBody::Index(output_index, address.index_offset, context);
-    auto signed_index = raw_index;
-    if constexpr (NegativeSupport && AddressPolicy::kUsesInputAxis) {
-      signed_index =
-          IndirectLoadSimtNormalizeNegativeIndex(raw_index, static_cast<decltype(raw_index)>(context.input_axis_size));
+    OffsetT indirect_index;
+    if (!Internal::IndirectLoadSimtResolveIndex<NegativeSupport, AddressPolicy::kUsesInputAxis>(raw_index, context,
+                                                                                                indirect_index)) {
+      continue;
     }
-    const OffsetT indirect_index = static_cast<OffsetT>(signed_index);
     OffsetT input_offset = address.input_base;
     if constexpr (AddressPolicy::kUsesInputAxis) {
       input_offset += indirect_index * address_policy.input_axis_stride;
@@ -2001,7 +2038,8 @@ template <typename X, typename FusedBody, typename Context, typename AddressPoli
 __aicore__ inline void DispatchIndirectLoadSimt(__gm__ X *x, typename FusedBody::OutputTargets targets, Context context,
                                                 uint32_t actual_size, typename AddressPolicy::OffsetType output_offset,
                                                 AddressPolicy address_policy) {
-  if constexpr (AddressPolicy::kEmbedding) {
+  // MTE 整行和 warp 残片共用未校验的行索引；开启检查时仅走下方受保护的 Rows 或通用 SIMT。
+  if constexpr (AddressPolicy::kEmbedding && !IndirectLoadSimtNeedCheckBound<Context>::kValue) {
     if (TryIndirectLoadSimtEmbeddingMte<X, FusedBody, Context, AddressPolicy, NegativeSupport>(
             x, targets, context, actual_size, output_offset, address_policy)) {
       return;

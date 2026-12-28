@@ -1007,6 +1007,25 @@ TEST_F(EquivalentGraphRecongnizerUnitTest, IsTensorViewEquivalentFreeSymbolsNotS
   EXPECT_EQ(recognizer.IsTensorViewEquivalent(tensor1, tensor2), false);
 }
 
+TEST_F(EquivalentGraphRecongnizerUnitTest, IndirectLoadBoundsCheckPreventsReuseOfLegacyWrappingGraph) {
+  af::AscGraph graph1("legacy");
+  af::AscGraph graph2("checked");
+  af::ascir_op::IndirectLoad load1("load1");
+  af::ascir_op::IndirectLoad load2("load2");
+  ASSERT_NE(graph1.AddNode(load1), nullptr);
+  ASSERT_NE(graph2.AddNode(load2), nullptr);
+  load1.ir_attr.SetNegative_index_support(true);
+  load2.ir_attr.SetNegative_index_support(true);
+  ReuseScheduleGroupInfo group_info1;
+  ReuseScheduleGroupInfo group_info2;
+  EquivalentGraphRecognizer recognizer(graph1, graph2, group_info1, group_info2);
+  EXPECT_TRUE(recognizer.IsEquivalent());
+  load2.ir_attr.SetNeed_check_bound(true);
+  EXPECT_FALSE(recognizer.IsEquivalent());
+  load1.ir_attr.SetNeed_check_bound(true);
+  EXPECT_TRUE(recognizer.IsEquivalent());
+}
+
 TEST_F(EquivalentGraphRecongnizerUnitTest, IsTensorViewEquivalentFreeSymbolsNotSameType) {
   af::AscGraph graph1("graph");
   af::AscGraph graph2("graph1_equal");

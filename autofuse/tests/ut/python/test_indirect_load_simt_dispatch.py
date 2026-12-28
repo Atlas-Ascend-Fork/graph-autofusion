@@ -8,7 +8,7 @@
 
 """Execute production dispatch control flow with launch/MTE observation stubs.
 
-This host-only test checks thread selection, not SIMT execution or performance.
+These host-only tests check dispatch and index handling, not device performance.
 """
 
 import shutil
@@ -31,6 +31,23 @@ def _definition(source, name):
         depth += (source[end] == "{") - (source[end] == "}")
         end += 1
     return source[start:end]
+
+
+def _bound_trait(source):
+    start = source.index("template <typename...>\nusing IndirectLoadVoidT")
+    end = source.index("template <bool NegativeSupport = true>", start)
+    return source[start:end]
+
+
+def _index_helpers(source):
+    return "\n".join(
+        [
+            _definition(source, "IndirectLoadSimtNormalizeNegativeIndex"),
+            _bound_trait(source),
+            _definition(source, "IndirectLoadSimtCheckBound"),
+            _definition(source, "IndirectLoadSimtResolveIndex"),
+        ]
+    )
 
 
 def test_dispatch_thread_tiers_and_mte_priority(tmp_path):
@@ -69,6 +86,7 @@ bool TryIndirectLoadSimtEmbeddingMte(X *, typename FusedBody::OutputTargets, Con
   return mte_handles;
 }
 """
+        + _bound_trait(source)
         + _definition(source, "IndirectLoadUse2048Threads")
         + "\n"
         + _definition(source, "DispatchIndirectLoadSimt")
@@ -96,7 +114,12 @@ template <typename OffsetT, bool Embedding> int Check() {
   }
   return 0;
 }
+struct Checked { static constexpr bool kNeedCheckBound = true; };
 int main() {
+  launched = mte_calls = 0;
+  mte_handles = true;
+  DispatchIndirectLoadSimt<float, Body>(nullptr, {}, Checked{}, 64, 0, Policy<uint32_t, true>{});
+  if (launched != 128 || mte_calls != 0) return 3;
   int result = Check<uint32_t, false>() | Check<uint64_t, false>() |
                Check<uint32_t, true>() | Check<uint64_t, true>();
   if (!result) puts("PASS: 68 dispatch cases + 34 MTE priority cases");
@@ -257,7 +280,7 @@ struct Body {
 };
 """
         + "namespace Internal {\n"
-        + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
+        + _index_helpers(source)
         + "\n}  // namespace Internal\n"
         + _definition(source, "IndirectLoadSimtRowThreads")
         + _definition(source, "CopyIndirectLoadSimtColumn")
@@ -333,7 +356,7 @@ struct Body {
 };
 """
         + "namespace Internal {\n"
-        + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
+        + _index_helpers(source)
         + "\n}  // namespace Internal\n"
         + _definition(source, "IndirectLoadSimtRowThreads")
         + _definition(source, "CopyIndirectLoadSimtColumn")
@@ -409,7 +432,7 @@ struct Body {
 };
 """
         + "namespace Internal {\n"
-        + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
+        + _index_helpers(source)
         + "\n}  // namespace Internal\n"
         + _definition(source, "IndirectLoadSimtRowThreads")
         + _definition(source, "CopyIndirectLoadSimtColumn")
@@ -429,6 +452,94 @@ int main() {
     input.data(),{output.data()},ctx,32*512,512);
  std::printf("illegal indices processed without crash\n");
  return 0;
+}
+"""
+    )
+    driver.write_text(driver_source)
+    binary = tmp_path / "illegal"
+    subprocess.run([compiler, "-std=c++17", str(driver), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_checked_kernels_skip_invalid_access(tmp_path):
+    # The assertion stub returns. Null input/output pointers catch any access after an error.
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("g++ is required")
+    source = HEADER.read_text()
+    driver = tmp_path / "illegal.cpp"
+    driver_source = (
+        r"""
+#include <cstdint>
+#include <cassert>
+#include <initializer_list>
+#include <type_traits>
+#include <cstring>
+#define __simt_vf__
+#define __aicore__
+#define __simt_callee__
+#define __gm__
+#define __ubuf__
+#define LAUNCH_BOUND(x)
+#define ascendc_assert(condition, fmt, idx, size) report(condition, fmt, idx, size)
+static int errors;
+static int64_t last_index, last_size;
+void report(bool ok, const char *fmt, long long index, long long size) {
+  assert(!ok && std::strstr(fmt, "Gather index out of bounds"));
+  ++errors; last_index = index; last_size = size;
+}
+struct { uint32_t x; } threadIdx{0}, blockDim{2048};
+struct float4 { float v[4]; };
+template<bool UsesAxis> struct Policy {
+  using OffsetType = uint32_t;
+  static constexpr bool kUsesInputAxis = UsesAxis;
+  uint32_t input_axis_stride = 1;
+  struct Address { uint32_t index_offset, input_base, coord_axis, axis_prefix; };
+  Address GetAddress(uint32_t) const { return {}; }
+};
+struct Context {
+  static constexpr bool kNeedCheckBound = true;
+  int64_t raw;
+  uint64_t input_axis_size;
+};
+struct Body {
+  using OutputTargets = float *;
+  using OutputPack = float;
+  static int64_t Index(uint32_t, uint32_t, Context c) { return c.raw; }
+  static float Outputs(float v, uint32_t, uint32_t, uint32_t, uint32_t, Context) { return v; }
+  static void Store(float *t, uint32_t, uint32_t, Context, float v) { *t = v; }
+};
+"""
+        + "namespace Internal {\n"
+        + _index_helpers(source)
+        + "\n}  // namespace Internal\n"
+        + _definition(source, "IndirectLoadSimtRowThreads")
+        + _definition(source, "CopyIndirectLoadSimtColumn")
+        + _definition(source, "CopyIndirectLoadSimtRow")
+        + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
+        + _definition(source, "IndirectLoadSimtRuntimeRowsKernel")
+        + _definition(source, "IndirectLoadSimtKernel")
+        + _definition(source, "IndirectLoadSimtCacheFillKernel")
+        + _definition(source, "IndirectLoadSimtEmbeddingBagRowsKernel")
+        + r"""
+int main() {
+  for (Context c : {Context{-5,4}, {4,4}, {4294967297LL,4}, {INT64_MIN,4}, {INT64_MAX,4}, {0,0}}) {
+    errors = 0;
+    IndirectLoadSimtKernel<32,float,Body,Context,Policy<true>,true>(nullptr,nullptr,c,1,0,{});
+    IndirectLoadSimtKernel<32,float,Body,Context,Policy<false>,true>(nullptr,nullptr,c,1,0,{});
+    IndirectLoadSimtCacheFillKernel<32,1,float,Body,Context,Policy<true>,true>(nullptr,nullptr,c,{});
+    IndirectLoadSimtEmbeddingRowsKernel<512,float,Body,Context,Policy<true>,true>(nullptr,nullptr,c,512,0);
+    IndirectLoadSimtRuntimeRowsKernel<float,Body,Context,Policy<true>,true>(nullptr,nullptr,c,0,192,0,1);
+    IndirectLoadSimtEmbeddingBagRowsKernel<float,Body,Context,true>(nullptr,nullptr,c,0,1,1,4);
+    assert(errors == 6 && last_index == c.raw && last_size == static_cast<int64_t>(c.input_axis_size));
+  }
+  errors = 0;
+  float x[] = {1,2,3,4}, out = 0;
+  for (int i : {-4,-1,0,3}) {
+    IndirectLoadSimtKernel<32,float,Body,Context,Policy<true>,true>(x,&out,{i,4},1,0,{});
+    assert(out == x[i < 0 ? i + 4 : i]);
+  }
+  assert(errors == 0);
 }
 """
     )

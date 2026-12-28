@@ -660,18 +660,18 @@ bool HasLoweringMetadata(const af::AscNodePtr &node) {
   return metadata.version == 1U && metadata.axis >= 0L && metadata.outer_axis != af::kIdNone;
 }
 
-bool GetNegativeIndexSupport(const af::AscNodePtr &node) {
+namespace {
+bool GetIndirectLoadFlag(const af::AscNodePtr &node, const char *name) {
   if (node == nullptr || node->attr.ir_attr == nullptr) {
     return false;
   }
-  bool negative_index_support = false;
-  // 属性缺失或读取失败按 false 处理（缺省零行为变化），不中断编译。
-  (void)node->attr.ir_attr->GetAttrValue(kNegativeIndexSupportAttr, negative_index_support);
-  return negative_index_support;
+  bool enabled = false;
+  (void)node->attr.ir_attr->GetAttrValue(name, enabled);
+  return enabled;
 }
 
-bool HasIndirectLoadNegativeSupport(const af::AscNodePtr &node) {
-  if (GetNegativeIndexSupport(node)) {
+bool HasIndirectLoadFlag(const af::AscNodePtr &node, const char *name) {
+  if (GetIndirectLoadFlag(node, name)) {
     return true;
   }
   if (!IsSimtFusedPrimary(node)) {
@@ -684,11 +684,28 @@ bool HasIndirectLoadNegativeSupport(const af::AscNodePtr &node) {
   // 成员节点名是跨图副本稳定的唯一可信引用（与 GenerateSimt 成员收集同一寻址方式）。
   for (const auto &member_name : GetSimtFusedMemberNames(node)) {
     const auto member = std::dynamic_pointer_cast<af::AscNode>(owner_graph->FindNode(member_name.c_str()));
-    if (GetNegativeIndexSupport(member)) {
+    if (GetIndirectLoadFlag(member, name)) {
       return true;
     }
   }
   return false;
+}
+}  // namespace
+
+bool GetNegativeIndexSupport(const af::AscNodePtr &node) {
+  return GetIndirectLoadFlag(node, kNegativeIndexSupportAttr);
+}
+
+bool GetNeedCheckBound(const af::AscNodePtr &node) {
+  return GetIndirectLoadFlag(node, kNeedCheckBoundAttr);
+}
+
+bool HasIndirectLoadNegativeSupport(const af::AscNodePtr &node) {
+  return HasIndirectLoadFlag(node, kNegativeIndexSupportAttr);
+}
+
+bool HasIndirectLoadNeedCheckBound(const af::AscNodePtr &node) {
+  return HasIndirectLoadFlag(node, kNeedCheckBoundAttr);
 }
 
 namespace {

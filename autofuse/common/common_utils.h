@@ -81,6 +81,7 @@ inline constexpr char kOffset32[] = "Offset32";
 inline constexpr char kOffset64[] = "Offset64";
 inline constexpr char kGatherOnly[] = "GatherOnly";
 inline constexpr char kNegIndex[] = "NegIndex";
+inline constexpr char kBoundsCheck[] = "BoundsCheck";
 inline constexpr char kNddma[] = "NDDMA";
 inline constexpr char kNddmaSlice[] = "NDDMA.Slice";
 inline constexpr char kNddmaTranspose[] = "NDDMA.Transpose";
@@ -276,7 +277,8 @@ const char *GetSimtSemanticRole(indirect_load::SimtAddressPolicy policy);
 // [负索引语义] negative_index_support 开启时发射体新增回绕指令序列，与关闭态必须不同身份
 // （缺省 false 保持既有调用与名称不变）。
 std::string BuildSimtSemanticFeature(indirect_load::SimtAddressPolicy policy, bool use_uint32_offset,
-                                     bool boundary_fusion, bool negative_index_support = false);
+                                     bool boundary_fusion, bool negative_index_support = false,
+                                     bool need_check_bound = false);
 std::string MakeTemplateSemanticName(const std::string &family, const std::string &strategy = "",
                                      const std::string &role = "", const std::vector<std::string> &api_features = {},
                                      const std::vector<std::string> &transforms = {});
