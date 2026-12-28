@@ -182,8 +182,18 @@ static SkCompatModeResult ParseCompatSection(const char *data, size_t size) {
   return compatMode == COMPAT_MODE_ENABLED ? SkCompatModeResult::COMPATIBLE : SkCompatModeResult::NATIVE;
 }
 
-static bool BuildCompatModeIndex(const char *binAddr, size_t binSize,
-                                 std::unordered_map<std::string, SkCompatModeResult> &functionModes) {
+constexpr char COMPAT_META_SECTION_PREFIX[] = ".ascend.meta.";
+constexpr char COMPAT_META_AIC_SUFFIX[] = "_mix_aic";
+constexpr char COMPAT_META_AIV_SUFFIX[] = "_mix_aiv";
+
+struct ElfSectionView {
+  const Elf64_Shdr *sections = nullptr;
+  const char *names = nullptr;
+  size_t namesSize = 0;
+  uint16_t sectionNum = 0;
+};
+
+static bool BuildElfSectionView(const char *binAddr, size_t binSize, ElfSectionView &view) {
   if (binAddr == nullptr || binSize < sizeof(Elf64_Ehdr)) {
     return false;
   }
@@ -200,37 +210,43 @@ static bool BuildCompatModeIndex(const char *binAddr, size_t binSize,
   if (!ValidateElfSectionRange(binSize, namesHdr.sh_offset, namesHdr.sh_size)) {
     return false;
   }
-  const char *names = binAddr + namesHdr.sh_offset;
-  constexpr char META_PREFIX[] = ".ascend.meta.";
-  constexpr char AIC_SUFFIX[] = "_mix_aic";
-  constexpr char AIV_SUFFIX[] = "_mix_aiv";
-  std::unordered_map<std::string, CompatMetaSections> sectionsByFunction;
-  for (uint16_t i = 0; i < ehdr->e_shnum; ++i) {
-    if (sections[i].sh_name >= namesHdr.sh_size) {
+  view.sections = sections;
+  view.names = binAddr + namesHdr.sh_offset;
+  view.namesSize = namesHdr.sh_size;
+  view.sectionNum = ehdr->e_shnum;
+  return true;
+}
+
+static bool CollectCompatMetaSections(const ElfSectionView &view, size_t binSize,
+                                      std::unordered_map<std::string, CompatMetaSections> &sectionsByFunction) {
+  for (uint16_t i = 0; i < view.sectionNum; ++i) {
+    const auto &section = view.sections[i];
+    if (section.sh_name >= view.namesSize) {
       return false;
     }
-    const size_t nameAvail = namesHdr.sh_size - sections[i].sh_name;
-    const size_t nameLength = strnlen(names + sections[i].sh_name, nameAvail);
+    const size_t nameAvail = view.namesSize - section.sh_name;
+    const size_t nameLength = strnlen(view.names + section.sh_name, nameAvail);
     if (nameLength == nameAvail) {
       return false;
     }
-    const std::string sectionName(names + sections[i].sh_name, nameLength);
-    if (sectionName.compare(0, sizeof(META_PREFIX) - 1U, META_PREFIX) != 0) {
+    const std::string sectionName(view.names + section.sh_name, nameLength);
+    if (sectionName.compare(0, sizeof(COMPAT_META_SECTION_PREFIX) - 1U, COMPAT_META_SECTION_PREFIX) != 0) {
       continue;
     }
+    const size_t prefixSize = sizeof(COMPAT_META_SECTION_PREFIX) - 1U;
+    const size_t aicSuffixSize = sizeof(COMPAT_META_AIC_SUFFIX) - 1U;
+    const size_t aivSuffixSize = sizeof(COMPAT_META_AIV_SUFFIX) - 1U;
     const bool isAic =
-        sectionName.size() >= sizeof(META_PREFIX) - 1U + sizeof(AIC_SUFFIX) - 1U &&
-        sectionName.compare(sectionName.size() - (sizeof(AIC_SUFFIX) - 1U), sizeof(AIC_SUFFIX) - 1U, AIC_SUFFIX) == 0;
+        sectionName.size() >= prefixSize + aicSuffixSize &&
+        sectionName.compare(sectionName.size() - aicSuffixSize, aicSuffixSize, COMPAT_META_AIC_SUFFIX) == 0;
     const bool isAiv =
-        sectionName.size() >= sizeof(META_PREFIX) - 1U + sizeof(AIV_SUFFIX) - 1U &&
-        sectionName.compare(sectionName.size() - (sizeof(AIV_SUFFIX) - 1U), sizeof(AIV_SUFFIX) - 1U, AIV_SUFFIX) == 0;
+        sectionName.size() >= prefixSize + aivSuffixSize &&
+        sectionName.compare(sectionName.size() - aivSuffixSize, aivSuffixSize, COMPAT_META_AIV_SUFFIX) == 0;
     if (!isAic && !isAiv) {
       continue;
     }
-    const size_t suffixSize = isAic ? sizeof(AIC_SUFFIX) - 1U : sizeof(AIV_SUFFIX) - 1U;
-    const size_t funcOffset = sizeof(META_PREFIX) - 1U;
-    const size_t funcSize = sectionName.size() - funcOffset - suffixSize;
-    const std::string funcName = sectionName.substr(funcOffset, funcSize);
+    const size_t suffixSize = isAic ? aicSuffixSize : aivSuffixSize;
+    const std::string funcName = sectionName.substr(prefixSize, sectionName.size() - prefixSize - suffixSize);
     auto &metaSections = sectionsByFunction[funcName];
     bool &hasSection = isAic ? metaSections.hasAic : metaSections.hasAiv;
     bool &invalidSection = isAic ? metaSections.invalidAic : metaSections.invalidAiv;
@@ -241,27 +257,41 @@ static bool BuildCompatModeIndex(const char *binAddr, size_t binSize,
       continue;
     }
     hasSection = true;
-    sectionOffset = sections[i].sh_offset;
-    sectionSize = sections[i].sh_size;
-    if (sections[i].sh_type == SHT_NOBITS ||
-        !ValidateElfSectionRange(binSize, sections[i].sh_offset, sections[i].sh_size)) {
+    sectionOffset = section.sh_offset;
+    sectionSize = section.sh_size;
+    if (section.sh_type == SHT_NOBITS || !ValidateElfSectionRange(binSize, section.sh_offset, section.sh_size)) {
       invalidSection = true;
     }
   }
+  return true;
+}
+
+static SkCompatModeResult ResolveCompatMode(const char *binAddr, const CompatMetaSections &metaSections) {
+  if (!metaSections.hasAic || !metaSections.hasAiv || metaSections.invalidAic || metaSections.invalidAiv) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const auto aicMode = ParseCompatSection(binAddr + metaSections.aicOffset, metaSections.aicSize);
+  const auto aivMode = ParseCompatSection(binAddr + metaSections.aivOffset, metaSections.aivSize);
+  if (aicMode == SkCompatModeResult::UNKNOWN || aivMode == SkCompatModeResult::UNKNOWN) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  return aicMode == SkCompatModeResult::COMPATIBLE || aivMode == SkCompatModeResult::COMPATIBLE
+             ? SkCompatModeResult::COMPATIBLE
+             : SkCompatModeResult::NATIVE;
+}
+
+static bool BuildCompatModeIndex(const char *binAddr, size_t binSize,
+                                 std::unordered_map<std::string, SkCompatModeResult> &functionModes) {
+  ElfSectionView view;
+  if (!BuildElfSectionView(binAddr, binSize, view)) {
+    return false;
+  }
+  std::unordered_map<std::string, CompatMetaSections> sectionsByFunction;
+  if (!CollectCompatMetaSections(view, binSize, sectionsByFunction)) {
+    return false;
+  }
   for (const auto &entry : sectionsByFunction) {
-    const auto &metaSections = entry.second;
-    if (!metaSections.hasAic || !metaSections.hasAiv || metaSections.invalidAic || metaSections.invalidAiv) {
-      functionModes[entry.first] = SkCompatModeResult::UNKNOWN;
-      continue;
-    }
-    const auto aicMode = ParseCompatSection(binAddr + metaSections.aicOffset, metaSections.aicSize);
-    const auto aivMode = ParseCompatSection(binAddr + metaSections.aivOffset, metaSections.aivSize);
-    functionModes[entry.first] =
-        aicMode == SkCompatModeResult::UNKNOWN || aivMode == SkCompatModeResult::UNKNOWN
-            ? SkCompatModeResult::UNKNOWN
-            : (aicMode == SkCompatModeResult::COMPATIBLE || aivMode == SkCompatModeResult::COMPATIBLE
-                   ? SkCompatModeResult::COMPATIBLE
-                   : SkCompatModeResult::NATIVE);
+    functionModes[entry.first] = ResolveCompatMode(binAddr, entry.second);
   }
   return true;
 }
