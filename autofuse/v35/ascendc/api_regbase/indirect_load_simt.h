@@ -1721,6 +1721,54 @@ inline __aicore__ constexpr uint32_t IndirectLoadSimtRowThreads() {
   return Payload >= 96U && Payload <= 1024U && Payload % threads == 0U ? threads : 0U;
 }
 
+template <typename X, typename FusedBody, typename Context, typename OffsetT>
+__simt_callee__ __aicore__ inline void CopyIndirectLoadSimtColumn(__gm__ X *row_data,
+                                                                  typename FusedBody::OutputTargets targets,
+                                                                  Context context, OffsetT row, OffsetT row_begin,
+                                                                  OffsetT column, OffsetT output_offset) {
+  const OffsetT output_index = row_begin + column;
+  const auto outputs = FusedBody::Outputs(row_data[column], output_index, row, row, row, context);
+  FusedBody::Store(targets, output_index, output_index - output_offset, context, outputs);
+}
+
+// A zero Payload denotes a runtime row of five to eight warp-sized parts.
+template <uint32_t Payload, typename X, typename FusedBody, typename Context, typename AddressPolicy,
+          bool NegativeSupport>
+__simt_callee__ __aicore__ inline void CopyIndirectLoadSimtRow(__gm__ X *x, typename FusedBody::OutputTargets targets,
+                                                               Context context,
+                                                               typename AddressPolicy::OffsetType output_offset,
+                                                               uint32_t width, typename AddressPolicy::OffsetType row,
+                                                               uint32_t lane) {
+  using OffsetT = typename AddressPolicy::OffsetType;
+  constexpr uint32_t threads = Payload == 0U ? 32U : IndirectLoadSimtRowThreads<Payload>();
+  constexpr uint32_t full_parts = Payload == 0U ? 5U : Payload / threads;
+  const OffsetT row_begin = row * width;
+  const auto raw_index = FusedBody::Index(row_begin, row, context);
+  OffsetT index = static_cast<OffsetT>(raw_index);
+  if constexpr (NegativeSupport) {
+    index = static_cast<OffsetT>(Internal::IndirectLoadSimtNormalizeNegativeIndex(
+        raw_index, static_cast<decltype(raw_index)>(context.input_axis_size)));
+  }
+#pragma unroll
+  for (uint32_t part = 0U; part < full_parts; ++part) {
+    const OffsetT column = lane + part * threads;
+    CopyIndirectLoadSimtColumn<X, FusedBody>(x + index * width, targets, context, row, row_begin, column,
+                                             output_offset);
+  }
+  if constexpr (Payload == 0U) {
+    if (width > full_parts * threads) {
+#pragma unroll
+      for (uint32_t part = full_parts; part < 8U; ++part) {
+        const OffsetT column = lane + part * threads;
+        if (column < width) {
+          CopyIndirectLoadSimtColumn<X, FusedBody>(x + index * width, targets, context, row, row_begin, column,
+                                                   output_offset);
+        }
+      }
+    }
+  }
+}
+
 // Fixed payloads permit unrolling and hoisting row-invariant fused inputs.
 template <uint32_t Payload, typename X, typename FusedBody, typename Context, typename AddressPolicy,
           bool NegativeSupport = false>
@@ -1734,23 +1782,19 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtEmbedding
   const uint32_t group = threadIdx.x / kRowThreads;
   const OffsetT last_row = (output_offset + static_cast<OffsetT>(actual_size)) / Payload;
   for (OffsetT row = output_offset / Payload + group; row < last_row; row += blockDim.x / kRowThreads) {
-    const OffsetT row_begin = row * Payload;
-    // [负索引支持] Index() 返回有符号索引类型：先回绕再转无符号 OffsetT，回绕在乘
-    // Payload 前（Embedding 家族 kEmbedding 恒真，无 kUsesInputAxis 判定）。
-    const auto raw_index = FusedBody::Index(row_begin, row, context);
-    OffsetT index = static_cast<OffsetT>(raw_index);
-    if constexpr (NegativeSupport) {
-      index = static_cast<OffsetT>(Internal::IndirectLoadSimtNormalizeNegativeIndex(
-          raw_index, static_cast<decltype(raw_index)>(context.input_axis_size)));
-    }
-#pragma unroll
-    for (uint32_t part = 0U; part < Payload / kRowThreads; ++part) {
-      const OffsetT column = lane + part * kRowThreads;
-      const OffsetT output_index = row_begin + column;
-      const X value = x[index * Payload + column];
-      const auto outputs = FusedBody::Outputs(value, output_index, row, row, row, context);
-      FusedBody::Store(targets, output_index, output_index - output_offset, context, outputs);
-    }
+    CopyIndirectLoadSimtRow<Payload, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
+        x, targets, context, output_offset, Payload, row, lane);
+  }
+}
+
+template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
+__simt_vf__ __aicore__ LAUNCH_BOUND(2048U) inline void IndirectLoadSimtRuntimeRowsKernel(
+    __gm__ X *x, typename FusedBody::OutputTargets targets, Context context, uint32_t output_offset, uint32_t width,
+    uint32_t first, uint32_t end) {
+  constexpr uint32_t threads = 32U;
+  for (uint32_t row = first + threadIdx.x / threads; row < end; row += blockDim.x / threads) {
+    CopyIndirectLoadSimtRow<0U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
+        x, targets, context, output_offset, width, row, threadIdx.x % threads);
   }
 }
 
@@ -1831,14 +1875,35 @@ __aicore__ inline void LaunchIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename
       Simt::Dim3(threads), x, targets, context, actual_size, output_offset);
 }
 
+template <typename OffsetT>
+__aicore__ inline bool SupportsIndirectLoadRuntimeRows(OffsetT width) {
+  return width >= 160U && width <= 256U && width % 32U == 0U;
+}
+
+template <typename X, typename AddressPolicy, uint64_t InnerSpan>
+__aicore__ inline bool IsIndirectLoadSimtEmbeddingLayoutValid(const AddressPolicy &address_policy, uint32_t actual_size,
+                                                              typename AddressPolicy::OffsetType output_offset) {
+  const auto payload = address_policy.shape[1];
+  if constexpr (InnerSpan == 0U && !std::is_same<X, float>::value) {
+    // Reject unsupported widths before the variable division and alignment checks.
+    if (!SupportsIndirectLoadRuntimeRows(payload)) {
+      return false;
+    }
+  }
+  if (payload == 0U || address_policy.input_axis_stride != payload || address_policy.shape[3] != 1U ||
+      address_policy.shape[4] != 1U || actual_size / payload < 64U || output_offset % payload != 0U ||
+      actual_size % payload != 0U) {
+    return false;
+  }
+  return true;
+}
+
 template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport>
 __aicore__ inline bool TryDynamicIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename FusedBody::OutputTargets targets,
                                                                Context context, uint32_t actual_size,
                                                                typename AddressPolicy::OffsetType output_offset,
                                                                uint32_t payload) {
-  if constexpr (!std::is_same<X, float>::value) {
-    return false;
-  } else {
+  if constexpr (std::is_same<X, float>::value) {
     switch (payload) {
       case 128U:
         LaunchIndirectLoadSimtEmbeddingRows<128U, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
@@ -1857,9 +1922,18 @@ __aicore__ inline bool TryDynamicIndirectLoadSimtEmbeddingRows(__gm__ X *x, type
             x, targets, context, actual_size, output_offset, 2048U);
         return true;
       default:
-        return false;
+        break;
     }
   }
+  if (!SupportsIndirectLoadRuntimeRows(payload)) {
+    return false;
+  }
+  constexpr uint32_t threads = std::is_same<X, float>::value ? 2048U : 1152U;
+  const uint32_t first = output_offset / payload;
+  const uint32_t end = first + actual_size / payload;
+  Simt::VF_CALL<IndirectLoadSimtRuntimeRowsKernel<X, FusedBody, Context, AddressPolicy, NegativeSupport>>(
+      Simt::Dim3(threads), x, targets, context, output_offset, payload, first, end);
+  return true;
 }
 
 template <typename X, typename FusedBody, typename Context, typename AddressPolicy, bool NegativeSupport = false,
@@ -1875,9 +1949,8 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename Fu
     return false;
   } else {
     const auto payload = address_policy.shape[1];
-    if (payload == 0U || address_policy.input_axis_stride != payload || address_policy.shape[3] != 1U ||
-        address_policy.shape[4] != 1U || actual_size / payload < 64U || output_offset % payload != 0U ||
-        actual_size % payload != 0U) {
+    if (!IsIndirectLoadSimtEmbeddingLayoutValid<X, AddressPolicy, InnerSpan>(address_policy, actual_size,
+                                                                             output_offset)) {
       return false;
     }
     if constexpr (IndirectLoadSimtRowThreads<InnerSpan>() != 0U) {
@@ -1888,7 +1961,7 @@ __aicore__ inline bool TryIndirectLoadSimtEmbeddingRows(__gm__ X *x, typename Fu
       LaunchIndirectLoadSimtEmbeddingRows<InnerSpan, X, FusedBody, Context, AddressPolicy, NegativeSupport>(
           x, targets, context, actual_size, output_offset, threads);
       return true;
-    } else if constexpr (!std::is_same<X, float>::value || InnerSpan != 0U) {
+    } else if constexpr (InnerSpan != 0U) {
       return false;
     } else {
       return TryDynamicIndirectLoadSimtEmbeddingRows<X, FusedBody, Context, AddressPolicy, NegativeSupport>(

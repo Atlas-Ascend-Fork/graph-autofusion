@@ -149,6 +149,8 @@ template <auto Fn, typename... Args> void VF_CALL(Args...) { ++launches; }
 }
 template <uint32_t, typename, typename, typename, typename, bool>
 void IndirectLoadSimtEmbeddingRowsKernel() {}
+template <typename, typename, typename, typename, bool>
+void IndirectLoadSimtRuntimeRowsKernel() {}
 struct Body {
   static constexpr unsigned kGmOutputCount=1, kUbOutputCount=0;
   struct OutputTargets {};
@@ -162,6 +164,8 @@ struct Policy {
 """
         + _definition(source, "IndirectLoadSimtRowThreads")
         + _definition(source, "LaunchIndirectLoadSimtEmbeddingRows")
+        + _definition(source, "SupportsIndirectLoadRuntimeRows")
+        + _definition(source, "IsIndirectLoadSimtEmbeddingLayoutValid")
         + _definition(source, "TryDynamicIndirectLoadSimtEmbeddingRows")
         + _definition(source, "TryIndirectLoadSimtEmbeddingRows")
         + r"""
@@ -190,12 +194,23 @@ int main() {
  if(!launch<float,160>(p)||threads!=2048)return 10;
  if(!launch<half,160>(p)||threads!=1152)return 11;
  if(!launch<bfloat16_t,160>(p)||threads!=1152)return 12;
- if(launch<float,128>(p)||launch<int,160>(p)||launch<float,0>(p))return 13;
+  if(launch<float,128>(p)||launch<int,160>(p))return 13;
+  for (uint32_t width : {160U, 192U, 224U, 256U}) {
+    p.shape[1]=p.input_axis_stride=width;
+    if(!launch<float,0>(p)||threads!=2048)return 17;
+    if(!launch<half,0>(p)||threads!=1152)return 18;
+    if(!launch<bfloat16_t,0>(p)||threads!=1152)return 19;
+    if(run(63*width,0)||run(64*width,1)||run(64*width+1,0))return 20;
+  }
+  for (uint32_t width : {0U, 96U, 159U, 161U, 257U, 320U}) {
+    p.shape[1]=p.input_axis_stride=width;
+    if(launch<float,0>(p)||launch<half,0>(p)||launch<bfloat16_t,0>(p))return 21;
+  }
  p.shape[1]=p.input_axis_stride=106;
  if(launch<float,106>(p))return 14;
  p.shape[1]=p.input_axis_stride=288;
  if(launch<float,288>(p))return 15;
- return launches==9?0:16;
+  return launches==21?0:16;
 }
 """
     )
@@ -245,7 +260,10 @@ struct Body {
         + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
         + "\n}  // namespace Internal\n"
         + _definition(source, "IndirectLoadSimtRowThreads")
+        + _definition(source, "CopyIndirectLoadSimtColumn")
+        + _definition(source, "CopyIndirectLoadSimtRow")
         + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
+        + _definition(source, "IndirectLoadSimtRuntimeRowsKernel")
         + r"""
 int main() {
  std::vector<float> input(100*ROW_WIDTH),output(100*ROW_WIDTH);
@@ -258,6 +276,14 @@ int main() {
   for(threadIdx.x=0;threadIdx.x<threads;++threadIdx.x)
    IndirectLoadSimtEmbeddingRowsKernel<ROW_WIDTH,float,Body,Context,Policy>(
      input.data(),{output.data()},{indices.data()},97*ROW_WIDTH,ROW_WIDTH);
+  if (ROW_WIDTH >= 160 && ROW_WIDTH <= 256) {
+    for(unsigned r=1;r<98;++r)for(unsigned col=0;col<ROW_WIDTH;++col)
+      assert(output[r*ROW_WIDTH+col]==input[indices[r]*ROW_WIDTH+col]+float(col));
+    output.assign(input.size(),-1);
+    for(threadIdx.x=0;threadIdx.x<threads;++threadIdx.x)
+      IndirectLoadSimtRuntimeRowsKernel<float,Body,Context,Policy,false>(
+          input.data(),{output.data()},{indices.data()},ROW_WIDTH,ROW_WIDTH,1,98);
+  }
   for(unsigned r=1;r<98;++r)for(unsigned col=0;col<ROW_WIDTH;++col)
    assert(output[r*ROW_WIDTH+col]==input[indices[r]*ROW_WIDTH+col]+float(col));
   assert(output[0]==-1 && output[98*ROW_WIDTH]==-1);
@@ -310,7 +336,10 @@ struct Body {
         + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
         + "\n}  // namespace Internal\n"
         + _definition(source, "IndirectLoadSimtRowThreads")
+        + _definition(source, "CopyIndirectLoadSimtColumn")
+        + _definition(source, "CopyIndirectLoadSimtRow")
         + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
+        + _definition(source, "IndirectLoadSimtRuntimeRowsKernel")
         + r"""
 int main() {
  std::vector<float> input(40*ROW_WIDTH),output(40*ROW_WIDTH,-1);
@@ -323,6 +352,14 @@ int main() {
  for(threadIdx.x=0;threadIdx.x<2048;++threadIdx.x)
   IndirectLoadSimtEmbeddingRowsKernel<ROW_WIDTH,float,Body,Context,Policy,true>(
     input.data(),{output.data()},ctx,32*ROW_WIDTH,ROW_WIDTH);
+ if (ROW_WIDTH >= 160 && ROW_WIDTH <= 256) {
+   for(unsigned r=1;r<33;++r)for(unsigned col=0;col<ROW_WIDTH;++col)
+     assert(output[r*ROW_WIDTH+col]==input[r*ROW_WIDTH+col]+float(col));
+   output.assign(input.size(),-1);
+   for(threadIdx.x=0;threadIdx.x<2048;++threadIdx.x)
+     IndirectLoadSimtRuntimeRowsKernel<float,Body,Context,Policy,true>(
+         input.data(),{output.data()},ctx,ROW_WIDTH,ROW_WIDTH,1,33);
+ }
  for(unsigned r=1;r<33;++r)for(unsigned col=0;col<ROW_WIDTH;++col)
   assert(output[r*ROW_WIDTH+col]==input[r*ROW_WIDTH+col]+float(col));
  assert(output[0]==-1 && output[33*ROW_WIDTH]==-1);
@@ -375,7 +412,10 @@ struct Body {
         + _definition(source, "IndirectLoadSimtNormalizeNegativeIndex")
         + "\n}  // namespace Internal\n"
         + _definition(source, "IndirectLoadSimtRowThreads")
+        + _definition(source, "CopyIndirectLoadSimtColumn")
+        + _definition(source, "CopyIndirectLoadSimtRow")
         + _definition(source, "IndirectLoadSimtEmbeddingRowsKernel")
+        + _definition(source, "IndirectLoadSimtRuntimeRowsKernel")
         + r"""
 int main() {
  std::vector<float> input(40*512),output(40*512,-1);
