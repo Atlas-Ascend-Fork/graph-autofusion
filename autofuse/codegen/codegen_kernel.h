@@ -477,6 +477,10 @@ struct CodegenConfig {
   bool launch_decouple = false;
 };
 
+// 模式链包裹的 fusion 语境：UB（fusion_mode==0 分支）/ MIX_n（safety 的 mix==n 分支）。
+// 语境用于模式链分支内 constexpr key 裁剪（与 legacy is_cv_dispatch_supported 同语义）。
+enum class CvFusionContext : int { kNone = -1, kMix0 = 0, kMix1 = 1, kMix2 = 2, kUb = 3 };
+
 class KernelUtils {
  public:
   static std::string Max();
@@ -606,7 +610,8 @@ class Kernel {
                                       bool launch_decouple = false);
   Status GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_no_db_flag, bool is_conv2d,
                                    bool is_dynamic = false, bool is_inductor = false,
-                                   const std::string &callback_name = "", bool static_inductor_shape = false);
+                                   const std::string &callback_name = "", bool static_inductor_shape = false,
+                                   bool launch_decouple = false);
   // launch_decouple：rtLaunch 运行时形态判定（与 fusion_mode_runtime 同口径，排除
   // conv2d）；缺省 false 走 legacy constexpr 形态（GE 路径不受影响）。
   Status InitCVFusionAddr(std::stringstream &result, bool vector_no_db_flag, bool is_dynamic = false,
@@ -676,12 +681,64 @@ class Kernel {
                                             const bool use_list_tensor,
                                             std::unordered_set<const std::string *> &kernel_file_ptr,
                                             bool is_dynamic = false);
-  static Status GenCubeCommonFuncForScheduleGroup(const ascir::FusedScheduledResult &fused_schedule_result,
-                                                  const size_t graph_id, const size_t common_index,
-                                                  const size_t group_index, const CodegenConfig &config,
-                                                  std::stringstream &ss, std::stringstream &res_ss,
-                                                  const bool use_list_tensor,
-                                                  std::unordered_set<const std::string *> &kernel_file_ptr);
+  static Status GenCubeCommonFuncForScheduleGroup(
+      const ascir::FusedScheduledResult &fused_schedule_result, const size_t graph_id, const size_t common_index,
+      const size_t group_index, const CodegenConfig &config, std::stringstream &ss, std::stringstream &res_ss,
+      const bool use_list_tensor, std::unordered_set<const std::string *> &kernel_file_ptr, CvFusionContext context);
+  // kCommon 调度组按实现类型拆分：cube 组生成 cube 核函数定义，vector 组按输出复用计划生成实现。
+  static Status GenCommonCubeFuncForScheduleGroup(const ascir::FusedScheduledResult &fused_schedule_result,
+                                                  const ascir::ImplGraph &graph, bool enable_group_parallel,
+                                                  ascir::CubeTemplateType cube_type, const CodegenConfig &config,
+                                                  const std::string &output, std::stringstream &ss,
+                                                  std::stringstream &res_ss, bool use_list_tensor,
+                                                  std::unordered_set<const std::string *> &kernel_file_ptr,
+                                                  CvFusionContext context);
+  // 输出复用计划下的直出实现：为第 index 个实现生成直出图的调用，写入 direct_calls。
+  static Status AppendCommonDirectOutputCall(const ascir::FusedScheduledResult &fused_schedule_result,
+                                             const ascir::ImplGraph &graph, const ascir::ImplGraph &direct_graph,
+                                             size_t index, const ascir::ScheduledResult &scheduled,
+                                             const CommonOutputReusePlan &plan, const CodegenConfig &config,
+                                             ascir::TensorId cube_output_id, bool use_list_tensor,
+                                             std::stringstream &ss, std::stringstream &direct_calls,
+                                             std::unordered_set<const std::string *> &kernel_file_ptr, size_t graph_id,
+                                             size_t common_index, size_t group_index);
+  static Status GenCommonVectorFuncForScheduleGroup(const ascir::FusedScheduledResult &fused_schedule_result,
+                                                    size_t graph_id, size_t common_index, size_t group_index,
+                                                    const ascir::ScheduledResult &scheduled,
+                                                    const std::shared_ptr<const CommonOutputReusePlan> &plan,
+                                                    const CodegenConfig &config, std::stringstream &ss,
+                                                    std::stringstream &res_ss, bool use_list_tensor,
+                                                    std::unordered_set<const std::string *> &kernel_file_ptr);
+  // kCommon 的调度组按实现类型分派：cube 组与 vector 组各自生成调用文本。
+  static Status GenCommonGroupCallsOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result, size_t graph_id,
+                                              size_t common_index, size_t group_index,
+                                              const ascir::ScheduleGroup &group, const CodegenConfig &config,
+                                              std::stringstream &ss, bool use_list_tensor,
+                                              std::unordered_set<const std::string *> &kernel_file_ptr, bool is_dynamic,
+                                              bool launch_decouple, bool compile_time_mix_mode, std::string &calls);
+  // kCommon 的 cube 调度组按形态拆分：动态形态为 mix 链与 mix==0 体，legacy 形态为宏门控体。
+  static Status GenCommonCubeGroupOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result, size_t graph_id,
+                                             size_t common_index, size_t group_index, const CodegenConfig &config,
+                                             std::stringstream &ss, bool use_list_tensor,
+                                             std::unordered_set<const std::string *> &kernel_file_ptr, bool is_dynamic,
+                                             bool launch_decouple, bool compile_time_mix_mode, std::string &calls);
+  static Status GenCommonCubeMixChainOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result,
+                                                size_t graph_id, size_t common_index, size_t group_index,
+                                                const CodegenConfig &config, std::stringstream &ss,
+                                                std::stringstream &cube_ss, bool use_list_tensor,
+                                                std::unordered_set<const std::string *> &kernel_file_ptr,
+                                                bool launch_decouple, bool compile_time_mix_mode);
+  static Status GenCommonCubeMixZeroOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result,
+                                               size_t graph_id, size_t common_index, size_t group_index,
+                                               const CodegenConfig &config, std::stringstream &ss,
+                                               std::stringstream &cube_ss, bool use_list_tensor,
+                                               std::unordered_set<const std::string *> &kernel_file_ptr,
+                                               bool launch_decouple);
+  static Status GenCommonVectorGroupOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result,
+                                               size_t graph_id, size_t common_index, size_t group_index,
+                                               const CodegenConfig &config, std::stringstream &ss, bool use_list_tensor,
+                                               std::unordered_set<const std::string *> &kernel_file_ptr,
+                                               bool is_dynamic, std::string &calls);
   Status AppendInputGlobalTensorInit(std::stringstream &ss) const;
   Status AppendOutputGlobalTensorInit(std::stringstream &ss) const;
   Status AppendConstTensorInit(std::stringstream &ss) const;
