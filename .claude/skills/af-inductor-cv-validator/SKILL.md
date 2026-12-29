@@ -259,8 +259,12 @@ os.environ.pop("ENABLE_TILING_SHIM", None)
 | AscendC 编译 | `asc_kernel.py` 执行成功并产出 `kernel.so` | 编译命令、无 `CompileError`、存在 `kernel.so` |
 | kernel load | `kernel.so` 可被 wrapper/runtime 加载 | 日志无 `Kernel load failed`；必要时用 `ctypes.CDLL(<kernel.so>)` 获取真实 loader 结果 |
 | launch/sync | kernel 真实 launch 并同步完成 | 日志包含 `Start launch kernel`、`Start sync kernel`、`Succeed sync kernel` |
-| mode/template | 覆盖了预期模板和 mode | wrapper/summary 中的 `fusion_mode`、`ub_mode`、`mix_mode`、tiling key、fallback 信息 |
+| mode/template | 本次 case 实际执行了矩阵要求的模板和 mode | Tiling 日志或生成物中的实选 tiling key、对应模板分支、`fusion_mode`、`ub_mode`、`mix_mode` 和实际 fallback |
 | 数值 | 输出和 eager/reference 在 dtype 阈值内 | `CASE_RESULT` 中 `ok=true`、`max_abs_diff`、`mean_abs_diff`、`max_rel_diff`、`fail_count`、最大误差 index、`atol/rtol` |
+
+模板覆盖需要区分计划和实际执行。matrix_plan.json 与 CASE_RESULT 中的 expected_template、expected_tiling_key 来自 case 定义。报告应另列实选 key、对应模板、当前输入和原证位置。动态 wrapper 含多个分支时，用该次调用的 Tiling 日志确认实际命中分支。
+
+需要证明的实选 key 或模板缺证时，将模板覆盖记为未确认。数值通过和预期字段一致都不能替代这项检查。
 
 通过标准：
 
