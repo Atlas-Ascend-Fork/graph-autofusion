@@ -700,3 +700,294 @@ TEST(IndirectLoadCodegenBoundaryFusionTest, GeneratesBoundaryFusedSimtKernelForP
   EXPECT_NE(call_text.find("(__ubuf__ "), std::string::npos);
   EXPECT_EQ(call_text.find("(__gm__ "), std::string::npos);
 }
+
+struct PostBroadcastViews {
+  std::vector<af::AxisId> axes;
+  std::vector<af::Expression> compact_repeats;
+  std::vector<af::Expression> compact_strides;
+  std::vector<af::Expression> full_repeats;
+  std::vector<af::Expression> full_strides;
+  std::vector<af::Expression> red_repeats;
+  std::vector<af::Expression> red_strides;
+};
+
+PostBroadcastViews CreatePostBroadcastViews(af::AscGraph &graph) {
+  const af::Expression c128 = graph.CreateSizeVar(128L);
+  const af::Expression c4 = graph.CreateSizeVar(4L);
+  const af::Expression c8 = graph.CreateSizeVar(8L);
+  const auto a0 = graph.CreateAxis("a0", c128);
+  const auto a1 = graph.CreateAxis("a1", c4);
+  const auto a2 = graph.CreateAxis("a2", c8);
+  const af::Expression c32 = graph.CreateSizeVar(32L);
+  return {{a0.id, a1.id, a2.id},   {c128, af::ops::One, c8}, {c8, af::ops::Zero, af::ops::One}, {c128, c4, c8},
+          {c32, c8, af::ops::One}, {c128, c4, af::ops::One}, {c4, af::ops::One, af::ops::Zero}};
+}
+
+void AddCompactBoolGatherAndBroadcast(af::AscGraph &graph, const PostBroadcastViews &v,
+                                      af::ascir_op::Broadcast &mask_brc) {
+  const af::Expression c50 = graph.CreateSizeVar(50L);
+  af::ascir_op::Data idx_data("idx_data", graph);
+  idx_data.ir_attr.SetIndex(0);
+  idx_data.y.dtype = ge::DT_INT64;
+  af::ascir_op::Load idx_load("idx_load");
+  graph.AddNode(idx_load);
+  idx_load.x = idx_data.y;
+  idx_load.y.dtype = ge::DT_INT64;
+  SetView(idx_load, v.axes, v.compact_repeats, v.compact_strides);
+  af::ascir_op::Data mask_data("mask_data", graph);
+  mask_data.ir_attr.SetIndex(1);
+  mask_data.y.dtype = ge::DT_BOOL;
+  af::ascir_op::Load mask_load("mask_load");
+  graph.AddNode(mask_load);
+  mask_load.x = mask_data.y;
+  mask_load.y.dtype = ge::DT_BOOL;
+  SetView(mask_load, v.axes, {graph.CreateSizeVar(128L), af::ops::One, c50}, {c50, af::ops::Zero, af::ops::One});
+  af::ascir_op::IndirectLoad il("indirectload");
+  graph.AddNode(il);
+  il.x1 = mask_load.y;
+  il.x2 = idx_load.y;
+  il.ir_attr.SetAxis(2L);
+  il.ir_attr.SetMax(c50);
+  il.y.dtype = ge::DT_BOOL;
+  SetView(il, v.axes, v.compact_repeats, v.compact_strides);
+  graph.AddNode(mask_brc);
+  mask_brc.x = il.y;
+  mask_brc.y.dtype = ge::DT_BOOL;
+  SetView(mask_brc, v.axes, v.full_repeats, v.full_strides);
+}
+
+std::shared_ptr<af::AscGraph> BuildPostBroadcastStoreGraph() {
+  auto graph = std::make_shared<af::AscGraph>("post_brc_store_ut_graph");
+  const auto v = CreatePostBroadcastViews(*graph);
+  af::ascir_op::Broadcast mask_brc("mask_brc");
+  AddCompactBoolGatherAndBroadcast(*graph, v, mask_brc);
+  af::ascir_op::Store store("store");
+  graph->AddNode(store);
+  store.x = mask_brc.y;
+  store.y.dtype = ge::DT_BOOL;
+  SetView(store, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Output out("output");
+  graph->AddNode(out);
+  out.ir_attr.SetIndex(0);
+  out.x = store.y;
+  out.y.dtype = ge::DT_BOOL;
+  return graph;
+}
+
+void AddPostBroadcastSoftmaxTail(af::AscGraph &graph, const PostBroadcastViews &v, af::ascir_op::Where &where_op) {
+  af::ascir_op::Max max_op("max_op");
+  graph.AddNode(max_op);
+  max_op.x = where_op.y;
+  max_op.y.dtype = ge::DT_FLOAT;
+  SetView(max_op, v.axes, v.red_repeats, v.red_strides);
+  af::ascir_op::Broadcast max_brc("max_brc");
+  graph.AddNode(max_brc);
+  max_brc.x = max_op.y;
+  max_brc.y.dtype = ge::DT_FLOAT;
+  SetView(max_brc, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Sub sub_op("sub_op");
+  graph.AddNode(sub_op);
+  sub_op.x1 = where_op.y;
+  sub_op.x2 = max_brc.y;
+  sub_op.y.dtype = ge::DT_FLOAT;
+  SetView(sub_op, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Exp exp_op("exp_op");
+  graph.AddNode(exp_op);
+  exp_op.x = sub_op.y;
+  exp_op.y.dtype = ge::DT_FLOAT;
+  SetView(exp_op, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Sum sum_op("sum_op");
+  graph.AddNode(sum_op);
+  sum_op.x = exp_op.y;
+  sum_op.y.dtype = ge::DT_FLOAT;
+  SetView(sum_op, v.axes, v.red_repeats, v.red_strides);
+  af::ascir_op::Broadcast sum_brc("sum_brc");
+  graph.AddNode(sum_brc);
+  sum_brc.x = sum_op.y;
+  sum_brc.y.dtype = ge::DT_FLOAT;
+  SetView(sum_brc, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::TrueDiv div_op("div_op");
+  graph.AddNode(div_op);
+  div_op.x1 = exp_op.y;
+  div_op.x2 = sum_brc.y;
+  div_op.y.dtype = ge::DT_FLOAT;
+  SetView(div_op, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Store store("store");
+  graph.AddNode(store);
+  store.x = div_op.y;
+  store.y.dtype = ge::DT_FLOAT;
+  SetView(store, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Output out("output");
+  graph.AddNode(out);
+  out.ir_attr.SetIndex(0);
+  out.x = store.y;
+  out.y.dtype = ge::DT_FLOAT;
+}
+
+std::shared_ptr<af::AscGraph> BuildPostBroadcastSoftmaxGraph() {
+  auto graph = std::make_shared<af::AscGraph>("post_brc_softmax_ut_graph");
+  const auto v = CreatePostBroadcastViews(*graph);
+  af::ascir_op::Broadcast mask_brc("mask_brc");
+  AddCompactBoolGatherAndBroadcast(*graph, v, mask_brc);
+  af::ascir_op::Data scores_data("scores_data", *graph);
+  scores_data.ir_attr.SetIndex(2);
+  scores_data.y.dtype = ge::DT_FLOAT;
+  af::ascir_op::Load scores_load("scores_load");
+  graph->AddNode(scores_load);
+  scores_load.x = scores_data.y;
+  scores_load.y.dtype = ge::DT_FLOAT;
+  SetView(scores_load, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Scalar pad_scalar("pad_scalar", *graph);
+  pad_scalar.ir_attr.SetValue("-4294967296.0");
+  pad_scalar.y.dtype = ge::DT_FLOAT;
+  af::ascir_op::Broadcast pad_brc("pad_brc");
+  graph->AddNode(pad_brc);
+  pad_brc.x = pad_scalar.y;
+  pad_brc.y.dtype = ge::DT_FLOAT;
+  SetView(pad_brc, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Where where_op("where_op");
+  graph->AddNode(where_op);
+  where_op.x1 = mask_brc.y;
+  where_op.x2 = scores_load.y;
+  where_op.x3 = pad_brc.y;
+  where_op.y.dtype = ge::DT_FLOAT;
+  SetView(where_op, v.axes, v.full_repeats, v.full_strides);
+  AddPostBroadcastSoftmaxTail(*graph, v, where_op);
+  return graph;
+}
+
+TEST(IndirectLoadCodegenBoundaryFusionTest, GeneratesBoundaryFusedSimtKernelForPostBroadcastStore) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  AscBackendGraph backend("post_brc_store_host", {ge::DT_INT64, ge::DT_BOOL}, {ge::DT_BOOL});
+  const auto graph = backend.Finalize(BuildPostBroadcastStoreGraph());
+  ASSERT_NE(graph, nullptr);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  ASSERT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+  ASSERT_TRUE(HasBoundaryFusionSimtCandidate(scheduled_result));
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+  const auto call_pos = result.kernel.find("AscendC::IndirectLoadSimt<");
+  ASSERT_NE(call_pos, std::string::npos);
+  const auto call_end = result.kernel.find(");", call_pos);
+  const std::string call_text = result.kernel.substr(call_pos, call_end - call_pos);
+  EXPECT_NE(call_text.find("(__ubuf__ "), std::string::npos);
+  EXPECT_EQ(call_text.find("(__gm__ "), std::string::npos);
+}
+
+TEST(IndirectLoadCodegenBoundaryFusionTest, GeneratesBoundaryFusedSimtKernelForPostBroadcastSoftmax) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  AscBackendGraph backend("post_brc_softmax_host", {ge::DT_INT64, ge::DT_BOOL, ge::DT_FLOAT}, {ge::DT_FLOAT});
+  const auto graph = backend.Finalize(BuildPostBroadcastSoftmaxGraph());
+  ASSERT_NE(graph, nullptr);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  ASSERT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+  ASSERT_TRUE(HasBoundaryFusionSimtCandidate(scheduled_result));
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+  EXPECT_NE(result.kernel.find("outputs.output0 = value;"), std::string::npos);
+  EXPECT_EQ(result.kernel.find("* (0)"), std::string::npos);
+  const std::regex nonzero_row_write(R"(targets\.output0\[\(local_index / \(8\)\) \* \([1-9][0-9]*\))");
+  EXPECT_TRUE(std::regex_search(result.kernel, nonzero_row_write));
+  const auto call_pos = result.kernel.find("AscendC::IndirectLoadSimt<");
+  ASSERT_NE(call_pos, std::string::npos);
+  const auto call_end = result.kernel.find(");", call_pos);
+  const std::string call_text = result.kernel.substr(call_pos, call_end - call_pos);
+  EXPECT_NE(call_text.find("(__ubuf__ "), std::string::npos);
+  EXPECT_EQ(call_text.find("(__gm__ "), std::string::npos);
+}
+
+void AddDenseBoolGather(af::AscGraph &graph, const PostBroadcastViews &v, af::ascir_op::IndirectLoad &il) {
+  const af::Expression c50 = graph.CreateSizeVar(50L);
+  const af::Expression c200 = graph.CreateSizeVar(200L);
+  af::ascir_op::Data idx_data("idx_data", graph);
+  idx_data.ir_attr.SetIndex(0);
+  idx_data.y.dtype = ge::DT_INT64;
+  af::ascir_op::Load idx_load("idx_load");
+  graph.AddNode(idx_load);
+  idx_load.x = idx_data.y;
+  idx_load.y.dtype = ge::DT_INT64;
+  SetView(idx_load, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Data mask_data("mask_data", graph);
+  mask_data.ir_attr.SetIndex(1);
+  mask_data.y.dtype = ge::DT_BOOL;
+  af::ascir_op::Load mask_load("mask_load");
+  graph.AddNode(mask_load);
+  mask_load.x = mask_data.y;
+  mask_load.y.dtype = ge::DT_BOOL;
+  SetView(mask_load, v.axes, {graph.CreateSizeVar(128L), graph.CreateSizeVar(4L), c50}, {c200, c50, af::ops::One});
+  graph.AddNode(il);
+  il.x1 = mask_load.y;
+  il.x2 = idx_load.y;
+  il.ir_attr.SetAxis(2L);
+  il.ir_attr.SetMax(c50);
+  il.y.dtype = ge::DT_BOOL;
+  SetView(il, v.axes, v.full_repeats, v.full_strides);
+}
+
+std::shared_ptr<af::AscGraph> BuildDenseGatherScalarBroadcastSoftmaxGraph() {
+  auto graph = std::make_shared<af::AscGraph>("dense_gather_scalar_brc_softmax_ut");
+  const auto v = CreatePostBroadcastViews(*graph);
+  af::ascir_op::IndirectLoad il("indirectload");
+  AddDenseBoolGather(*graph, v, il);
+  af::ascir_op::Data scores_data("scores_data", *graph);
+  scores_data.ir_attr.SetIndex(2);
+  scores_data.y.dtype = ge::DT_FLOAT;
+  af::ascir_op::Load scores_load("scores_load");
+  graph->AddNode(scores_load);
+  scores_load.x = scores_data.y;
+  scores_load.y.dtype = ge::DT_FLOAT;
+  SetView(scores_load, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Scalar pad_scalar("pad_scalar", *graph);
+  pad_scalar.ir_attr.SetValue("-4294967296.0");
+  pad_scalar.y.dtype = ge::DT_FLOAT;
+  af::ascir_op::Broadcast pad_brc("pad_brc");
+  graph->AddNode(pad_brc);
+  pad_brc.x = pad_scalar.y;
+  pad_brc.y.dtype = ge::DT_FLOAT;
+  SetView(pad_brc, v.axes, v.full_repeats, v.full_strides);
+  af::ascir_op::Where where_op("where_op");
+  graph->AddNode(where_op);
+  where_op.x1 = il.y;
+  where_op.x2 = scores_load.y;
+  where_op.x3 = pad_brc.y;
+  where_op.y.dtype = ge::DT_FLOAT;
+  SetView(where_op, v.axes, v.full_repeats, v.full_strides);
+  AddPostBroadcastSoftmaxTail(*graph, v, where_op);
+  return graph;
+}
+
+TEST(IndirectLoadCodegenBoundaryFusionTest, KeepsFusedSimtKernelForDenseGatherWithScalarBroadcastSoftmax) {
+  PlatformContextReset platform_reset;
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 48;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  AscBackendGraph backend("dense_gather_scalar_brc_host", {ge::DT_INT64, ge::DT_BOOL, ge::DT_FLOAT}, {ge::DT_FLOAT});
+  const auto graph = backend.Finalize(BuildDenseGatherScalarBroadcastSoftmaxGraph());
+  ASSERT_NE(graph, nullptr);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  ASSERT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+  EXPECT_FALSE(HasBoundaryFusionSimtCandidate(scheduled_result));
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+}

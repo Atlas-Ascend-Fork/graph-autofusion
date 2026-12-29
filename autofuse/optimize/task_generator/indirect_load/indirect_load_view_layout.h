@@ -103,6 +103,9 @@ bool IsSimtIndexNodeInlinable(const af::AscNodePtr &node);
 
 // [边界化判定] 求值器消费集中首个不可标量发射的节点（nullptr = 全部可发射）。
 af::AscNodePtr FindUnemittableSimtEvaluatorNode(const af::AscGraph &graph, const NodeSet &evaluator_nodes);
+// 查找求值器链中将迭代域扩张到超过 IndirectLoad 输出域的 Broadcast 节点。
+af::AscNodePtr FindDomainExpandingBroadcast(const af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                            const NodeSet &evaluator_nodes);
 
 // [边界化列分块] 把 IL 输出最内层连续轴拆成固定列块，并同步输出链/index 链/输入链
 // 闭包的视图与 sched.axis；同时标记 column_tile_inner 供 lowering 判定列分块形态

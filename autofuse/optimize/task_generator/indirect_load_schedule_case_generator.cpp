@@ -70,6 +70,7 @@ using indirect_load_detail::BuildSkPartitionOrder;
 using indirect_load_detail::CollectIndirectLoadEntry;
 using indirect_load_detail::CopyBoundaryTensorAttr;
 using indirect_load_detail::CopyWorkspaceTensorAttr;
+using indirect_load_detail::FindDomainExpandingBroadcast;
 using indirect_load_detail::FindUnemittableSimtEvaluatorNode;
 using indirect_load_detail::GenerateGroupCandidates;
 using indirect_load_detail::IndirectLoadGroup;
@@ -602,13 +603,21 @@ bool ShrinkSimtRegionForBoundaryFusion(af::AscGraph &graph, const af::AscNodePtr
 // 降级成立时置 true。
 // 第二个降级原因：post Reduce 尾链直接消费 IndirectLoad value。求值器只有一个 UB 目标
 // 且留给归约输入，归约后的普通向量代码读不到 value；边界化后 value 写入局部目标。
-void LogSimtBoundaryFusionFallback(const af::AscNodePtr &unemittable, const af::AscNodePtr &indirect_load,
-                                   const af::AscNodePtr &post_reduce) {
+void LogSimtBoundaryFusionFallback(const af::AscNodePtr &unemittable, const af::AscNodePtr &expanding_brc,
+                                   const af::AscNodePtr &indirect_load, const af::AscNodePtr &post_reduce) {
   if (unemittable != nullptr) {
     GELOGI(
         "[IndirectLoad] SIMT evaluator chain node[%s] has no scalar emission; fall back to boundary fusion "
         "(gather-only SIMT), post_reduce[%s], node[%s].",
         unemittable->GetNamePtr(), post_reduce == nullptr ? "none" : post_reduce->GetNamePtr(),
+        indirect_load->GetNamePtr());
+    return;
+  }
+  if (expanding_brc != nullptr) {
+    GELOGI(
+        "[IndirectLoad] SIMT evaluator chain Broadcast[%s] expands domain beyond IndirectLoad output; fall back to "
+        "boundary fusion (gather-only SIMT), post_reduce[%s], node[%s].",
+        expanding_brc->GetNamePtr(), post_reduce == nullptr ? "none" : post_reduce->GetNamePtr(),
         indirect_load->GetNamePtr());
     return;
   }
@@ -680,11 +689,13 @@ af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodeP
     return af::SUCCESS;
   }
   const auto unemittable = FindUnemittableSimtEvaluatorNode(graph, evaluator_chain);
+  const auto expanding_brc =
+      unemittable == nullptr ? FindDomainExpandingBroadcast(graph, indirect_load, evaluator_chain) : nullptr;
   // post Reduce 尾链由普通向量代码发射，只能读 UB 中的值。输出重定向会把尾链改读到归约
   // 输入链的 UB 目标时，标量求值器无法经唯一的 UB 目标同时给出 value 与归约输入，同样
   // 降级边界化。
   const bool value_consumed_by_tail = analysis.post_reduce != nullptr && IsTailRedirectedFromValue(indirect_load);
-  if (unemittable == nullptr && !value_consumed_by_tail) {
+  if (unemittable == nullptr && expanding_brc == nullptr && !value_consumed_by_tail) {
     return af::SUCCESS;
   }
   const size_t output_rank = indirect_load->outputs()[0]->attr.axis.size();
@@ -700,7 +711,7 @@ af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodeP
     return af::SUCCESS;
   }
   boundary_fusion = true;
-  LogSimtBoundaryFusionFallback(unemittable, indirect_load, analysis.post_reduce);
+  LogSimtBoundaryFusionFallback(unemittable, expanding_brc, indirect_load, analysis.post_reduce);
   if (analysis.post_reduce != nullptr) {
     // Reduce 之前的 producer 链不再由求值器折叠：首个访问到的 Store 直连 IL 时，
     // 从该 Store 回溯的闭包不含这条链，需并入待擦除集合，否则它保留 SIMT 角色而无人发射。

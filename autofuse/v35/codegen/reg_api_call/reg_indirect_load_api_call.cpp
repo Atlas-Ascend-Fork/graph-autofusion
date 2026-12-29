@@ -1369,6 +1369,11 @@ bool UseRuntimeOutputInnerSize(bool has_post_reduce,
 // 解析 target 视图的行 stride（inner 必为最后一个轴）。vectorized 视图优先：PR3219
 // 垫整 / Reduce 对齐推断改写后的真实行距落在 vectorized_strides；轴集不完整或末轴不是
 // inner 时退回完整视图。单轴（inner 即首轴）行距退化为 inner。
+static bool IsNonDegenerateRowAxis(const af::Expression &stride, const af::Expression &size) {
+  return af::SymbolicUtils::StaticCheckEq(stride, af::ops::Zero) != af::TriBool::kTrue &&
+         af::SymbolicUtils::StaticCheckEq(size, af::ops::One) != af::TriBool::kTrue;
+}
+
 bool ResolveSimtLocalRowStride(const Tensor &target, const af::Expression &inner_size, af::Expression &row_stride) {
   if (!target.vectorized_axis.empty() && target.vectorized_axis.size() == target.vectorized_strides.size() &&
       target.vectorized_axis_pos.size() == target.vectorized_axis.size()) {
@@ -1377,8 +1382,13 @@ bool ResolveSimtLocalRowStride(const Tensor &target, const af::Expression &inner
     if (pos < target.axis_size.size() &&
         af::SymbolicUtils::StaticCheckEq(target.axis_size[pos], inner_size) == af::TriBool::kTrue &&
         af::SymbolicUtils::StaticCheckEq(target.vectorized_strides[last], af::ops::One) == af::TriBool::kTrue) {
-      if (last > 0UL) {
-        row_stride = target.vectorized_strides[last - 1UL];
+      for (size_t i = last; i > 0UL; --i) {
+        const size_t prev_pos = target.vectorized_axis_pos[i - 1UL];
+        if (prev_pos < target.axis_size.size() &&
+            IsNonDegenerateRowAxis(target.vectorized_strides[i - 1UL], target.axis_size[prev_pos])) {
+          row_stride = target.vectorized_strides[i - 1UL];
+          break;
+        }
       }
       return true;
     }
@@ -1388,8 +1398,11 @@ bool ResolveSimtLocalRowStride(const Tensor &target, const af::Expression &inner
     const size_t last = target.axis.size() - 1UL;
     if (af::SymbolicUtils::StaticCheckEq(target.axis_size[last], inner_size) == af::TriBool::kTrue &&
         af::SymbolicUtils::StaticCheckEq(target.axis_strides[last], af::ops::One) == af::TriBool::kTrue) {
-      if (last > 0UL) {
-        row_stride = target.axis_strides[last - 1UL];
+      for (size_t i = last; i > 0UL; --i) {
+        if (IsNonDegenerateRowAxis(target.axis_strides[i - 1UL], target.axis_size[i - 1UL])) {
+          row_stride = target.axis_strides[i - 1UL];
+          break;
+        }
       }
       return true;
     }
