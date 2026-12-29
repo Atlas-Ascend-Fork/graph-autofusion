@@ -198,6 +198,42 @@ def test_selected_cases_supports_family_and_mode_variant_filters():
     assert all(case.mode_variant == "vv_only" for case in by_mode)
 
 
+@pytest.mark.parametrize(
+    ("case_filter", "error"),
+    [
+        ("missing_case", "unknown case filter: missing_case"),
+        ("cv,vv_onyl", "unknown case filter: vv_onyl"),
+        (" , ", "case filter must contain at least one selector"),
+    ],
+)
+def test_runner_rejects_invalid_case_filter_before_creating_run(
+    tmp_path: Path, case_filter: str, error: str
+):
+    run_dir = tmp_path / "run"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--repo-root",
+            str(tmp_path),
+            "--run-dir",
+            str(run_dir),
+            "--mode",
+            "dry-run",
+            "--case-filter",
+            case_filter,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 2, proc.stderr + proc.stdout
+    assert error in proc.stderr
+    assert not run_dir.exists()
+
+
 def test_vv_only_case_does_not_require_or_allow_cv_artifacts():
     runner = load_runner()
     case = next(

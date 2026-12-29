@@ -130,6 +130,7 @@ cmake --build build --target test_codegen -j 8
 - 如果用户只要求 smoke，需要明确写成“冒烟验证”，不得扩展为“Inductor CV fusion 验证通过”；正式结论必须跑完整矩阵。
 - `scripts/run_inductor_cv_matrix.py` 的矩阵必须由 core、template_coverage、mixed_dtype、extended 和自动 `vv_only_*` families 组成；如果 dry-run 只显示约 12 项，说明 skill 回退到旧压缩矩阵，不能作为正式验证入口。
 - 正式验证中 `--case-filter` 只能用于调试 subset；最终报告必须显示全矩阵，任何 skip、未跑、未触发、mode 未命中或证据缺失都使总体验证结论为“未完成验证”。
+- --case-filter 接受逗号分隔的 case 名、kind、family 或 mode_variant。runner 对已知选择项取并集，遇到未知选择项或空列表会在创建运行目录前报错。
 - 缺少任一矩阵项脚本时，必须在 `temp/inductor_cv_validation/<timestamp>/script/` 自动新增脚本。
 - 每个 case 必须输出结构化结果行，例如 `CASE_RESULT {...}`，至少包含 `name`、`kind`、`dynamic`、`dtype`、`shape`、`stride`、`seed`、`fusion_mode`、`ub_mode`、`mix_mode`、`max_abs_diff`、`mean_abs_diff`、`max_rel_diff`、`fail_count`、`ok`、`stage`、`case_dir`、`command`、`exit_code`、`start_time`、`end_time`、`artifact_paths`。
 - 如果某个 mode 组合无法触发，必须说明尝试的 shape、生成物证据和无法触发原因，不能静默跳过。
