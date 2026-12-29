@@ -130,9 +130,9 @@ void DumpDeviceArgsDetail(const std::string &skFuncName, const SkDeviceEntryArgs
 
   const SkDfxInfo *dfx = (const SkDfxInfo *)(base + args->skHeader.dfxOffset);
   for (uint32_t i = 0; i < args->skHeader.nodeCnt; ++i) {
-    SK_LOGD("dfx[%u]: bin=0x%llx, ori=0x%llx, aicSize=0x%x, aivSize=0x%x, numBlocks=%u, cubeNum=%u, vecNum=%u", i,
-            (unsigned long long)dfx[i].binHdl, (unsigned long long)dfx[i].funcHdlOri, dfx[i].aicSize, dfx[i].aivSize,
-            dfx[i].numBlocks, dfx[i].cubeNum, dfx[i].vecNum);
+    SK_LOGD("dfx[%u]: bin=0x%llx, ori=0x%llx, numBlocks=%u, cubeNum=%u, vecNum=%u", i,
+            (unsigned long long)dfx[i].binHdl, (unsigned long long)dfx[i].funcHdlOri, dfx[i].numBlocks, dfx[i].cubeNum,
+            dfx[i].vecNum);
     SK_LOGD("  entryAic[0]=0x%llx, entryAic[1]=0x%llx, entryAic[2]=0x%llx, entryAic[3]=0x%llx",
             (unsigned long long)dfx[i].entryAic[0], (unsigned long long)dfx[i].entryAic[1],
             (unsigned long long)dfx[i].entryAic[2], (unsigned long long)dfx[i].entryAic[3]);
@@ -1327,17 +1327,23 @@ bool SkTaskBuilder::ProcessCoreFuncSize(SkDfxInfo *dfxInfo, aclrtBinHandle binHd
 
   if (getInfoRet) {
     if (coreIndex == 0) {
-      dfxInfo->aicSize = static_cast<uint32_t>(funcSize);
+      const uint32_t size = static_cast<uint32_t>(funcSize);
+      dfxInfo->aicSizes[binIndex] = size;
       dfxInfo->entryAic[binIndex] = resolved.functionAddress[0];
       dfxInfo->aicFuncOffset[binIndex] = resolved.functionOffset[0];
-      SK_LOGD("ProcessCoreFuncSize: Set aicSize=0x%x, entryAic[%d]=0x%lx, aicFuncOffset[%d]=0x%lx", dfxInfo->aicSize,
-              binIndex, dfxInfo->entryAic[binIndex], binIndex, dfxInfo->aicFuncOffset[binIndex]);
+      SK_LOGD(
+          "ProcessCoreFuncSize: Set aicSizes[%d]=0x%x, entryAic[%d]=0x%lx, "
+          "aicFuncOffset[%d]=0x%lx",
+          binIndex, size, binIndex, dfxInfo->entryAic[binIndex], binIndex, dfxInfo->aicFuncOffset[binIndex]);
     } else if (coreIndex == 1) {
-      dfxInfo->aivSize = static_cast<uint32_t>(funcSize);
+      const uint32_t size = static_cast<uint32_t>(funcSize);
+      dfxInfo->aivSizes[binIndex] = size;
       dfxInfo->entryAiv[binIndex] = resolved.functionAddress[1];
       dfxInfo->aivFuncOffset[binIndex] = resolved.functionOffset[1];
-      SK_LOGD("ProcessCoreFuncSize: Set aivSize=0x%x, entryAiv[%d]=0x%lx, aivFuncOffset[%d]=0x%lx", dfxInfo->aivSize,
-              binIndex, dfxInfo->entryAiv[binIndex], binIndex, dfxInfo->aivFuncOffset[binIndex]);
+      SK_LOGD(
+          "ProcessCoreFuncSize: Set aivSizes[%d]=0x%x, entryAiv[%d]=0x%lx, "
+          "aivFuncOffset[%d]=0x%lx",
+          binIndex, size, binIndex, dfxInfo->entryAiv[binIndex], binIndex, dfxInfo->aivFuncOffset[binIndex]);
     }
     return true;
   }

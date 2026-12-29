@@ -375,10 +375,8 @@ void SuperKernelExceptionHandler::PrintDfxInfo() const {
     SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(dataBase + skHeaderInfoHost->dfxOffset);
     SK_LOGE("=== SkDfxInfo (offset=%u, nodeCnt=%u) ===", skHeaderInfoHost->dfxOffset, skHeaderInfoHost->nodeCnt);
     for (uint32_t i = 0; i < skHeaderInfoHost->nodeCnt; ++i) {
-      SK_LOGE(
-          "  [node %u] binHdl=0x%lx, funcHdlOri=0x%lx, aicSize=0x%x, aivSize=0x%x, numBlocks=%u, cubeNum=%u, vecNum=%u",
-          i, dfxInfo[i].binHdl, dfxInfo[i].funcHdlOri, dfxInfo[i].aicSize, dfxInfo[i].aivSize, dfxInfo[i].numBlocks,
-          dfxInfo[i].cubeNum, dfxInfo[i].vecNum);
+      SK_LOGE("  [node %u] binHdl=0x%lx, funcHdlOri=0x%lx, numBlocks=%u, cubeNum=%u, vecNum=%u", i, dfxInfo[i].binHdl,
+              dfxInfo[i].funcHdlOri, dfxInfo[i].numBlocks, dfxInfo[i].cubeNum, dfxInfo[i].vecNum);
       if (funcNodeIndices_.count(i) > 0) {
         aclrtFuncHandle funcHdl = reinterpret_cast<aclrtFuncHandle>(dfxInfo[i].funcHdlOri);
         char funcName[MAX_FUNC_NAME_LEN] = {0};
@@ -715,12 +713,13 @@ bool SuperKernelExceptionHandler::FindErrorNodeByPC(rtCoreType_t coreType, uint6
   // Iterate through all nodes to find which one's entry range contains currentPC
   for (uint32_t i = 0; i < skHeaderInfoHost->nodeCnt; ++i) {
     uint64_t *entries = (coreType == RT_CORE_TYPE_AIC) ? dfxInfo[i].entryAic : dfxInfo[i].entryAiv;
-    uint32_t funcSize = (coreType == RT_CORE_TYPE_AIC) ? dfxInfo[i].aicSize : dfxInfo[i].aivSize;
 
     for (int j = 0; j < 4; ++j) {
       if (entries[j] == 0) {
         continue;  // Skip invalid entries
       }
+
+      uint32_t funcSize = (coreType == RT_CORE_TYPE_AIC) ? dfxInfo[i].aicSizes[j] : dfxInfo[i].aivSizes[j];
 
       uint64_t entryAddr = entries[j];
       uint64_t endAddr = entryAddr + funcSize;
