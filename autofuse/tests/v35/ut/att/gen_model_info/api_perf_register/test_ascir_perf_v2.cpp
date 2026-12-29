@@ -66,8 +66,202 @@ class UTestAscirPerfV2 : public ::testing::Test {
     ASSERT_EQ(soc_perf_test::SetSocPerfTestPlatform(soc_perf_test::kV35NpuArch, soc_perf_test::kSocEmpty), af::SUCCESS);
   }
   void TearDown() override {}
+  // One GatherExtend call with static parameters and the cycles that the archived model must produce.
+  struct GatherCase {
+    std::vector<int> shape;
+    int axis;
+    int indices;
+    int bytes;
+    int n;
+    bool wide;
+    double expected;
+    bool negative = false;
+    int axes = 1;
+    std::string dtype = kFloat32;
+    int inner_stride = 1;
+    double expected_mte2 = 0.;
+  };
+  static void ExpectGatherCycles(const GatherCase &c) {
+    const auto api = ApiPerfFactory::Instance().Create("GatherV2");
+    ASSERT_NE(api, nullptr);
+    ASSERT_NE(api->GetPerfFunc(), nullptr);
+    NodeInfo node;
+    auto &p = node.gather_node_params;
+    p.tmp_buffer_id = 0;
+    p.negative_index_support = c.negative;
+    p.inner_stride = CreateExpr(c.inner_stride);
+    p.axis = c.axis;
+    for (int size : c.shape) {
+      p.params_shape.emplace_back(CreateExpr(size));
+    }
+    p.indices_shape = {CreateExpr(c.indices)};
+    node.gather_tmp_bytes = CreateExpr(c.bytes);
+    TensorShapeInfo x{}, idx{}, out{};
+    x.data_type = out.data_type = c.dtype;
+    idx.data_type = c.wide ? kInt64 : kInt32;
+    const auto tile = CreateExpr("gather_tile");
+    out.dims = {tile};
+    if (c.axes > 1) {
+      out.dims.assign(c.axes, CreateExpr(2));
+      out.dims.back() = CreateExpr(c.n >> (c.axes - 1));
+    }
+    PerfOutputInfo perf;
+    ASSERT_EQ(api->GetPerfFunc()({x, idx}, {out}, node, perf), af::SUCCESS);
+    const auto cycles = [&](PipeType pipe) {
+      return perf.pipe_res.count(pipe) ? EvaluatePipeCycles(perf, pipe, {{tile, CreateExpr(c.n)}}) : 0.;
+    };
+    EXPECT_NEAR(cycles(PipeType::AIV_VEC), c.expected, 0.01);
+    EXPECT_NEAR(cycles(PipeType::AIV_MTE2), c.expected_mte2, 0.01);
+  }
+  // One GatherExtend call whose parameters are expressions. Each is evaluated again with a value bound to it.
+  struct GatherSymbolicCase {
+    int axis;
+    std::vector<Expr> params;
+    Expr indices;
+    Expr tmp;
+    Expr inner_stride;
+    Expr offset_stride;
+    std::vector<Expr> output;
+  };
+  using Bindings = std::vector<std::pair<Expr, Expr>>;
+  static PerfOutputInfo EvaluateGather(const GatherSymbolicCase &c, const Bindings &bindings) {
+    NodeInfo node;
+    auto &p = node.gather_node_params;
+    p.tmp_buffer_id = 0;
+    p.axis = c.axis;
+    p.inner_stride = c.inner_stride.Replace(bindings);
+    p.offset_strides = {c.offset_stride.Replace(bindings)};
+    for (const auto &size : c.params) {
+      p.params_shape.push_back(size.Replace(bindings));
+    }
+    p.indices_shape = {c.indices.Replace(bindings)};
+    node.gather_tmp_bytes = c.tmp.Replace(bindings);
+    TensorShapeInfo data{}, idx{}, out{};
+    data.data_type = out.data_type = kFloat32;
+    idx.data_type = kInt64;
+    for (const auto &size : c.output) {
+      out.dims.push_back(size.Replace(bindings));
+    }
+    PerfOutputInfo perf;
+    EXPECT_EQ(ApiPerfFactory::Instance().Create("GatherV2")->GetPerfFunc()({data, idx}, {out}, node, perf),
+              af::SUCCESS);
+    return perf;
+  }
+  // A call with symbolic parameters must cost the same as the same call with every parameter bound to a value.
+  static void ExpectMatchingGatherCycles(const GatherSymbolicCase &c, const Bindings &values) {
+    const auto dynamic = EvaluateGather(c, {});
+    const auto concrete = EvaluateGather(c, values);
+    ASSERT_FALSE(dynamic.ternary_ops.empty());
+    for (auto pipe : {PipeType::AIV_VEC, PipeType::AIV_MTE2}) {
+      const double actual = dynamic.pipe_res.count(pipe) ? EvaluatePipeCycles(dynamic, pipe, values) : 0.;
+      const double expected = concrete.pipe_res.count(pipe) ? EvaluatePipeCycles(concrete, pipe, {}) : 0.;
+      EXPECT_NEAR(actual, expected, 0.01);
+    }
+  }
 };
 ge::RuntimeStubV2 UTestAscirPerfV2::stub_v_2;
+
+TEST_F(UTestAscirPerfV2, GatherExtendIncrementalCycles) {
+  // Reference predictions for the archived GatherExtend model, including the 8192-byte threshold. Calls on a
+  // single axis below 4096 output elements also carry the small-tile SIMT overhead of kSmallTile.
+  const std::vector<GatherCase> cases{
+      {{512}, 0, 32768, 16384, 16384, false, 1218.512, false, 1, kFloat32, 1, 1391.712},
+      {{512}, 0, 32768, 16384, 64, false, 0., false, 1, kFloat32, 1, 367.4222},
+      {{512}, 0, 32768, 16384, 16384, true, 3872.5305, false, 1, kFloat32, 1, 3567.2107},
+      {{512}, 0, 32768, 8192, 1024, false, 1745.9461},
+      {{2048}, 0, 32768, 8224, 4096, false, 1698.6288},
+      {{4, 512}, 1, 4096, 16384, 1024, false, 1828.6141},
+      {{8, 2047}, 0, 32768, 16384, 1024, false, 1882.6614},
+      {{8, 16384}, 0, 4, 16384, 2049, false, 0., false, 1, kFloat32, 1, 381.9317},
+      {{8, 2048}, 0, 16, 16384, 7168, false, 0., false, 1, kFloat32, 1, 573.7765},
+      {{8, 2049}, 0, 16, 16384, 4100, false, 449.3225, false, 1, kFloat32, 1, 317.3229},
+      {{512, 8}, 0, 32768, 32768, 128, false, 408.9725, false, 1, kFloat32, 1, 304.2935},
+      {{8, 8, 2048}, 1, 2, 16384, 7168, false, 3477.7347},
+      {{64, 8}, 0, 32768, 8192, 8192, false, 2513.1583},
+      {{64, 8}, 0, 32768, 81920, 8192, false, 2620.981},
+      {{512}, 0, 32768, 16384, 128, false, 103.0464, true, 1, kFloat32, 1, 199.0145},
+      {{4, 128, 7}, 1, 32768, 32, 512, true, 4343.8448, false, 4},
+      {{64}, 0, 32768, 16384, 128, false, 119.7348, true, 1, kFloat16, 1, 199.7661},
+      {{4, 64, 8}, 1, 32768, 32768, 512, true, 4947.7621, false, 4, kBfloat16},
+      {{64, 8}, 0, 32768, 32, 512, false, 1992.149, false, 1, kInt64},
+      {{64}, 0, 32768, 32, 511, false, 1754.139},
+      {{64}, 0, 32768, 32, 512, false, 1753.8323},
+      {{64}, 0, 32768, 32, 513, false, 1753.8169},
+      {{64, 8}, 0, 32768, 32, 8192, false, 3209.3592, false, 1, kFloat32, 2},
+      {{64, 8}, 0, 32768, 81920, 0, false, 0.0},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    ExpectGatherCycles(cases[i]);
+  }
+}
+
+TEST_F(UTestAscirPerfV2, GatherExtendDynamicShapesMatchStaticPipes) {
+  const Expr dim = CreateExpr("g_dim"), stride = CreateExpr("g_stride"), count = CreateExpr("g_count");
+  const Expr tmp = CreateExpr("g_tmp"), inner = CreateExpr("g_inner"), step = CreateExpr("g_step");
+  const Expr tile = CreateExpr("g_tile"), outer = CreateExpr("g_outer");
+  for (int capacity : {32, 8192, 9022, 9023, 16384}) {
+    SCOPED_TRACE(capacity);
+    // 2048 FP32 params + 63 bytes of alignment + one 64-lane int64 conversion chunk.
+    ExpectMatchingGatherCycles({0, {dim}, count, tmp, inner, step, {tile}}, {{dim, CreateExpr(2048)},
+                                                                             {count, CreateExpr(8192)},
+                                                                             {tmp, CreateExpr(capacity)},
+                                                                             {tile, CreateExpr(4096)},
+                                                                             {inner, CreateExpr(1)},
+                                                                             {step, CreateExpr(0)}});
+  }
+  for (int width : {7, 8, 2047, 2048, 2049, 2052}) {
+    SCOPED_TRACE(width);
+    const Bindings values = {{outer, CreateExpr(2)},    {dim, CreateExpr(64)},    {stride, CreateExpr(width)},
+                             {count, CreateExpr(750)},  {tmp, CreateExpr(32768)}, {inner, CreateExpr(1)},
+                             {step, CreateExpr(width)}, {tile, CreateExpr(4100)}};
+    ExpectMatchingGatherCycles({0, {dim, stride}, count, tmp, inner, step, {tile}}, values);
+    ExpectMatchingGatherCycles({1, {outer, dim, stride}, count, tmp, inner, step, {outer, tile}}, values);
+  }
+  for (int length : {2, 749, 750}) {
+    SCOPED_TRACE(length);
+    ExpectMatchingGatherCycles({1, {outer, dim, stride}, count, tmp, inner, step, {tile}},
+                               {{outer, CreateExpr(4)},
+                                {dim, CreateExpr(64)},
+                                {stride, CreateExpr(length == 2 ? 2048 : 8)},
+                                {count, CreateExpr(length)},
+                                {tmp, CreateExpr(32768)},
+                                {inner, CreateExpr(1)},
+                                {step, CreateExpr(0)},
+                                {tile, CreateExpr(7168)}});
+  }
+  ExpectMatchingGatherCycles({0, {dim, stride}, count, tmp, inner, step, {tile}}, {{dim, CreateExpr(128)},
+                                                                                   {stride, CreateExpr(8)},
+                                                                                   {count, CreateExpr(1024)},
+                                                                                   {tmp, CreateExpr(32)},
+                                                                                   {inner, CreateExpr(2)},
+                                                                                   {step, CreateExpr(3)},
+                                                                                   {tile, CreateExpr(512)}});
+  ExpectMatchingGatherCycles({1, {outer, dim}, count, tmp, inner, step, {tile}}, {{outer, CreateExpr(4)},
+                                                                                  {dim, CreateExpr(512)},
+                                                                                  {count, CreateExpr(128)},
+                                                                                  {tmp, CreateExpr(32)},
+                                                                                  {inner, CreateExpr(1)},
+                                                                                  {step, CreateExpr(0)},
+                                                                                  {tile, CreateExpr(0)}});
+}
+
+TEST_F(UTestAscirPerfV2, GatherExtendMissingBufferUsesLegacy) {
+  const auto api = ApiPerfFactory::Instance().Create("GatherV2");
+  const auto legacy = GetPerfFunc(kGather);
+  ASSERT_NE(api, nullptr);
+  ASSERT_NE(legacy, nullptr);
+  TensorShapeInfo data{}, idx{};
+  data.data_type = kFloat32;
+  data.dims = {CreateExpr(128)};
+  idx.data_type = kInt64;
+  idx.dims = data.dims;
+  NodeInfo node;
+  PerfOutputInfo expected, actual;
+  ASSERT_EQ(legacy({data, idx}, {data}, node, expected), af::SUCCESS);
+  ASSERT_EQ(api->GetPerfFunc()({data, idx}, {data}, node, actual), af::SUCCESS);
+  EXPECT_EQ(expected.ToString(), actual.ToString());
+}
 
 TEST_F(UTestAscirPerfV2, IsFiniteUsesFixedMaxLatency) {
   NodeDetail node_info;

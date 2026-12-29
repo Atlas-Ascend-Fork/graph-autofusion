@@ -1171,6 +1171,70 @@ TEST_F(ConcatScheduleCaseGeneratorTest, AlignedEqualSlicesUseModeledScores) {
   }
 }
 
+namespace {
+// A concat of two inputs. With a gather, its first input is the result of gathering the first tensor.
+void BuildConcatWithOptionalGather(af::AscGraph &graph, const bool with_gather) {
+  af::ascir_op::Data first("first", graph);
+  first.y.dtype = ge::DT_FLOAT;
+  *first.y.repeats = {af::Symbol(8), af::Symbol(65)};
+  af::ascir_op::Data second("second", graph);
+  second.y.dtype = ge::DT_FLOAT;
+  *second.y.repeats = {af::Symbol(8), af::Symbol(65)};
+  af::ascir_op::Concat concat("concat");
+  if (with_gather) {
+    af::ascir_op::Data indices("indices", graph);
+    indices.y.dtype = ge::DT_INT32;
+    *indices.y.repeats = {af::Symbol(8)};
+    af::ascir_op::Gather gather("gather");
+    graph.AddNode(gather);
+    gather.x1 = first.y;
+    gather.x2 = indices.y;
+    gather.y.dtype = ge::DT_FLOAT;
+    *gather.y.repeats = {af::Symbol(8), af::Symbol(65)};
+    concat.x = {gather.y, second.y};
+  } else {
+    concat.x = {first.y, second.y};
+  }
+  concat.y.dtype = ge::DT_FLOAT;
+  *concat.y.repeats = {af::Symbol(8), af::Symbol(130)};
+}
+}  // namespace
+
+TEST_F(ConcatScheduleCaseGeneratorTest, GatherSkipsPreferenceScoreOnlyWhenEnabled) {
+  for (const bool with_gather : {false, true}) {
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(with_gather);
+      SCOPED_TRACE(enabled);
+      af::AscGraph graph(with_gather ? "concat_with_gather" : "concat_without_gather");
+      BuildConcatWithOptionalGather(graph, with_gather);
+      const std::vector<ascir::ImplGraph> templates{graph, graph, graph};
+      for (const bool small_tail : {false, true}) {
+        SCOPED_TRACE(small_tail);
+        optimize::ConcatFusionCaseGenerator generator;
+        if (enabled) {
+          generator.SetNoConcatPreferenceForGather();
+        }
+        generator.concat_dim_ = 1;
+        generator.support_small_tail_ = small_tail;
+        generator.has_dyn_small_tail_ = small_tail;
+        std::vector<std::string> scores;
+        ASSERT_EQ(generator.GenerateScoreFunctions(templates, 1, scores), af::SUCCESS);
+        const bool skipped = with_gather && enabled;
+        if (small_tail) {
+          ASSERT_EQ(scores.size(), templates.size());
+          EXPECT_FALSE(scores.back().empty());
+          EXPECT_EQ(scores.front().empty(), skipped);
+        } else if (skipped) {
+          EXPECT_TRUE(scores.empty());
+        } else {
+          ASSERT_EQ(scores.size(), templates.size());
+          EXPECT_FALSE(scores.front().empty());
+        }
+      }
+    }
+  }
+}
+
 TEST_F(ConcatScheduleCaseGeneratorTest, ConcatScoreFunc) {
   af::AscGraph graph("concat_last_dim_graph");
 

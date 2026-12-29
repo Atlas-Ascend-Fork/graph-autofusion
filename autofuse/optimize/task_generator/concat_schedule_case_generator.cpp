@@ -184,6 +184,11 @@ ConcatFusionCaseGenerator &ConcatFusionCaseGenerator::SetConvertToStoreMode() {
   return *this;
 }
 
+ConcatFusionCaseGenerator &ConcatFusionCaseGenerator::SetNoConcatPreferenceForGather() {
+  no_concat_preference_for_gather_ = true;
+  return *this;
+}
+
 Status ConcatFusionCaseGenerator::AddTemplateForSplitConcat(const ascir::HintGraph &graph,
                                                             std::vector<ascir::ImplGraph> &graphs) {
   ascir::ImplGraph optimized_graph((graph.GetName() + "_group_concat").c_str());
@@ -228,6 +233,8 @@ Status ConcatFusionCaseGenerator::AddTemplateForSmallTail(const ascir::HintGraph
 Status ConcatFusionCaseGenerator::GenerateScoreFunctions(const std::vector<ascir::ImplGraph> &graphs, size_t concat_dim,
                                                          std::vector<std::string> &score_functions) const {
   GE_CHK_BOOL_RET_STATUS_NOLOG((graphs.size() > 1U), af::SUCCESS);
+  const bool skip_preference = no_concat_preference_for_gather_ &&
+                               ScheduleUtils::FindFirstNodeOfType<af::ascir_op::Gather>(graphs.front()) != nullptr;
   if (support_small_tail_) {
     const auto concat_node = FindConcatNodes(graphs.front()).front();
     // 动态小尾轴模板的运行期容量检查与是否重计算、模板个数无关：拆分 Concat 模板因输入过小被跳过时
@@ -240,7 +247,7 @@ Status ConcatFusionCaseGenerator::GenerateScoreFunctions(const std::vector<ascir
     }
     // Recompute may disable the ordinary template's preference score, but dynamic
     // small-tail templates still need scoring for runtime capacity checks.
-    if (!has_recompute_ || graphs.size() == kTemplateSizeAll) {
+    if (!skip_preference && (!has_recompute_ || graphs.size() == kTemplateSizeAll)) {
       score_functions.resize(graphs.size());
       // 不存在拆分 Concat 模板时，不对齐的输入不再压低保留 Concat 模板的优先级，
       // 否则它与运行期不可用的小尾轴模板得分相同，仍会在兜底时参与选择
@@ -251,7 +258,7 @@ Status ConcatFusionCaseGenerator::GenerateScoreFunctions(const std::vector<ascir
     }
   } else {
     // 没有分组时, 优先UB全载的模板
-    if (!split_concat_) {
+    if (!skip_preference && !split_concat_) {
       const auto concat_node = FindConcatNodes(graphs.front()).front();
       constexpr uint32_t kMaxNumInputs = 16;
       if ((!has_recompute_) && (concat_node->inputs.Size() <= kMaxNumInputs) &&

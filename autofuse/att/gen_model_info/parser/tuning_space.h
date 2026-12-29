@@ -194,6 +194,8 @@ struct NodeInfo {
   ascir_param::IndirectLoadNodeParams indirect_load_node_params;
   bool skips_api_emit{false};
   bool exec_once_per_block{false};
+  ascir_param::GatherNodeParams gather_node_params;
+  Expr gather_tmp_bytes;
   af::ExecuteCondition exec_condition{af::ExecuteCondition::kNoCache};
   // schedule 级 Codegen 路径门禁。kUBFuse 将 NDDMA 描述固定为 2D，因此 raw 1D 必须使用 legacy 模型。
   bool is_cv_ub_fusion{false};

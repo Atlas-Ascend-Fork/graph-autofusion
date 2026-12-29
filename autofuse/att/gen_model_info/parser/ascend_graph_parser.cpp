@@ -846,6 +846,13 @@ af::Status AscendGraphParser::ConvertNodeInfos(const af::AscNodePtr &ge_node, co
   node_info.node_ptr = ge_node;
   node_info.skips_api_emit = behavior.skips_api_emit;
   GE_ASSERT_SUCCESS(FillSpecificParams(ge_node, node_info));
+  if (node_info.gather_node_params.tmp_buffer_id >= 0) {
+    // Use the same shared b<id>_size as BufOccupyExpr, including reuse by other nodes.
+    const auto buffer = tuning_space_->tmp_buffer.find(node_info.gather_node_params.tmp_buffer_id);
+    if (buffer != tuning_space_->tmp_buffer.end()) {
+      node_info.gather_tmp_bytes = buffer->second;
+    }
+  }
   UpdateConcatVectorizedAxes(ge_node, loop_axis, sub_axes_info_);
   GE_ASSERT_SUCCESS(GetNodeFromData(ge_node, node_info));
   VectorFunctionGraphParser vector_function_graph_parser(ge_node, graph);

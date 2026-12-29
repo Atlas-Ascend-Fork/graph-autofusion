@@ -206,7 +206,15 @@ struct SpecificParamsFiller {
   FillParamsFunc fill;
 };
 
-constexpr std::array<SpecificParamsFiller, 9U> kSpecificParamsFillers = {{
+constexpr std::array<SpecificParamsFiller, 10U> kSpecificParamsFillers = {{
+    {[](const std::string &type) { return type == kGather; },
+     [](const ascir_param::AscirNodeParams &params, NodeInfo &info) {
+       const auto *gather = ascir_param::GetSpecificParams<ascir_param::GatherNodeParams>(params);
+       if (gather != nullptr) {
+         info.gather_node_params = *gather;
+       }
+       return af::SUCCESS;
+     }},
     {ascgen_utils::IsArgReduceType, FillArgReduceParams},
     {ascir_param::IsReduceParamSupported, FillReduceParams},
     {IsVectorFuncNodeType, FillVectorFuncParams},

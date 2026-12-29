@@ -9,6 +9,7 @@
  */
 
 #include "reg_gather_api_call.h"
+#include "ascir_node_param/ascir_node_param.h"
 #include "api_call/gather/gather_api_call_base.h"
 
 #include <sstream>
@@ -156,47 +157,55 @@ Status GatherRegApiCall::GenerateComputeTypeGather(const TPipe &tpipe, const std
   return af::SUCCESS;
 }
 
-Status GatherRegApiCall::GenerateComputeTypeLoad(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
-                                                 const std::vector<std::reference_wrapper<const Tensor>> &inputs,
-                                                 const std::vector<std::reference_wrapper<const Tensor>> &outputs,
-                                                 const int64_t tmp_buf_id, std::string &result) const {
-  std::stringstream ss;
-  const auto &x1 = inputs[0].get();  // param_gm
-  const auto &x2 = inputs[1].get();  // indices_gm
-  const auto &y = outputs[0].get();  // dst_ub
+namespace {
+// Size of one vectorized axis: the actual tile inner extent, or the size of the iterated axis.
+void AppendGatherAxisSize(std::stringstream &ss, const TPipe &tpipe, const Tensor &y, int i) {
+  auto vectorized_axis = tpipe.tiler.GetAxis(y.vectorized_axis[i]);
+  vectorized_axis.type == Axis::Type::kAxisTypeTileInner
+      ? ss << vectorized_axis.actual_size
+      : ss << tpipe.tiler.Size(y.axis_size[y.vectorized_axis_pos[i]]);
+}
+
+// Template arguments and the three tensors of the GatherExtend call.
+void AppendGatherTemplate(std::stringstream &ss, const Tensor &x1, const Tensor &x2, const Tensor &y,
+                          const std::string &api_name, bool negative_index_support, const std::string &case_) {
   string dtypename = "";
   y.DtypeName(y.dtype, dtypename);
-  ss << this->api_name_ << "<" << dtypename << ", ";
+  ss << api_name << "<" << dtypename << ", ";
   x2.DtypeName(x2.dtype, dtypename);
-  ss << dtypename << ", ";
-  std::string case_;
-  if (GetGatherCase(x1, case_) == af::FAILED) {
-    GELOGE(af::FAILED, "gather_dim status is not handled and needs to be implemented");
-    return af::FAILED;
-  }
-  ss << case_ << ", " << y.vectorized_axis.size() << ", " << this->negative_index_support << ">(";
+  ss << dtypename << ", " << case_ << ", " << y.vectorized_axis.size() << ", " << negative_index_support << ">(";
   ss << y << ", " << x1 << ", " << x2 << ", ";
+}
+
+// Output elements of one tile, which is the product of the vectorized axes.
+void AppendGatherTileSize(std::stringstream &ss, const TPipe &tpipe, const Tensor &y) {
   for (int i = y.vectorized_axis.size() - 1; i >= 0; i--) {
-    auto vectorized_axis = tpipe.tiler.GetAxis(y.vectorized_axis[i]);
-    vectorized_axis.type == Axis::Type::kAxisTypeTileInner
-        ? ss << vectorized_axis.actual_size
-        : ss << tpipe.tiler.Size(y.axis_size[y.vectorized_axis_pos[i]]);
+    AppendGatherAxisSize(ss, tpipe, y, i);
     if (i != 0) {
       ss << "*";
     }
   }
-  ss << ", " << tpipe.tiler.Offset(current_axis, y.axis, y.axis_strides) << ", ";
+}
+
+// Number of indices, the length of the gather axis and the product of the dimensions after it.
+void AppendGatherShapeArgs(std::stringstream &ss, const TPipe &tpipe, const Tensor &x1, const Tensor &x2,
+                           int64_t axis) {
   for (int i = x2.axis_size.size() - 1; i >= 0; i--) {
     ss << tpipe.tiler.Size(x2.axis_size[i]) << " * ";
   }
   ss << "1, ";
-  ss << tpipe.tiler.Size(x1.axis_size[this->axis]) << ", ";
-  for (int i = x1.axis_size.size() - 1; i > this->axis; i--) {
+  ss << tpipe.tiler.Size(x1.axis_size[axis]) << ", ";
+  for (int i = x1.axis_size.size() - 1; i > axis; i--) {
     ss << tpipe.tiler.Size(x1.axis_size[i]) << " * ";
   }
   ss << "1, ";
+}
+
+// Temporary buffer, number of params elements, params rank, and the size, stride and axis stride of
+// every vectorized axis.
+void AppendGatherBufferAndAxisArgs(std::stringstream &ss, const TPipe &tpipe, const Tensor &x1, const Tensor &y,
+                                   int64_t tmp_buf_id) {
   af::Expression param_size = af::Symbol(1);
-  GE_ASSERT_TRUE(tmp_buf_id != -1, "GatherRegApiCall cannot find tmp buffer id to use.");
   ss << tpipe.tmp_buf << "_" << std::to_string(tmp_buf_id) << ", " << "t->" << "b" << std::to_string(tmp_buf_id)
      << "_size, ";
   for (size_t i = 0; i < x1.axis_size.size(); i++) {
@@ -206,20 +215,79 @@ Status GatherRegApiCall::GenerateComputeTypeLoad(const TPipe &tpipe, const std::
   ss << "1, ";
   ss << x1.axis_size.size() << ", ";
   for (int i = y.vectorized_axis.size() - 1; i >= 0; i--) {
-    auto vectorized_axis = tpipe.tiler.GetAxis(y.vectorized_axis[i]);
-    vectorized_axis.type == Axis::Type::kAxisTypeTileInner
-        ? ss << vectorized_axis.actual_size
-        : ss << tpipe.tiler.Size(y.axis_size[y.vectorized_axis_pos[i]]);
+    AppendGatherAxisSize(ss, tpipe, y, i);
     ss << ", " << tpipe.tiler.Size(y.vectorized_strides[i]) << ", "
        << tpipe.tiler.Size(y.axis_strides[y.vectorized_axis_pos[i]]);
     if (i != 0) {
       ss << ",";
     }
   }
+}
+
+// Factors of Tiler::Offset for the output axes that the loops iterate.
+std::vector<ge::Expression> GatherOffsetStrides(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                                const Tensor &y) {
+  std::vector<ge::Expression> strides;
+  for (size_t i = 0; i < y.axis.size(); ++i) {
+    for (const auto id : current_axis) {
+      if (tpipe.tiler.IsFrom(id, y.axis[i])) {
+        strides.push_back(y.axis_strides[i]);
+        break;
+      }
+    }
+  }
+  return strides;
+}
+}  // namespace
+
+Status GatherRegApiCall::RecordGatherNodeParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                                const Tensor &x1, const Tensor &x2, const Tensor &y,
+                                                int64_t tmp_buf_id) const {
+  const auto params = ascir_param::GetOrCreateAscirNodeParams(this->node);
+  GE_ASSERT_NOTNULL(params);
+  params->api_name = this->node->GetType();
+  params->status = ascir_param::ParamBuildStatus::kBuilt;
+  auto &gather = params->specific_params.emplace<ascir_param::GatherNodeParams>();
+  if (y.vectorized_axis.empty()) {
+    return af::SUCCESS;
+  }
+  gather.negative_index_support = negative_index_support;
+  gather.inner_stride = y.axis_strides[y.vectorized_axis_pos.back()];
+  gather.tmp_buffer_id = tmp_buf_id;
+  gather.axis = axis;
+  gather.params_shape = x1.axis_size;
+  gather.indices_shape = x2.axis_size;
+  // Preserve the factors of Tiler::Offset, not the generated loop counter names.
+  gather.offset_strides = GatherOffsetStrides(tpipe, current_axis, y);
+  return af::SUCCESS;
+}
+
+Status GatherRegApiCall::GenerateComputeTypeLoad(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                                 const std::vector<std::reference_wrapper<const Tensor>> &inputs,
+                                                 const std::vector<std::reference_wrapper<const Tensor>> &outputs,
+                                                 const int64_t tmp_buf_id, std::string &result) const {
+  std::stringstream ss;
+  const auto &x1 = inputs[0].get();  // param_gm
+  const auto &x2 = inputs[1].get();  // indices_gm
+  const auto &y = outputs[0].get();  // dst_ub
+  std::string case_;
+  if (GetGatherCase(x1, case_) == af::FAILED) {
+    GELOGE(af::FAILED, "gather_dim status is not handled and needs to be implemented");
+    return af::FAILED;
+  }
+  AppendGatherTemplate(ss, x1, x2, y, this->api_name_, this->negative_index_support, case_);
+  AppendGatherTileSize(ss, tpipe, y);
+  ss << ", " << tpipe.tiler.Offset(current_axis, y.axis, y.axis_strides) << ", ";
+  AppendGatherShapeArgs(ss, tpipe, x1, x2, this->axis);
+  GE_ASSERT_TRUE(tmp_buf_id != -1, "GatherRegApiCall cannot find tmp buffer id to use.");
+  AppendGatherBufferAndAxisArgs(ss, tpipe, x1, y, tmp_buf_id);
   ss << ");" << std::endl;
   ss << "AscendC::PipeBarrier<PIPE_ALL>();"
      << std::
             endl;  // Gather以load形式存在，可能会存在同步遗漏的情况（比如直接接concat），在这里手动加一个。可能是由于SIMT影响，仅增加PIPE_V不行。
+  if (this->node != nullptr) {
+    GE_ASSERT_SUCCESS(RecordGatherNodeParams(tpipe, current_axis, x1, x2, y, tmp_buf_id));
+  }
   // GatherExtend selects VReg/DataCopy/SIMT using runtime tile sizes and buffer capacity.
   GE_ASSERT_SUCCESS(SetSemanticFeature(ascgen_utils::template_semantic::kAdaptive));
   result = ss.str();

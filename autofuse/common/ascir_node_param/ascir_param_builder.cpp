@@ -594,6 +594,13 @@ af::Status EnrichAscirNodeParams(const AscirParamSourceContext &source) {
   if (source.node->GetType() == "Isnan" || source.node->GetType() == "IsFinite" || source.node->GetType() == "IsInf") {
     return RegisterUnaryBitWidthChangeAscirNodeParams(source.node);
   }
+  if (source.node->GetType() == "Gather" && source.node->attr.api.compute_type == af::ComputeType::kComputeLoad) {
+    auto params = std::make_shared<AscirNodeParams>();
+    params->api_name = source.node->GetType();
+    params->status = ParamBuildStatus::kBuilt;
+    params->specific_params = GatherNodeParams{};
+    return RegisterAscirNodeParams(source.node, params);
+  }
   if (source.node->GetType() == "Transpose") {
     return RegisterTransposeAscirNodeParams(source.node);
   }
