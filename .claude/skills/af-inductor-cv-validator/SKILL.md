@@ -53,10 +53,10 @@ Autofuse 相关代码修改后，Inductor CV fusion 不能只用构建通过、�
 
 ## 运行目录和产物
 
-默认 run 目录为仓库根目录：
+省略 --run-dir 时，runner 在仓库根目录下原子创建带时间戳和唯一后缀的目录。
 
 ```text
-temp/inductor_cv_validation/<timestamp>/
+temp/inductor_cv_validation/<timestamp>.<suffix>/
 ```
 
 首次使用前必须确认 `.gitignore` 包含 `/temp/`；没有则先补充。验证脚本、日志、cache、dump、生成代码、summary 放在同一个 run 目录下，便于复查。失败产物必须保留。
@@ -65,6 +65,7 @@ temp/inductor_cv_validation/<timestamp>/
 
 - 仓库根目录必须通过当前工作目录、`git rev-parse --show-toplevel` 或脚本参数确定，不能写死。
 - `RUN_DIR`、case 目录、cache、debug、dump 都必须落在本次 run 目录下。
+- 显式传入 --run-dir 时使用新目录或空目录。非空目录会在写入任何产物前被拒绝。
 - 历史 `temp/inductor_cv_validation/*` 只能作为 case 设计和失败模式参考，不能复用为当前结果。
 - 在新环境验证本 skill 时，应忽略或移走历史 run 目录并新建 run 目录；只有用户明确要求清理时才删除历史失败现场。
 - 每次正式验证都必须使用新 shell 或等价 clean 环境，清空 `LD_PRELOAD`、`ENABLE_TILING_SHIM` 和旧 cache 相关变量；这不是只用于新环境演练的可选项。
