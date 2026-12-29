@@ -107,6 +107,8 @@ const char *FusionFailReasonDetail(FusionFailReason reason) {
       return "Compatibility-mode MIX kernels must run outside SuperKernel";
     case FusionFailReason::MIX_COMPAT_CHECK_FAILED:
       return "Failed to determine whether the MIX kernel uses compatibility mode";
+    case FusionFailReason::MIX_COMPAT_BINARY_GET_FAILED:
+      return "Failed to get Host Binary for MIX kernel compatibility mode check";
     default:
       return "UNKNOWN_REASON";
   }
@@ -1106,7 +1108,7 @@ bool SuperKernelKernelNode::InitNode(const SuperKernelOptionsManager *opts) {
     uint32_t binHostSize = 0;
     if (rtGetBinBuffer(nodeInfos.kernelInfos.binHdl, RT_BIN_HOST_ADDR, &binHostAddr, &binHostSize) != 0) {
       isFusible = false;
-      SetFusionFailReason(FusionFailReason::MIX_COMPAT_CHECK_FAILED);
+      SetFusionFailReason(FusionFailReason::MIX_COMPAT_BINARY_GET_FAILED);
       return true;
     }
     const auto compat =

@@ -283,6 +283,8 @@ TEST_F(SkNodeTest, FusionFailReasonStrings_CoverAllEnumNamesAndDetails) {
        "Compatibility-mode MIX kernels must run outside SuperKernel"},
       {FusionFailReason::MIX_COMPAT_CHECK_FAILED, "MIX_COMPAT_CHECK_FAILED",
        "Failed to determine whether the MIX kernel uses compatibility mode"},
+      {FusionFailReason::MIX_COMPAT_BINARY_GET_FAILED, "MIX_COMPAT_BINARY_GET_FAILED",
+       "Failed to get Host Binary for MIX kernel compatibility mode check"},
   };
   for (const auto &item : fusionReasonCases) {
     EXPECT_STREQ(to_string(item.reason), item.name);

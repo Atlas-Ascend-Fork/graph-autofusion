@@ -311,6 +311,52 @@ TEST_F(ScopeRecommendationTest, TreatsCompatModeRejectedMix11AsRecommendationBou
   EXPECT_FALSE(compat->IsFusible());
 }
 
+TEST_F(ScopeRecommendationTest, TreatsCompatModeCheckFailureAsRecommendationBoundary) {
+  AddKernel(1, 0, 8);
+  auto *compat = static_cast<SuperKernelKernelNode *>(AddKernel(2, 0, 6, 6));
+  compat->nodeInfos.kernelInfos.kernelType = SkKernelType::MIX_AIC_1_1;
+  compat->SetIsFusible(false);
+  compat->SetFusionFailReason(FusionFailReason::MIX_COMPAT_CHECK_FAILED);
+  AddKernel(3, 0, 8);
+  SetStream(0, {1, 2, 3});
+
+  ScopeRecommendation recommendation;
+  ASSERT_TRUE(recommendation.Analyze(graph_));
+  ASSERT_NE(recommendation.GetCandidateId(1), ScopeRecommendation::INVALID_CANDIDATE_ID);
+  EXPECT_EQ(recommendation.GetCandidateId(2), ScopeRecommendation::INVALID_CANDIDATE_ID);
+  ASSERT_NE(recommendation.GetCandidateId(3), ScopeRecommendation::INVALID_CANDIDATE_ID);
+  EXPECT_NE(recommendation.GetCandidateId(1), recommendation.GetCandidateId(3));
+
+  auto options = MakeRecommendationOptions("recommended_fusion_scopes=1");
+  SuperKernelScopeSplitter splitter(graph_, *options);
+  ASSERT_TRUE(splitter.SplitGraph());
+  EXPECT_EQ(ScopeNodeIds(splitter), (std::vector<std::vector<uint64_t>>{{1}, {3}}));
+  EXPECT_FALSE(compat->IsFusible());
+}
+
+TEST_F(ScopeRecommendationTest, TreatsCompatModeBinaryGetFailureAsRecommendationBoundary) {
+  AddKernel(1, 0, 8);
+  auto *compat = static_cast<SuperKernelKernelNode *>(AddKernel(2, 0, 6, 6));
+  compat->nodeInfos.kernelInfos.kernelType = SkKernelType::MIX_AIC_1_1;
+  compat->SetIsFusible(false);
+  compat->SetFusionFailReason(FusionFailReason::MIX_COMPAT_BINARY_GET_FAILED);
+  AddKernel(3, 0, 8);
+  SetStream(0, {1, 2, 3});
+
+  ScopeRecommendation recommendation;
+  ASSERT_TRUE(recommendation.Analyze(graph_));
+  ASSERT_NE(recommendation.GetCandidateId(1), ScopeRecommendation::INVALID_CANDIDATE_ID);
+  EXPECT_EQ(recommendation.GetCandidateId(2), ScopeRecommendation::INVALID_CANDIDATE_ID);
+  ASSERT_NE(recommendation.GetCandidateId(3), ScopeRecommendation::INVALID_CANDIDATE_ID);
+  EXPECT_NE(recommendation.GetCandidateId(1), recommendation.GetCandidateId(3));
+
+  auto options = MakeRecommendationOptions("recommended_fusion_scopes=1");
+  SuperKernelScopeSplitter splitter(graph_, *options);
+  ASSERT_TRUE(splitter.SplitGraph());
+  EXPECT_EQ(ScopeNodeIds(splitter), (std::vector<std::vector<uint64_t>>{{1}, {3}}));
+  EXPECT_FALSE(compat->IsFusible());
+}
+
 TEST_F(ScopeRecommendationTest, PerOpMaxCoreModeIgnoresRecommendationOption) {
   AddKernel(1, 0, 16);
   AddKernel(2, 0, 16);

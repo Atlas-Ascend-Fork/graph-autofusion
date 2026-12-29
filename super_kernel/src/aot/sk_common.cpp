@@ -147,7 +147,6 @@ struct MetaTlvHeader {
   uint16_t type;
   uint16_t length;
 };
-static_assert(sizeof(MetaTlvHeader) == sizeof(uint16_t) + sizeof(uint16_t));
 
 static SkCompatModeResult ParseCompatSection(const char *data, size_t size) {
   constexpr uint32_t COMPAT_MODE_ENABLED = 1U;
@@ -267,6 +266,7 @@ static bool CollectCompatMetaSections(const ElfSectionView &view, size_t binSize
 }
 
 static SkCompatModeResult ResolveCompatMode(const char *binAddr, const CompatMetaSections &metaSections) {
+  // Parse the compatibility mode field from an A6 MIX_AIC_1_1 kernel Binary.
   if (!metaSections.hasAic || !metaSections.hasAiv || metaSections.invalidAic || metaSections.invalidAiv) {
     return SkCompatModeResult::UNKNOWN;
   }

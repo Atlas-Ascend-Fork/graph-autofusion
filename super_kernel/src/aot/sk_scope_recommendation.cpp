@@ -313,7 +313,8 @@ AnalysisGraph BuildDependencyGraphAndSegments(const StreamNodes &streams, const 
       const bool unsupportedKernel =
           type == SkNodeType::NODE_KERNEL && !node->IsScopeNode() &&
           (IsUnsupportedSkMix12(node->GetKernelType()) || failReason == FusionFailReason::MIX_COMPAT_UNSUPPORTED ||
-           failReason == FusionFailReason::MIX_COMPAT_CHECK_FAILED);
+           failReason == FusionFailReason::MIX_COMPAT_CHECK_FAILED ||
+           failReason == FusionFailReason::MIX_COMPAT_BINARY_GET_FAILED);
       // Unsupported MIX kernels run independently. Keep their resources out of both adjacent candidates.
       const bool boundary = (synchronization && sameStreamNodes.count(node->GetNodeId()) == 0) || unsupportedKernel;
       if (i == 0 || boundary || previousBoundary) {

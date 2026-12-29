@@ -247,6 +247,13 @@ SkCompatModeResult FakeGetKernelCompatModeCompatible(const char *binAddr, size_t
   return SkCompatModeResult::COMPATIBLE;
 }
 
+SkCompatModeResult FakeGetKernelCompatModeUnknown(const char *binAddr, size_t binSize, const std::string &funcName) {
+  (void)binAddr;
+  (void)binSize;
+  (void)funcName;
+  return SkCompatModeResult::UNKNOWN;
+}
+
 aclError FakeAclrtBinaryGetDevAddressForSkNode(aclrtBinHandle binHdl, void **devAddr, size_t *devSize) {
   (void)binHdl;
   if (devAddr == nullptr || devSize == nullptr) {
@@ -615,7 +622,7 @@ TEST_F(SkNodeTest, KernelInitNode_RejectsCompatibilityModeMix11OnDav9201) {
   EXPECT_EQ(node.GetFusionFailReason(), FusionFailReason::MIX_COMPAT_UNSUPPORTED);
 }
 
-TEST_F(SkNodeTest, KernelInitNode_RecordsCompatibilityCheckFailureOnDav9201) {
+TEST_F(SkNodeTest, KernelInitNode_RecordsCompatibilityBinaryGetFailureOnDav9201) {
   UtSkNodeRITaskInternal task{};
   task.taskId = 17;
   task.type = ACL_MODEL_RI_TASK_KERNEL;
@@ -628,6 +635,27 @@ TEST_F(SkNodeTest, KernelInitNode_RecordsCompatibilityCheckFailureOnDav9201) {
   MOCKER(aclrtGetFunctionAttribute).stubs().will(invoke(FakeAclrtGetFunctionAttributeMix11));
   MOCKER(aclrtFunctionGetBinary).stubs().will(invoke(FakeAclrtFunctionGetBinaryNonNull));
   MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferFailureForCompatCheck));
+
+  SuperKernelKernelNode node(MakeOriginTask(task), ACL_MODEL_RI_TASK_KERNEL, 0, 0, 0, INVALID_TASK_ID);
+  EXPECT_TRUE(node.InitNode());
+  EXPECT_FALSE(node.IsFusible());
+  EXPECT_EQ(node.GetFusionFailReason(), FusionFailReason::MIX_COMPAT_BINARY_GET_FAILED);
+}
+
+TEST_F(SkNodeTest, KernelInitNode_RecordsCompatibilityCheckUnknownOnDav9201) {
+  UtSkNodeRITaskInternal task{};
+  task.taskId = 18;
+  task.type = ACL_MODEL_RI_TASK_KERNEL;
+  task.params.type = ACL_MODEL_RI_TASK_KERNEL;
+  task.params.kernelTaskParams.funcHandle = reinterpret_cast<aclrtFuncHandle>(0x6108);
+  task.params.kernelTaskParams.numBlocks = 6;
+
+  MOCKER(GetCurrentSkKernelArch).stubs().will(invoke(FakeGetCurrentSkKernelArchDav9201));
+  MOCKER(aclrtGetFunctionName).stubs().will(invoke(FakeAclrtGetFunctionNameRegular));
+  MOCKER(aclrtGetFunctionAttribute).stubs().will(invoke(FakeAclrtGetFunctionAttributeMix11));
+  MOCKER(aclrtFunctionGetBinary).stubs().will(invoke(FakeAclrtFunctionGetBinaryNonNull));
+  MOCKER(rtGetBinBuffer).stubs().will(invoke(FakeRtGetBinBufferForCompatCheck));
+  MOCKER(GetKernelCompatMode).stubs().will(invoke(FakeGetKernelCompatModeUnknown));
 
   SuperKernelKernelNode node(MakeOriginTask(task), ACL_MODEL_RI_TASK_KERNEL, 0, 0, 0, INVALID_TASK_ID);
   EXPECT_TRUE(node.InitNode());
