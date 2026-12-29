@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <set>
 #include "ascendc_ir.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_lowering_metadata.h"
+#include "indirect_load/indirect_load_simt_index_prepass.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "arg_reduce_utils.h"
 #include "reg_func/default_reg_func.h"
 #include "reg_func/default_reg_func_v2.h"

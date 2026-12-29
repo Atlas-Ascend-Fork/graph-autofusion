@@ -17,6 +17,8 @@
 #include "base/att_const_values.h"
 #include "common/checker.h"
 #include "arg_reduce_utils.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
 
 namespace att {
 namespace {

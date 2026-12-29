@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "ascir.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "optimize.h"
 #include "tiling_group.h"
 #include "graph_properties_cache.h"

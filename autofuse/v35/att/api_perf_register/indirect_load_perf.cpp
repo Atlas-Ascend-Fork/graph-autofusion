@@ -17,7 +17,9 @@
 #include "api_perf_register/soc_perf_config.h"
 #include "base/att_const_values.h"
 #include "common/checker.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace att {
 namespace {

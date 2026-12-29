@@ -10,7 +10,8 @@
 
 #include "load_to_nddma_template.h"
 #include "graph_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "common_utils.h"
 #include "nddma_template.h"
 #include "un_alignment_strategy.h"

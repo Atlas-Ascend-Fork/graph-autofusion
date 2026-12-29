@@ -22,7 +22,8 @@
 #include "reg_api_call_utils.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "ascir/reg_func/reduce_reuse_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace codegen {
 namespace semantic = ascgen_utils::template_semantic;

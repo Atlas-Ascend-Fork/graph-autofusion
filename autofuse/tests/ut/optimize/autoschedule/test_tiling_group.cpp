@@ -21,7 +21,7 @@
 #include "ascir_utils.h"
 
 #include "graph_utils_ex.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 #define private public
 #include "autoschedule/autoschedule.h"

@@ -19,7 +19,10 @@
 #include <vector>
 
 #include "codegen_api_param/codegen_api_param.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_metadata.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_result.h"
 
 namespace ascir_param {

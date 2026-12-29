@@ -12,9 +12,9 @@
 #define AUTOFUSE_OPTIMIZE_TASK_GENERATOR_SIMT_BOUNDARY_SYNC_H_
 
 #include <vector>
+#include <utility>
 
 #include "graph/ascendc_ir/ascendc_ir_core/ascendc_ir.h"
-#include "indirect_load_utils.h"
 
 namespace optimize::task_generator {
 

@@ -30,7 +30,10 @@
 #include "common_utils.h"
 #include "graph_utils.h"
 #include "graph/symbolizer/symbolic.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_lowering_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "norm_utils.h"
 #include "optimize/graph_pass/pass_utils.h"
 #include "optimize/graph_pass/softmax_pattern_fusion_utils.h"
@@ -833,7 +836,7 @@ af::Status ApplyGraphPass(af::AscGraph &graph, const af::AscNodePtr &indirect_lo
 // - L3（UB 归并）：其余情形——各路 value 写 UB 局部目标，归并链向量代码执行。
 // 防漂移：此处仅做门控与角色标注；side load 寻址分类与输出链 tensor id 由 codegen 在
 // codegen 期图上用同一分类函数重建（节点名跨图副本稳定，视图/张量 id 会漂移）。
-// 寄存器压力模型常数与档位映射已上移至 indirect_load_utils.h（kSimtFusedRegister* /
+// 寄存器压力模型常数与档位映射已上移至 indirect_load/indirect_load_simt_resource_model.h（kSimtFusedRegister* /
 // SimtFusedRegisterDemand / SimtFusedThreadTier，位宽感知——调度期门控与 codegen 漂移
 // 防护共用；取值依据与推导见设计文档「寄存器压力模型」）。
 

@@ -12,6 +12,7 @@
 #define AUTOFUSE_OPTIMIZE_TASK_GENERATOR_INDIRECT_LOAD_SIMT_EMISSION_H
 
 #include "task_generator/indirect_load/indirect_load_types.h"
+#include "indirect_load/indirect_load_simt_group.h"
 
 namespace optimize {
 namespace indirect_load_detail {

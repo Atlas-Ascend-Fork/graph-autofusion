@@ -23,12 +23,20 @@
 #include "ascir_node_param/ascir_node_param.h"
 #include "common/checker.h"
 #include "common_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_lowering_metadata.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_simt_index_prepass.h"
+#include "indirect_load/indirect_load_simt_metadata.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "v35/ascir/ascir_codegen_v2.h"
 
 namespace codegen {
 namespace semantic = ascgen_utils::template_semantic;
-// [P1-2] Policy/Params 布局公式与调度侧 policy UB 预留同源（indirect_load_utils）。
+// [P1-2] Policy/Params 布局公式与调度侧 policy UB 预留同源（indirect_load/indirect_load_simt_group.h）。
 using ascgen_utils::indirect_load::SimtFusedNeedVolatilePolicy;
 using ascgen_utils::indirect_load::SimtFusedParamsBytes;
 using ascgen_utils::indirect_load::SimtFusedPolicyBytes;

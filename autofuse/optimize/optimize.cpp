@@ -27,7 +27,7 @@
 #include "fusion/autofuse_attrs.h"
 #include "buffer_allocate/buf_que_allocator.h"
 #include "ascgraph_info_complete.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
 #include "schedule_utils.h"
 #include "common_utils.h"
 #include "arg_reduce_utils.h"

@@ -24,6 +24,11 @@
 #include "v35/ascir/ascir_codegen_v2.h"
 #include "ascgraph_info_complete.h"
 #include "schedule_result.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace optimize {
 namespace indirect_load_detail {

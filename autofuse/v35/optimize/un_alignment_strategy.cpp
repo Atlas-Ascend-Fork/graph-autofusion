@@ -14,7 +14,8 @@
 #include "ascir_utils.h"
 #include "common_utils.h"
 #include "graph_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "tensor_layout_utils.h"
 #include "platform/v1/alignment_strategy.h"
 

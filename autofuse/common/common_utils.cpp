@@ -30,7 +30,11 @@
 #include "common/platform_context.h"
 #include "common/codegen_api_param/codegen_api_param.h"
 #include "common/ascir_node_param/ascir_node_param.h"
-#include "common/indirect_load_utils.h"
+#include "indirect_load/indirect_load_lowering_metadata.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "autofuse_config/auto_fuse_config.h"
 #include "att/base/arch_param.h"
 

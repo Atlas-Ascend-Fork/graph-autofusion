@@ -21,7 +21,6 @@
 #include "common_utils.h"
 #include "arg_reduce_utils.h"
 #include "common/ge_common/debug/log.h"
-#include "indirect_load_utils.h"
 #include "schedule_result.h"
 
 namespace ascir_param {

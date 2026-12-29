@@ -14,7 +14,7 @@
 #include "common/platform_context.h"
 #include "common_utils.h"
 #include "arg_reduce_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace codegen {
 

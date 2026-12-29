@@ -34,7 +34,8 @@
 #include "platform_context.h"
 #include "platform/v1/platformv1.h"
 #include "ascgraph_info_complete.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_result.h"
 #include "task_generator/indirect_load_schedule_case_generator.h"
 

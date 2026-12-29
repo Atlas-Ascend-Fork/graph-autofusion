@@ -17,12 +17,14 @@
 // #include "ascir.h"
 #include "ascir_ops_utils.h"
 #include "common_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
 #include "ascir_register.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "graph/types_af.h"
 #include "graph/tensor_af.h"
 #include "graph_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 using namespace af::ops;
 using namespace af::ascir_op;

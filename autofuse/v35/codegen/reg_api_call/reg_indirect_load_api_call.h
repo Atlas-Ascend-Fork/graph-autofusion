@@ -17,7 +17,11 @@
 #include <vector>
 
 #include "codegen_kernel.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_index_prepass.h"
+#include "indirect_load/indirect_load_simt_metadata.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace ascir_param {
 struct IndirectLoadCall;

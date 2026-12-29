@@ -10,7 +10,7 @@
 #include "equivalent_graph_recognizer.h"
 #include "base/att_const_values.h"
 #include "common_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "l2_cache_hint_manager.h"
 #include "graph/ascendc_ir/utils/asc_tensor_utils.h"
 #include "graph_metadef/common/ge_common/util.h"

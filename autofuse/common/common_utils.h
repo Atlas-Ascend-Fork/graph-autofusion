@@ -22,6 +22,7 @@
 #include "schedule_result.h"
 #include "symbolizer/symbolic_utils.h"
 #include "final_tiling_selection_snapshot.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
 
 namespace ascgen_utils {
 namespace indirect_load {

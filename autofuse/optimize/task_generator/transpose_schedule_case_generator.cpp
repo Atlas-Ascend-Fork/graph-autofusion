@@ -17,7 +17,7 @@
 #include "ascir_utils.h"
 #include "ascir_ops_utils.h"
 #include "ascir_ops.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
 #include "schedule_utils.h"
 #include "graph_properties_cache.h"
 #include "common_utils.h"

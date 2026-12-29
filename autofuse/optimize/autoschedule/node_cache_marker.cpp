@@ -13,7 +13,7 @@
 #include <queue>
 #include "schedule_utils.h"
 #include "common_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
 
 namespace optimize::autoschedule {
 // 获取对端节点的输出attr，作为当前节点的输入attr

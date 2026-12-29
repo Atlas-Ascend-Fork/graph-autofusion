@@ -16,7 +16,7 @@
 
 #include "ascir_ops.h"
 #include "graph/utils/graph_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_result.h"
 #include "task_generator/simt_boundary_sync.h"
 #include "symbolizer/symbolic_utils.h"

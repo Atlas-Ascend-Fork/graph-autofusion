@@ -22,6 +22,9 @@
 #include "task_generator/indirect_load/indirect_load_group_candidate.h"
 
 #include "v35/ascir/ascir_codegen_v2.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace optimize {
 namespace indirect_load_detail {

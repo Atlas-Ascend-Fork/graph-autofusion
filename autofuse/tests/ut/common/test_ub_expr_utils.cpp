@@ -14,7 +14,7 @@
 #include "ascir_ops.h"
 #include "common_utils.h"
 #include "common/ub_expr/asc_graph_ub_expr_builder.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "common/ub_expr/ub_expr_utils.h"
 #include "graph/utils/graph_utils.h"
 #include "schedule_result.h"

@@ -13,7 +13,10 @@
 #include <queue>
 #include <set>
 #include "alignment_handler.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "platform/common/base_alignment_strategy.h"
 #include "schedule_utils.h"
 #include "node_cache_marker.h"

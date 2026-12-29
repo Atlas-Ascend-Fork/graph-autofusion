@@ -32,7 +32,7 @@
 #include "base/err_msg.h"
 #include "graph/symbolizer/symbolic.h"
 #include "../../v35/ascir/ascir_codegen_v2.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
 #include "v35/ascir/ascir_codegen_v2.h"
 
 namespace optimize {

@@ -24,7 +24,7 @@
 #include "api_perf_register/ascendc_api_perf.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "ascir_ops.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 namespace att {
 namespace {
 constexpr int32_t kMaxDmaLen = 4;

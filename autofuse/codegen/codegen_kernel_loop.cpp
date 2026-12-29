@@ -21,7 +21,9 @@
 #include "optimize/platform/platform_factory.h"
 #include "api_call/utils/api_call_factory.h"
 #include "graph/ascendc_ir/utils/asc_tensor_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "common/platform_context.h"
 #include "ascir_node_param/ascir_param_builder.h"
 
@@ -91,7 +93,7 @@ bool IsLoopSizeEmittedByParent(const Loop &loop, ascir::AxisId axis_id) {
 // primary 的 fused 调用与输出链全部丢失（空内核）。此处在 hoist 点按已找到调用所属
 // 融合组定位其 primary 并优先提升，替换需同时满足：
 // 1) 可提升谓词 uses_direct_gm_pipeline && skips_ub_lifecycle——post-Reduce/边界化使
-//    primary 的 kSimtOp 行为整体复位（GetTemplateBehavior 清零，见 indirect_load_utils），
+//    primary 的 kSimtOp 行为整体复位（GetTemplateBehavior 清零，见 indirect_load/indirect_load_template_attrs.h），
 //    该形态按契约留在循环体逐 tile 发射，不得提升；
 // 2) 组归属一致——候选 primary 的成员名表（SetSimtFusedPrimary 写入、primary 为首
 //    成员）须包含已找到调用的节点名；多组/混合图（裸 SIMT gather）中不属于该组的
