@@ -163,8 +163,8 @@ __aicore__ inline void FmodSimtExtend(const AscendC::LocalTensor<T> &dst, const 
                                       const AscendC::LocalTensor<T> &src2, const LocalTensor<uint8_t> &tmp_buf,
                                       const uint32_t size) {
   (void)tmp_buf;
-  AscendC::Simt::VF_CALL<FmodSimtCompute<T>>(AscendC::Simt::Dim3(FMOD_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
-                                             (__ubuf__ T *)src1.GetPhyAddr(), (__ubuf__ T *)src2.GetPhyAddr(), size);
+  asc_vf_call<FmodSimtCompute<T>>(dim3(FMOD_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
+                                  (__ubuf__ T *)src1.GetPhyAddr(), (__ubuf__ T *)src2.GetPhyAddr(), size);
 }
 
 #endif  // __ASCENDC_API_REGBASE_FMOD_H__

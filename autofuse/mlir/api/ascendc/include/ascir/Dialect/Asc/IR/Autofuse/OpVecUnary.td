@@ -120,14 +120,14 @@ def AscendC_SignExtendRegBaseOp
 // 排在**所有**扩展头前面。这一类里 utils 常被多个算子头共用（`modified_bessel_utils` 之于
 // `i0` / `i0e` / `k0`），写进 `preludes` 就不必在每个 op 的 `headers` 里重复一遍先后。
 class AscendC_UnaryTmpExtendRegBaseOpBase<string mnemonic, string apiName, list<string> headers,
-                                          list<string> preludes = []>
+                                          list<string> preludes = [], list<string> officials = []>
     : UnaryOp<mnemonic, apiName, [ApiExtensionOpInterface]> {
   let description =
       "Call the Autofuse " # apiName # " reg-based wrapper (" # !interleave(headers, ", ") # ")";
   let arguments = (ins AscendC_LocalTensor:$dst, AscendC_LocalTensor:$src,
                        AscendC_LocalTensor:$sharedTmpBuffer, AnyType:$calCount);
   let extraClassDeclaration =
-      extraClassDeclarationBase # ApiExtensionHeader<headers, preludes>.decl # SrcTensorsFromSrc<>.decl;
+      extraClassDeclarationBase # ApiExtensionHeader<headers, preludes, officials>.decl # SrcTensorsFromSrc<>.decl;
 }
 def AscendC_TanhExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"tanh_extend_reg_base", "TanhExtend", ["tanh_reg_base.h"]>;
@@ -288,7 +288,8 @@ def AscendC_ErfinvExtendRegBaseOp
   let description = "Call the Autofuse Erfinv wrapper (erfinv_reg_base.h)";
   let arguments = (ins AscendC_LocalTensor:$dst, AscendC_LocalTensor:$src, AnyType:$calCount);
   let extraClassDeclaration =
-      extraClassDeclarationBase # ApiExtensionHeader<["erfinv_reg_base.h"]>.decl # SrcTensorsFromSrc<>.decl;
+      extraClassDeclarationBase # ApiExtensionHeader<["erfinv_reg_base.h"], [],
+                                                    ["simt_api/common_functions.h"]>.decl # SrcTensorsFromSrc<>.decl;
 }
 // `Exp2(dst, src, tmp_buf, calCount)` 要 tmp（包装体转发给 `Power<T, false, exp2_config>`），
 // 所以走上面那个带 tmp 的 base；apiName 同样是裸名。
@@ -304,21 +305,25 @@ def AscendC_Exp2ExtendRegBaseOp
 // `xxx_reg_base.h`，走的是 fork 自己的包装。同名的标准调用在这一批里只有 `digamma` /
 // `erfc` / `trunc` 三个真的用得上（它们 legacy 一个包装头都不给）。
 def AscendC_AcosExtendRegBaseOp
-    : AscendC_UnaryTmpExtendRegBaseOpBase<"acos_extend_reg_base", "AcosExtend", ["acos_reg_base.h"]>;
+    : AscendC_UnaryTmpExtendRegBaseOpBase<"acos_extend_reg_base", "AcosExtend", ["acos_reg_base.h"], [],
+                                          ["simt_api/common_functions.h"]>;
 def AscendC_AcoshExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"acosh_extend_reg_base", "AcoshExtend", ["acosh_reg_base.h"]>;
 def AscendC_AsinExtendRegBaseOp
-    : AscendC_UnaryTmpExtendRegBaseOpBase<"asin_extend_reg_base", "AsinExtend", ["asin_reg_base.h"]>;
+    : AscendC_UnaryTmpExtendRegBaseOpBase<"asin_extend_reg_base", "AsinExtend", ["asin_reg_base.h"], [],
+                                          ["simt_api/common_functions.h"]>;
 def AscendC_AsinhExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"asinh_extend_reg_base", "AsinhExtend", ["asinh_reg_base.h"]>;
 def AscendC_AtanExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"atan_extend_reg_base", "AtanExtend", ["atan_reg_base.h"]>;
 def AscendC_AtanhExtendRegBaseOp
-    : AscendC_UnaryTmpExtendRegBaseOpBase<"atanh_extend_reg_base", "AtanhExtend", ["atanh_reg_base.h"]>;
+    : AscendC_UnaryTmpExtendRegBaseOpBase<"atanh_extend_reg_base", "AtanhExtend", ["atanh_reg_base.h"], [],
+                                          ["simt_api/common_functions.h"]>;
 def AscendC_CeilExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"ceil_extend_reg_base", "CeilExtend", ["ceil_reg_base.h"]>;
 def AscendC_CosExtendRegBaseOp
-    : AscendC_UnaryTmpExtendRegBaseOpBase<"cos_extend_reg_base", "CosExtend", ["cos_reg_base.h"]>;
+    : AscendC_UnaryTmpExtendRegBaseOpBase<"cos_extend_reg_base", "CosExtend", ["cos_reg_base.h"], [],
+                                          ["simt_api/common_functions.h"]>;
 def AscendC_CoshExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"cosh_extend_reg_base", "CoshExtend", ["cosh_reg_base.h"]>;
 def AscendC_ErfcxExtendRegBaseOp
@@ -326,11 +331,13 @@ def AscendC_ErfcxExtendRegBaseOp
 def AscendC_RoundExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"round_extend_reg_base", "RoundExtend", ["round_reg_base.h"]>;
 def AscendC_SinExtendRegBaseOp
-    : AscendC_UnaryTmpExtendRegBaseOpBase<"sin_extend_reg_base", "SinExtend", ["sin_reg_base.h"]>;
+    : AscendC_UnaryTmpExtendRegBaseOpBase<"sin_extend_reg_base", "SinExtend", ["sin_reg_base.h"], [],
+                                          ["simt_api/common_functions.h"]>;
 def AscendC_SinhExtendRegBaseOp
     : AscendC_UnaryTmpExtendRegBaseOpBase<"sinh_extend_reg_base", "SinhExtend", ["sinh_reg_base.h"]>;
 def AscendC_TanExtendRegBaseOp
-    : AscendC_UnaryTmpExtendRegBaseOpBase<"tan_extend_reg_base", "TanExtend", ["tan_reg_base.h"]>;
+    : AscendC_UnaryTmpExtendRegBaseOpBase<"tan_extend_reg_base", "TanExtend", ["tan_reg_base.h"], [],
+                                          ["simt_api/common_functions.h"]>;
 
 // Bessel Y 那一对与 `bessel_j0` / `bessel_j1` 的关系，与 `K0` / `K1` 对 `I0` / `I1` 的
 // 关系同款：`bessel_y0.h` 的函数体直接调 `BesselJ0Extend`（小参数区复用 J0 的结果），所以
@@ -377,7 +384,8 @@ def AscendC_Expm1ExtendRegBaseOp : UnaryOp<"expm1_extend_reg_base", "Expm1Extend
   let description = "Call the Autofuse Expm1Extend reg-based wrapper (expm1_reg_base.h)";
   let arguments = (ins AscendC_LocalTensor:$dst, AscendC_LocalTensor:$src, AnyType:$calCount);
   let extraClassDeclaration =
-      extraClassDeclarationBase # ApiExtensionHeader<["expm1_reg_base.h"]>.decl # SrcTensorsFromSrc<>.decl;
+      extraClassDeclarationBase # ApiExtensionHeader<["expm1_reg_base.h"], [],
+                                                    ["simt_api/common_functions.h"]>.decl # SrcTensorsFromSrc<>.decl;
 }
 def AscendC_Log1pExtendRegBaseOp : UnaryOp<"log1p_extend_reg_base", "Log1p", [ApiExtensionOpInterface]> {
   let description = "Call the Autofuse Log1p reg-based wrapper (log1p_reg_base.h)";

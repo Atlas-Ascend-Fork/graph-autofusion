@@ -71,9 +71,10 @@ TEST(CodegenKernel, TestSqrtExtendCodegenBasicInfo) {
   EXPECT_EQ(headers[0], "sqrt_reg_base.h");
 
   const auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 2U);
+  EXPECT_EQ(include_headers.size(), 3U);
   EXPECT_EQ(include_headers[0], "basic_api/kernel_operator_vec_unary_intf.h");
   EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_intf.h");
+  EXPECT_EQ(include_headers[2], "simt_api/math_functions.h");
 
   EXPECT_TRUE(codegen.CalcTmpBufSize(*sqrt).empty());
 }
@@ -94,9 +95,10 @@ TEST(CodegenKernel, TestSqrtBlacklistCodegenBasicInfo) {
 
   // 黑名单路径与 develop 基线保持一致的 include 集合
   const auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 2U);
+  EXPECT_EQ(include_headers.size(), 3U);
   EXPECT_EQ(include_headers[0], "basic_api/kernel_operator_vec_unary_intf.h");
   EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_intf.h");
+  EXPECT_EQ(include_headers[2], "simt_api/math_functions.h");
 
   EXPECT_TRUE(codegen.CalcTmpBufSize(*sqrt).empty());
 

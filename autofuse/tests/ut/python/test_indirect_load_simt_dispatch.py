@@ -166,10 +166,8 @@ static int launches;
 static unsigned threads;
 struct half {};
 struct bfloat16_t {};
-namespace Simt {
-struct Dim3 { explicit Dim3(unsigned n) { threads=n; } };
-template <auto Fn, typename... Args> void VF_CALL(Args...) { ++launches; }
-}
+struct dim3 { explicit dim3(unsigned n) { threads=n; } };
+template <auto Fn, typename... Args> void asc_vf_call(Args...) { ++launches; }
 template <uint32_t, typename, typename, typename, typename, bool>
 void IndirectLoadSimtEmbeddingRowsKernel() {}
 template <typename, typename, typename, typename, bool>

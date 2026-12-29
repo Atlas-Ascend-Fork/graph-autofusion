@@ -1147,7 +1147,7 @@ TEST(CodegenIndirectLoadSimtSt, FusedEmbeddingGroupUbMergeAlignedTargetKeepsUint
   const auto store_end = u32_body.find("] = o.v0;", index_begin);
   ASSERT_NE(store_end, std::string::npos);
   const std::string store_index = u32_body.substr(index_begin, store_end - index_begin);
-  EXPECT_NE(store_index.find("Simt::UintDiv(static_cast<uint32_t>(local_index), context.rt_div_magic32_"),
+  EXPECT_NE(store_index.find("asc_uintdiv(static_cast<uint32_t>(local_index), context.rt_div_magic32_"),
             std::string::npos)
       << "store_index: " << store_index;
   EXPECT_EQ(store_index.find("static_cast<uint64_t>(local_index)"), std::string::npos)
@@ -1155,7 +1155,7 @@ TEST(CodegenIndirectLoadSimtSt, FusedEmbeddingGroupUbMergeAlignedTargetKeepsUint
   const auto u64_end = generated.find("\n  };\n", u64_pos);
   ASSERT_NE(u64_end, std::string::npos);
   const std::string u64_body = generated.substr(u64_pos, u64_end - u64_pos);
-  EXPECT_NE(u64_body.find("Simt::UintDiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"), std::string::npos)
+  EXPECT_NE(u64_body.find("asc_uintdiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"), std::string::npos)
       << "u64 variant must keep the uint64 magic form.";
   EXPECT_EQ(u64_body.find("magic32"), std::string::npos) << "u64 variant must not reference the 32-bit magic pair.";
 }
@@ -1184,10 +1184,9 @@ TEST(CodegenIndirectLoadSimtSt, FusedEmbeddingGroupStridedStoreKeepsUintDivArgsC
   const std::string u32_body = generated.substr(u32_pos);
   const auto u32_store_pos = u32_body.find("t.out0[store_coord_0 * ");
   ASSERT_NE(u32_store_pos, std::string::npos) << "u32 variant store must address by target strides.";
-  EXPECT_NE(u32_body.find("Simt::UintDiv(static_cast<uint64_t>(output_index), context.rt_div_magic_"),
-            std::string::npos)
+  EXPECT_NE(u32_body.find("asc_uintdiv(static_cast<uint64_t>(output_index), context.rt_div_magic_"), std::string::npos)
       << "u32 variant must promote the dividend before UintDiv.";
-  EXPECT_EQ(u32_body.find("Simt::UintDiv(output_index,"), std::string::npos)
+  EXPECT_EQ(u32_body.find("asc_uintdiv(output_index,"), std::string::npos)
       << "u32 variant must not feed the raw uint32 output_index into the uint64 magic/shift fields.";
 }
 

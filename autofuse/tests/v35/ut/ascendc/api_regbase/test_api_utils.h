@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 #include "kernel_operator.h"
+#include "simt_api/common_functions.h"
 using namespace AscendC;
 #include "utils.h"
 

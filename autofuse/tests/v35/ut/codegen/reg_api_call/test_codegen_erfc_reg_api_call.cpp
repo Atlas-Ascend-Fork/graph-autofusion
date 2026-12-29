@@ -67,8 +67,8 @@ TEST(CodegenKernel, TestErfcExtendCodegenBasicInfo) {
   EXPECT_EQ(headers, (std::vector<std::string>{"erfc_reg_base.h"}));
 
   const auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers,
-            (std::vector<std::string>{"basic_api/reg_compute/kernel_reg_compute_intf.h", "adv_api/math/erfc.h"}));
+  EXPECT_EQ(include_headers, (std::vector<std::string>{"basic_api/reg_compute/kernel_reg_compute_intf.h",
+                                                       "adv_api/math/erfc.h", "simt_api/math_functions.h"}));
 
   const auto tmp_bufs = codegen.CalcTmpBufSize(*erfc);
   EXPECT_EQ(tmp_bufs.size(), 1U);

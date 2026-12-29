@@ -77,7 +77,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(EXPM1_THREAD_NUM) inline void Expm1SimtCompu
 
 template <typename T>
 __aicore__ inline void Expm1Extend(const LocalTensor<T> &dst, const LocalTensor<T> &src, const uint32_t calc_cnt) {
-  AscendC::Simt::VF_CALL<Expm1SimtCompute<T>>(AscendC::Simt::Dim3(EXPM1_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
-                                              (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
+  asc_vf_call<Expm1SimtCompute<T>>(dim3(EXPM1_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
+                                   (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
 }
 #endif  // AUTOFUSE_V35_ASCENDC_API_REGBASE_EXPM1_H_

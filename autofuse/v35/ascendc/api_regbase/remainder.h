@@ -52,9 +52,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(REMAINDER_THREAD_NUM) inline void RemainderS
 template <typename T>
 __aicore__ inline void RemainderExtend(const AscendC::LocalTensor<T> &dst, const AscendC::LocalTensor<T> &src1,
                                        const AscendC::LocalTensor<T> &src2, const uint32_t size) {
-  AscendC::Simt::VF_CALL<RemainderSimtCompute<T>>(AscendC::Simt::Dim3(REMAINDER_THREAD_NUM),
-                                                  (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src1.GetPhyAddr(),
-                                                  (__ubuf__ T *)src2.GetPhyAddr(), size);
+  asc_vf_call<RemainderSimtCompute<T>>(dim3(REMAINDER_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
+                                       (__ubuf__ T *)src1.GetPhyAddr(), (__ubuf__ T *)src2.GetPhyAddr(), size);
 }
 
 template <typename T, bool isReuseSource = false>
@@ -65,9 +64,8 @@ __aicore__ inline void RemainderExtend(const AscendC::LocalTensor<T> &dst, const
                 "RemainderExtend only support int32_t/half/float data type on current device!");
 
   if constexpr (IsSameType<T, int32_t>::value) {
-    AscendC::Simt::VF_CALL<RemainderIntSimtCompute<T>>(AscendC::Simt::Dim3(REMAINDER_THREAD_NUM),
-                                                       (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src1.GetPhyAddr(),
-                                                       (__ubuf__ T *)src2.GetPhyAddr(), size);
+    asc_vf_call<RemainderIntSimtCompute<T>>(dim3(REMAINDER_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
+                                            (__ubuf__ T *)src1.GetPhyAddr(), (__ubuf__ T *)src2.GetPhyAddr(), size);
   } else {
     RemainderExtend(dst, src1, src2, size);
   }

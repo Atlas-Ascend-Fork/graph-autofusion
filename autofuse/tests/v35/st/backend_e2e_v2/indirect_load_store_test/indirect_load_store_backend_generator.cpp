@@ -1398,27 +1398,8 @@ void ExpectSimdKernelStructure(const std::string &kernel) {
 #endif
 }
 
-void CheckGeneratedKernel(const std::string &kernel) {
-  ExpectGeneratedTemplates(kernel);
-#ifdef IL_FUNCTIONAL_ONLY
-  return;
-#endif
-  ExpectSimdKernelStructure(kernel);
-  if ((kExpectedTemplates & TemplateMask(ascir::TemplateId::kIndirectLoadSimt)) != 0U) {
-    ExpectSimtKernelStructure(kernel);
-  }
-#ifdef IL_EXPECT_SIMT_POLICY
-  ExpectSimtPolicyCall(kernel);
-#endif
-#if IL_AXIS + 1 == IL_RANK
-  EXPECT_EQ(kernel.find("if constexpr (Axis + 1 == Rank) {\n        MicroAPI::Muls(source_index"), std::string::npos);
-#endif
-#if defined(IL_DATA_FLOAT) && defined(IL_INDEX_INT64)
-  EXPECT_NE(kernel.find("if (count0 != kElementsPerLoad || count1 != kElementsPerLoad)"), std::string::npos);
-  EXPECT_NE(kernel.find("static constexpr uint32_t kElementsPerRepeat = VECTOR_REG_WIDTH / sizeof(uint32_t);"),
-            std::string::npos);
-#endif
 #ifdef IL_POST_REDUCE
+void CheckPostReduceKernelStructures(const std::string &kernel) {
 #if defined(IL_EXPECT_ONLY_SIMT) || defined(IL_EXPECT_SIMT_ONLY)
   EXPECT_EQ(kernel.find("// IndirectLoad SIMD"), std::string::npos);
   EXPECT_FALSE(indirect_load_test::HasSimdApi(kernel));
@@ -1430,12 +1411,11 @@ void CheckGeneratedKernel(const std::string &kernel) {
   ASSERT_NE(index_func, std::string::npos);
   ASSERT_NE(output_func, std::string::npos);
   const std::string index_body = kernel.substr(index_func, output_func - index_func);
-  EXPECT_TRUE(ContainsInOrder(index_body, {"Simt::Abs(", "Simt::Abs(", "static_cast<float>", "Simt::Exp2(",
-                                           "Simt::Log2(", "RoundMode::CAST_FLOOR"}));
+  EXPECT_TRUE(ContainsInOrder(index_body, {"fabsf(", "fabsf(", "exp2f(", "log2f(", "_rd("}));
   const size_t simt_body_end = kernel.find("};", output_func);
   ASSERT_NE(simt_body_end, std::string::npos);
   const std::string output_body = kernel.substr(output_func, simt_body_end - output_func);
-  EXPECT_TRUE(ContainsInOrder(output_body, {"Simt::Max(", "Simt::Exp2("}));
+  EXPECT_TRUE(ContainsInOrder(output_body, {"fmaxf(", "exp2f("}));
 #elif defined(IL_POST_REDUCE_SIMD)
   EXPECT_NE(kernel.find("// IndirectLoad SIMD"), std::string::npos);
   EXPECT_NE(kernel.find("IndirectLoadSimd<"), std::string::npos);
@@ -1446,7 +1426,7 @@ void CheckGeneratedKernel(const std::string &kernel) {
   EXPECT_NE(kernel.find("// IndirectLoad SIMT"), std::string::npos);
   EXPECT_TRUE(indirect_load_test::HasSimtApi(kernel));
 #ifdef IL_POST_REDUCE_EXP2
-  EXPECT_NE(kernel.find("Simt::Exp2("), std::string::npos);
+  EXPECT_NE(kernel.find("exp2f("), std::string::npos);
 #endif
   EXPECT_NE(kernel.find("ReduceSum"), std::string::npos);
   EXPECT_NE(kernel.find("PipeBarrier<PIPE_V>"), std::string::npos);
@@ -1454,8 +1434,10 @@ void CheckGeneratedKernel(const std::string &kernel) {
   ExpectPostReduceSimtFramework(kernel);
 #endif
 #endif
-  return;
+}
 #endif
+
+void CheckKernelExtensions(const std::string &kernel) {
 #ifdef IL_EXPECT_SK
   EXPECT_NE(kernel.find("// IndirectLoad SK"), std::string::npos);
   EXPECT_NE(kernel.find("IndirectLoadSk<"), std::string::npos);
@@ -1493,6 +1475,33 @@ void CheckGeneratedKernel(const std::string &kernel) {
   ExpectNoReduceSimtFramework(kernel);
 #endif
 #endif
+#endif
+}
+
+void CheckGeneratedKernel(const std::string &kernel) {
+  ExpectGeneratedTemplates(kernel);
+#ifdef IL_FUNCTIONAL_ONLY
+  return;
+#endif
+  ExpectSimdKernelStructure(kernel);
+  if ((kExpectedTemplates & TemplateMask(ascir::TemplateId::kIndirectLoadSimt)) != 0U) {
+    ExpectSimtKernelStructure(kernel);
+  }
+#ifdef IL_EXPECT_SIMT_POLICY
+  ExpectSimtPolicyCall(kernel);
+#endif
+#if IL_AXIS + 1 == IL_RANK
+  EXPECT_EQ(kernel.find("if constexpr (Axis + 1 == Rank) {\n        MicroAPI::Muls(source_index"), std::string::npos);
+#endif
+#if defined(IL_DATA_FLOAT) && defined(IL_INDEX_INT64)
+  EXPECT_NE(kernel.find("if (count0 != kElementsPerLoad || count1 != kElementsPerLoad)"), std::string::npos);
+  EXPECT_NE(kernel.find("static constexpr uint32_t kElementsPerRepeat = VECTOR_REG_WIDTH / sizeof(uint32_t);"),
+            std::string::npos);
+#endif
+#ifdef IL_POST_REDUCE
+  CheckPostReduceKernelStructures(kernel);
+#else
+  CheckKernelExtensions(kernel);
 #endif
 }
 

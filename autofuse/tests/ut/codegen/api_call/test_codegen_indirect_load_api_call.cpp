@@ -2753,7 +2753,7 @@ TEST(IndirectLoadApiCallTest, GenerateSimtIndexLoadSymbolicDenseTailUsesRuntimeM
   std::string def;
   GenerateSimtFuncDefinitionFromGraph(g, def);
 
-  EXPECT_NE(def.find("Simt::UintDiv(static_cast<uint64_t>(output_index), context.rt_div_magic_0"), std::string::npos);
+  EXPECT_NE(def.find("asc_uintdiv(static_cast<uint64_t>(output_index), context.rt_div_magic_0"), std::string::npos);
   EXPECT_NE(def.find("static_cast<uint64_t>(output_index)"), std::string::npos);
   EXPECT_EQ(def.find("index_coord_0"), std::string::npos);
 }
@@ -2776,7 +2776,7 @@ TEST(IndirectLoadApiCallTest, GenerateSimtIndexLoadConstDenseTailKeepsLiteralMod
   GenerateSimtFuncDefinitionFromGraph(g, def);
 
   EXPECT_NE(def.find("% 8"), std::string::npos);
-  EXPECT_EQ(def.find("UintDiv"), std::string::npos);
+  EXPECT_EQ(def.find("asc_uintdiv"), std::string::npos);
 }
 
 // [尾侧单例·轴对齐分解] [1,s3,1]/[0,1,5]（尾侧真实 size-1 维、stride!=0，物理存在
@@ -3217,7 +3217,7 @@ TEST(IndirectLoadApiCallTest, GeneratesPostReduceStoreRowAlignViaRuntimeMagicDiv
   // 定义段：非对齐形态不再直译运行期除模；商经魔法乘移只求一次（取余复用商变量）。
   EXPECT_EQ(definition.find("local_index % (static_cast<uint32_t>(context.output_inner_size))"), std::string::npos);
   EXPECT_EQ(definition.find("local_index % (static_cast<uint64_t>(context.output_inner_size))"), std::string::npos);
-  EXPECT_NE(definition.find("Simt::UintDiv("), std::string::npos);
+  EXPECT_NE(definition.find("asc_uintdiv("), std::string::npos);
   EXPECT_NE(definition.find("local_target_div_0 * KernelUtils::SizeAlign("), std::string::npos);
 }
 
@@ -4386,10 +4386,10 @@ TEST_F(IndirectLoadConstructFromNodesTest, SimtFusedDualOffsetKeepsStridedStoreI
   // u32 变体 Store 坐标分解：被积元按 wide_type 提升，UintDiv 三实参同型——裸 output_index 为
   // uint32，与 uint64 magic/shift 混参则生成 kernel 编译失败（deduced conflicting types）。
   const std::string u32_store_body = generated.substr(u32_body_pos);
-  EXPECT_NE(u32_store_body.find("Simt::UintDiv(static_cast<uint64_t>(output_index), context.rt_div_magic_"),
+  EXPECT_NE(u32_store_body.find("asc_uintdiv(static_cast<uint64_t>(output_index), context.rt_div_magic_"),
             std::string::npos)
       << "u32 variant must promote the dividend before UintDiv.";
-  EXPECT_EQ(u32_store_body.find("Simt::UintDiv(output_index,"), std::string::npos)
+  EXPECT_EQ(u32_store_body.find("asc_uintdiv(output_index,"), std::string::npos)
       << "u32 variant must not feed the raw uint32 output_index into the uint64 magic/shift fields.";
 }
 
@@ -4706,7 +4706,7 @@ TEST_F(IndirectLoadSimtFusedUbMergeTest, KeepsUbMergeStoreRowWidthConstInlineFor
 // [fused 双发·L3 UB 归并·对齐行局部目标] embedding 组（kEmbedding rank2/axis0）动态形态同时
 // 发射 u64/u32 两套 FusedBody；成员 value 写 UB 局部目标，目标视图为对齐行（行距 32 ≠ 符号
 // inner）时写回索引走乘移除法分支。FusedCtx 的 rt_div magic/shift 字段恒为 uint64，而 u32
-// 变体的 local_index 为 uint32：Simt::UintDiv 为单模板参数 T UintDiv(T, T, T)，被积元须按
+// 变体的 local_index 为 uint32：asc_uintdiv 为单模板参数 T UintDiv(T, T, T)，被积元须按
 // wide_type 契约提升为 uint64 求值后截断回 offset_type（与 Load 侧同法），否则生成 kernel
 // 编译失败（deduced conflicting types for parameter 'T'）。单 gather 边界化形态被
 // SimtSupportsDualOffsetBody 排除双发，不覆盖该路径，须以 fused 组变体验证。
@@ -4911,13 +4911,13 @@ TEST_F(IndirectLoadConstructFromNodesTest, DynamicAlignedUbTargetU32BodyKeepsUin
   const auto store_end = u32_body.find("] = o.v0;", index_begin);
   ASSERT_NE(store_end, std::string::npos);
   const std::string store_index = u32_body.substr(index_begin, store_end - index_begin);
-  EXPECT_NE(store_index.find("UintDiv"), std::string::npos)
+  EXPECT_NE(store_index.find("asc_uintdiv"), std::string::npos)
       << "aligned-row UB target with symbolic inner must take the magic/shift division branch.";
-  EXPECT_EQ(store_index.find("Simt::UintDiv(local_index,"), std::string::npos)
+  EXPECT_EQ(store_index.find("asc_uintdiv(local_index,"), std::string::npos)
       << "uint32 local_index must not be fed into the uint64 FusedCtx magic/shift fields, store_index: " << store_index;
   // [P3] fused u32 变体配 32 位 magic 对：三实参全 u32 的 32 位乘移（64 位 mulhi 在 AIV 上是
   // 长序列且引发寄存器溢出），不再把被积元提升到 uint64。
-  EXPECT_NE(store_index.find("Simt::UintDiv(static_cast<uint32_t>(local_index), context.rt_div_magic32_"),
+  EXPECT_NE(store_index.find("asc_uintdiv(static_cast<uint32_t>(local_index), context.rt_div_magic32_"),
             std::string::npos)
       << "u32 variant must feed the uint32 dividend into the 32-bit magic pair, store_index: " << store_index;
   EXPECT_EQ(store_index.find("static_cast<uint64_t>(local_index)"), std::string::npos)
@@ -4943,7 +4943,7 @@ TEST_F(IndirectLoadConstructFromNodesTest, DynamicAlignedUbTargetU32BodyKeepsUin
   const auto u64_end = generated.find("\n  };\n", u64_pos);
   ASSERT_NE(u64_end, std::string::npos);
   const std::string u64_body = generated.substr(u64_pos, u64_end - u64_pos);
-  EXPECT_NE(u64_body.find("Simt::UintDiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"), std::string::npos)
+  EXPECT_NE(u64_body.find("asc_uintdiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"), std::string::npos)
       << "u64 variant must keep the uint64 magic form.";
   EXPECT_EQ(u64_body.find("magic32"), std::string::npos) << "u64 variant must not reference the 32-bit magic pair.";
 }
@@ -6539,8 +6539,7 @@ TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionRejectsNonInnerVectorize
 TEST(IndirectLoadApiCallTest, GenerateSimtBoundaryFusionDynamicRowWidthUsesMagicDiv) {
   std::string definition;
   EmitBoundaryFusionLocalRowBody(BoundaryRowView::kVectorizedDynamic, definition);
-  EXPECT_NE(definition.find("Simt::UintDiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"),
-            std::string::npos)
+  EXPECT_NE(definition.find("asc_uintdiv(static_cast<uint64_t>(local_index), context.rt_div_magic_"), std::string::npos)
       << "dynamic row width must use the magic/shift division sequence on the wide-type dividend";
   EXPECT_NE(definition.find("context.rt_size_"), std::string::npos)
       << "dynamic inner width must be carried via the Context runtime size field";

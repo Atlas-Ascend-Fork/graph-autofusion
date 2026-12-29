@@ -168,7 +168,7 @@ class SimtRuntimeSizeRegistry {
   // （AIV 无硬件除法器，数十 cycle/次），逐元素坐标分解（fused 消费者的按维取
   // 模）会成为数倍于常量形态（aicc 将字面量除模折叠为乘移）的性能差源。与
   // SIMT 模板 Policy 的 AddressDecoder 同源：每个 rt_size_N 配对预计算一次
-  // magic/shift（Context 初始化处），热循环 div/mod 改用 Simt::UintDiv 乘移
+  // magic/shift（Context 初始化处），热循环 div/mod 改用 asc_uintdiv 乘移
   // 序列；静态除数保持字面量除法（编译期折叠）不变。
   static std::string MagicFieldName(size_t index) {
     return "rt_div_magic_" + std::to_string(index);
@@ -213,14 +213,14 @@ class SimtRuntimeSizeRegistry {
     const std::string shift_ref = use_magic32 ? Shift32FieldRef(index) : ShiftFieldRef(index);
     if (quotient_var != nullptr && is_runtime) {
       *quotient_var = "index_div_" + std::to_string(div_quotient_count_++);
-      quotient_stmts_.push_back("    const " + offset_type + " " + *quotient_var + " = Simt::UintDiv(" + dividend +
-                                ", " + magic_ref + ", " + shift_ref + ");");
+      quotient_stmts_.push_back("    const " + offset_type + " " + *quotient_var + " = asc_uintdiv(" + dividend + ", " +
+                                magic_ref + ", " + shift_ref + ");");
       return *quotient_var;
     }
     if (!is_runtime) {
       return "(" + dividend + ") / " + rendered;
     }
-    return "Simt::UintDiv(" + dividend + ", " + magic_ref + ", " + shift_ref + ")";
+    return "asc_uintdiv(" + dividend + ", " + magic_ref + ", " + shift_ref + ")";
   }
 
   // 取模展开为 x - div(x) * divisor（乘法廉价；div(x) 的除数与本层除数一致，直
@@ -236,7 +236,7 @@ class SimtRuntimeSizeRegistry {
     const bool use_magic32 = with_magic32_ && offset_type == "uint32_t";
     const std::string magic_ref = use_magic32 ? Magic32FieldRef(index) : MagicFieldRef(index);
     const std::string shift_ref = use_magic32 ? Shift32FieldRef(index) : ShiftFieldRef(index);
-    return "(" + value + " - Simt::UintDiv(" + value + ", " + magic_ref + ", " + shift_ref + ") * " + rendered + ")";
+    return "(" + value + " - asc_uintdiv(" + value + ", " + magic_ref + ", " + shift_ref + ") * " + rendered + ")";
   }
 
   // 一次坐标分解内累积的商变量声明（发射坐标行前先落地，避免重复内联）。
@@ -1441,7 +1441,7 @@ af::Status BuildSimtLocalRowWriteIndex(const Tensor *target, const af::Expressio
     // [动态行宽乘移除法] AIV 无硬件除法器，运行期行宽直译软件除/模是逐元素固定开销；复
     // 用注册表 MakeRuntimeDiv/MakeRuntimeMod（Context 初始化处预算 magic/shift，热循环
     // UintDiv 乘移序列）；静态行宽保持字面量除模（aicc 折叠），与既有静态产物一致。
-    // [类型契约] Simt::UintDiv 为单模板参数 T UintDiv(T, T, T)，三实参必须同型；双发 32
+    // [类型契约] asc_uintdiv 为单模板参数 T UintDiv(T, T, T)，三实参必须同型；双发 32
     // 位 body 的 Context 与 FusedCtx 的 rt_div magic/shift 字段恒为 uint64，被积元须在宽类
     // 型上求值后截断回 offset_type（与 Load 侧 / Store 目标偏移侧的 wide_type 同法）。
     // Context 带 32 位 magic 对（fused u32 变体）时三实参全 u32 走 32 位乘移，不提升被积元；
@@ -1676,14 +1676,14 @@ af::Status GenerateSimtOutputsEvaluator(const std::string &input_dtype, const st
     if (offset_type == "uint32_t") {
       // 32 位 body：索引全链保持 32 位（偏移域 < 2^31），商走 32 位乘移序列。
       const std::string inner_size = "static_cast<uint32_t>(context.output_inner_size)";
-      ss << "      const uint32_t " << quotient << " = Simt::UintDiv(local_index, static_cast<uint32_t>(context."
+      ss << "      const uint32_t " << quotient << " = asc_uintdiv(local_index, static_cast<uint32_t>(context."
          << "output_inner_div_magic32), static_cast<uint32_t>(context.output_inner_div_shift32));" << std::endl;
       output_offset = quotient + " * KernelUtils::SizeAlign(" + inner_size + ", 32/sizeof(" + dtype + ")) + (" +
                       "local_index - " + quotient + " * " + inner_size + ")";
     } else {
       const std::string wide_local = "static_cast<uint64_t>(local_index)";
       const std::string inner_size = "static_cast<uint64_t>(context.output_inner_size)";
-      ss << "      const uint64_t " << quotient << " = Simt::UintDiv(" << wide_local
+      ss << "      const uint64_t " << quotient << " = asc_uintdiv(" << wide_local
          << ", context.output_inner_div_magic, context.output_inner_div_shift);" << std::endl;
       output_offset = quotient + " * KernelUtils::SizeAlign(" + inner_size + ", 32/sizeof(" + dtype + ")) + (" +
                       wide_local + " - " + quotient + " * " + inner_size + ")";

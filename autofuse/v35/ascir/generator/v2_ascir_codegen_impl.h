@@ -115,10 +115,13 @@ ge::graphStatus GenerateSimtFloatToIntExpr(const AscNode &node, const std::vecto
   const char *output_type = GetSimtDtypeName(output_dtype);
   GE_ASSERT_NOTNULL(output_type, "Node %s[%s] has unsupported SIMT output dtype %d", node.GetTypePtr(),
                     node.GetNamePtr(), static_cast<int32_t>(output_dtype));
-  const char *intermediate_type = output_dtype == DT_INT64 ? "int64_t" : "int32_t";
-  const std::string intermediate_expr = std::string("AscendC::Simt::Cast<") + intermediate_type +
-                                        ", float, AscendC::RoundMode::" + round_mode + ">(" + "static_cast<float>(" +
-                                        inputs[0] + "))";
+  const char *round_suffix = round_mode == "CAST_CEIL"    ? "ru"
+                             : round_mode == "CAST_FLOOR" ? "rd"
+                             : round_mode == "CAST_ZERO"  ? "rz"
+                                                          : "rn";
+  const std::string cast_intrinsic =
+      std::string(output_dtype == DT_INT64 ? "__float2ll_" : "__float2int_") + round_suffix;
+  const std::string intermediate_expr = cast_intrinsic + "(static_cast<float>(" + inputs[0] + "))";
   expr = output_dtype == DT_INT32 || output_dtype == DT_INT64
              ? intermediate_expr
              : std::string("static_cast<") + output_type + ">(" + intermediate_expr + ")";
@@ -578,10 +581,8 @@ class CastAscIrCodegenImplV2 : public AscIrCodegenV2 {
     if (!IsSimtFloatDtype(input_dtype) && output_dtype_value == DT_BF16) {
       expr = "static_cast<bfloat16_t>(static_cast<float>(" + inputs[0] + "))";
     } else if (IsSimtFloatDtype(input_dtype) && integer_output) {
-      const char *intermediate_type = output_dtype_value == DT_INT64 ? "int64_t" : "int32_t";
-      const std::string intermediate_expr = std::string("AscendC::Simt::Cast<") + intermediate_type +
-                                            ", float, AscendC::RoundMode::CAST_ZERO>(static_cast<float>(" + inputs[0] +
-                                            "))";
+      const std::string cast_intrinsic = output_dtype_value == DT_INT64 ? "__float2ll_rz" : "__float2int_rz";
+      const std::string intermediate_expr = cast_intrinsic + "(static_cast<float>(" + inputs[0] + "))";
       expr = output_dtype_value == DT_INT32 || output_dtype_value == DT_INT64
                  ? intermediate_expr
                  : std::string("static_cast<") + output_dtype + ">(" + intermediate_expr + ")";
@@ -593,6 +594,7 @@ class CastAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/device_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -637,12 +639,16 @@ class AbsAscIrCodegenImplV2 : public AscIrCodegenV2 {
                                                        const std::vector<std::string> &inputs,
                                                        std::string &expr) const override {
     const ge::DataType dtype = GetSimtOutputDtype(node);
-    if (dtype == DT_FLOAT || dtype == DT_FLOAT16 || dtype == DT_INT32 || dtype == DT_INT64) {
-      expr = "AscendC::Simt::Abs(" + inputs[0] + ")";
+    if (dtype == DT_FLOAT) {
+      expr = "fabsf(" + inputs[0] + ")";
+    } else if (dtype == DT_FLOAT16 || dtype == DT_BF16) {
+      expr = "static_cast<decltype(" + inputs[0] + ")>(fabsf(static_cast<float>(" + inputs[0] + ")))";
+    } else if (dtype == DT_INT32) {
+      expr = "abs(" + inputs[0] + ")";
+    } else if (dtype == DT_INT64) {
+      expr = "llabs(" + inputs[0] + ")";
     } else if (dtype == DT_UINT8) {
       expr = inputs[0];
-    } else if (dtype == DT_BF16) {
-      expr = "AscendC::Simt::Abs(static_cast<float>(" + inputs[0] + "))";
     } else {
       expr = "(" + inputs[0] + " < 0) ? -(" + inputs[0] + ") : " + inputs[0];
     }
@@ -663,6 +669,7 @@ class AbsAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/kernel_operator_vec_unary_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -709,6 +716,7 @@ class ExpAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/kernel_operator_vec_unary_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -727,9 +735,9 @@ class ExpAscIrCodegenImplV2 : public AscIrCodegenV2 {
                                                        std::string &expr) const override {
     auto &outputs = const_cast<AscNode &>(node).outputs;
     if (outputs[0].attr.dtype == DT_FLOAT) {
-      expr = "AscendC::Simt::Exp(" + inputs[0] + ")";
+      expr = "expf(" + inputs[0] + ")";
     } else {
-      expr = "AscendC::Simt::Exp(static_cast<float>(" + inputs[0] + "))";
+      expr = "expf(static_cast<float>(" + inputs[0] + "))";
     }
     return ge::GRAPH_SUCCESS;
   }
@@ -752,6 +760,7 @@ class Exp2AscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "adv_api/math/power.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -770,9 +779,9 @@ class Exp2AscIrCodegenImplV2 : public AscIrCodegenV2 {
                                                        std::string &expr) const override {
     auto &outputs = const_cast<AscNode &>(node).outputs;
     if (outputs[0].attr.dtype == DT_FLOAT) {
-      expr = "AscendC::Simt::Exp2(" + inputs[0] + ")";
+      expr = "exp2f(" + inputs[0] + ")";
     } else {
-      expr = "AscendC::Simt::Exp2(static_cast<float>(" + inputs[0] + "))";
+      expr = "exp2f(static_cast<float>(" + inputs[0] + "))";
     }
     return ge::GRAPH_SUCCESS;
   }
@@ -1832,6 +1841,7 @@ class ErfinvAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     return {
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -1997,6 +2007,7 @@ class LnAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/kernel_operator_vec_unary_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -2015,9 +2026,9 @@ class LnAscIrCodegenImplV2 : public AscIrCodegenV2 {
                                                        std::string &expr) const override {
     auto &outputs = const_cast<AscNode &>(node).outputs;
     if (outputs[0].attr.dtype == DT_FLOAT) {
-      expr = "AscendC::Simt::Log(" + inputs[0] + ")";
+      expr = "logf(" + inputs[0] + ")";
     } else {
-      expr = "AscendC::Simt::Log(static_cast<float>(" + inputs[0] + "))";
+      expr = "logf(static_cast<float>(" + inputs[0] + "))";
     }
     return ge::GRAPH_SUCCESS;
   }
@@ -2045,6 +2056,7 @@ class Expm1AscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
         "simt_api/cpp/kernel_simt_intf.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
@@ -2127,6 +2139,9 @@ class Log2AscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Log2";
   }
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "log2f";
+  }
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
       const AscNode &node) {
     // 与CalcLog2TmpSizeV2中的dtype_conversion_map表格同步维护
@@ -2137,6 +2152,7 @@ class Log2AscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "adv_api/math/log.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -2198,6 +2214,7 @@ class ModAscIrCodegenImplV2 : public AscIrCodegenV2 {
         "adv_api/math/fmod.h",
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
@@ -2257,6 +2274,7 @@ class SqrtAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/kernel_operator_vec_unary_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -2275,9 +2293,9 @@ class SqrtAscIrCodegenImplV2 : public AscIrCodegenV2 {
                                                        std::string &expr) const override {
     auto &outputs = const_cast<AscNode &>(node).outputs;
     if (outputs[0].attr.dtype == DT_FLOAT) {
-      expr = "AscendC::Simt::Sqrt(" + inputs[0] + ")";
+      expr = "sqrtf(" + inputs[0] + ")";
     } else {
-      expr = "AscendC::Simt::Sqrt(static_cast<float>(" + inputs[0] + "))";
+      expr = "sqrtf(static_cast<float>(" + inputs[0] + "))";
     }
     return ge::GRAPH_SUCCESS;
   }
@@ -2306,6 +2324,9 @@ class RsqrtAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   }
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Rsqrt";
+  }
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "rsqrtf";
   }
   [[nodiscard]] std::string GetMicroApiCallName() const override {
     return "MicroRsqrtApiCall";
@@ -2342,6 +2363,7 @@ class RsqrtAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     return {
         "basic_api/kernel_operator_vec_unary_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -2477,10 +2499,14 @@ class ReluAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return dtype == DT_INT32 || dtype == DT_FLOAT16 || dtype == DT_FLOAT || dtype == DT_UINT8 || dtype == DT_INT64;
   }
 
-  [[nodiscard]] ge::graphStatus GenerateSimtScalarExpr([[maybe_unused]] const AscNode &node,
-                                                       const std::vector<std::string> &inputs,
+  [[nodiscard]] ge::graphStatus GenerateSimtScalarExpr(const AscNode &node, const std::vector<std::string> &inputs,
                                                        std::string &expr) const override {
-    expr = "AscendC::Simt::Max(" + inputs[0] + ", static_cast<decltype(" + inputs[0] + ")>(0))";
+    if (IsSimtFloatDtype(GetSimtOutputDtype(node))) {
+      expr = "(" + inputs[0] + " != " + inputs[0] + ") ? " + inputs[0] + " : static_cast<decltype(" + inputs[0] +
+             ")>(fmaxf(static_cast<float>(" + inputs[0] + "), 0.0f))";
+    } else {
+      expr = "static_cast<decltype(" + inputs[0] + ")>(max(static_cast<long long>(" + inputs[0] + "), 0LL))";
+    }
     return ge::GRAPH_SUCCESS;
   }
 
@@ -2497,6 +2523,7 @@ class ReluAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "basic_api/kernel_operator_vec_unary_intf.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -2663,7 +2690,8 @@ class IsnanAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] ge::graphStatus GenerateSimtScalarExpr([[maybe_unused]] const AscNode &node,
                                                        const std::vector<std::string> &inputs,
                                                        std::string &expr) const override {
-    return GenerateSimtFloatUnaryExpr("IsNan", inputs, expr);
+    expr = "isnan(static_cast<float>(" + inputs[0] + "))";
+    return ge::GRAPH_SUCCESS;
   }
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
       const AscNode &node) {
@@ -2673,6 +2701,7 @@ class IsnanAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "adv_api/math/is_nan.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -3228,7 +3257,7 @@ class SigmoidAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] ge::graphStatus GenerateSimtScalarExpr([[maybe_unused]] const AscNode &node,
                                                        const std::vector<std::string> &inputs,
                                                        std::string &expr) const override {
-    expr = "1.0F / (1.0F + AscendC::Simt::Exp(-static_cast<float>(" + inputs[0] + ")))";
+    expr = "1.0F / (1.0F + expf(-static_cast<float>(" + inputs[0] + ")))";
     return ge::GRAPH_SUCCESS;
   }
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
@@ -3241,6 +3270,7 @@ class SigmoidAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "adv_api/activation/sigmoid.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -4073,6 +4103,8 @@ class GatherAscIrCodegenImplV2 : public AscIrCodegenV2 {
         "basic_api/kernel_operator_vec_vconv_intf.h",
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
         "simt_api/cpp/kernel_simt_intf.h",
+        "simt_api/common_functions.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -4354,8 +4386,15 @@ class IndirectLoadAscIrCodegenImplV2 : public AscIrCodegenV2 {
   }
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     // SIMD offsets fast path uses vector Cast, provided only by vconv.
-    return {"basic_api/kernel_operator_vec_gather_intf.h", "basic_api/kernel_operator_vec_vconv_intf.h",
-            "basic_api/reg_compute/kernel_reg_compute_intf.h", "simt_api/cpp/kernel_simt_intf.h"};
+    return {
+        "basic_api/kernel_operator_vec_gather_intf.h",
+        "basic_api/kernel_operator_vec_vconv_intf.h",
+        "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/cpp/kernel_simt_intf.h",
+        "simt_api/common_functions.h",
+        "simt_api/math_functions.h",
+        "simt_api/device_functions.h",
+    };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
     GE_ASSERT_TRUE(!IsNodeHasScalarInput(node), "Node %s[%s] does not support scalar input", node.GetTypePtr(),
@@ -4406,6 +4445,9 @@ class ErfAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Erf";
   }
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "erff";
+  }
   // [erff 平台分流] 原版（C++ 接口 AscendC::Simt::Erf）：注册于非 950 平台
   // （5102/9201/9202）。950 系列（3510）由按 SoC 注册的 ErfCFuncAscIrCodegenImplV2
   // （erff，精度提升版 C 数学库接口）承载——见该类注释。
@@ -4421,7 +4463,10 @@ class ErfAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     return GetConversionFromDtypeMap(node, dtype_conversion_map);
   }
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
-    return {"adv_api/math/erf.h"};
+    return {
+        "adv_api/math/erf.h",
+        "simt_api/math_functions.h",
+    };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
     GE_ASSERT_TRUE(!IsNodeHasScalarInput(node), "Node %s[%s] does not support scalar input", node.GetTypePtr(),
@@ -4504,6 +4549,9 @@ class CosAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Cos";
   }
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "cosf";
+  }
   // 如果需要插入cast节点，返回cast的目的类型
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
       const AscNode &node) {
@@ -4521,6 +4569,7 @@ class CosAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
         "adv_api/math/cos.h",
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -4565,6 +4614,7 @@ class AcosAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     return {
         "adv_api/math/acos.h",
         "simt_api/cpp/kernel_simt_utils.h",
+        "simt_api/common_functions.h",
         "simt_api/math_functions.h",
     };
   }
@@ -4704,6 +4754,7 @@ class AsinAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
         "adv_api/math/asin.h",
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -4837,6 +4888,7 @@ class AtanhAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
         "adv_api/math/atanh.h",
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -4896,6 +4948,9 @@ class ErfcAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
   [[nodiscard]] std::string GetSimtScalarApiName() const override {
     return "Erfc";
   }
+  [[nodiscard]] std::string GetSimtScalarCFuncName() const override {
+    return "erfcf";
+  }
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
       const AscNode &node) override {
     std::map<ge::DataType, ge::DataType> dtype_conversion_map = {{DT_BF16, DT_FLOAT}};
@@ -4905,6 +4960,7 @@ class ErfcAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
     return {
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
         "adv_api/math/erfc.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
@@ -5039,7 +5095,7 @@ class CopySignAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] ge::graphStatus GenerateSimtScalarExpr([[maybe_unused]] const AscNode &node,
                                                        const std::vector<std::string> &inputs,
                                                        std::string &expr) const override {
-    expr = "AscendC::Simt::CopySign(static_cast<float>(" + inputs[0] + "), static_cast<float>(" + inputs[1] + "))";
+    expr = "copysignf(static_cast<float>(" + inputs[0] + "), static_cast<float>(" + inputs[1] + "))";
     return ge::GRAPH_SUCCESS;
   }
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
@@ -5048,6 +5104,7 @@ class CopySignAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/math_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -5080,6 +5137,7 @@ class Ceil2IntAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
+        "simt_api/device_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -5402,6 +5460,7 @@ class FloorDivAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
         "simt_api/cpp/kernel_simt_intf.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -5432,6 +5491,7 @@ class FloorToIntAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "basic_api/reg_compute/kernel_reg_compute_intf.h",
         "basic_api/kernel_operator_vec_vconv_intf.h",
+        "simt_api/device_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -5468,6 +5528,7 @@ class FmodAscIrCodegenImplV2 : public AscIrCodegenV2 {
         "adv_api/math/fmod.h",
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
@@ -5876,6 +5937,7 @@ class SinAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
         "adv_api/math/sin.h",
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -5951,6 +6013,7 @@ class RoundToIntAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "basic_api/kernel_operator_vec_vconv_intf.h",
+        "simt_api/device_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -5984,6 +6047,7 @@ class TruncToIntAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "basic_api/kernel_operator_vec_vconv_intf.h",
+        "simt_api/device_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -6086,6 +6150,7 @@ class TanAscIrCodegenImplV2 : public SimtFloatUnaryAscIrCodegenImplV2 {
         "adv_api/math/tan.h",
         "simt_api/cpp/kernel_simt_utils.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {
@@ -6226,6 +6291,7 @@ class RemainderAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {
         "simt_api/cpp/kernel_simt_intf.h",
         "simt_api/math_functions.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] std::pair<std::vector<ge::DataType>, std::vector<ge::DataType>> GetConversionDtype(
@@ -6319,6 +6385,8 @@ class RandSeedOffsetAscIrCodegenImplV2 : public AscIrCodegenV2 {
         "simt_api/cpp/kernel_simt_intf.h",
         "utils/base/helpers.h",
         "adv_api/math/philox.h",
+        "simt_api/common_functions.h",
+        "simt_api/math_functions.h",
     };
   }
 
@@ -6363,7 +6431,11 @@ class RandAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {"random_reg_base.h"};
   }
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
-    return {"adv_api/math/philox.h"};
+    return {
+        "adv_api/math/philox.h",
+        "simt_api/common_functions.h",
+        "simt_api/math_functions.h",
+    };
   }
 };
 
@@ -6380,7 +6452,11 @@ class RandnAscIrCodegenImplV2 : public AscIrCodegenV2 {
     return {"random_reg_base.h"};
   }
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
-    return {"adv_api/math/philox.h"};
+    return {
+        "adv_api/math/philox.h",
+        "simt_api/common_functions.h",
+        "simt_api/math_functions.h",
+    };
   }
 };
 
@@ -6406,6 +6482,7 @@ class RandIntAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> IncludeApiHeaderFiles() const override {
     return {
         "simt_api/cpp/kernel_simt_intf.h",
+        "simt_api/common_functions.h",
     };
   }
   [[nodiscard]] bool IsNodeValid(const AscNode &node) const override {

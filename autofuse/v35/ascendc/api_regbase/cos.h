@@ -23,7 +23,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(COS_THREAD_NUM) inline void CosSimtCompute(_
 template <typename T>
 __aicore__ inline void CosExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                  const LocalTensor<uint8_t> &tmp_buf, const uint32_t calc_cnt) {
-  AscendC::Simt::VF_CALL<CosSimtCompute<T>>(AscendC::Simt::Dim3(COS_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
-                                            (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
+  asc_vf_call<CosSimtCompute<T>>(dim3(COS_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(), (__ubuf__ T *)dst.GetPhyAddr(),
+                                 calc_cnt);
 }
 #endif  // __ASCENDC_API_REGBASE_COS_H__
