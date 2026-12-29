@@ -237,7 +237,9 @@ os.environ.pop("ENABLE_TILING_SHIM", None)
 - 每个 case 后执行 `torch.npu.synchronize()`。
 - case 定义必须包含 `name`、`kind`、`family`、`mode_variant`、`dynamic`、`dtype`、`shape`、`atol/rtol`、`expect_cv`、预期 `fusion_mode/ub_mode/mix_mode`，template coverage case 还必须记录 `expected_template` / `expected_tiling_key`。
 - case 定义不能换成通用 conv/pool CV smoke；本 skill 的 CV 指 TorchInductor + Autofuse 的 MM/BMM/VV/fragment08 CV fusion 矩阵。
-- 动态 shape case 至少使用两组实际输入 shape 或明确记录当前脚本为何只能跑一组；需要确认 guard/cache 没有复用旧 specialized kernel。
+- 动态 shape 的编译请求、不同输入的运行结果和编译工件复用分别记录。现有 runner 按 case.variants 提供输入，并在同一进程中复用同一个 torch.compile callable。每个 variant 记录实际 shape、stride、数值结果及对应的守卫或编译日志。
+- 可以运行至少两组不同的有效 shape 时，检查每组输入实际采用的编译工件。发生重新编译时记录触发条件，将该结果计为对应 shape 的数值与结构证据。只有能证明多个 shape 命中同一份有效工件且守卫通过，才报告跨形状复用。
+- 只有一组有效输入时，说明缺少其他 shape 的原因，并在报告中标为动态编译单输入覆盖。启动参数 dynamic=True 只表明请求了动态编译。
 - 每个 case 必须打印一行 `CASE_RESULT` JSON，字段至少包括 `name`、`kind`、`family`、`mode_variant`、`op`、`dynamic`、`dtype`、`shape`、`stride`、`seed`、`expect_cv`、`expected_template`、`expected_tiling_key`、`fusion_mode`、`ub_mode`、`mix_mode`、`max_abs_diff`、`mean_abs_diff`、`max_rel_diff`、`fail_count`、`numeric_ok`、`structure_ok`、`ok`、`stage`、`case_dir`、`command`、`exit_code`、`start_time`、`end_time`、`artifact_paths`、`cv_artifacts`。
 - `stage` 只能使用枚举：`env`、`build`、`deploy`、`fusion_codegen`、`ascendc_compile`、`kernel_load`、`launch_sync`、`numeric`、`summary`。
 - 子进程必须设置 timeout；timeout、signal 或非零 `exit_code` 均为失败，不能记为 skipped。
