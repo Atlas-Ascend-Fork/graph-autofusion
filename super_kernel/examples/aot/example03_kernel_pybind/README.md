@@ -68,6 +68,7 @@ example03_kernel_pybind/
 pip install -r super_kernel/examples/requirements.txt
 ```
 
+本样例需要编译 PyTorch C++ 扩展，建议使用 Conda 创建独立的 Python 环境，并在同一环境中编译和运行样例。
 执行用例前需加载 CANN 环境，确保 `bisheng` 命令可用。
 
 ## 执行命令

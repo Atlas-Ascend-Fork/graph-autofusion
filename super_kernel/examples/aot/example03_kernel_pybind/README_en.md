@@ -70,6 +70,7 @@ Finally, install the sample's Python dependencies:
 pip install -r super_kernel/examples/requirements.txt
 ```
 
+This sample requires compiling a PyTorch C++ extension. You are advised to create an isolated Python environment using Conda and compile and run the sample in the same environment.
 Source the CANN environment before running the sample and make sure the `bisheng` command is available.
 
 ## Execution Command

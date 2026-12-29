@@ -130,9 +130,9 @@ void DumpDeviceArgsDetail(const std::string &skFuncName, const SkDeviceEntryArgs
 
   const SkDfxInfo *dfx = (const SkDfxInfo *)(base + args->skHeader.dfxOffset);
   for (uint32_t i = 0; i < args->skHeader.nodeCnt; ++i) {
-    SK_LOGD("dfx[%u]: bin=0x%llx, ori=0x%llx, aicSize=0x%x, aivSize=0x%x, numBlocks=%u, cubeNum=%u, vecNum=%u", i,
-            (unsigned long long)dfx[i].binHdl, (unsigned long long)dfx[i].funcHdlOri, dfx[i].aicSize, dfx[i].aivSize,
-            dfx[i].numBlocks, dfx[i].cubeNum, dfx[i].vecNum);
+    SK_LOGD("dfx[%u]: bin=0x%llx, ori=0x%llx, numBlocks=%u, cubeNum=%u, vecNum=%u", i,
+            (unsigned long long)dfx[i].binHdl, (unsigned long long)dfx[i].funcHdlOri, dfx[i].numBlocks, dfx[i].cubeNum,
+            dfx[i].vecNum);
     SK_LOGD("  entryAic[0]=0x%llx, entryAic[1]=0x%llx, entryAic[2]=0x%llx, entryAic[3]=0x%llx",
             (unsigned long long)dfx[i].entryAic[0], (unsigned long long)dfx[i].entryAic[1],
             (unsigned long long)dfx[i].entryAic[2], (unsigned long long)dfx[i].entryAic[3]);
@@ -1063,7 +1063,9 @@ bool SkTaskBuilder::ApplyEarlyStartSyncPass(const std::vector<SkTaskDesc> &tasks
     if (UsesAiv(tasks[i].queueType) && !ApplyEarlyStartForQueue(tasks, context, i, lastAiv, SkQueueType::AIV)) {
       return false;
     }
-    if (config.kernelArch == SkKernelArch::DAV_3510 && tasks[i].kind == SkTaskKind::KERNEL) {
+    if (tasks[i].kind == SkTaskKind::KERNEL &&
+        (config.kernelArch == SkKernelArch::DAV_3510 || config.kernelArch == SkKernelArch::DAV_9201 ||
+         config.kernelArch == SkKernelArch::DAV_9202)) {
       context.syncInfos[i].earlyStartInfo.ApplyFuncMask(SkEarlyStartMask::SPLIT_CORE_CTRL);
       SK_LOGI("early-start control: nodeId=%lu, set split-core ctrl mask", tasks[i].nodeId);
     }
@@ -1238,6 +1240,12 @@ bool SkTaskBuilder::DispatchSyncTasks(SkTask &aicTask, SkTask &aivTask, const Sk
     }
     const uint32_t activeCoreCount = kernel == nullptr ? 0 : GetTaskNumBlocks(*kernel, queue, input.coreSpec);
     const SkKernelType relatedType = kernel == nullptr ? SkKernelType::DEFAULT : kernel->kernelType;
+    const uint32_t fullCoreCount = queue == SkQueueType::AIC ? input.coreSpec.cubeNum : input.coreSpec.vectorNum;
+    if (relatedType != SkKernelType::DEFAULT && fullCoreCount > 0 && activeCoreCount >= fullCoreCount) {
+      SK_LOGD("skip full-core early-start sync task: task=%zu, queue=%s, flag=%s, activeCoreCount=%u, fullCoreCount=%u",
+              taskIndex, to_string(queue), to_string(syncType->second), activeCoreCount, fullCoreCount);
+      return true;
+    }
     if (!AddSyncTask(target, input.config, taskIndex, syncType->second, static_cast<uint8_t>(mask), activeCoreCount,
                      relatedType)) {
       SK_LOGE("DispatchSyncTasks failed: add early start sync task failed, mask=%s", to_string(mask));
@@ -1319,17 +1327,23 @@ bool SkTaskBuilder::ProcessCoreFuncSize(SkDfxInfo *dfxInfo, aclrtBinHandle binHd
 
   if (getInfoRet) {
     if (coreIndex == 0) {
-      dfxInfo->aicSize = static_cast<uint32_t>(funcSize);
+      const uint32_t size = static_cast<uint32_t>(funcSize);
+      dfxInfo->aicSizes[binIndex] = size;
       dfxInfo->entryAic[binIndex] = resolved.functionAddress[0];
       dfxInfo->aicFuncOffset[binIndex] = resolved.functionOffset[0];
-      SK_LOGD("ProcessCoreFuncSize: Set aicSize=0x%x, entryAic[%d]=0x%lx, aicFuncOffset[%d]=0x%lx", dfxInfo->aicSize,
-              binIndex, dfxInfo->entryAic[binIndex], binIndex, dfxInfo->aicFuncOffset[binIndex]);
+      SK_LOGD(
+          "ProcessCoreFuncSize: Set aicSizes[%d]=0x%x, entryAic[%d]=0x%lx, "
+          "aicFuncOffset[%d]=0x%lx",
+          binIndex, size, binIndex, dfxInfo->entryAic[binIndex], binIndex, dfxInfo->aicFuncOffset[binIndex]);
     } else if (coreIndex == 1) {
-      dfxInfo->aivSize = static_cast<uint32_t>(funcSize);
+      const uint32_t size = static_cast<uint32_t>(funcSize);
+      dfxInfo->aivSizes[binIndex] = size;
       dfxInfo->entryAiv[binIndex] = resolved.functionAddress[1];
       dfxInfo->aivFuncOffset[binIndex] = resolved.functionOffset[1];
-      SK_LOGD("ProcessCoreFuncSize: Set aivSize=0x%x, entryAiv[%d]=0x%lx, aivFuncOffset[%d]=0x%lx", dfxInfo->aivSize,
-              binIndex, dfxInfo->entryAiv[binIndex], binIndex, dfxInfo->aivFuncOffset[binIndex]);
+      SK_LOGD(
+          "ProcessCoreFuncSize: Set aivSizes[%d]=0x%x, entryAiv[%d]=0x%lx, "
+          "aivFuncOffset[%d]=0x%lx",
+          binIndex, size, binIndex, dfxInfo->entryAiv[binIndex], binIndex, dfxInfo->aivFuncOffset[binIndex]);
     }
     return true;
   }
@@ -1788,6 +1802,10 @@ bool SkTaskBuilder::ValidateInput(const SkTaskIR &input) const {
     SK_LOGE("Build failed: no task to build for super kernel");
     return false;
   }
+  if (input.coreSpec.type == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(input.config.kernelArch)) {
+    SK_LOGE("Build failed: no MIX 1:2 entry for %s", to_string(input.config.kernelArch));
+    return false;
+  }
   if (!input.coreSpec.IsValid()) {
     SK_LOGE("Build failed: scope %u has no final SK core result", input.scopeId);
     return false;
@@ -1837,6 +1855,10 @@ bool SkTaskBuilder::ValidateInput(const SkTaskIR &input) const {
     if (kernelKind) {
       hasKernel = true;
       const auto &kernel = *GetKernel(task);
+      if (kernel.kernelType == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(input.config.kernelArch)) {
+        SK_LOGE("Build failed: MIX 1:2 kernel cannot be fused on %s", to_string(input.config.kernelArch));
+        return false;
+      }
       const bool doublesVectorBlocks =
           UsesAiv(task.queueType) && input.coreSpec.type == SkKernelType::MIX_AIC_1_2 &&
           (kernel.kernelType == SkKernelType::MIX_AIC_1_1 || kernel.kernelType == SkKernelType::MIX_AIC_1_2);

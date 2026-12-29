@@ -9,16 +9,20 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <limits>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <string>
+#include <utility>
 #include <elf.h>
 #include "mockcpp/mockcpp.hpp"
 #include "acl/acl.h"
 #include "sk_common.h"
+#include "mix_elf_fixture.h"
 #include "ut_common_stubs.h"
 
 #define private public
@@ -95,6 +99,14 @@ std::vector<uint8_t> BuildMinimalValidElf64() {
   return buffer;
 }
 
+using sk::test::BuildCompatTlv;
+using sk::test::BuildElfWithMetaSections;
+
+std::vector<std::pair<std::string, std::vector<uint8_t>>> BuildMixMeta(const std::vector<uint8_t> &aic,
+                                                                       const std::vector<uint8_t> &aiv) {
+  return {{".ascend.meta.MixProbe_mix_aic", aic}, {".ascend.meta.MixProbe_mix_aiv", aiv}};
+}
+
 // Fake aclrtGetSocName implementations for mockcpp stubs.
 const char *FakeSocName_Null() {
   return nullptr;
@@ -126,12 +138,16 @@ void ExitIsolatedSkRuntimeConfigTest() {
 TEST_F(SkCommonTest, SkKernelArchToString_ReturnsExpectedName) {
   EXPECT_STREQ(to_string(SkKernelArch::DAV_2201), "DAV_2201");
   EXPECT_STREQ(to_string(SkKernelArch::DAV_3510), "DAV_3510");
+  EXPECT_STREQ(to_string(SkKernelArch::DAV_9201), "DAV_9201");
+  EXPECT_STREQ(to_string(SkKernelArch::DAV_9202), "DAV_9202");
   EXPECT_STREQ(to_string(SkKernelArch::UNKNOWN), "UNKNOWN");
 }
 
 TEST_F(SkCommonTest, GetSkKernelArchSymbolSuffix_ReturnsExpectedSuffix) {
   EXPECT_STREQ(GetSkKernelArchSymbolSuffix(SkKernelArch::DAV_2201), "dav_2201");
   EXPECT_STREQ(GetSkKernelArchSymbolSuffix(SkKernelArch::DAV_3510), "dav_3510");
+  EXPECT_STREQ(GetSkKernelArchSymbolSuffix(SkKernelArch::DAV_9201), "dav_9201");
+  EXPECT_STREQ(GetSkKernelArchSymbolSuffix(SkKernelArch::DAV_9202), "dav_9202");
   EXPECT_STREQ(GetSkKernelArchSymbolSuffix(SkKernelArch::UNKNOWN), "unknown");
 }
 
@@ -301,16 +317,16 @@ TEST_F(SkCommonTest, GetFuncSymbolInfo_SectionRangeOverflow_ReturnsFalse) {
   shdr[3].sh_size = 27;
 
   char *shstrtab = reinterpret_cast<char *>(buffer.data() + shstrtabOffset);
-  std::memcpy(shstrtab + 1, ".symtab", sizeof(".symtab"));
-  std::memcpy(shstrtab + 9, ".strtab", sizeof(".strtab"));
-  std::memcpy(shstrtab + 17, ".shstrtab", sizeof(".shstrtab"));
+  std::copy_n(".symtab", sizeof(".symtab"), shstrtab + 1);
+  std::copy_n(".strtab", sizeof(".strtab"), shstrtab + 9);
+  std::copy_n(".shstrtab", sizeof(".shstrtab"), shstrtab + 17);
 
   Elf64_Sym *symtab = reinterpret_cast<Elf64_Sym *>(buffer.data() + symtabOffset);
   symtab[0].st_name = 0;
   symtab[0].st_value = 0x10;
   symtab[0].st_size = 8;
   symtab[0].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
-  std::memcpy(buffer.data() + strtabOffset, "func", sizeof("func"));
+  std::copy_n("func", sizeof("func"), buffer.data() + strtabOffset);
 
   std::string symbolName;
   uint64_t funcSize = 0;
@@ -514,6 +530,107 @@ TEST_F(SkCommonSocTest, GetSocName_Ascend950Variant) {
   EXPECT_EQ(GetSocName(), "Ascend950PG");
 }
 
+TEST_F(SkCommonTest, KernelCompatMode_DistinguishesNativeAndCompatibleMix11) {
+  const auto nativeElf = BuildElfWithMetaSections(BuildMixMeta({}, {}));
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(nativeElf.data()), nativeElf.size(), "MixProbe"),
+            SkCompatModeResult::NATIVE);
+
+  const auto aicCompat = BuildCompatTlv({1U, 0U, 0U, 0U});
+  const auto mixedElf = BuildElfWithMetaSections(BuildMixMeta(aicCompat, {}));
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(mixedElf.data()), mixedElf.size(), "MixProbe"),
+            SkCompatModeResult::COMPATIBLE);
+
+  const auto aivCompatElf = BuildElfWithMetaSections(BuildMixMeta({}, aicCompat));
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(aivCompatElf.data()), aivCompatElf.size(), "MixProbe"),
+            SkCompatModeResult::COMPATIBLE);
+}
+
+TEST_F(SkCommonTest, KernelCompatMode_IsolatesFunctionsInSharedBinary) {
+  const auto enabled = BuildCompatTlv({1U, 0U, 0U, 0U});
+  auto sections = BuildMixMeta(enabled, enabled);
+  sections.emplace_back(".ascend.meta.MixProbeNative_mix_aic", BuildCompatTlv({0U, 0U, 0U, 0U}));
+  sections.emplace_back(".ascend.meta.MixProbeNative_mix_aiv", std::vector<uint8_t>{});
+  const auto elf = BuildElfWithMetaSections(sections);
+  const auto *data = reinterpret_cast<const char *>(elf.data());
+  EXPECT_EQ(GetKernelCompatMode(data, elf.size(), "MixProbeNative"), SkCompatModeResult::NATIVE);
+  EXPECT_EQ(GetKernelCompatMode(data, elf.size(), "MixProbe"), SkCompatModeResult::COMPATIBLE);
+  EXPECT_EQ(GetKernelCompatMode(data, elf.size() - 1U, "MixProbeNative"), SkCompatModeResult::UNKNOWN);
+}
+
+TEST_F(SkCommonTest, KernelCompatModeCache_BuildsOneIndexAndUsesExactFunction) {
+  const auto enabled = BuildCompatTlv({1U, 0U, 0U, 0U});
+  auto sections = BuildMixMeta(enabled, enabled);
+  sections.emplace_back(".ascend.meta.MixProbeNative_mix_aic", BuildCompatTlv({0U, 0U, 0U, 0U}));
+  sections.emplace_back(".ascend.meta.MixProbeNative_mix_aiv", std::vector<uint8_t>{});
+  const auto elf = BuildElfWithMetaSections(sections);
+  const auto *data = reinterpret_cast<const char *>(elf.data());
+  auto binHdl = reinterpret_cast<aclrtBinHandle>(static_cast<uintptr_t>(1));
+  SkKernelCompatModeCache cache;
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "MixProbe"), SkCompatModeResult::COMPATIBLE);
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "MixProbeNative"), SkCompatModeResult::NATIVE);
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "Missing"), SkCompatModeResult::UNKNOWN);
+  cache.Clear();
+  EXPECT_EQ(cache.Get(binHdl, data, elf.size(), "MixProbe"), SkCompatModeResult::COMPATIBLE);
+}
+
+TEST_F(SkCommonTest, KernelCompatMode_HandlesReadFailure) {
+  auto elf = BuildElfWithMetaSections(BuildMixMeta({}, BuildCompatTlv({1U, 0U, 0U, 0U})));
+  const auto *data = reinterpret_cast<const char *>(elf.data());
+  SkUtSetSecurecMemcpyFailOnCall(1);
+  EXPECT_EQ(GetKernelCompatMode(data, elf.size(), "MixProbe"), SkCompatModeResult::UNKNOWN);
+}
+
+TEST_F(SkCommonTest, KernelCompatMode_RejectsConflictingRecordsAndDuplicateSections) {
+  auto records = BuildCompatTlv({1U, 0U, 0U, 0U});
+  const auto off = BuildCompatTlv({0U, 0U, 0U, 0U});
+  records.insert(records.end(), off.begin(), off.end());
+  const auto conflict = BuildElfWithMetaSections(BuildMixMeta(records, {}));
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(conflict.data()), conflict.size(), "MixProbe"),
+            SkCompatModeResult::UNKNOWN);
+  auto sections = BuildMixMeta({}, {});
+  sections.push_back(sections.front());
+  const auto duplicate = BuildElfWithMetaSections(sections);
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(duplicate.data()), duplicate.size(), "MixProbe"),
+            SkCompatModeResult::UNKNOWN);
+}
+
+TEST_F(SkCommonTest, KernelCompatMode_RequiresExactFunctionAndBothMixSections) {
+  const auto otherFunction =
+      BuildElfWithMetaSections({{".ascend.meta.Other_mix_aic", {}}, {".ascend.meta.Other_mix_aiv", {}}});
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(otherFunction.data()), otherFunction.size(), "MixProbe"),
+            SkCompatModeResult::UNKNOWN);
+
+  const auto onlyAic = BuildElfWithMetaSections({{".ascend.meta.MixProbe_mix_aic", {}}});
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(onlyAic.data()), onlyAic.size(), "MixProbe"),
+            SkCompatModeResult::UNKNOWN);
+}
+
+TEST_F(SkCommonTest, KernelCompatMode_RejectsMalformedMetadata) {
+  const auto malformedTlv = BuildElfWithMetaSections(BuildMixMeta({RT_FUNCTION_TYPE_COMPAT_MODE, 0U, 0U, 0U, 1U}, {}));
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(malformedTlv.data()), malformedTlv.size(), "MixProbe"),
+            SkCompatModeResult::UNKNOWN);
+
+  const auto invalidValue = BuildCompatTlv({2U, 0U, 0U, 0U});
+  const auto invalidValueElf = BuildElfWithMetaSections(BuildMixMeta(invalidValue, {}));
+  EXPECT_EQ(
+      GetKernelCompatMode(reinterpret_cast<const char *>(invalidValueElf.data()), invalidValueElf.size(), "MixProbe"),
+      SkCompatModeResult::UNKNOWN);
+
+  const auto truncatedTlv = BuildCompatTlv({1U, 0U});
+  const auto truncatedElf = BuildElfWithMetaSections(BuildMixMeta(truncatedTlv, {}));
+  EXPECT_EQ(GetKernelCompatMode(reinterpret_cast<const char *>(truncatedElf.data()), truncatedElf.size(), "MixProbe"),
+            SkCompatModeResult::UNKNOWN);
+  EXPECT_EQ(GetKernelCompatMode(nullptr, 0, "MixProbe"), SkCompatModeResult::UNKNOWN);
+}
+
+TEST_F(SkCommonTest, KernelCompatModeCheck_RequiredOnA6) {
+  EXPECT_TRUE(NeedsSkCompatModeCheck(SkKernelArch::DAV_9201));
+  EXPECT_TRUE(NeedsSkCompatModeCheck(SkKernelArch::DAV_9202));
+  EXPECT_FALSE(NeedsSkCompatModeCheck(SkKernelArch::DAV_3510));
+  EXPECT_FALSE(NeedsSkCompatModeCheck(SkKernelArch::DAV_2201));
+  EXPECT_FALSE(NeedsSkCompatModeCheck(SkKernelArch::UNKNOWN));
+}
+
 // ==================== GetCurrentSkKernelArch ====================
 
 TEST_F(SkCommonSocTest, GetCurrentSkKernelArch_DefaultStubIsDav2201) {
@@ -586,4 +703,23 @@ TEST_F(SkCommonSocTest, InitSkRuntimeConfig_Ascend950UsesDav3510Config) {
         ExitIsolatedSkRuntimeConfigTest();
       },
       ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(SkCommonSocTest, InitSkRuntimeConfig_A6SelectsArchitectureAndClock) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  for (const char *soc : {"Ascend960DT_test", "Ascend960PR_test"}) {
+    ASSERT_EXIT(
+        {
+          SkUtSetAclrtGetSocName(soc);
+          InitSkRuntimeConfig();
+          const auto &config = GetSkRuntimeConfig();
+          const bool dt = std::string(soc) == "Ascend960DT_test";
+          EXPECT_EQ(config.kernelArch, dt ? SkKernelArch::DAV_9201 : SkKernelArch::DAV_9202);
+          EXPECT_EQ(config.eventCoreNum, dt ? SK_EVENT_DAV_9201_CORE_NUM : SK_EVENT_DAV_9202_CORE_NUM);
+          constexpr uint32_t A6_HWTS_FREQUENCY_MHZ = 1000U;
+          EXPECT_EQ(config.tickUsMultiplier, A6_HWTS_FREQUENCY_MHZ);
+          ExitIsolatedSkRuntimeConfigTest();
+        },
+        ::testing::ExitedWithCode(0), "");
+  }
 }

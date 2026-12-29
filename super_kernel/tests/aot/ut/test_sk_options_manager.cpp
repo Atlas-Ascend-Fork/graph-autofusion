@@ -1496,6 +1496,17 @@ TEST_F(SuperKernelOptionsManagerTest, InnerOptions_Dav2201Disabled) {
   EXPECT_FALSE(json["inner_options"]["simt_op_support"]["value"]);
 }
 
+TEST_F(SuperKernelOptionsManagerTest, A6EnablesMixSplitAndSimt) {
+  for (auto arch : {SkKernelArch::DAV_9201, SkKernelArch::DAV_9202}) {
+    MOCKER(GetCurrentSkKernelArch).stubs().will(returnValue(arch));
+    SuperKernelOptionsManager options;
+    options.RegisterDefaultOptions();
+    EXPECT_TRUE(options.IsInnerOptionEnabled(SkInnerOptionType::MIX_KERNEL_SPLIT));
+    EXPECT_TRUE(options.IsInnerOptionEnabled(SkInnerOptionType::SIMT_OP_SUPPORT));
+    GlobalMockObject::verify();
+  }
+}
+
 TEST_F(SuperKernelOptionsManagerTest, InnerOptions_Dav3510Enabled) {
   MOCKER(GetCurrentSkKernelArch).stubs().will(invoke(FakeGetCurrentSkKernelArchDav3510));
   opts_test->RegisterDefaultOptions();

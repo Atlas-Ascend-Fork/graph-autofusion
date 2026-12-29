@@ -19,6 +19,7 @@
 #include <string>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <acl/acl.h>
 
 // Forward declaration for aclmdlRI
@@ -28,6 +29,8 @@ enum class SkKernelArch : uint32_t {
   UNKNOWN = 0,
   DAV_2201,
   DAV_3510,
+  DAV_9201,
+  DAV_9202,
 };
 
 inline const char *to_string(SkKernelArch arch) {
@@ -36,20 +39,30 @@ inline const char *to_string(SkKernelArch arch) {
       return "DAV_2201";
     case SkKernelArch::DAV_3510:
       return "DAV_3510";
+    case SkKernelArch::DAV_9201:
+      return "DAV_9201";
+    case SkKernelArch::DAV_9202:
+      return "DAV_9202";
     default:
       return "UNKNOWN";
   }
 }
 
-constexpr std::array<SkKernelArch, 2> SK_SUPPORTED_KERNEL_ARCHS = {
+constexpr std::array<SkKernelArch, 4> SK_SUPPORTED_KERNEL_ARCHS = {
     SkKernelArch::DAV_2201,
     SkKernelArch::DAV_3510,
+    SkKernelArch::DAV_9201,
+    SkKernelArch::DAV_9202,
 };
 
 constexpr uint32_t SK_EVENT_DAV_2201_CORE_NUM = 75;
 constexpr uint32_t SK_EVENT_DAV_3510_CORE_NUM = 108;
+constexpr uint32_t SK_EVENT_DAV_9201_CORE_NUM = 256;
+constexpr uint32_t SK_EVENT_DAV_9202_CORE_NUM = 256;
 constexpr uint32_t SK_DAV_2201_TICK_US_MULTIPLIER = 50;
 constexpr uint32_t SK_DAV_3510_TICK_US_MULTIPLIER = 1000;
+constexpr uint32_t SK_DAV_9201_TICK_US_MULTIPLIER = 1000;
+constexpr uint32_t SK_DAV_9202_TICK_US_MULTIPLIER = 1000;
 
 constexpr uint32_t MAX_SCOPE_NAME_LEN = 256;
 constexpr char DEFAULT_SK_SCOPE_NAME[] = "default_sk_scope_name";
@@ -67,7 +80,30 @@ struct SkRuntimeConfig {
 void InitSkRuntimeConfig();
 const SkRuntimeConfig &GetSkRuntimeConfig();
 SkKernelArch GetCurrentSkKernelArch();
+
+inline bool SupportsSkMix12(SkKernelArch arch) {
+  return arch != SkKernelArch::DAV_9201 && arch != SkKernelArch::DAV_9202;
+}
+
 const char *GetSkKernelArchSymbolSuffix(SkKernelArch arch);
+enum class SkCompatModeResult : uint8_t { NATIVE, COMPATIBLE, UNKNOWN };
+inline bool NeedsSkCompatModeCheck(SkKernelArch arch) {
+  return arch == SkKernelArch::DAV_9201 || arch == SkKernelArch::DAV_9202;
+}
+class SkKernelCompatModeCache {
+ public:
+  SkCompatModeResult Get(aclrtBinHandle binHdl, const char *binAddr, size_t binSize, const std::string &funcName);
+  void Clear();
+
+ private:
+  struct BinaryEntry {
+    size_t binSize = 0;
+    bool valid = false;
+    std::unordered_map<std::string, SkCompatModeResult> functionModes;
+  };
+  std::unordered_map<aclrtBinHandle, BinaryEntry> entries_;
+};
+SkCompatModeResult GetKernelCompatMode(const char *binAddr, size_t binSize, const std::string &funcName);
 
 enum class SkNodeType : uint32_t {
   NODE_KERNEL = 0,
@@ -111,6 +147,10 @@ enum class SkKernelType : uint8_t {
 };
 
 constexpr size_t SK_KERNEL_TYPE_COUNT = 6;
+
+inline bool IsUnsupportedSkMix12(SkKernelType type) {
+  return type == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(GetCurrentSkKernelArch());
+}
 
 inline const char *to_string(SkKernelType type) {
   switch (type) {
@@ -346,8 +386,6 @@ struct SkCounterInfo {
 struct SkDfxInfo {
   uint64_t binHdl;
   uint64_t funcHdlOri;
-  uint32_t aicSize;
-  uint32_t aivSize;
   uint64_t entryAic[4];
   uint64_t entryAiv[4];
   uint32_t numBlocks;         // 算子所需的 block 数量
@@ -356,6 +394,8 @@ struct SkDfxInfo {
   uint32_t padding;           // 保留对齐
   uint64_t aicFuncOffset[4];  // AIC function offset within bin for each split
   uint64_t aivFuncOffset[4];  // AIV function offset within bin for each split
+  uint32_t aicSizes[4];       // AIC function size for each split
+  uint32_t aivSizes[4];       // AIV function size for each split
 };
 
 struct SkDeviceEntryArgs {

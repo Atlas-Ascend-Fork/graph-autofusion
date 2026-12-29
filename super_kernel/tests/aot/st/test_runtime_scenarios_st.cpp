@@ -8,9 +8,11 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "st_fixture.h"
+#include "mix_elf_fixture.h"
 #include "runtime/kernel.h"
 #include "st_process.h"
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 
 namespace {
@@ -24,6 +26,21 @@ bool RunInSimtProcess() {
   const std::string filter = std::string("--gtest_filter=") + test->test_suite_name() + "." + test->name();
   EXPECT_EQ(sk::test::RunProcess({"/proc/self/exe", filter, "--gtest_repeat=1"}, "SK_ST_SIMT_CHILD=1"), 0);
   return true;
+}
+bool RunInA6Process(std::initializer_list<const char *> chips = {"Ascend960DT", "Ascend960PR"}) {
+  // Runtime configuration is process-wide and initialized only once.
+  const char *soc = std::getenv("SK_ST_A6_SOC");
+  if (soc == nullptr) {
+    const auto *test = testing::UnitTest::GetInstance()->current_test_info();
+    const std::string filter = std::string("--gtest_filter=") + test->test_suite_name() + "." + test->name();
+    for (const char *name : chips) {
+      EXPECT_EQ(
+          sk::test::RunProcess({"/proc/self/exe", filter, "--gtest_repeat=1"}, std::string("SK_ST_A6_SOC=") + name), 0);
+    }
+    return true;
+  }
+  SkUtSetAclrtGetSocName(soc);
+  return false;
 }
 std::vector<sk::test::TaskSnapshot> Entries(const sk::test::Model &model, aclrtStream stream) {
   std::vector<sk::test::TaskSnapshot> result;
@@ -346,4 +363,147 @@ TEST_F(AotSystemTest, DISABLED_RuntimeCoreLimitKeepsOversizedKernelOutsideFusion
   EXPECT_FALSE(model.Snapshot(task).disabled);
   EXPECT_EQ(model.Snapshot(task).setParamsCount, 0U);
   EXPECT_EQ(model.UpdateAttempts(), 0U);
+}
+
+TEST_F(AotSystemTest, A6VerifyExcludesConsecutiveMix12Nodes) {
+  if (RunInA6Process()) {
+    return;
+  }
+  std::vector<aclskScopeVerifyNodeInfo> nodes(3);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    auto &node = nodes[i];
+    node.taskId = i + 1;
+    node.scopeId = 1;
+    node.taskType = ACLSK_SCOPE_VERIFY_NODE_COMPUTE;
+    node.kernelType = ACLSK_SCOPE_VERIFY_KERNEL_MIX;
+    node.numBlocks = 4;
+    node.taskRatio[0] = 1;
+    node.taskRatio[1] = i == 2 ? 1 : 2;
+  }
+  aclskScopeVerifyGraphInfo graph{nodes.data(), nodes.size(), 0, nullptr};
+  size_t count = 0;
+  ASSERT_EQ(aclskScopeVerify(&graph, 0, nullptr, &count), ACL_ERROR_INVALID_PARAM);
+  ASSERT_EQ(count, 2U);
+  std::vector<aclskScopeVerifySplitResult> results(count);
+  ASSERT_EQ(aclskScopeVerify(&graph, results.size(), results.data(), &count), ACL_SUCCESS);
+  ASSERT_EQ(count, 2U);
+  for (size_t i = 0; i < count; ++i) {
+    EXPECT_EQ(results[i].splitNode, &nodes[i]);
+    EXPECT_EQ(results[i].splitType, ACLSK_SCOPE_VERIFY_SPLIT_EXCLUDE_NODE);
+    EXPECT_EQ(results[i].splitReason, ACLSK_SCOPE_VERIFY_MIX12_UNSUPPORTED);
+  }
+}
+
+TEST_F(AotSystemTest, A6OnlyMix12LeavesModelUnchanged) {
+  if (RunInA6Process()) {
+    return;
+  }
+  sk::test::Model model;
+  auto stream = model.AddStream();
+  auto original = model.AddKernel(stream, "compat_mix12", {ACL_KERNEL_TYPE_MIX, 4, 1, 2});
+  ASSERT_EQ(aclskOptimize(model.Handle(), nullptr), ACL_SUCCESS);
+  EXPECT_EQ(model.UpdateAttempts(), 0U);
+  EXPECT_FALSE(model.Snapshot(original).disabled);
+  EXPECT_EQ(model.Snapshot(original).setParamsCount, 0U);
+}
+
+TEST_F(AotSystemTest, A6KeepsMix12TasksOutsideSuperKernel) {
+  if (RunInA6Process()) {
+    return;
+  }
+  enum class Mode { DEFAULT, DEBUG_PER_OP, NAMED_SCOPE };
+  for (Mode mode : {Mode::DEFAULT, Mode::DEBUG_PER_OP, Mode::NAMED_SCOPE}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const bool debug = mode == Mode::DEBUG_PER_OP;
+    const bool namedScope = mode == Mode::NAMED_SCOPE;
+    if (namedScope && std::string(std::getenv("SK_ST_A6_SOC")) == "Ascend960PR") {
+      continue;  // Scope marker binaries are currently built only for 9201 on A6.
+    }
+    sk::test::Model model;
+    auto stream = model.AddStream();
+    if (namedScope) {
+      ASSERT_EQ(aclskScopeBegin("compat", stream), ACL_SUCCESS);
+    }
+    model.AddKernel(stream, "cube_before", {ACL_KERNEL_TYPE_CUBE, 2});
+    model.AddKernel(stream, "vector_before", {ACL_KERNEL_TYPE_VECTOR, 4});
+    auto original = model.AddKernel(stream, "compat_mix12", {ACL_KERNEL_TYPE_MIX, 4, 1, 2});
+    model.AddKernel(stream, "mix_after", {ACL_KERNEL_TYPE_MIX, 2, 1, 1});
+    model.AddKernel(stream, "vector_after", {ACL_KERNEL_TYPE_VECTOR, 2});
+    if (namedScope) {
+      ASSERT_EQ(aclskScopeEnd("compat", stream), ACL_SUCCESS);
+    }
+    const auto before = model.Snapshot(original);
+    aclskOption option{};
+    option.optionType = aclskOptionType::DEBUG_PER_OP_MAX_CORE_NUM;
+    option.debugPerOpMaxCoreNum.enableDebugPerOpMaxCoreNum = 1;
+    aclskOptions options{&option, 1};
+    ASSERT_EQ(aclskOptimize(model.Handle(), debug ? &options : nullptr), ACL_SUCCESS);
+    const auto after = model.Snapshot(original);
+    EXPECT_FALSE(after.disabled);
+    EXPECT_EQ(after.setParamsCount, 0U);
+    EXPECT_EQ(after.function, before.function);
+    EXPECT_EQ(after.args, before.args);
+    const auto entries = Entries(model, stream);
+    ASSERT_EQ(entries.size(), debug ? 4U : 2U);
+    for (const auto &entry : entries) {
+      EXPECT_EQ(entry.function, debug ? "sk_entry_mix11_op_trace" : "sk_entry_mix11");
+    }
+  }
+}
+
+TEST_F(AotSystemTest, A6RecommendationsKeepBothSidesOfLargeCompatKernel) {
+  if (RunInA6Process()) {
+    return;
+  }
+  sk::test::Model model;
+  auto stream = model.AddStream();
+  model.AddKernel(stream, "cube_before", {ACL_KERNEL_TYPE_CUBE, 2});
+  model.AddKernel(stream, "vector_before", {ACL_KERNEL_TYPE_VECTOR, 4});
+  // The MIX12 kernel's logical vector count exceeds the mock device's capacity.
+  auto original = model.AddKernel(stream, "large_compat", {ACL_KERNEL_TYPE_MIX, 40, 1, 2});
+  model.AddKernel(stream, "mix_after", {ACL_KERNEL_TYPE_MIX, 2, 1, 1});
+  model.AddKernel(stream, "vector_after", {ACL_KERNEL_TYPE_VECTOR, 2});
+  char value[] = "recommended_fusion_scopes=1";
+  aclskOption option{};
+  option.optionType = aclskOptionType::OPT_EXTEND_OPTION;
+  option.optExtend.value = value;
+  aclskOptions options{&option, 1};
+  ASSERT_EQ(aclskOptimize(model.Handle(), &options), ACL_SUCCESS);
+  EXPECT_FALSE(model.Snapshot(original).disabled);
+  EXPECT_EQ(model.Snapshot(original).setParamsCount, 0U);
+  EXPECT_EQ(Entries(model, stream).size(), 2U);
+}
+
+TEST_F(AotSystemTest, Dav9201ExcludesOnlyMarkedMix11AndKeepsAdjacentScopes) {
+  if (RunInA6Process({"Ascend960DT"})) {
+    return;
+  }
+  const auto enabled = sk::test::BuildCompatTlv({1U, 0U, 0U, 0U});
+  const auto elf = sk::test::BuildElfWithMetaSections({{".ascend.meta.native_mix_aic", {}},
+                                                       {".ascend.meta.native_mix_aiv", {}},
+                                                       {".ascend.meta.compat_mix_aic", enabled},
+                                                       {".ascend.meta.compat_mix_aiv", enabled}});
+  sk::test::Model model;
+  auto stream = model.AddStream();
+  const sk::test::KernelSpec mix{ACL_KERNEL_TYPE_MIX, 3, 1, 1};
+  model.AddKernel(stream, "left", {ACL_KERNEL_TYPE_VECTOR, 3});
+  const auto native = model.AddKernel(stream, "native", mix);
+  const auto compat = model.AddKernel(stream, "compat", mix);
+  model.AddKernel(stream, "right", mix);
+  model.AddKernel(stream, "tail", {ACL_KERNEL_TYPE_VECTOR, 3});
+  sk::test::SetMixKernelElf(native, elf);
+  sk::test::SetMixKernelElf(compat, elf);
+  const auto before = model.Snapshot(compat);
+  ASSERT_EQ(aclskOptimize(model.Handle(), nullptr), ACL_SUCCESS);
+  const auto after = model.Snapshot(compat);
+  EXPECT_FALSE(after.disabled);
+  EXPECT_EQ(after.setParamsCount, 0U);
+  EXPECT_EQ(after.function, before.function);
+  EXPECT_EQ(after.args, before.args);
+  const auto entries = Entries(model, stream);
+  ASSERT_EQ(entries.size(), 2U);
+  for (const auto &entry : entries) {
+    EXPECT_EQ(entry.function, "sk_entry_mix11");
+    EXPECT_EQ(entry.numBlocks, mix.numBlocks);
+  }
 }

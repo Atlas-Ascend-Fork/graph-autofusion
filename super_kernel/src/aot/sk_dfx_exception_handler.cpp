@@ -32,6 +32,10 @@ constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV2201 = 21;
 // DAV_3510: errReg[32] is low 32 bits, errReg[33] is high 32 bits
 constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV3510 = 32;
 constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV3510 = 33;
+constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV9201 = 32;
+constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV9201 = 33;
+constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV9202 = 32;
+constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV9202 = 33;
 
 SuperKernelExceptionHandler::SuperKernelExceptionHandler()
     : aicoreNums(GetSkRuntimeConfig().eventCoreNum),
@@ -371,10 +375,8 @@ void SuperKernelExceptionHandler::PrintDfxInfo() const {
     SkDfxInfo *dfxInfo = reinterpret_cast<SkDfxInfo *>(dataBase + skHeaderInfoHost->dfxOffset);
     SK_LOGE("=== SkDfxInfo (offset=%u, nodeCnt=%u) ===", skHeaderInfoHost->dfxOffset, skHeaderInfoHost->nodeCnt);
     for (uint32_t i = 0; i < skHeaderInfoHost->nodeCnt; ++i) {
-      SK_LOGE(
-          "  [node %u] binHdl=0x%lx, funcHdlOri=0x%lx, aicSize=0x%x, aivSize=0x%x, numBlocks=%u, cubeNum=%u, vecNum=%u",
-          i, dfxInfo[i].binHdl, dfxInfo[i].funcHdlOri, dfxInfo[i].aicSize, dfxInfo[i].aivSize, dfxInfo[i].numBlocks,
-          dfxInfo[i].cubeNum, dfxInfo[i].vecNum);
+      SK_LOGE("  [node %u] binHdl=0x%lx, funcHdlOri=0x%lx, numBlocks=%u, cubeNum=%u, vecNum=%u", i, dfxInfo[i].binHdl,
+              dfxInfo[i].funcHdlOri, dfxInfo[i].numBlocks, dfxInfo[i].cubeNum, dfxInfo[i].vecNum);
       if (funcNodeIndices_.count(i) > 0) {
         aclrtFuncHandle funcHdl = reinterpret_cast<aclrtFuncHandle>(dfxInfo[i].funcHdlOri);
         char funcName[MAX_FUNC_NAME_LEN] = {0};
@@ -415,13 +417,19 @@ bool SuperKernelExceptionHandler::GetExceptionRegInfo(const aclrtExceptionInfo &
 uint64_t SuperKernelExceptionHandler::GetCondRegValue(const rtExceptionErrRegInfo_t &coreErrRegInfo) {
   // COND register is 64-bit
   // For DAV_2201: errReg[20] is low 32 bits, errReg[21] is high 32 bits
-  // For DAV_3510: errReg[32] is low 32 bits, errReg[33] is high 32 bits
+  // For DAV_3510, DAV_9201 and DAV_9202: errReg[32] is low 32 bits, errReg[33] is high 32 bits
   uint32_t condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV2201;
   uint32_t condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV2201;
   SkKernelArch arch = GetCurrentSkKernelArch();
   if (arch == SkKernelArch::DAV_3510) {
     condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV3510;
     condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV3510;
+  } else if (arch == SkKernelArch::DAV_9201) {
+    condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV9201;
+    condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV9201;
+  } else if (arch == SkKernelArch::DAV_9202) {
+    condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV9202;
+    condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV9202;
   }
   SK_LOGE("GetCondRegValue: arch=%s, condRegLowIdx=%u, condRegHighIdx=%u", to_string(arch), condRegLowIdx,
           condRegHighIdx);
@@ -705,12 +713,13 @@ bool SuperKernelExceptionHandler::FindErrorNodeByPC(rtCoreType_t coreType, uint6
   // Iterate through all nodes to find which one's entry range contains currentPC
   for (uint32_t i = 0; i < skHeaderInfoHost->nodeCnt; ++i) {
     uint64_t *entries = (coreType == RT_CORE_TYPE_AIC) ? dfxInfo[i].entryAic : dfxInfo[i].entryAiv;
-    uint32_t funcSize = (coreType == RT_CORE_TYPE_AIC) ? dfxInfo[i].aicSize : dfxInfo[i].aivSize;
 
     for (int j = 0; j < 4; ++j) {
       if (entries[j] == 0) {
         continue;  // Skip invalid entries
       }
+
+      uint32_t funcSize = (coreType == RT_CORE_TYPE_AIC) ? dfxInfo[i].aicSizes[j] : dfxInfo[i].aivSizes[j];
 
       uint64_t entryAddr = entries[j];
       uint64_t endAddr = entryAddr + funcSize;
@@ -846,7 +855,6 @@ bool SuperKernelExceptionHandler::ParseAndPrintSubKernelSymbols(aclrtExceptionIn
 
     PrintCoreSymbols(coreErrRegInfo.coreId, coreType, coreErrRegInfo.startPC, coreErrRegInfo.currentPC);
 
-    // Parse COND register value from errReg[20](low32) and errReg[21](high32)
     uint64_t condValue = GetCondRegValue(coreErrRegInfo);
     ParseAndPrintCondInfo(coreErrRegInfo.coreId, coreType, condValue);
   }

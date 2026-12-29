@@ -22,11 +22,15 @@
 #include <cstring>
 #include <elf.h>
 #include <mutex>
+#include "runtime/rt_external_kernel.h"
+#include "securec.h"
 #include "sk_log.h"
 
 namespace {
 
 constexpr const char *ASCEND950_SOC_NAME = "Ascend950";
+constexpr const char *ASCEND960DT_SOC_NAME = "Ascend960DT";
+constexpr const char *ASCEND960PR_SOC_NAME = "Ascend960PR";
 
 std::once_flag g_skRuntimeConfigInitFlag;
 SkRuntimeConfig g_skRuntimeConfig;
@@ -44,6 +48,14 @@ SkRuntimeConfig BuildSkRuntimeConfig() {
     config.kernelArch = SkKernelArch::DAV_3510;
     config.eventCoreNum = SK_EVENT_DAV_3510_CORE_NUM;
     config.tickUsMultiplier = SK_DAV_3510_TICK_US_MULTIPLIER;
+  } else if (strstr(socName, ASCEND960DT_SOC_NAME) != nullptr) {
+    config.kernelArch = SkKernelArch::DAV_9201;
+    config.eventCoreNum = SK_EVENT_DAV_9201_CORE_NUM;
+    config.tickUsMultiplier = SK_DAV_9201_TICK_US_MULTIPLIER;
+  } else if (strstr(socName, ASCEND960PR_SOC_NAME) != nullptr) {
+    config.kernelArch = SkKernelArch::DAV_9202;
+    config.eventCoreNum = SK_EVENT_DAV_9202_CORE_NUM;
+    config.tickUsMultiplier = SK_DAV_9202_TICK_US_MULTIPLIER;
   }
 
   SK_DLOGI("SK runtime config initialized: socName=%s, arch=%s, eventCoreNum=%u, tickUsMultiplier=%u", socName,
@@ -71,6 +83,10 @@ const char *GetSkKernelArchSymbolSuffix(SkKernelArch arch) {
       return "dav_2201";
     case SkKernelArch::DAV_3510:
       return "dav_3510";
+    case SkKernelArch::DAV_9201:
+      return "dav_9201";
+    case SkKernelArch::DAV_9202:
+      return "dav_9202";
     default:
       return "unknown";
   }
@@ -114,6 +130,170 @@ struct ElfSymbolTables {
 
 static bool ValidateElfSectionRange(size_t binSize, uint64_t offset, uint64_t size) {
   return offset <= binSize && size <= binSize - offset;
+}
+
+struct CompatMetaSections {
+  bool hasAic = false;
+  bool hasAiv = false;
+  bool invalidAic = false;
+  bool invalidAiv = false;
+  size_t aicOffset = 0;
+  size_t aicSize = 0;
+  size_t aivOffset = 0;
+  size_t aivSize = 0;
+};
+
+struct MetaTlvHeader {
+  uint16_t type;
+  uint16_t length;
+};
+
+static SkCompatModeResult ParseCompatSection(const char *data, size_t size) {
+  constexpr uint32_t COMPAT_MODE_ENABLED = 1U;
+  bool foundCompatMode = false;
+  uint32_t compatMode = 0U;
+  size_t pos = 0;
+  while (pos < size) {
+    MetaTlvHeader header{};
+    if (size - pos < sizeof(header) || memcpy_s(&header, sizeof(header), data + pos, sizeof(header)) != 0) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    pos += sizeof(header);
+    if (header.length > size - pos) {
+      return SkCompatModeResult::UNKNOWN;
+    }
+    if (header.type == RT_FUNCTION_TYPE_COMPAT_MODE) {
+      if (header.length < sizeof(uint32_t)) {
+        return SkCompatModeResult::UNKNOWN;
+      }
+      uint32_t value = 0;
+      if (memcpy_s(&value, sizeof(value), data + pos, sizeof(value)) != 0) {
+        return SkCompatModeResult::UNKNOWN;
+      }
+      if (value > COMPAT_MODE_ENABLED || (foundCompatMode && value != compatMode)) {
+        return SkCompatModeResult::UNKNOWN;
+      }
+      foundCompatMode = true;
+      compatMode = value;
+    }
+    pos += header.length;
+  }
+  return compatMode == COMPAT_MODE_ENABLED ? SkCompatModeResult::COMPATIBLE : SkCompatModeResult::NATIVE;
+}
+
+constexpr char COMPAT_META_SECTION_PREFIX[] = ".ascend.meta.";
+constexpr char COMPAT_META_AIC_SUFFIX[] = "_mix_aic";
+constexpr char COMPAT_META_AIV_SUFFIX[] = "_mix_aiv";
+
+struct ElfSectionView {
+  const Elf64_Shdr *sections = nullptr;
+  const char *names = nullptr;
+  size_t namesSize = 0;
+  uint16_t sectionNum = 0;
+};
+
+static bool BuildElfSectionView(const char *binAddr, size_t binSize, ElfSectionView &view) {
+  if (binAddr == nullptr || binSize < sizeof(Elf64_Ehdr)) {
+    return false;
+  }
+  const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(binAddr);
+  if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+      ehdr->e_ident[EI_DATA] != ELFDATA2LSB || ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shnum == 0 ||
+      ehdr->e_shoff > binSize ||
+      static_cast<uint64_t>(ehdr->e_shnum) > (binSize - ehdr->e_shoff) / sizeof(Elf64_Shdr) ||
+      ehdr->e_shstrndx >= ehdr->e_shnum) {
+    return false;
+  }
+  const auto *sections = reinterpret_cast<const Elf64_Shdr *>(binAddr + ehdr->e_shoff);
+  const auto &namesHdr = sections[ehdr->e_shstrndx];
+  if (!ValidateElfSectionRange(binSize, namesHdr.sh_offset, namesHdr.sh_size)) {
+    return false;
+  }
+  view.sections = sections;
+  view.names = binAddr + namesHdr.sh_offset;
+  view.namesSize = namesHdr.sh_size;
+  view.sectionNum = ehdr->e_shnum;
+  return true;
+}
+
+static bool CollectCompatMetaSections(const ElfSectionView &view, size_t binSize,
+                                      std::unordered_map<std::string, CompatMetaSections> &sectionsByFunction) {
+  for (uint16_t i = 0; i < view.sectionNum; ++i) {
+    const auto &section = view.sections[i];
+    if (section.sh_name >= view.namesSize) {
+      return false;
+    }
+    const size_t nameAvail = view.namesSize - section.sh_name;
+    const size_t nameLength = strnlen(view.names + section.sh_name, nameAvail);
+    if (nameLength == nameAvail) {
+      return false;
+    }
+    const std::string sectionName(view.names + section.sh_name, nameLength);
+    if (sectionName.compare(0, sizeof(COMPAT_META_SECTION_PREFIX) - 1U, COMPAT_META_SECTION_PREFIX) != 0) {
+      continue;
+    }
+    const size_t prefixSize = sizeof(COMPAT_META_SECTION_PREFIX) - 1U;
+    const size_t aicSuffixSize = sizeof(COMPAT_META_AIC_SUFFIX) - 1U;
+    const size_t aivSuffixSize = sizeof(COMPAT_META_AIV_SUFFIX) - 1U;
+    const bool isAic =
+        sectionName.size() >= prefixSize + aicSuffixSize &&
+        sectionName.compare(sectionName.size() - aicSuffixSize, aicSuffixSize, COMPAT_META_AIC_SUFFIX) == 0;
+    const bool isAiv =
+        sectionName.size() >= prefixSize + aivSuffixSize &&
+        sectionName.compare(sectionName.size() - aivSuffixSize, aivSuffixSize, COMPAT_META_AIV_SUFFIX) == 0;
+    if (!isAic && !isAiv) {
+      continue;
+    }
+    const size_t suffixSize = isAic ? aicSuffixSize : aivSuffixSize;
+    const std::string funcName = sectionName.substr(prefixSize, sectionName.size() - prefixSize - suffixSize);
+    auto &metaSections = sectionsByFunction[funcName];
+    bool &hasSection = isAic ? metaSections.hasAic : metaSections.hasAiv;
+    bool &invalidSection = isAic ? metaSections.invalidAic : metaSections.invalidAiv;
+    size_t &sectionOffset = isAic ? metaSections.aicOffset : metaSections.aivOffset;
+    size_t &sectionSize = isAic ? metaSections.aicSize : metaSections.aivSize;
+    if (hasSection) {
+      invalidSection = true;
+      continue;
+    }
+    hasSection = true;
+    sectionOffset = section.sh_offset;
+    sectionSize = section.sh_size;
+    if (section.sh_type == SHT_NOBITS || !ValidateElfSectionRange(binSize, section.sh_offset, section.sh_size)) {
+      invalidSection = true;
+    }
+  }
+  return true;
+}
+
+static SkCompatModeResult ResolveCompatMode(const char *binAddr, const CompatMetaSections &metaSections) {
+  // Parse the compatibility mode field from an A6 MIX_AIC_1_1 kernel Binary.
+  if (!metaSections.hasAic || !metaSections.hasAiv || metaSections.invalidAic || metaSections.invalidAiv) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const auto aicMode = ParseCompatSection(binAddr + metaSections.aicOffset, metaSections.aicSize);
+  const auto aivMode = ParseCompatSection(binAddr + metaSections.aivOffset, metaSections.aivSize);
+  if (aicMode == SkCompatModeResult::UNKNOWN || aivMode == SkCompatModeResult::UNKNOWN) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  return aicMode == SkCompatModeResult::COMPATIBLE || aivMode == SkCompatModeResult::COMPATIBLE
+             ? SkCompatModeResult::COMPATIBLE
+             : SkCompatModeResult::NATIVE;
+}
+
+static bool BuildCompatModeIndex(const char *binAddr, size_t binSize,
+                                 std::unordered_map<std::string, SkCompatModeResult> &functionModes) {
+  ElfSectionView view;
+  if (!BuildElfSectionView(binAddr, binSize, view)) {
+    return false;
+  }
+  std::unordered_map<std::string, CompatMetaSections> sectionsByFunction;
+  if (!CollectCompatMetaSections(view, binSize, sectionsByFunction)) {
+    return false;
+  }
+  for (const auto &entry : sectionsByFunction) {
+    functionModes[entry.first] = ResolveCompatMode(binAddr, entry.second);
+  }
+  return true;
 }
 
 static bool FindElfSymbolTables(const char *binAddr, size_t binSize, ElfSymbolTables &tables) {
@@ -226,6 +406,35 @@ SkFuncSymbolTable BuildFuncSymbolTable(const char *binAddr, size_t binSize) {
 }
 
 }  // namespace
+
+SkCompatModeResult GetKernelCompatMode(const char *binAddr, size_t binSize, const std::string &funcName) {
+  std::unordered_map<std::string, SkCompatModeResult> functionModes;
+  if (!BuildCompatModeIndex(binAddr, binSize, functionModes)) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const auto it = functionModes.find(funcName);
+  return it == functionModes.end() ? SkCompatModeResult::UNKNOWN : it->second;
+}
+
+SkCompatModeResult SkKernelCompatModeCache::Get(aclrtBinHandle binHdl, const char *binAddr, size_t binSize,
+                                                const std::string &funcName) {
+  auto it = entries_.find(binHdl);
+  if (it == entries_.end() || it->second.binSize != binSize) {
+    BinaryEntry entry;
+    entry.binSize = binSize;
+    entry.valid = BuildCompatModeIndex(binAddr, binSize, entry.functionModes);
+    it = entries_.insert_or_assign(binHdl, std::move(entry)).first;
+  }
+  if (!it->second.valid) {
+    return SkCompatModeResult::UNKNOWN;
+  }
+  const auto modeIt = it->second.functionModes.find(funcName);
+  return modeIt == it->second.functionModes.end() ? SkCompatModeResult::UNKNOWN : modeIt->second;
+}
+
+void SkKernelCompatModeCache::Clear() {
+  entries_.clear();
+}
 
 bool GetFuncSymbolInfo(aclrtBinHandle binHdl, const char *binAddr, size_t binSize, uint64_t funcAddr,
                        std::string &symbolName, uint64_t &funcSize, std::string &symbolBind)

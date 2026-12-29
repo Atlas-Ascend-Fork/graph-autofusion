@@ -765,6 +765,20 @@ TEST_F(SkTaskBuilderTest, DebugBuildPreservesDeviceArgsDumpPath) {
   EXPECT_NE(result.launchInfo.devArgs.Get(), nullptr);
 }
 
+TEST_F(SkTaskBuilderTest, EarlyStartSetsSplitCoreControlOn3510AndA6) {
+  for (auto arch : {SkKernelArch::DAV_2201, SkKernelArch::DAV_3510, SkKernelArch::DAV_9201, SkKernelArch::DAV_9202}) {
+    SCOPED_TRACE(to_string(arch));
+    auto input = MakeInput();
+    input.config.kernelArch = arch;
+    SetConfig(input, SkTaskAttributeId::CONFIG_EARLY_START_ENABLED);
+    const auto result = builder.Build(input);
+    const auto *func = FindTask(GetQueue(result, SkQueueType::AIC), SkTaskType::TYPE_FUNC);
+    ASSERT_NE(func, nullptr);
+    const auto mask = static_cast<uint32_t>(SkEarlyStartMask::SPLIT_CORE_CTRL);
+    EXPECT_EQ((func->extraInfo & mask) != 0, arch != SkKernelArch::DAV_2201);
+  }
+}
+
 TEST_F(SkTaskBuilderTest, EarlyStartEmitsMaskedSyncTasks) {
   auto input = MakeInput(SkKernelType::AIC_ONLY);
   input.tasks.push_back(MakeKernelTask(43, SkKernelType::AIC_ONLY));
@@ -782,6 +796,26 @@ TEST_F(SkTaskBuilderTest, EarlyStartEmitsMaskedSyncTasks) {
   EXPECT_NE(first->extraInfo, 0U);
   EXPECT_NE(second->extraInfo, 0U);
   EXPECT_TRUE(result.launchInfo.isScheModeOn);
+}
+
+TEST_F(SkTaskBuilderTest, EarlyStartSkipsWaitSyncForFullVectorTask) {
+  for (const auto vectorBlocks : {2U, 4U}) {
+    SCOPED_TRACE(vectorBlocks);
+    auto input = MakeInput(SkKernelType::MIX_AIC_1_2);
+    input.tasks = {MakeKernelTask(42, SkKernelType::AIC_ONLY, 2),
+                   MakeKernelTask(43, SkKernelType::AIV_ONLY, vectorBlocks)};
+    input.tasks[0].successorIds = {43};
+    SetConfig(input, SkTaskAttributeId::CONFIG_EARLY_START_ENABLED);
+    SetKernelBool(input.tasks[1], SkTaskAttributeId::EARLY_START_WAIT);
+
+    const auto result = builder.Build(input);
+    ASSERT_NE(result.launchInfo.devArgs.Get(), nullptr);
+    const auto *queue = GetQueue(result, SkQueueType::AIV);
+    const auto *func = FindTask(queue, SkTaskType::TYPE_FUNC);
+    ASSERT_NE(func, nullptr);
+    EXPECT_NE(func->extraInfo & static_cast<uint32_t>(SkEarlyStartMask::AIC_TO_AIV_WAIT), 0U);
+    EXPECT_EQ(CountSyncs(queue, SkCoreSyncType::INTER_SYNC_WAIT_AIC_TO_AIV), vectorBlocks == 4U ? 0U : 1U);
+  }
 }
 
 TEST_F(SkTaskBuilderTest, EarlyStartFirstAicQueueTaskAbsorbsReceiveSync) {
@@ -962,4 +996,17 @@ TEST_F(SkTaskBuilderTest, ExpandsQueuesForDenseSynchronization) {
   ASSERT_NE(result.launchInfo.devArgs.Get(), nullptr);
   EXPECT_GT(GetQueue(result, SkQueueType::AIC)->taskCnt, 20U);
   EXPECT_GT(GetQueue(result, SkQueueType::AIV)->taskCnt, 20U);
+}
+
+TEST_F(SkTaskBuilderTest, A6RejectsExplicitMix12EntryBeforeLaunch) {
+  for (auto arch : {SkKernelArch::DAV_9201, SkKernelArch::DAV_9202}) {
+    auto input = MakeInput(SkKernelType::MIX_AIC_1_2);
+    input.config.kernelArch = arch;
+    EXPECT_EQ(builder.Build(input).launchInfo.devArgs.Get(), nullptr);
+    input = MakeInput(SkKernelType::MIX_AIC_1_1);
+    input.config.kernelArch = arch;
+    EXPECT_NE(builder.Build(input).launchInfo.devArgs.Get(), nullptr);
+    input.tasks.front() = MakeKernelTask(42, SkKernelType::MIX_AIC_1_2);
+    EXPECT_EQ(builder.Build(input).launchInfo.devArgs.Get(), nullptr);
+  }
 }
