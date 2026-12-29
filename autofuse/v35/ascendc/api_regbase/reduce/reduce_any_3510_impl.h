@@ -83,8 +83,95 @@ __simd_vf__ inline void ReduceAnyU8ARU16LaneBlockReduce(__ubuf__ T *dstAddr, __u
   Reg::StoreUnAlignPost((__ubuf__ T *&)dstAddr, uDst, 0);
 }
 
+template <class T>
+__simd_callee__ inline void ReduceAnyU8ARU16LaneOrRow(__ubuf__ uint16_t *rowSrc, uint32_t chunkCount,
+                                                      uint32_t tailOffset, bool hasTail,
+                                                      Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> &acc0,
+                                                      Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> &acc1,
+                                                      Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> &acc2,
+                                                      Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> &acc3,
+                                                      Reg::MaskReg &fullU16Mask) {
+  constexpr uint32_t vecBytes = GetVecLen();
+  constexpr uint32_t fullChunks = 4U;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> src0;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> src1;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> src2;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> src3;
+  Reg::Duplicate(acc0, static_cast<uint16_t>(0), fullU16Mask);
+  Reg::Duplicate(acc1, static_cast<uint16_t>(0), fullU16Mask);
+  Reg::Duplicate(acc2, static_cast<uint16_t>(0), fullU16Mask);
+  Reg::Duplicate(acc3, static_cast<uint16_t>(0), fullU16Mask);
+  uint32_t chunk = 0U;
+  for (; chunk + fullChunks <= chunkCount; chunk += fullChunks) {
+    __ubuf__ uint16_t *chunkSrc = rowSrc + static_cast<uint64_t>(chunk) * vecBytes / sizeof(uint16_t);
+    Reg::LoadAlign(src0, chunkSrc);
+    Reg::LoadAlign(src1, chunkSrc + vecBytes / sizeof(uint16_t));
+    Reg::LoadAlign(src2, chunkSrc + 2U * vecBytes / sizeof(uint16_t));
+    Reg::LoadAlign(src3, chunkSrc + 3U * vecBytes / sizeof(uint16_t));
+    Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc0, acc0, src0, fullU16Mask);
+    Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc1, acc1, src1, fullU16Mask);
+    Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc2, acc2, src2, fullU16Mask);
+    Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc3, acc3, src3, fullU16Mask);
+  }
+  for (; chunk < chunkCount; ++chunk) {
+    __ubuf__ uint16_t *chunkSrc = rowSrc + static_cast<uint64_t>(chunk) * vecBytes / sizeof(uint16_t);
+    Reg::LoadAlign(src0, chunkSrc);
+    Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc0, acc0, src0, fullU16Mask);
+  }
+  if (hasTail) {
+    Reg::LoadAlign(src0, rowSrc + tailOffset / sizeof(uint16_t));
+    Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc0, acc0, src0, fullU16Mask);
+  }
+  Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc0, acc0, acc1, fullU16Mask);
+  Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc2, acc2, acc3, fullU16Mask);
+  Reg::Or<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(acc0, acc0, acc2, fullU16Mask);
+}
+
+template <class T>
+__simd_callee__ inline void ReduceAnyU8ARU16LanePackRow(__ubuf__ T *&dstAddr, Reg::UnalignReg &uDst,
+                                                        Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> &acc,
+                                                        Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> &oneVreg,
+                                                        Reg::MaskReg &fullU16Mask) {
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> maxVreg;
+  Reg::RegTensor<T, Reg::RegTraitNumOne> packedVreg;
+  Reg::RegTensor<T, Reg::RegTraitNumOne> oddVreg;
+  Reg::ReduceMax<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(maxVreg, acc, fullU16Mask);
+  Reg::Min<uint16_t, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<uint16_t>>(maxVreg, maxVreg, oneVreg, fullU16Mask);
+  Reg::DeInterleave(packedVreg, oddVreg, (Reg::RegTensor<T, Reg::RegTraitNumOne> &)maxVreg,
+                    (Reg::RegTensor<T, Reg::RegTraitNumOne> &)maxVreg);
+  Reg::StoreUnAlign((__ubuf__ T *&)dstAddr, packedVreg, uDst, 1);
+}
+
+// Register-resident fast path for uint8 AR any when dimR spans multiple vectors. The row is viewed as
+// uint16 lanes so the reduction uses native u16 OR / ReduceMax without b8<->f16 casts or UB round trips.
+// Any is idempotent, so the final 256B window is overlapped with the full-vector loop to cover a tail
+// whose start is 32B aligned (dimR is a multiple of 32). Normalization stays in-register.
+template <class T>
+__simd_vf__ inline void ReduceAnyU8ARU16LaneLargeReduce(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, uint32_t dimA,
+                                                        uint32_t dimR) {
+  constexpr uint32_t vecBytes = GetVecLen();
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> acc0;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> acc1;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> acc2;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> acc3;
+  Reg::RegTensor<uint16_t, Reg::RegTraitNumOne> oneVreg;
+  Reg::UnalignReg uDst;
+  Reg::MaskReg fullU16Mask = Reg::CreateMask<uint16_t, Reg::MaskPattern::ALL, Reg::RegTraitNumOne>();
+  Reg::Duplicate(oneVreg, static_cast<uint16_t>(1), fullU16Mask);
+  const uint32_t chunkCount = dimR / vecBytes;
+  const uint32_t tailOffset = dimR - vecBytes;
+  const bool hasTail = (dimR % vecBytes) != 0U;
+  for (uint32_t row = 0U; row < dimA; ++row) {
+    __ubuf__ uint16_t *rowSrc = (__ubuf__ uint16_t *)(srcAddr + static_cast<uint64_t>(row) * dimR);
+    ReduceAnyU8ARU16LaneOrRow<T>(rowSrc, chunkCount, tailOffset, hasTail, acc0, acc1, acc2, acc3, fullU16Mask);
+    ReduceAnyU8ARU16LanePackRow<T>(dstAddr, uDst, acc0, oneVreg, fullU16Mask);
+  }
+  Reg::StoreUnAlignPost((__ubuf__ T *&)dstAddr, uDst, 0);
+}
+
+// Returns true when the chosen uint8 AR path already normalized outputs in-register.
 template <class T, bool isReuseSource = false>
-__aicore__ inline void ReduceAnyARImpl(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, __ubuf__ T *tmpAddr, uint32_t dimA,
+__aicore__ inline bool ReduceAnyARImpl(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, __ubuf__ T *tmpAddr, uint32_t dimA,
                                        uint32_t dimR) {
   constexpr uint16_t vlSize = GetVecLen() / sizeof(T);
   using CastType = typename ReduceOpInternal::template ExtractReduceCastType<T>::CastT;
@@ -92,6 +179,10 @@ __aicore__ inline void ReduceAnyARImpl(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr,
   if constexpr (std::is_same_v<T, uint8_t>) {
     if (dimR == GetDataBlockSizeInBytes() / sizeof(T)) {
       ReduceAnyU8ARU16LaneBlockReduce<T>(dstAddr, srcAddr, dimA, dimR);
+      return true;
+    } else if (dimR > vlSize && (dimR % GetDataBlockSizeInBytes()) == 0U) {
+      ReduceAnyU8ARU16LaneLargeReduce<T>(dstAddr, srcAddr, dimA, dimR);
+      return true;
     } else if (dimR <= vlSize) {
       ReduceARReuseSourceLessThanVL<T, Reg::RegTraitNumOne, vlSize,
                                     Reg::Or<T, Reg::MaskMergeMode::ZEROING, Reg::RegTensor<T>>,
@@ -114,6 +205,7 @@ __aicore__ inline void ReduceAnyARImpl(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr,
                          isReuseSource>(dstAddr, srcAddr, tmpAddr, dimA, dimR);
     }
   }
+  return false;
 }
 
 template <class T, bool isReuseSource = false>
@@ -176,7 +268,12 @@ __aicore__ inline void ReduceAnyImpl(const LocalTensor<T> &dst, const LocalTenso
     if constexpr (SupportBytes<T, 8>()) {
       ReduceAnyB64ARCompute<T, isReuseSource>(dstAddr, srcAddr, tmpAddr, srcShape);
     } else {
-      ReduceAnyARImpl<T, isReuseSource>(dstAddr, srcAddr, tmpAddr, srcShape[0], srcShape[1]);
+      const bool normalized = ReduceAnyARImpl<T, isReuseSource>(dstAddr, srcAddr, tmpAddr, srcShape[0], srcShape[1]);
+      if constexpr (std::is_same_v<T, uint8_t>) {
+        if (!normalized) {
+          ReduceAnyU8NormalizeDst(dstAddr, srcShape[0]);
+        }
+      }
     }
   } else {
     if constexpr (SupportBytes<T, 8>()) {
@@ -190,13 +287,7 @@ __aicore__ inline void ReduceAnyImpl(const LocalTensor<T> &dst, const LocalTenso
                      isReuseSource>(dstAddr, srcAddr, tmpAddr, srcShape[1], srcShape[0]);
       }
     }
-  }
-  if constexpr (std::is_same_v<T, uint8_t>) {
-    if constexpr (std::is_same_v<pattern, Pattern::Reduce::AR>) {
-      if (srcShape[1] != GetDataBlockSizeInBytes() / sizeof(T)) {
-        ReduceAnyU8NormalizeDst(dstAddr, srcShape[0]);
-      }
-    } else {
+    if constexpr (std::is_same_v<T, uint8_t>) {
       ReduceAnyU8NormalizeDst(dstAddr, srcShape[1]);
     }
   }

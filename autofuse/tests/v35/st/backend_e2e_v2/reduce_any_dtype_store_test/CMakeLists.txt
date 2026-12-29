@@ -23,9 +23,20 @@ function(add_reduce_any_full_parallel_st_test test_name dtype exec_dtype)
     target_compile_definitions(${test_name}_e2e_v2 PRIVATE REDUCE_ANY_FULL_PARALLEL=1)
 endfunction()
 
+function(add_reduce_any_large_ar_st_test test_name dtype exec_dtype rows cols)
+    add_reduce_any_dtype_st_test(${test_name} ${dtype} ${exec_dtype})
+    target_compile_definitions(${test_name}_e2e_v2 PRIVATE
+        REDUCE_TEST_ROWS=${rows}
+        REDUCE_TEST_COLS=${cols}
+        REDUCE_TEST_RAW_VALUES=1)
+endfunction()
+
 add_reduce_any_dtype_st_test(reduce_any_bool_store_test af::DT_BOOL uint8_t)
 add_reduce_any_full_parallel_st_test(reduce_any_bool_full_parallel_store_test af::DT_BOOL uint8_t)
 add_reduce_any_dtype_st_test(reduce_any_uint8_store_test af::DT_UINT8 uint8_t)
+add_reduce_any_large_ar_st_test(reduce_any_uint8_544_store_test af::DT_UINT8 uint8_t 4 544)
+add_reduce_any_large_ar_st_test(reduce_any_uint8_800_rows1_store_test af::DT_UINT8 uint8_t 1 800)
+add_reduce_any_large_ar_st_test(reduce_any_bool_544_store_test af::DT_BOOL uint8_t 4 544)
 add_reduce_any_dtype_st_test(reduce_any_int8_store_test af::DT_INT8 int8_t)
 add_reduce_any_dtype_st_test(reduce_any_int16_store_test af::DT_INT16 int16_t)
 add_reduce_any_dtype_st_test(reduce_any_int32_store_test af::DT_INT32 int32_t)

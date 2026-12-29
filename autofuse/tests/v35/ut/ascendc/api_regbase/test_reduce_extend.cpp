@@ -781,6 +781,31 @@ TEST(TestApiReduceExtend, ReduceAnyUint8NonBlockArPathsNormalizeOutputs) {
   EXPECT_EQ(output, (std::vector<uint8_t>{1, 1, 1, 0, 0, 0, 0}));
 }
 
+TEST(TestApiReduceExtend, ReduceAnyUint8LargeArPathsNormalizeOutputs) {
+  for (uint32_t dimR : {288U, 544U, 800U, 1024U, 1056U}) {
+    for (uint32_t dimA : {1U, 4U}) {
+      std::vector<uint8_t> input(static_cast<size_t>(dimA) * dimR, uint8_t{0});
+      input[0] = uint8_t{2};
+      if (dimA > 1U) {
+        input[dimR + dimR - 1U] = uint8_t{3};
+        input[2U * dimR + dimR - 256U] = uint8_t{255};
+      }
+      std::vector<uint8_t> expected(dimA, uint8_t{0});
+      expected[0] = 1;
+      if (dimA > 1U) {
+        expected[1] = 1;
+        expected[2] = 1;
+      }
+
+      auto output = RunReduce<uint8_t, AscendC::Pattern::Reduce::AR>(
+          input, dimA, dimA, dimR, [](auto &dst, auto &src, auto &tmp, const uint32_t *shape) {
+            AscendC::ReduceAnyExtend<uint8_t, AscendC::Pattern::Reduce::AR>(dst, src, tmp, shape, true);
+          });
+      EXPECT_EQ(output, expected);
+    }
+  }
+}
+
 TEST(TestApiReduceExtend, ReduceAnyAllSupportNegativeIntegerDtypes) {
   TestLogicalReduceIntegerDtype<int8_t>(int8_t{-1}, int8_t{-2}, int8_t{-3}, true);
   TestLogicalReduceIntegerDtype<int16_t>(int16_t{-1}, int16_t{-2}, int16_t{-3}, true);
