@@ -20,4 +20,18 @@
 #include "acl/acl.h"
 #include "acl/acl_rt_compile.h"
 
+#ifndef ACL_ERROR_BAD_ALLOC
+#define ACL_ERROR_BAD_ALLOC 200000
+#endif
+
+#ifndef ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY
+#define ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY 107039
+#endif
+
+extern "C" {
+aclError aclrtBinaryLoadFromFile(const char *path, aclrtBinaryLoadOptions *options, aclrtBinHandle *binary);
+aclError aclrtFunctionGetParamCount(const void *function, size_t *count);
+aclError aclrtFunctionGetParamInfo(const void *function, size_t index, size_t *offset, size_t *size);
+}
+
 #endif
