@@ -32,6 +32,10 @@ constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV2201 = 21;
 // DAV_3510: errReg[32] is low 32 bits, errReg[33] is high 32 bits
 constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV3510 = 32;
 constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV3510 = 33;
+constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV9201 = 32;
+constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV9201 = 33;
+constexpr uint32_t SK_COND_ERR_REG_LOW_IDX_DAV9202 = 32;
+constexpr uint32_t SK_COND_ERR_REG_HIGH_IDX_DAV9202 = 33;
 
 SuperKernelExceptionHandler::SuperKernelExceptionHandler()
     : aicoreNums(GetSkRuntimeConfig().eventCoreNum),
@@ -415,13 +419,19 @@ bool SuperKernelExceptionHandler::GetExceptionRegInfo(const aclrtExceptionInfo &
 uint64_t SuperKernelExceptionHandler::GetCondRegValue(const rtExceptionErrRegInfo_t &coreErrRegInfo) {
   // COND register is 64-bit
   // For DAV_2201: errReg[20] is low 32 bits, errReg[21] is high 32 bits
-  // For DAV_3510: errReg[32] is low 32 bits, errReg[33] is high 32 bits
+  // For DAV_3510, DAV_9201 and DAV_9202: errReg[32] is low 32 bits, errReg[33] is high 32 bits
   uint32_t condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV2201;
   uint32_t condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV2201;
   SkKernelArch arch = GetCurrentSkKernelArch();
   if (arch == SkKernelArch::DAV_3510) {
     condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV3510;
     condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV3510;
+  } else if (arch == SkKernelArch::DAV_9201) {
+    condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV9201;
+    condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV9201;
+  } else if (arch == SkKernelArch::DAV_9202) {
+    condRegLowIdx = SK_COND_ERR_REG_LOW_IDX_DAV9202;
+    condRegHighIdx = SK_COND_ERR_REG_HIGH_IDX_DAV9202;
   }
   SK_LOGE("GetCondRegValue: arch=%s, condRegLowIdx=%u, condRegHighIdx=%u", to_string(arch), condRegLowIdx,
           condRegHighIdx);
@@ -846,7 +856,6 @@ bool SuperKernelExceptionHandler::ParseAndPrintSubKernelSymbols(aclrtExceptionIn
 
     PrintCoreSymbols(coreErrRegInfo.coreId, coreType, coreErrRegInfo.startPC, coreErrRegInfo.currentPC);
 
-    // Parse COND register value from errReg[20](low32) and errReg[21](high32)
     uint64_t condValue = GetCondRegValue(coreErrRegInfo);
     ParseAndPrintCondInfo(coreErrRegInfo.coreId, coreType, condValue);
   }

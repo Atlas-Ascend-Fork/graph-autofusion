@@ -492,6 +492,30 @@ void sk_placeholder_kernel_do_dav_3510(void *stream, ScopeKernelArgs args) {
   sk::test::RecordLaunch(stream, "sk_placeholder_kernel_dav_3510", args.name, sizeof(args));
 }
 
+void sk_scope_kernel_begin_do_dav_9201(void *stream, ScopeKernelArgs args) {
+  sk::test::RecordLaunch(stream, "sk_scope_kernel_begin_dav_9201", args.name, sizeof(args));
+}
+
+void sk_scope_kernel_end_do_dav_9201(void *stream, ScopeKernelArgs args) {
+  sk::test::RecordLaunch(stream, "sk_scope_kernel_end_dav_9201", args.name, sizeof(args));
+}
+
+void sk_placeholder_kernel_do_dav_9201(void *stream, ScopeKernelArgs args) {
+  sk::test::RecordLaunch(stream, "sk_placeholder_kernel_dav_9201", args.name, sizeof(args));
+}
+
+void sk_scope_kernel_begin_do_dav_9202(void *stream, ScopeKernelArgs args) {
+  sk::test::RecordLaunch(stream, "sk_scope_kernel_begin_dav_9202", args.name, sizeof(args));
+}
+
+void sk_scope_kernel_end_do_dav_9202(void *stream, ScopeKernelArgs args) {
+  sk::test::RecordLaunch(stream, "sk_scope_kernel_end_dav_9202", args.name, sizeof(args));
+}
+
+void sk_placeholder_kernel_do_dav_9202(void *stream, ScopeKernelArgs args) {
+  sk::test::RecordLaunch(stream, "sk_placeholder_kernel_dav_9202", args.name, sizeof(args));
+}
+
 void SkUtSetAclrtGetSocName(const char *socName) {
   g_aclrtGetSocName = socName;
 }

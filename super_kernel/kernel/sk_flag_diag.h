@@ -53,18 +53,21 @@ inline __aicore__ void wait_all_flag_aiv_aic(void) {
   }
 }
 
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+#if __NPU_ARCH__ == 3510
 constexpr int INTRA_FLAG_ID_OFFSET = 16;
+#endif
 
 template <pipe_t aic_pipe, pipe_t aiv_pipe>
 inline __aicore__ void test_intra_core_sync_flag_pair(int flag_id) {
-  // AIC -> AIV0/AIV1: AIC flag_id and flag_id + 16 map to the same
-  // flag_id on AIV0 and AIV1 respectively.
+  // AIC -> AIV. On 3510, the second flag targets AIV1.
   AscendC::SyncAll<false>();
   if ASCEND_IS_AIC {
     for (int j = 0; j < 15; j++) {
       AscendC::CrossCoreSetFlag<0x4, aic_pipe>(flag_id);
+#if __NPU_ARCH__ == 3510
       AscendC::CrossCoreSetFlag<0x4, aic_pipe>(flag_id + INTRA_FLAG_ID_OFFSET);
+#endif
     }
   }
   AscendC::SyncAll<false>();
@@ -74,8 +77,7 @@ inline __aicore__ void test_intra_core_sync_flag_pair(int flag_id) {
     }
   }
 
-  // AIV0/AIV1 -> AIC: each AIV sets flag_id, which maps to the AIC
-  // flag_id and flag_id + 16 wait slots respectively.
+  // AIV -> AIC. On 3510, AIC also waits for AIV1.
   AscendC::SyncAll<false>();
   if ASCEND_IS_AIV {
     for (int j = 0; j < 15; j++) {
@@ -86,7 +88,9 @@ inline __aicore__ void test_intra_core_sync_flag_pair(int flag_id) {
   if ASCEND_IS_AIC {
     for (int j = 0; j < 15; j++) {
       AscendC::CrossCoreWaitFlag<0x4, aic_pipe>(flag_id);
+#if __NPU_ARCH__ == 3510
       AscendC::CrossCoreWaitFlag<0x4, aic_pipe>(flag_id + INTRA_FLAG_ID_OFFSET);
+#endif
     }
   }
 }
@@ -161,7 +165,7 @@ inline __aicore__ void test_cross_core_sync_flags(int flag_id = -1) {
     AscendC::SyncAll<false>();
     wait_all_flag_aiv_aic();
   }
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
   test_intra_core_sync_flags(flag_id);
 #endif
 }

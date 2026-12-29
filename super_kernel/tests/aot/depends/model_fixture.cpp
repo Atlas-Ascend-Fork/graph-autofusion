@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "model_fixture_internal.h"
+#include "mix_elf_fixture.h"
 #include "ut_common_stubs.h"
 
 #include <algorithm>
@@ -28,6 +29,7 @@ struct Function {
   std::optional<std::vector<BinaryBinding>> bindings;
   // The fake code is never executed; offsets describe the SK binary metadata.
   std::array<unsigned char, 256> code{};
+  std::vector<unsigned char> mixElf;
 };
 struct OwnedTask {
   RuntimeTask task;
@@ -102,7 +104,7 @@ aclmdlRITask AppendKernel(Stream &stream, const std::string &name, const void *a
   auto &owned = AppendTask(stream, ACL_MODEL_RI_TASK_KERNEL);
   owned.args.resize(size, 0);
   if (args != nullptr) {
-    std::memcpy(owned.args.data(), args, size);
+    std::copy_n(static_cast<const unsigned char *>(args), size, owned.args.begin());
   }
   {
     std::lock_guard<std::mutex> lock(memoryMutex);
@@ -524,13 +526,38 @@ bool BinaryAddress(aclrtBinHandle handle, void **address, size_t *size) {
   *size = it->second->code.size();
   return true;
 }
-void SetKernelBindings(aclmdlRITask task, const std::vector<BinaryBinding> &bindings) {
+bool MixKernelBinary(aclrtBinHandle handle, void **buffer, uint32_t *size) {
+  auto it = functionHandles.find(handle);
+  if (it == functionHandles.end()) {
+    return false;
+  }
+  auto &function = *it->second;
+  if (function.spec.type != ACL_KERNEL_TYPE_MIX || function.spec.cubeRatio != 1U || function.spec.vectorRatio != 1U) {
+    return false;
+  }
+  if (function.mixElf.empty()) {
+    const std::string prefix = ".ascend.meta." + function.name;
+    function.mixElf = BuildElfWithMetaSections({{prefix + "_mix_aic", {}}, {prefix + "_mix_aiv", {}}});
+  }
+  *buffer = function.mixElf.data();
+  *size = static_cast<uint32_t>(function.mixElf.size());
+  return true;
+}
+namespace {
+Function &OwnedKernel(aclmdlRITask task) {
   const auto owned = tasks.find(task);
   if (owned == tasks.end() || owned->second->task.params.type != ACL_MODEL_RI_TASK_KERNEL) {
     throw std::invalid_argument("metadata requires an owned kernel task");
   }
   const auto function = owned->second->task.params.kernelTaskParams.funcHandle;
-  functionHandles.at(function)->bindings = bindings;
+  return *functionHandles.at(function);
+}
+}  // namespace
+void SetKernelBindings(aclmdlRITask task, const std::vector<BinaryBinding> &bindings) {
+  OwnedKernel(task).bindings = bindings;
+}
+void SetMixKernelElf(aclmdlRITask task, const std::vector<uint8_t> &elf) {
+  OwnedKernel(task).mixElf = elf;
 }
 size_t BinaryMetadataCount(aclrtBinHandle handle) {
   const auto function = functionHandles.find(handle);
@@ -572,8 +599,9 @@ bool BinaryMetadata(aclrtBinHandle handle, size_t count, void **data, size_t *si
       values[1] = binding.globalOffset;
       std::copy(binding.entryOffsets.begin(), binding.entryOffsets.end(), values.begin() + 2);
     }
-    std::memset(data[i], 0, sizeof(uint32_t));
-    std::memcpy(static_cast<unsigned char *>(data[i]) + sizeof(uint32_t), values.data(), sizeof(values));
+    auto *payload = static_cast<unsigned char *>(data[i]);
+    std::fill_n(payload, sizeof(uint32_t), 0);
+    std::copy_n(reinterpret_cast<const unsigned char *>(values.data()), sizeof(values), payload + sizeof(uint32_t));
     sizes[i] = payloadSize;
   }
   result = 0;
@@ -596,7 +624,7 @@ size_t OutstandingAllocations() {
 void SetRegisteredMemory(void *address, int value, size_t count) {
   std::lock_guard<std::mutex> lock(memoryMutex);
   if (ContainsMemory(address, count)) {
-    std::memset(address, value, count);
+    std::fill_n(static_cast<unsigned char *>(address), count, static_cast<unsigned char>(value));
   }
 }
 bool CopyRegisteredMemory(void *dst, const void *src, size_t count, aclrtMemcpyKind kind) {
@@ -610,7 +638,7 @@ bool CopyRegisteredMemory(void *dst, const void *src, size_t count, aclrtMemcpyK
       (kind == ACL_MEMCPY_HOST_TO_HOST && (!sourceKnown || !destinationKnown))) {
     return false;
   }
-  std::memcpy(dst, src, count);
+  std::copy_n(static_cast<const unsigned char *>(src), count, static_cast<unsigned char *>(dst));
   return true;
 }
 }  // namespace sk::test

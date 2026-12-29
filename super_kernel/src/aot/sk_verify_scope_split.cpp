@@ -25,6 +25,11 @@ class ScopeVerifyScheModeSplitPass : public ScheModeKernelSplitPass {
     if (splitNode == nullptr) {
       return;
     }
+    if (IsUnsupportedSkMix12(splitNode->GetKernelType())) {
+      splitRecords_.push_back(ScopeVerifySplitRecord{splitNode->GetNodeId(), ACLSK_SCOPE_VERIFY_SPLIT_EXCLUDE_NODE,
+                                                     ACLSK_SCOPE_VERIFY_MIX12_UNSUPPORTED});
+      return;
+    }
     splitRecords_.push_back(ScopeVerifySplitRecord{splitNode->GetNodeId(), ACLSK_SCOPE_VERIFY_SPLIT_BEFORE_NODE,
                                                    ACLSK_SCOPE_VERIFY_SYNCALL_OP_DROP});
   }

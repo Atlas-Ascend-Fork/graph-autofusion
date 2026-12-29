@@ -224,13 +224,14 @@ typedef struct aclskScopeVerifyGraphInfo {
 } aclskScopeVerifyGraphInfo;
 
 typedef enum {
-  ACLSK_SCOPE_VERIFY_SPLIT_BEFORE_NODE = 0,  // scope 在 current node 前断开（全核同步）
-  ACLSK_SCOPE_VERIFY_SPLIT_EXCLUDE_NODE = 2,  // scope 在 current node 前断开，且current node不参与scope融合（死锁）
+  ACLSK_SCOPE_VERIFY_SPLIT_BEFORE_NODE = 0,   // scope 在 current node 前断开（全核同步）
+  ACLSK_SCOPE_VERIFY_SPLIT_EXCLUDE_NODE = 2,  // scope 在 current node 前断开，且current node不参与scope融合
 } aclskScopeVerifySplitType;
 
 typedef enum {
   ACLSK_SCOPE_VERIFY_DEADLOCK_DETECTED = 0,
   ACLSK_SCOPE_VERIFY_SYNCALL_OP_DROP = 1,
+  ACLSK_SCOPE_VERIFY_MIX12_UNSUPPORTED = 2,
 } aclskScopeVerifySplitReason;
 
 typedef struct aclskScopeVerifySplitResult {

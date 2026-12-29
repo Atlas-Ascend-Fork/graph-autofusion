@@ -28,6 +28,19 @@ bool IsExecutableKernelNode(const SuperKernelBaseNode *node) {
 
 ScopeCoreInfo BuildDebugPerOpScopeCoreInfo(const SuperKernelBaseNode &node, int64_t maxDeviceCubeNum,
                                            int64_t maxDeviceVectorNum) {
+  if (!SupportsSkMix12(GetCurrentSkKernelArch())) {
+    if (node.GetKernelType() == SkKernelType::MIX_AIC_1_2 || node.GetCubeNum() > maxDeviceCubeNum ||
+        node.GetVecNum() > maxDeviceVectorNum) {
+      return {};
+    }
+    const auto maxBlocks = static_cast<uint32_t>(std::min(maxDeviceCubeNum, maxDeviceVectorNum));
+    const auto required = std::max(node.GetCubeNum(), node.GetVecNum());
+    if (required > maxBlocks) {
+      return node.GetCubeNum() == 0 ? ScopeCoreInfo{SkKernelType::AIV_ONLY, node.GetVecNum()}
+                                    : ScopeCoreInfo{SkKernelType::AIC_ONLY, node.GetCubeNum()};
+    }
+    return {SkKernelType::MIX_AIC_1_1, node.RequiresExactCoreMatch() ? required : maxBlocks};
+  }
   if (node.RequiresExactCoreMatch()) {
     if (node.GetCubeNum() == 0 && node.GetVecNum() != 0 && (node.GetVecNum() & 1U) != 0U) {
       return {SkKernelType::AIV_ONLY, node.GetVecNum()};
@@ -84,7 +97,7 @@ bool ScopeCoreInfoCalculator::GetScopeCoreCandidate(const ScopeCoreConstraints &
   };
 
   const auto isValidCandidate = [this, &constraints](const ScopeCoreInfo &candidate) {
-    if (!candidate.IsValid()) {
+    if (!candidate.IsValid() || IsUnsupportedSkMix12(candidate.type)) {
       return false;
     }
     const uint32_t cubeNum = candidate.GetCubeNum();
@@ -439,11 +452,16 @@ bool PerOpMaxCoreSplitPass::Run(std::vector<SuperKernelScopeInfo> &scopes) {
       }
 
       if (node->GetNodeType() == SkNodeType::NODE_KERNEL && node->IsFusible()) {
+        const auto coreInfo = BuildDebugPerOpScopeCoreInfo(*node, maxDeviceCubeNum, maxDeviceVectorNum);
+        if (!coreInfo.IsValid()) {
+          nodeId = node->GetNextNodeId();
+          continue;
+        }
         SuperKernelScopeInfo scope;
         scope.AddNode(node);
         scope.SetScopeBitFlags(node->GetScopeBitFlags());
         RebuildStreamInfos(scope);
-        scope.SetScopeCoreInfo(BuildDebugPerOpScopeCoreInfo(*node, maxDeviceCubeNum, maxDeviceVectorNum));
+        scope.SetScopeCoreInfo(coreInfo);
         scopes.push_back(std::move(scope));
         SK_LOGD("[PerOpMaxCore] Created scope for kernel %lu (scopeIdx=%zu)", node->GetNodeId(), scopes.size() - 1);
       }
@@ -1699,6 +1717,10 @@ void ScheModeKernelSplitPass::SplitScopeAtNode(const SuperKernelScopeInfo &scope
   for (const auto *node : scope.GetNodes()) {
     if (node == splitNode) {
       foundSplit = true;
+      // ScopeVerify constructs nodes directly and bypasses runtime fusibility checks.
+      if (IsUnsupportedSkMix12(node->GetKernelType())) {
+        continue;
+      }
     }
     if (!foundSplit) {
       scopeBefore.AddNode(const_cast<SuperKernelBaseNode *>(node));

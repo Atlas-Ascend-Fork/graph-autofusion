@@ -38,6 +38,8 @@ const char *ScopeVerifySplitReasonToString(aclskScopeVerifySplitReason splitReas
       return "ACLSK_SCOPE_VERIFY_DEADLOCK_DETECTED";
     case ACLSK_SCOPE_VERIFY_SYNCALL_OP_DROP:
       return "ACLSK_SCOPE_VERIFY_SYNCALL_OP_DROP";
+    case ACLSK_SCOPE_VERIFY_MIX12_UNSUPPORTED:
+      return "ACLSK_SCOPE_VERIFY_MIX12_UNSUPPORTED";
     default:
       return "UNKNOWN";
   }
@@ -79,6 +81,7 @@ class ScopeVerifyRunner {
       return ret;
     }
 
+    InitSkRuntimeConfig();
     // Match the original SuperKernel scope refinement order: run full-core ScheMode first,
     // then deadlock on refined scopes.
     if (!RunScopeVerifyScheModeSplitPass(graph_, scopes_, splitRecords_)) {

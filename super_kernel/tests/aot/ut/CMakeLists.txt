@@ -20,8 +20,12 @@ add_executable(super_kernel_aot_utest
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_graph.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_scope_verify.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_node.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_node_attributes.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_common.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_scope_split.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_scope_split_boundary.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_scope_split_refine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_scope_split_sche_mode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sk_scope_recommendation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_node_scope_tagging.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_scope_range.cpp

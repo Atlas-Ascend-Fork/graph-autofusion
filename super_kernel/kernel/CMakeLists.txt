@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # ======================================================================================================================
 
-set(SK_KERNEL_ARCHS dav-2201 dav-3510)
+set(SK_KERNEL_ARCHS dav-2201 dav-3510 dav-9201)
 set(SK_ENTRY_STUB_INPUTS)
 set(SK_ENTRY_OBJECTS)
 set(SK_ENTRY_TARGETS)

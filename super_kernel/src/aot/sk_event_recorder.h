@@ -34,6 +34,9 @@ struct SkNodeInfo {
 // ==================== 常量定义 ====================
 constexpr uint32_t SK_EVENT_MAX_DEVICE_NUM = 16;
 constexpr uint32_t SK_EVENT_DEFAULT_CORE_SIZE = 1024 * 1024;  // 默认每个 core 1MB
+// Temporary thresholds until the A6 core ID mappings are confirmed.
+constexpr int SK_EVENT_DAV_9201_AIV_START_ID = 64;
+constexpr int SK_EVENT_DAV_9202_AIV_START_ID = 64;
 constexpr uint32_t SHAPE_MAX_TENSOR_NUM = 800;
 
 // 打点环境变量名称
@@ -193,7 +196,14 @@ std::string GetSkFuncName(const std::vector<SuperKernelBaseNode *> &nodes, uint1
                           const std::string &scopeName);
 
 inline bool CoreIsAiv(int coreId) {
-  if (GetSkRuntimeConfig().kernelArch == SkKernelArch::DAV_3510) {
+  const auto arch = GetSkRuntimeConfig().kernelArch;
+  if (arch == SkKernelArch::DAV_9201) {
+    return coreId >= SK_EVENT_DAV_9201_AIV_START_ID;
+  }
+  if (arch == SkKernelArch::DAV_9202) {
+    return coreId >= SK_EVENT_DAV_9202_AIV_START_ID;
+  }
+  if (arch == SkKernelArch::DAV_3510) {
     return (coreId >= 18 && coreId <= 53) || (coreId >= 72 && coreId <= 107);
   }
   return coreId >= 25;

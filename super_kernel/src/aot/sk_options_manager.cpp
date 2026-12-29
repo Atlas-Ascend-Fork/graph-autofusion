@@ -453,6 +453,8 @@ void SuperKernelOptionsManager::ApplyArchSpecificOptions() {
 
   switch (kernelArch) {
     case SkKernelArch::DAV_3510:
+    case SkKernelArch::DAV_9201:
+    case SkKernelArch::DAV_9202:
       enableOption(SkInnerOptionType::MIX_KERNEL_SPLIT);
       enableOption(SkInnerOptionType::SIMT_OP_SUPPORT);
       break;

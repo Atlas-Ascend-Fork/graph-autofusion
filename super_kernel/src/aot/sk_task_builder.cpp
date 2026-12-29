@@ -1063,7 +1063,9 @@ bool SkTaskBuilder::ApplyEarlyStartSyncPass(const std::vector<SkTaskDesc> &tasks
     if (UsesAiv(tasks[i].queueType) && !ApplyEarlyStartForQueue(tasks, context, i, lastAiv, SkQueueType::AIV)) {
       return false;
     }
-    if (config.kernelArch == SkKernelArch::DAV_3510 && tasks[i].kind == SkTaskKind::KERNEL) {
+    if (tasks[i].kind == SkTaskKind::KERNEL &&
+        (config.kernelArch == SkKernelArch::DAV_3510 || config.kernelArch == SkKernelArch::DAV_9201 ||
+         config.kernelArch == SkKernelArch::DAV_9202)) {
       context.syncInfos[i].earlyStartInfo.ApplyFuncMask(SkEarlyStartMask::SPLIT_CORE_CTRL);
       SK_LOGI("early-start control: nodeId=%lu, set split-core ctrl mask", tasks[i].nodeId);
     }
@@ -1794,6 +1796,10 @@ bool SkTaskBuilder::ValidateInput(const SkTaskIR &input) const {
     SK_LOGE("Build failed: no task to build for super kernel");
     return false;
   }
+  if (input.coreSpec.type == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(input.config.kernelArch)) {
+    SK_LOGE("Build failed: no MIX 1:2 entry for %s", to_string(input.config.kernelArch));
+    return false;
+  }
   if (!input.coreSpec.IsValid()) {
     SK_LOGE("Build failed: scope %u has no final SK core result", input.scopeId);
     return false;
@@ -1843,6 +1849,10 @@ bool SkTaskBuilder::ValidateInput(const SkTaskIR &input) const {
     if (kernelKind) {
       hasKernel = true;
       const auto &kernel = *GetKernel(task);
+      if (kernel.kernelType == SkKernelType::MIX_AIC_1_2 && !SupportsSkMix12(input.config.kernelArch)) {
+        SK_LOGE("Build failed: MIX 1:2 kernel cannot be fused on %s", to_string(input.config.kernelArch));
+        return false;
+      }
       const bool doublesVectorBlocks =
           UsesAiv(task.queueType) && input.coreSpec.type == SkKernelType::MIX_AIC_1_2 &&
           (kernel.kernelType == SkKernelType::MIX_AIC_1_1 || kernel.kernelType == SkKernelType::MIX_AIC_1_2);
