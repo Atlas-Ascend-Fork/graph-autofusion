@@ -10,6 +10,7 @@
 
 #include "broadcast_backward_pass.h"
 #include "broadcast_backward_shared_split.h"
+#include "broadcast_view_utils.h"
 
 #include <algorithm>
 #include <set>
@@ -60,18 +61,7 @@ std::vector<std::string> view_op_type = {Transpose::Type, Broadcast::Type, "Slic
                                          "Prod",          "Any",           "All"};
 
 // -------------------- compat shim（替代 GE asc_adapt:: / BackendUtils:: / AutofuseUtils::） --------------------
-
-AscNodePtr ToAscNode(const af::NodePtr &node) {
-  return std::dynamic_pointer_cast<AscNode>(node);
-}
-
-bool IsEqOne(const Expression &expr) {
-  return af::SymbolicUtils::StaticCheckEq(expr, af::sym::kSymbolOne) == af::TriBool::kTrue;
-}
-
-bool IsEqZero(const Expression &expr) {
-  return af::SymbolicUtils::StaticCheckEq(expr, af::sym::kSymbolZero) == af::TriBool::kTrue;
-}
+// 基础工具(ToAscNode/GetPeerOutNode*/GetOutputTensorAttr/BroadcastTensorInfo/IsEqOne 等)已下沉至 broadcast_view_utils.h
 
 std::string VectorToStr(const std::vector<bool> &vec) {
   std::string str = "[";
@@ -83,52 +73,6 @@ std::string VectorToStr(const std::vector<bool> &vec) {
   }
   str += "]";
   return str;
-}
-
-Status GetPeerInNodes(const NodePtr &node, std::vector<NodePtr> &vec, int32_t idx) {
-  auto out_anchor = node->GetOutDataAnchor(idx);
-  GE_ASSERT_NOTNULL(out_anchor);
-  for (const auto &peer_in : out_anchor->GetPeerInDataAnchors()) {
-    GE_ASSERT_NOTNULL(peer_in);
-    vec.push_back(ToAscNode(peer_in->GetOwnerNode()));
-  }
-  return SUCCESS;
-}
-
-Status GetPeerOutNode(const NodePtr &node, NodePtr &peer, int32_t idx) {
-  auto in_anchor = node->GetInDataAnchor(idx);
-  GE_ASSERT_NOTNULL(in_anchor);
-  auto out_anchor = in_anchor->GetPeerOutAnchor();
-  GE_ASSERT_NOTNULL(out_anchor);
-  peer = ToAscNode(out_anchor->GetOwnerNode());
-  return SUCCESS;
-}
-
-Status GetPeerOutNodes(const NodePtr &node, std::vector<NodePtr> &vec) {
-  auto in_size = node->GetAllInDataAnchorsSize();
-  for (uint32_t i = 0U; i < in_size; ++i) {
-    auto in_anchor = node->GetInDataAnchor(static_cast<int32_t>(i));
-    if (in_anchor == nullptr) {
-      continue;
-    }
-    auto out_anchor = in_anchor->GetPeerOutAnchor();
-    if (out_anchor == nullptr) {
-      continue;
-    }
-    vec.push_back(ToAscNode(out_anchor->GetOwnerNode()));
-  }
-  return SUCCESS;
-}
-
-Status GetOutputTensorAttrAt(const NodePtr &node, AscTensorAttr *&attr, uint32_t output_index) {
-  GE_ASSERT_NOTNULL(node);
-  GE_ASSERT_TRUE(node->GetAllOutDataAnchorsSize() > output_index);
-  attr = &node->outputs[output_index].attr;
-  return SUCCESS;
-}
-
-Status GetOutputTensorAttr(const NodePtr &node, AscTensorAttr *&attr) {
-  return GetOutputTensorAttrAt(node, attr, 0U);
 }
 
 bool IsSingleInAndOutNode(const NodePtr &node) {
@@ -257,22 +201,6 @@ Status GetSingleNextNode(NodePtr &node, NodePtr &peer_in_node) {
   }
   peer_in_node = peer_in_nodes.at(0);
   return SUCCESS;
-}
-
-Status GetPeerOutNodeSafe(const NodePtr &node, NodePtr &peer_out_node, int32_t idx) {
-  GE_ASSERT_NOTNULL(node);
-
-  if (node->GetAllInDataAnchorsSize() <= static_cast<size_t>(idx)) {
-    return FAILED;
-  }
-
-  auto in_anchor = node->GetInDataAnchor(idx);
-  GE_ASSERT_NOTNULL(in_anchor);
-
-  auto out_anchor = in_anchor->GetPeerOutAnchor();
-  GE_ASSERT_NOTNULL(out_anchor);
-
-  return GetPeerOutNode(node, peer_out_node, idx);
 }
 
 // 获取 peer 对应分支上的 Broadcast 节点，支持 Broadcast 直接连接 peer，或经单输入 Cast 连接 peer。
@@ -1454,30 +1382,6 @@ Status RemoveBroadcasts(AscGraph &graph, std::vector<std::vector<NodePtr>> &brc_
   return SUCCESS;
 }
 
-struct TensorInfo {
-  std::vector<int64_t> axis;
-  std::vector<Expression> repeats;
-  std::vector<Expression> strides;
-  af::DataType dtype;
-  int64_t sched_axis;
-  std::vector<int64_t> broadcast_info;
-};
-
-Status GetTensorInfoAtOutput(const NodePtr &node, uint32_t output_index, TensorInfo &tensor_info) {
-  AscTensorAttr *attr = nullptr;
-  GE_ASSERT_SUCCESS(GetOutputTensorAttrAt(node, attr, output_index));
-  tensor_info.axis = attr->axis;
-  tensor_info.repeats = attr->repeats;
-  tensor_info.strides = attr->strides;
-  tensor_info.dtype = attr->dtype;
-  tensor_info.sched_axis = attr->axis.back();
-  return SUCCESS;
-}
-
-Status GetTensorInfo(const NodePtr &node, TensorInfo &tensor_info) {
-  return GetTensorInfoAtOutput(node, 0U, tensor_info);
-}
-
 Status UpdateBroadcastNodeAttrs(const NodePtr &b_node, const std::vector<int64_t> &axis,
                                 const std::vector<Expression> &repeats, const std::vector<Expression> &strides,
                                 int64_t broadcast_axis) {
@@ -1504,14 +1408,6 @@ Status UpdateBroadcastNodeSchedInfo(const NodePtr &b_node, const NodePtr &ref_no
   return SUCCESS;
 }
 
-Status FromDtypeToOtherDtype(const NodePtr &b_node, af::DataType from_dtype, af::DataType to_dtype) {
-  std::vector<af::DataType> input_dtypes = {from_dtype};
-  std::vector<af::DataType> expect_output_dtypes = {to_dtype};
-  GE_ASSERT_SUCCESS(ScheduleUtils::CallAscirInferDataType<Broadcast>(input_dtypes, expect_output_dtypes));
-  b_node->outputs[0].attr.dtype = to_dtype;
-  return SUCCESS;
-}
-
 // 插入广播命名：基础名 = "backward_broadcast_<生产者>_<扩维轴>"。多输出场景同轴
 // 多路插入（以及迭代式多轮后移时消费侧已挂上一轮广播）会产生同名，按图内现存
 // 节点名追加下划线消歧；单输出场景单路无冲突，命名与历史行为完全一致。多路同
@@ -1526,15 +1422,15 @@ std::string MakeUniqueBrcName(const AscGraph &asc_graph, const NodePtr &node, in
 }
 
 Status CreateAndUpdateBroadcastNode(AscGraph &asc_graph, const NodePtr &node, const NodePtr &first_connect_node,
-                                    int32_t first_connect_in_idx, const TensorInfo &tensor_info,
-                                    const TensorInfo &expanded_tensor_info) {
+                                    int32_t first_connect_in_idx, const BroadcastTensorInfo &tensor_info,
+                                    const BroadcastTensorInfo &expanded_tensor_info) {
   const std::vector<int64_t> &broadcast_info = tensor_info.broadcast_info;
   GE_ASSERT_TRUE(broadcast_info.size() > 0U);
   GE_ASSERT_TRUE(tensor_info.axis == expanded_tensor_info.axis);
   GE_ASSERT_TRUE(tensor_info.repeats.size() == tensor_info.axis.size());
   GE_ASSERT_TRUE(expanded_tensor_info.repeats.size() == expanded_tensor_info.axis.size());
 
-  TensorInfo current_tensor_info = tensor_info;
+  BroadcastTensorInfo current_tensor_info = tensor_info;
   NodePtr connect_node = first_connect_node;
   for (size_t index = 0U; index < broadcast_info.size(); index++) {
     const std::string brc_name = MakeUniqueBrcName(asc_graph, node, broadcast_info[index]);
@@ -1578,9 +1474,9 @@ Status CreateAndUpdateBroadcastNode(AscGraph &asc_graph, const NodePtr &node, co
 }
 
 Status InsertBroadcastNode(NodePtr &pre_brc_node, AscGraph &graph, std::set<int64_t> &broadcast_axis,
-                           const TensorInfo &expanded_tensor_info) {
+                           const BroadcastTensorInfo &expanded_tensor_info) {
   std::vector<int64_t> broadcast_info(broadcast_axis.begin(), broadcast_axis.end());
-  TensorInfo tensor_info;
+  BroadcastTensorInfo tensor_info;
   GE_ASSERT_SUCCESS(GetTensorInfo(pre_brc_node, tensor_info));
   tensor_info.broadcast_info = broadcast_info;
   NodePtr connect_node;
@@ -1617,9 +1513,9 @@ Status InsertBroadcastNodeForEachOutput(const NodePtr &pre_node, AscGraph &graph
       if (connect_node == nullptr) {
         continue;
       }
-      TensorInfo expanded_tensor_info;
+      BroadcastTensorInfo expanded_tensor_info;
       GE_ASSERT_SUCCESS(GetTensorInfoAtOutput(pre_node, out_idx, expanded_tensor_info));
-      TensorInfo tensor_info = expanded_tensor_info;
+      BroadcastTensorInfo tensor_info = expanded_tensor_info;
       tensor_info.broadcast_info = broadcast_info;
       GE_ASSERT_SUCCESS(CreateAndUpdateBroadcastNode(graph, pre_node, connect_node, in_anchor->GetIdx(), tensor_info,
                                                      expanded_tensor_info));
@@ -1792,9 +1688,10 @@ bool PartialBackwardScalarInputSupported(const NodePtr &mul_input_node,
 Status CollectAndCommitPartBackward(const NodePtr &mul_input_node, std::vector<std::vector<NodePtr>> &brc_nodes_list,
                                     const std::vector<NodePtr> &retained_cast_nodes,
                                     std::vector<NodePtr> &compute_nodes, std::vector<NodePtr> &origin_brc_nodes,
-                                    std::set<NodePtr> &next_mul_input_nodes, const TensorInfo &expanded_tensor_info,
-                                    std::set<int64_t> &common_axises, bool is_multi_out_mul_input,
-                                    bool has_remaining_common_axes, bool &is_changed, AscGraph &graph) {
+                                    std::set<NodePtr> &next_mul_input_nodes,
+                                    const BroadcastTensorInfo &expanded_tensor_info, std::set<int64_t> &common_axises,
+                                    bool is_multi_out_mul_input, bool has_remaining_common_axes, bool &is_changed,
+                                    AscGraph &graph) {
   std::vector<std::vector<NodePtr>> pending_remove_brcs;
   if (!is_multi_out_mul_input) {
     auto cur_node = mul_input_node;
@@ -1886,7 +1783,7 @@ Status JudgePartBackward(std::set<NodePtr> &mul_input_nodes, bool &is_changed, A
     if (!PartialBackwardScalarInputSupported(mul_input_node, brc_nodes_list, common_axises)) {
       continue;
     }
-    TensorInfo expanded_tensor_info;
+    BroadcastTensorInfo expanded_tensor_info;
     GE_ASSERT_SUCCESS(GetTensorInfo(origin_brc_nodes.back(), expanded_tensor_info));
 
     compute_nodes.push_back(mul_input_node);

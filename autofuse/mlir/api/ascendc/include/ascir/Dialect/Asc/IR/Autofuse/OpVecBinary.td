@@ -86,7 +86,8 @@ def AscendC_FloorDivExtendRegBaseOp : AscendC_FloorDivExtendOpBase<"floor_div_ex
   let arguments = (ins AscendC_LocalTensor:$dst, AscendC_LocalTensor:$src0, AscendC_LocalTensor:$src1,
                        AnyType:$calCount);
   let extraClassDeclaration =
-      extraClassDeclarationBase # ApiExtensionHeader<["floor_div_reg_base.h"]>.decl # [{
+      extraClassDeclarationBase # ApiExtensionHeader<["floor_div_reg_base.h"], [],
+                                                    ["simt_api/common_functions.h"]>.decl # [{
     SmallVector<Value> getSrcTensors() { return {getSrc0(), getSrc1()}; }
   }];
 }
@@ -97,18 +98,19 @@ def AscendC_FloorDivExtendRegBaseOp : AscendC_FloorDivExtendOpBase<"floor_div_ex
 // reg 侧那块 tmp 的尺寸是 0（legacy 的 `CalcVoidTmpSizeV2`）。它不是拿来算的——
 // `remainder_reg_base.h` 里 `RemainderExtend` 有 4 参和 5 参两个重载，legacy 生成的是
 // 5 参那个，少一个实参就挑到另一个去了。所以这里照收不误。
-class AscendC_RemainderExtendOpBase<string mnemonic, list<string> headers>
+class AscendC_RemainderExtendOpBase<string mnemonic, list<string> headers, list<string> officials = []>
     : BinaryOp<mnemonic, "RemainderExtend", [ApiExtensionOpInterface]> {
   let description = "Call the Autofuse RemainderExtend wrapper (" # !interleave(headers, ", ") # ")";
   let arguments = (ins AscendC_LocalTensor:$dst, AscendC_LocalTensor:$src0, AscendC_LocalTensor:$src1,
                        AscendC_LocalTensor:$sharedTmpBuffer, AnyType:$calCount);
-  let extraClassDeclaration = extraClassDeclarationBase # ApiExtensionHeader<headers>.decl # [{
+  let extraClassDeclaration = extraClassDeclarationBase # ApiExtensionHeader<headers, [], officials>.decl # [{
     SmallVector<Value> getSrcTensors() { return {getSrc0(), getSrc1()}; }
   }];
 }
 def AscendC_RemainderExtendOp : AscendC_RemainderExtendOpBase<"remainder_extend", ["remainder.h"]>;
 def AscendC_RemainderExtendRegBaseOp
-    : AscendC_RemainderExtendOpBase<"remainder_extend_reg_base", ["remainder_reg_base.h"]>;
+    : AscendC_RemainderExtendOpBase<"remainder_extend_reg_base", ["remainder_reg_base.h"],
+                                    ["simt_api/common_functions.h"]>;
 
 // 第 6 批的二元三个。`FmodExtend(dst, src1, src2, tmp_buf, size)` 与
 // `RemainderExtend` 的 reg 那份逐字同形，所以同一种写法。
@@ -121,7 +123,8 @@ def AscendC_FmodExtendRegBaseOp
   let description = "Call the Autofuse FmodExtend reg-based wrapper (fmod_reg_base.h)";
   let arguments = (ins AscendC_LocalTensor:$dst, AscendC_LocalTensor:$src0, AscendC_LocalTensor:$src1,
                        AscendC_LocalTensor:$sharedTmpBuffer, AnyType:$calCount);
-  let extraClassDeclaration = extraClassDeclarationBase # ApiExtensionHeader<["fmod_reg_base.h"]>.decl # [{
+  let extraClassDeclaration = extraClassDeclarationBase # ApiExtensionHeader<["fmod_reg_base.h"], [],
+                                                                          ["simt_api/common_functions.h"]>.decl # [{
     SmallVector<Value> getSrcTensors() { return {getSrc0(), getSrc1()}; }
   }];
 }

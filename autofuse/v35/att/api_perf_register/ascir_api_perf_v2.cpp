@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include "perf_param_v2.h"
+#include "v35/att/api_perf_register/gather_api_perf_v2.h"
 #include "nddma_model.h"
 #include "base/att_const_values.h"
 #include "v35/att/api_perf_register/ascir_reduce_api_perf_v2.h"
@@ -24,7 +25,7 @@
 #include "api_perf_register/ascendc_api_perf.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "ascir_ops.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 namespace att {
 namespace {
 constexpr int32_t kMaxDmaLen = 4;
@@ -1751,9 +1752,10 @@ REGISTER_EVAL_FUNC_TAG(kIsnan, V2, ascir_v2::IsNanApi);
 REGISTER_EVAL_FUNC_TAG(kIsFinite, V2, ascir_v2::IsFiniteApi);
 REGISTER_EVAL_FUNC_TAG(kIsInf, V2, ascir_v2::IsInfApi);
 REGISTER_EVAL_FUNC_TAG(kTranspose, V2, ascir_v2::TransposeApi);
+REGISTER_EVAL_FUNC_TAG(kGather, V2, GatherApiV2);
 ApiPerfRegister<ApiPerf> add_api_perf_v2(ApiPerfRegisterV2(kAdd, kAdd + "V2", nullptr, &perf_param_table_v2,
                                                            &tiling_schedule_config_table_v2));
-ApiPerfRegister<ApiPerf> gather_api_perf_v2(ApiPerfRegisterV2(kGather, kGather, nullptr, &perf_param_table_v2,
+ApiPerfRegister<ApiPerf> gather_api_perf_v2(ApiPerfRegisterV2(kGather, kGather + "V2", nullptr, &perf_param_table_v2,
                                                               &tiling_schedule_config_table_v2));
 ApiPerfRegister<ApiPerf> indirect_load_api_perf_v2(ApiPerfRegisterV2(kIndirectLoad, ascir_v2::IndirectLoadApi, nullptr,
                                                                      &perf_param_table_v2,

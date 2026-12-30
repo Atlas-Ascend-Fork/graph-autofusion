@@ -1010,6 +1010,23 @@ TEST(TestApiArgmax, RAVectorIndexOnly) {
   }
 }
 
+// 行跨距 32B 对齐且列数非整向量倍数：整向量前缀走 ArgReduceRaFullImpl，尾组走 ArgReduceRaImpl 掩码路径。
+TEST(TestApiArgmax, AlignedRaPartialTailSplitsFullPrefixAndTailGroup) {
+  for (uint32_t columns : {72U, 96U, 136U, 200U}) {
+    // 物理 R 多一行 padding，validR 必须把它排除在比较之外。
+    RunArgmax<float, true>(65U, false, 64U, columns);
+    RunArgmax<float, true>(65U, true, 64U, columns);
+    RunArgmax<int32_t, true>(65U, false, 64U, columns);
+    RunArgmaxWithValue<float, true>(65U, false, 64U, columns, 97);
+    RunArgmaxWithValue<int32_t, true>(65U, false, 64U, columns, 97);
+  }
+  // int64 值每向量 32 lane，列宽按 4/8/16 元素对齐覆盖尾组大小。
+  for (uint32_t columns : {36U, 40U, 100U}) {
+    RunArgmax<int64_t, true>(65U, false, 64U, columns);
+    RunArgmaxWithValue<int64_t, true>(65U, false, 64U, columns, 97);
+  }
+}
+
 TEST(TestApiArgmax, RAVectorWithValue) {
   for (uint32_t rows : {64U, 128U}) {
     for (uint32_t columns : {1U, 3U, 65U}) {

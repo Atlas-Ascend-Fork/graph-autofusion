@@ -23,7 +23,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ACOS_THREAD_NUM) inline void AcosSimtCompute
 template <typename T>
 __aicore__ inline void AcosExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                   const LocalTensor<uint8_t> &tmp_buf, const uint32_t calc_cnt) {
-  AscendC::Simt::VF_CALL<AcosSimtCompute<T>>(AscendC::Simt::Dim3(ACOS_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
-                                             (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
+  asc_vf_call<AcosSimtCompute<T>>(dim3(ACOS_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(), (__ubuf__ T *)dst.GetPhyAddr(),
+                                  calc_cnt);
 }
 #endif  // __ASCENDC_API_REGBASE_ACOS_H__

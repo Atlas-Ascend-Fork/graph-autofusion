@@ -24,6 +24,11 @@
 #include "v35/ascir/ascir_codegen_v2.h"
 #include "ascgraph_info_complete.h"
 #include "schedule_result.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace optimize {
 namespace indirect_load_detail {
@@ -819,18 +824,51 @@ static af::Status SeedBroadcastWindowSplit(af::AscGraph &graph, const af::AscNod
   if (!TryExcludeBroadcastProjectionAxes(graph, indirect_load, broadcast_window_outer)) {
     return af::SUCCESS;
   }
-  int64_t ub_size = 0L;
-  if (TryGetIndirectLoadPlatformUbSize(ub_size)) {
-    BroadcastWindowMode mode = BroadcastWindowMode::kAdaptive;
-    GE_ASSERT_SUCCESS(ResplitBroadcastWindowColumnTile(graph, indirect_load, analysis.output_store,
-                                                       analysis.index_region, ub_size, broadcast_window_outer, boundary,
-                                                       mode));
-    // 块优先的 SIMT 与行优先的 VF 在单个窗口内顺序一致，不能再把多个列块合成一个 tile。
-    is_candidate_legal = mode != BroadcastWindowMode::kRejected;
-    solve_tile = mode != BroadcastWindowMode::kFixed;
+  // 有 post-Reduce 时归约段已界定 inner 布局，不做列轴再切分（避免改写 Reduce 输入视图
+  // 与 boundary），且不覆写非 AR post-Reduce 的 solve_tile=false 约束。
+  if (analysis.post_reduce == nullptr) {
+    int64_t ub_size = 0L;
+    if (TryGetIndirectLoadPlatformUbSize(ub_size)) {
+      BroadcastWindowMode mode = BroadcastWindowMode::kAdaptive;
+      GE_ASSERT_SUCCESS(ResplitBroadcastWindowColumnTile(graph, indirect_load, analysis.output_store,
+                                                         analysis.index_region, ub_size, broadcast_window_outer,
+                                                         boundary, mode));
+      // 块优先的 SIMT 与行优先的 VF 在单个窗口内顺序一致，不能再把多个列块合成一个 tile。
+      is_candidate_legal = mode != BroadcastWindowMode::kRejected;
+      solve_tile = solve_tile && (mode != BroadcastWindowMode::kFixed);
+    }
   }
   broadcast_window_subset = &broadcast_window_outer;
   return af::SUCCESS;
+}
+
+static af::Status NormalizeSimtTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                            const RewrittenGraphAnalysis &analysis, size_t boundary,
+                                            bool &is_candidate_legal) {
+  bool solve_tile = false;
+  GE_ASSERT_SUCCESS(IsSimtArPostReduce(analysis.post_reduce, solve_tile));
+  if (IsShapePreservingTailAxisNorm(analysis.post_reduce)) {
+    solve_tile = true;
+  }
+  std::vector<af::AxisId> broadcast_window_outer;
+  const std::vector<af::AxisId> *broadcast_window_subset = nullptr;
+  if (ascgen_utils::indirect_load::IsSimtBoundaryFusion(indirect_load)) {
+    if (analysis.post_reduce == nullptr) {
+      const size_t output_rank = indirect_load->outputs()[0]->attr.axis.size();
+      GE_ASSERT_TRUE(output_rank > 1UL, "IndirectLoad SIMT boundary fusion requires a separable row axis, node[%s].",
+                     indirect_load->GetNamePtr());
+      boundary = output_rank - 1UL;
+      solve_tile = true;
+    }
+    // [R5 广播投影轴留窗口 + 列内轴预算再切分] 边界化形态（含无 post-Reduce 与
+    // post-Reduce 场景）均允许剔除广播投影轴，将扩张维保留在向量化窗口内。
+    GE_ASSERT_SUCCESS(SeedBroadcastWindowSplit(graph, indirect_load, analysis, boundary, broadcast_window_subset,
+                                               broadcast_window_outer, solve_tile, is_candidate_legal));
+    if (!is_candidate_legal) {
+      return af::SUCCESS;
+    }
+  }
+  return NormalizeSimtAxesForTemplate(graph, indirect_load, boundary, solve_tile, broadcast_window_subset);
 }
 
 af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indirect_load,
@@ -893,41 +931,10 @@ af::Status NormalizeTemplateAxes(af::AscGraph &graph, const af::AscNodePtr &indi
       return SeedCompositeReduceInputViews(indirect_load, analysis.composite_reduces);
     }
   } else {
-    // 仅 AR 后置 Reduce 开启可求解 tile：TileInner 代表多个 retained
-    // feature 行，reduced suffix 保持完整向量化，避免将 RA 的 retained
-    // 后缀误并入同一 Reduce API 窗口。
-    bool solve_tile = false;
-    GE_ASSERT_SUCCESS(IsSimtArPostReduce(analysis.post_reduce, solve_tile));
-    // 形状保持的专用 Norm 节点走不了 stride 推导，其尾轴内部归约、各行独立的
-    // 语义与 AR 后置 Reduce 一致，同样开启可求解 tile。
-    if (IsShapePreservingTailAxisNorm(analysis.post_reduce)) {
-      solve_tile = true;
+    GE_ASSERT_SUCCESS(NormalizeSimtTemplateAxes(graph, indirect_load, analysis, boundary, is_candidate_legal));
+    if (!is_candidate_legal) {
+      return af::SUCCESS;
     }
-    // [边界化轴布局] 边界化时输出链整体退出求值器，value 逐 tile 写 UB 局部目标，走
-    // post-Reduce 同构的 outer/inner 分离布局：boundary 覆写为 rank-1（outer=行、
-    // inner=尾轴向量化段），tile 行数按 UB 容量求解（多行 tile）。否则 boundary 保持
-    // 输出 rank 的整空间合并轴，codegen 会误入整核调用形态（loop_size/block_dim_offset）。
-    // boundary 覆写仅针对无 post-Reduce 的边界化；与 post-Reduce 并存时（归约前链含
-    // 不可发射算子、或归约尾链消费 IL value）不进本分支，boundary 由上面的归约布局给出。
-    std::vector<af::AxisId> broadcast_window_outer;
-    const std::vector<af::AxisId> *broadcast_window_subset = nullptr;
-    if (ascgen_utils::indirect_load::IsSimtBoundaryFusion(indirect_load) && analysis.post_reduce == nullptr) {
-      const size_t output_rank = indirect_load->outputs()[0]->attr.axis.size();
-      GE_ASSERT_TRUE(output_rank > 1UL, "IndirectLoad SIMT boundary fusion requires a separable row axis, node[%s].",
-                     indirect_load->GetNamePtr());
-      boundary = output_rank - 1UL;
-      solve_tile = true;
-      // [R5 广播投影轴留窗口 + 列内轴预算再切分] 触发判定与种子逻辑详见
-      // SeedBroadcastWindowSplit：前缀可折叠不启用、平台 UB 不可得/现块满足/无解
-      // 时不切（fail-safe）。
-      GE_ASSERT_SUCCESS(SeedBroadcastWindowSplit(graph, indirect_load, analysis, boundary, broadcast_window_subset,
-                                                 broadcast_window_outer, solve_tile, is_candidate_legal));
-      if (!is_candidate_legal) {
-        return af::SUCCESS;
-      }
-    }
-    GE_ASSERT_SUCCESS(
-        NormalizeSimtAxesForTemplate(graph, indirect_load, boundary, solve_tile, broadcast_window_subset));
   }
   if (is_softmax_post) return af::SUCCESS;
   return SeedPostReduceInputVectorizedView(indirect_load, analysis.post_reduce);

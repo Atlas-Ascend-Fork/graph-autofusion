@@ -16,6 +16,9 @@
 
 #include "utils/axis_utils.h"
 #include "ascir_ops.h"
+#include "ascir_ops_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace optimize::task_generator {
 namespace {

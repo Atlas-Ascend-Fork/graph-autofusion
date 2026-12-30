@@ -198,6 +198,42 @@ def test_selected_cases_supports_family_and_mode_variant_filters():
     assert all(case.mode_variant == "vv_only" for case in by_mode)
 
 
+@pytest.mark.parametrize(
+    ("case_filter", "error"),
+    [
+        ("missing_case", "unknown case filter: missing_case"),
+        ("cv,vv_onyl", "unknown case filter: vv_onyl"),
+        (" , ", "case filter must contain at least one selector"),
+    ],
+)
+def test_runner_rejects_invalid_case_filter_before_creating_run(
+    tmp_path: Path, case_filter: str, error: str
+):
+    run_dir = tmp_path / "run"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--repo-root",
+            str(tmp_path),
+            "--run-dir",
+            str(run_dir),
+            "--mode",
+            "dry-run",
+            "--case-filter",
+            case_filter,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 2, proc.stderr + proc.stdout
+    assert error in proc.stderr
+    assert not run_dir.exists()
+
+
 def test_vv_only_case_does_not_require_or_allow_cv_artifacts():
     runner = load_runner()
     case = next(
@@ -388,6 +424,42 @@ def test_env_probe_records_portable_runner_inputs(tmp_path: Path):
         (cann / "opp").resolve()
     )
     assert env_report["matmul_v3_header_probe"]["ok"] is False
+
+
+def test_runner_preserves_existing_run_directory(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_dir = tmp_path / "existing_run"
+    logs = run_dir / "logs"
+    logs.mkdir(parents=True)
+    report = logs / "summary.json"
+    report.write_text('{"original": true}', encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--repo-root",
+            str(repo),
+            "--cann-toolkit",
+            str(make_fake_cann(tmp_path)),
+            "--torchair-experimental",
+            str(make_fake_torchair(tmp_path)),
+            "--run-dir",
+            str(run_dir),
+            "--mode",
+            "dry-run",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 2, proc.stderr + proc.stdout
+    assert "run directory is not empty" in proc.stderr
+    assert report.read_text(encoding="utf-8") == '{"original": true}'
+    assert list(logs.iterdir()) == [report]
+    assert not (run_dir / "script").exists()
 
 
 def test_matmul_v3_header_probe_reports_missing_required_macros(tmp_path: Path):

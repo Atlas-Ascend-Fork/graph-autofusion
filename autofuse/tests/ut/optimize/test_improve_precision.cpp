@@ -338,3 +338,92 @@ TEST_F(TestImprovePrecisionUT, MultiOutputHeteroDtypeOpBeforeStore_NoCastInserte
   ASSERT_EQ(store1->GetInDataNodes().size(), 1U);
   EXPECT_EQ(store1->GetInDataNodes().at(0)->GetName(), "frexp0");
 }
+
+TEST_F(TestImprovePrecisionUT, FloatCastChainWithInt_SuffixFloatChainOptimized) {
+  auto graph = AscGraphBuilder("ut_float_cast_chain_with_int_suffix")
+                   .Loops({Sym("s0")})
+                   .Data("data0", 0, ge::DT_FLOAT16)
+                   .Load("load0", "data0")
+                   .Cast("cast_fp16_int8", "load0", ge::DT_INT8)
+                   .Cast("cast_int8_fp32", "cast_fp16_int8", ge::DT_FLOAT)
+                   .Cast("cast_fp32_fp16", "cast_int8_fp32", ge::DT_FLOAT16)
+                   .Cast("cast_fp16_fp32", "cast_fp32_fp16", ge::DT_FLOAT)
+                   .Store("store0", "cast_fp16_fp32")
+                   .Output("output0", "store0", 0, ge::DT_FLOAT)
+                   .Build();
+
+  ASSERT_EQ(ImprovePrecisionForAscGraph(graph), af::SUCCESS);
+
+  EXPECT_EQ(CountNodesByType(graph, Cast::Type), 2U);
+  EXPECT_TRUE(HasNodeWithName(graph, "cast_fp16_int8"));
+  EXPECT_TRUE(HasNodeWithName(graph, "cast_int8_fp32"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_fp32_fp16"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_fp16_fp32"));
+}
+
+TEST_F(TestImprovePrecisionUT, NonFloatSourceFloatSubChainOptimized) {
+  auto graph = AscGraphBuilder("ut_non_float_source_float_sub_chain")
+                   .Loops({Sym("s0")})
+                   .Data("data0", 0, ge::DT_INT32)
+                   .Load("load0", "data0")
+                   .Cast("cast_int32_fp32", "load0", ge::DT_FLOAT)
+                   .Cast("cast_fp32_fp16", "cast_int32_fp32", ge::DT_FLOAT16)
+                   .Cast("cast_fp16_fp32", "cast_fp32_fp16", ge::DT_FLOAT)
+                   .Store("store0", "cast_fp16_fp32")
+                   .Output("output0", "store0", 0, ge::DT_FLOAT)
+                   .Build();
+
+  ASSERT_EQ(ImprovePrecisionForAscGraph(graph), af::SUCCESS);
+
+  EXPECT_EQ(CountNodesByType(graph, Cast::Type), 1U);
+  EXPECT_TRUE(HasNodeWithName(graph, "cast_int32_fp32"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_fp32_fp16"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_fp16_fp32"));
+}
+
+TEST_F(TestImprovePrecisionUT, FloatCastChainWithInt_SplitsAndOptimizesBothSides) {
+  auto graph = AscGraphBuilder("ut_float_cast_chain_with_int_both_sides")
+                   .Loops({Sym("s0")})
+                   .Data("data0", 0, ge::DT_FLOAT16)
+                   .Load("load0", "data0")
+                   .Cast("cast_prefix_fp16_fp32", "load0", ge::DT_FLOAT)
+                   .Cast("cast_prefix_fp32_fp16", "cast_prefix_fp16_fp32", ge::DT_FLOAT16)
+                   .Cast("cast_fp16_int8", "cast_prefix_fp32_fp16", ge::DT_INT8)
+                   .Cast("cast_int8_fp32", "cast_fp16_int8", ge::DT_FLOAT)
+                   .Cast("cast_suffix_fp32_fp16", "cast_int8_fp32", ge::DT_FLOAT16)
+                   .Cast("cast_suffix_fp16_fp32", "cast_suffix_fp32_fp16", ge::DT_FLOAT)
+                   .Store("store0", "cast_suffix_fp16_fp32")
+                   .Output("output0", "store0", 0, ge::DT_FLOAT)
+                   .Build();
+
+  ASSERT_EQ(ImprovePrecisionForAscGraph(graph), af::SUCCESS);
+
+  EXPECT_EQ(CountNodesByType(graph, Cast::Type), 2U);
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_prefix_fp16_fp32"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_prefix_fp32_fp16"));
+  EXPECT_TRUE(HasNodeWithName(graph, "cast_fp16_int8"));
+  EXPECT_TRUE(HasNodeWithName(graph, "cast_int8_fp32"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_suffix_fp32_fp16"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_suffix_fp16_fp32"));
+}
+TEST_F(TestImprovePrecisionUT, CastChainFanOut_OptimizesPrefixBeforeFanOut) {
+  auto graph = AscGraphBuilder("ut_cast_chain_fan_out")
+                   .Loops({Sym("s0")})
+                   .Data("data0", 0, ge::DT_FLOAT)
+                   .Load("load0", "data0")
+                   .Cast("cast_fp32_fp16", "load0", ge::DT_FLOAT16)
+                   .Cast("cast_fp16_fp32", "cast_fp32_fp16", ge::DT_FLOAT)
+                   .Cast("cast_fanout_fp32_fp16", "cast_fp16_fp32", ge::DT_FLOAT16)
+                   .Store("store0", "cast_fanout_fp32_fp16")
+                   .Store("store1", "cast_fanout_fp32_fp16")
+                   .Output("output0", "store0", 0, ge::DT_FLOAT16)
+                   .Output("output1", "store1", 1, ge::DT_FLOAT16)
+                   .Build();
+
+  ASSERT_EQ(ImprovePrecisionForAscGraph(graph), af::SUCCESS);
+
+  EXPECT_EQ(CountNodesByType(graph, Cast::Type), 1U);
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_fp32_fp16"));
+  EXPECT_FALSE(HasNodeWithName(graph, "cast_fp16_fp32"));
+  EXPECT_TRUE(HasNodeWithName(graph, "cast_fanout_fp32_fp16"));
+}

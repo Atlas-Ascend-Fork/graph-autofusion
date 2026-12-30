@@ -8877,6 +8877,60 @@ int main() {
                               "U && observed.group == " + std::to_string(selected_cube.group_index) + "U);\n}\n";
   EXPECT_TRUE(CompileAndRunCode(fixture)) << fixture;
 }
+// 动态 rtLaunch 形态的 2 参图函数声明（模板头 + 函数修饰符）。
+const std::string kRtLaunchGraphFuncDecl =
+    "template <int8_t A_TRANS, int8_t B_TRANS>\n__aicore__ inline __attribute__((always_inline)) void ";
+
+// 静态（legacy）形态：tiling 侧带原生 Fixpipe 选择，入口为 AIC-only 的 _cube 入口，图内为 constexpr 分支。
+void ExpectFixpipeStaticForm(const codegen::CodegenResult &marked, const ascir::FusedScheduledResult &fused,
+                             const codegen::FixpipeReluCube &selected_cube) {
+  EXPECT_NE(marked.tiling.find("return " + codegen::GenCvFixpipeReluKeyExpr(fused) + "; }(result.tiling_key)"),
+            std::string::npos);
+  EXPECT_NE(marked.tiling.find("if (!native_aic_only && !is_cv_safety_aiv_only_mode(result.tiling_key))"),
+            std::string::npos);
+  EXPECT_NE(marked.tiling.find("if (is_cv_fixpipe_relu_key(cube_tiling_key))"), std::string::npos);
+  EXPECT_NE(marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
+  EXPECT_NE(marked.tiling.find("HasCvAicOnlyEntry"), std::string::npos);
+  const auto entries = codegen::Kernel::GenCvDispatchEntryForInductor(fused, codegen::GetKernelTaskType(fused), false);
+  EXPECT_NE(entries.find("_cube("), std::string::npos);
+  EXPECT_NE(entries.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY)"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("if constexpr (FUSION_MODE == 2)"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("if constexpr (MIX_MODE == 2)"), std::string::npos);
+  EXPECT_NE(marked.kernel.find("_DISPATCH_MATMUL(2, 1, 0, 0, MatMulV3BasicTilingData);"), std::string::npos);
+  ASSERT_NO_FATAL_FAILURE(ExpectFixpipeSemanticRecord(marked, selected_cube));
+}
+
+// 动态 rtLaunch 形态：fixpipe 分支内为模式链 + 启动函数调用，_cube 入口为 4 臂转置直调。
+void ExpectFixpipeRtLaunchForm(const codegen::CodegenResult &rt_marked, const ascir::FusedScheduledResult &fused) {
+  EXPECT_NE(rt_marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("if (t.cv_tiling_data.fusion_mode == 2)"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("mat_mul_v3<CVAutofuseTilingData"), std::string::npos);
+  EXPECT_NE(rt_marked.kernel.find("_cube("), std::string::npos);
+  // 模式下沉（动态 rtLaunch）：fixpipe 原生 cube 调用的模式位是运行时局部量，须经模式链
+  // 取得 constexpr 遮蔽后才能作模板实参；分支内只调用 noinline 启动函数，cube 调用文本
+  // 位于图函数之前的启动函数体内。
+  const auto fixpipe_branch = rt_marked.kernel.find("if (t.cv_tiling_data.fusion_mode == 2) {");
+  ASSERT_NE(fixpipe_branch, std::string::npos);
+  const auto fixpipe_mode_chain = rt_marked.kernel.find("if constexpr (CV_MM_DISPATCH_SUPPORTED(", fixpipe_branch);
+  const auto fixpipe_launch_call = rt_marked.kernel.find("_cv_launch_", fixpipe_branch);
+  ASSERT_NE(fixpipe_mode_chain, std::string::npos);
+  ASSERT_NE(fixpipe_launch_call, std::string::npos);
+  EXPECT_LT(fixpipe_branch, fixpipe_mode_chain);
+  EXPECT_LT(fixpipe_mode_chain, fixpipe_launch_call);
+  const auto graph_func = rt_marked.kernel.find(kRtLaunchGraphFuncDecl);
+  ASSERT_NE(graph_func, std::string::npos);
+  const auto graph_func_end = rt_marked.kernel.find("extern \"C\" __global__", graph_func);
+  ASSERT_NE(graph_func_end, std::string::npos);
+  EXPECT_LT(rt_marked.kernel.find("mat_mul_v3<CVAutofuseTilingData"), graph_func);
+  EXPECT_GT(rt_marked.kernel.find("mat_mul_v3<CVAutofuseTilingData", graph_func), graph_func_end);
+  // 动态形态的 _cube 入口与通用入口同构：只解码转置位做 4 臂直调，不发射分派表。
+  const auto entries = codegen::Kernel::GenCvDispatchEntryForInductor(fused, codegen::GetKernelTaskType(fused), false);
+  const auto cube_entry = entries.find("_cube(");
+  ASSERT_NE(cube_entry, std::string::npos);
+  EXPECT_NE(entries.find("cv_entry_tiling_key", cube_entry), std::string::npos);
+  EXPECT_EQ(entries.find("_DISPATCH_MATMUL", cube_entry), std::string::npos);
+}
 }  // namespace
 
 TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallback) {
@@ -8906,27 +8960,10 @@ TEST_F(TestCodegenTiling, InductorFixpipeMarkerEmitsCubeOnlyAndKeepsVectorFallba
 
   codegen::CodegenResult marked;
   ASSERT_EQ(codegen.GenerateForInductor(fused, marked), af::SUCCESS);
-  EXPECT_NE(marked.tiling.find("return " + codegen::GenCvFixpipeReluKeyExpr(fused) + "; }(result.tiling_key)"),
-            std::string::npos);
-  EXPECT_NE(marked.tiling.find("if (!native_aic_only && !is_cv_safety_aiv_only_mode(result.tiling_key))"),
-            std::string::npos);
-  EXPECT_NE(marked.tiling.find("if (is_cv_fixpipe_relu_key(cube_tiling_key))"), std::string::npos);
-  EXPECT_NE(marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
-  EXPECT_NE(marked.tiling.find("HasCvAicOnlyEntry"), std::string::npos);
-  const auto entries = codegen::Kernel::GenCvDispatchEntryForInductor(fused, codegen::GetKernelTaskType(fused), false);
-  EXPECT_NE(entries.find("_cube("), std::string::npos);
-  EXPECT_NE(entries.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY)"), std::string::npos);
-  EXPECT_NE(marked.kernel.find("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);"), std::string::npos);
-  EXPECT_NE(marked.kernel.find("if constexpr (FUSION_MODE == 2)"), std::string::npos);
-  EXPECT_NE(marked.kernel.find("if constexpr (MIX_MODE == 2)"), std::string::npos);
-  EXPECT_NE(marked.kernel.find("_DISPATCH_MATMUL(2, 1, 0, 0, MatMulV3BasicTilingData);"), std::string::npos);
-  ASSERT_NO_FATAL_FAILURE(ExpectFixpipeSemanticRecord(marked, selected_cube));
+  ExpectFixpipeStaticForm(marked, fused, selected_cube);
   codegen::CodegenResult rt_marked;
   ASSERT_EQ(codegen.GenerateForInductor(fused, rt_marked, true), af::SUCCESS);
-  EXPECT_NE(rt_marked.tiling.find("cv_tiling_data.fusion_mode = 2;"), std::string::npos);
-  EXPECT_NE(rt_marked.kernel.find("if (t.cv_tiling_data.fusion_mode == 2)"), std::string::npos);
-  EXPECT_NE(rt_marked.kernel.find("mat_mul_v3<CVAutofuseTilingData"), std::string::npos);
-  EXPECT_NE(rt_marked.kernel.find("_cube("), std::string::npos);
+  ExpectFixpipeRtLaunchForm(rt_marked, fused);
 }
 
 TEST_F(TestCodegenTiling, GeDynamicFixpipeKeepsTheSameNativeKeyOnHostAndDevice) {
@@ -8996,8 +9033,249 @@ TEST_F(TestCodegenTiling, InductorBatchMatmulDispatchShouldKeepReachableBasicFal
   }
 }
 
+TEST_F(TestCodegenTiling, InductorRtLaunchAivUnitGatesUnreachableSafetyModes) {
+  ScopedAutofusePgoFlag pgo_flag(false);
+  auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+
+  // rtLaunch：AIV 单元死路径守卫到位（前端契约仅 mix_mode==2 选 aiv handle）
+  codegen::Codegen rt(codegen::CodegenOptions{});
+  codegen::CodegenResult rt_result;
+  ASSERT_EQ(rt.GenerateForInductor(fused, rt_result, true), af::SUCCESS);
+  const std::string &kernel = rt_result.kernel;
+  // CV 回调类（含向量 epilogue 上下文）门控：AIV 单元不解析，前向声明兜底。
+  EXPECT_NE(kernel.find("#ifndef AF_AIV_UNIT\nclass AutoFusionVectorDB {"), std::string::npos);
+  EXPECT_NE(kernel.find("#else\nclass AutoFusionVectorDB;"), std::string::npos);
+  // safety mix 链交叉门控：AIV 形态只保留 mix==2 的 kCommon 体，mix==1/0 不可达裁掉。
+  EXPECT_NE(kernel.find("#ifndef AF_AIV_UNIT\n      if (cv_tiling_data.mix_mode == 1) {"), std::string::npos);
+  EXPECT_NE(kernel.find("#ifndef AF_AIV_UNIT\n        else {"), std::string::npos);
+  // kCommon 体仍被主单元守卫（既有 AF_MIX_UNIT 门控不回退）。
+  size_t mix2_pos = kernel.find("if (cv_tiling_data.mix_mode == 2) {");
+  ASSERT_NE(mix2_pos, std::string::npos);
+  EXPECT_NE(kernel.find("#ifndef AF_MIX_UNIT", mix2_pos), std::string::npos);
+
+  // legacy（launch_decouple=false）：不发射 AF_AIV_UNIT 守卫，源零变化。
+  codegen::Codegen legacy(codegen::CodegenOptions{});
+  codegen::CodegenResult legacy_result;
+  ASSERT_EQ(legacy.GenerateForInductor(fused, legacy_result, false), af::SUCCESS);
+  EXPECT_EQ(legacy_result.kernel.find("AF_AIV_UNIT"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, TmpProbeDumpBmmSunk) {
+  auto graph = ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(true);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  codegen::Codegen rt(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  ASSERT_EQ(rt.GenerateForInductor(fused, result, true), af::SUCCESS);
+  std::ofstream("/tmp/opencode/bmm_sunk_kernel.cpp") << result.kernel;
+  std::cout << "[DUMP] kernel=" << result.kernel.size() << "B" << std::endl;
+  SUCCEED();
+}
+
+TEST_F(TestCodegenTiling, InductorRtLaunchEntrySunkFormKeepsPlatformGating) {
+  auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  const auto entry = codegen::Kernel::GenCvDispatchEntryForInductor(fused, "KERNEL_TYPE_MIX_AIC_1_2", false);
+  ASSERT_FALSE(entry.empty());
+
+  // 模式下沉：入口只解码转置位，4 臂 if constexpr(CV_TRANSPOSE_SUPPORTED) 直调
+  // 2 参图函数（每图 1 实例）；分派表/noinline 包装/分派宏全部不再发射。
+  for (const auto &at_bt : {"(0, 0)", "(0, 1)", "(1, 0)", "(1, 1)"}) {
+    EXPECT_NE(entry.find(std::string("if constexpr (CV_TRANSPOSE_SUPPORTED") + at_bt + ")"), std::string::npos)
+        << at_bt;
+  }
+  EXPECT_NE(entry.find("<0, 0>("), std::string::npos);
+  EXPECT_EQ(entry.find("_DISPATCH_MATMUL"), std::string::npos);
+  EXPECT_EQ(entry.find("_dyn_launch"), std::string::npos);
+
+  // 静态形态：7 参 constexpr 直调不变。
+  auto static_graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(false);
+  ascir::FusedScheduledResult static_fused;
+  ASSERT_EQ(optimizer.Optimize(static_graph, static_fused), af::SUCCESS);
+  const auto static_entry =
+      codegen::Kernel::GenCvDispatchEntryForInductor(static_fused, "KERNEL_TYPE_MIX_AIC_1_2", false);
+  EXPECT_NE(static_entry.find("#ifdef INDUCTOR_CONST_TILING_DATA"), std::string::npos);
+}
+
+namespace {
+// 模式链平台守卫文本：BMM 比 MM 多一个迭代模式实参（末位 0）。
+std::string DispatchGuard(bool is_batch, const std::string &args) {
+  return is_batch ? "CV_BMM_DISPATCH_SUPPORTED(" + args + ", 0)" : "CV_MM_DISPATCH_SUPPORTED(" + args + ")";
+}
+
+// 模式下沉形态的 kernel 结构：图函数 2 参模板、模式位核内运行时解码、模式链平台守卫与语境守卫。
+void ExpectSunkModeChainStructure(const std::string &kernel, bool is_batch) {
+  // 图函数下沉为 2 参（A_TRANS/B_TRANS），模式位核内运行时解码。
+  EXPECT_NE(kernel.find("template <int8_t A_TRANS, int8_t B_TRANS>"), std::string::npos);
+  EXPECT_NE(kernel.find("int8_t API_LEVEL = static_cast<int8_t>((cv_mode_tiling_key >> 0) & 0xF);"), std::string::npos);
+
+  // 模式链：分支条件用解码局部量，平台守卫与发射门控与分派表同口径。
+  EXPECT_NE(kernel.find("if constexpr (" + DispatchGuard(is_batch, "1, 0, 0, 0") + ")"), std::string::npos);
+  EXPECT_NE(kernel.find("constexpr int8_t API_LEVEL = 1;"), std::string::npos);
+  EXPECT_NE(
+      kernel.find("if (API_LEVEL == 1 && BATCH_MODEL == 0 && MODEL == 0 && FULL_LOAD == 0 && L0C2OUT_MODEL == 0)"),
+      std::string::npos);
+
+  // Tensor-only 模式 api_level=1 不发射（门控见 IsCvTensorOnlyMode），api_level=2 保留。
+  EXPECT_EQ(kernel.find(DispatchGuard(is_batch, "1, 1, 0, 0")), std::string::npos);
+  EXPECT_EQ(kernel.find(DispatchGuard(is_batch, "1, 5, 0, 0")), std::string::npos);
+  EXPECT_NE(kernel.find(DispatchGuard(is_batch, "2, 1, 0, 0")), std::string::npos);
+
+  // 语境裁剪：分支 key 为 constexpr，按 fusion 语境裁剪不可达体（与 legacy
+  // is_cv_dispatch_supported 逐发射点守卫同语义）。设备 helper 已随模式下沉发射。
+  EXPECT_NE(kernel.find("constexpr int64_t cv_branch_key ="), std::string::npos);
+  EXPECT_NE(kernel.find("if constexpr (is_cv_ub_supported_key(cv_branch_key)) {"), std::string::npos);
+  EXPECT_NE(kernel.find("if constexpr (is_cv_safety_fusion_mode(cv_branch_key) == 0) {"), std::string::npos);
+  EXPECT_NE(kernel.find("if constexpr (is_cv_safety_fusion_mode(cv_branch_key) == 1) {"), std::string::npos);
+  EXPECT_NE(kernel.find("if constexpr (is_cv_safety_fusion_mode(cv_branch_key) == 2) {"), std::string::npos);
+
+  if (is_batch) {
+    // BroadcastBatch（ITER=kBroadcastBatchModel=5）模式链保留 api_level=2 分支。
+    EXPECT_NE(kernel.find("CV_BMM_DISPATCH_SUPPORTED(2, 0, 0, 0, 5)"), std::string::npos);
+    EXPECT_EQ(kernel.find("MAT_MUL_EMU_BF16X9"), std::string::npos);
+    return;
+  }
+  // BF16x9 仿真模式不在常规分派表内，与入口分派同口径补入模式链（仅 MM，受平台宏守卫）。
+  EXPECT_NE(kernel.find("#ifdef MAT_MUL_EMU_BF16X9"), std::string::npos);
+  EXPECT_NE(kernel.find("MODEL == MAT_MUL_EMU_BF16X9 && FULL_LOAD == MAT_MUL_NO_FULL_LOAD && "
+                        "L0C2OUT_MODEL == MAT_MUL_ON_THE_FLY) {"),
+            std::string::npos);
+  EXPECT_NE(kernel.find("CV_MM_DISPATCH_SUPPORTED(MAT_MUL_TENSOR_LEVEL, MAT_MUL_EMU_BF16X9, "
+                        "MAT_MUL_NO_FULL_LOAD, MAT_MUL_ON_THE_FLY)"),
+            std::string::npos);
+}
+
+// 模式链启动函数声明（7 个模式位模板参数 + 实参转发包）、形参与转发实参列表。
+const std::string kCvLaunchDecl =
+    "template <int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t BATCH_MODEL, int8_t MODEL, int8_t FULL_LOAD, "
+    "int8_t L0C2OUT_MODEL, typename... Args>\n__aicore__ __attribute__((noinline)) void ";
+const std::string kCvLaunchParams = "(Args &&...args) {\n";
+const std::string kCvLaunchForward = "(static_cast<Args &&>(args)...);\n";
+const std::string kCvLaunchTemplateArgs =
+    "<API_LEVEL, A_TRANS, B_TRANS, BATCH_MODEL, MODEL, FULL_LOAD, L0C2OUT_MODEL>(";
+
+// 定位动态 rtLaunch 形态的 2 参图函数。
+void ExpectRtLaunchGraphFunction(const std::string &kernel, size_t &graph_func) {
+  graph_func = kernel.find(kRtLaunchGraphFuncDecl);
+  ASSERT_NE(graph_func, std::string::npos);
+}
+
+// cube 调用文本全部位于图函数之前的 noinline 启动函数体内，图函数体内不再直接调用（生成文本
+// 可含多个编译单元，启动函数定义位于各自单元的图函数之前）。启动函数带宏守卫去重，实参经
+// 转发引用包透传，cube 调用文本原样在函数体内。
+void ExpectCubeCallsOutlinedIntoLaunchFunctions(const std::string &kernel, size_t graph_func, bool is_batch) {
+  const std::string cube_api = is_batch ? "batch_mat_mul_v3" : "mat_mul_v3";
+  const auto graph_func_end = kernel.find("extern \"C\" __global__", graph_func);
+  ASSERT_NE(graph_func_end, std::string::npos);
+  ASSERT_NE(kernel.find(cube_api + "<"), std::string::npos);
+  EXPECT_LT(kernel.find(cube_api + "<"), graph_func);
+  EXPECT_GT(kernel.find(cube_api + "<", graph_func), graph_func_end);
+
+  size_t launch_count = 0U;
+  size_t launch = kernel.find(kCvLaunchDecl);
+  while (launch != std::string::npos) {
+    const size_t name_begin = launch + kCvLaunchDecl.size();
+    const size_t name_end = kernel.find('(', name_begin);
+    ASSERT_NE(name_end, std::string::npos);
+    const std::string launch_name = kernel.substr(name_begin, name_end - name_begin);
+    EXPECT_NE(launch_name.find("_cv_launch_"), std::string::npos);
+    const std::string guard = "#ifndef " + launch_name + "_defined\n#define " + launch_name + "_defined\n";
+    ASSERT_GE(launch, guard.size());
+    EXPECT_EQ(kernel.compare(launch - guard.size(), guard.size(), guard), 0);
+    EXPECT_EQ(kernel.compare(name_end, kCvLaunchParams.size(), kCvLaunchParams), 0);
+    const size_t forward = kernel.find(kCvLaunchForward, name_end);
+    ASSERT_NE(forward, std::string::npos);
+    ASSERT_GE(forward, 1U);
+    EXPECT_EQ(kernel[forward - 1U], '>');  // 调用头止于 '>'，实参列表即转发包
+    EXPECT_LT(kernel.find(cube_api, name_end), forward);
+    launch_count++;
+    launch = kernel.find(kCvLaunchDecl, launch + 1U);
+  }
+  ASSERT_GT(launch_count, 0U);
+}
+
+// 模式链分支：constexpr 同名遮蔽之后，以 7 个模式位为模板实参调用启动函数。
+void ExpectModeChainBranchesCallLaunchFunctions(const std::string &kernel, size_t graph_func, bool is_batch) {
+  const std::string branch_head = "if constexpr (" + DispatchGuard(is_batch, "1, 0, 0, 0") + ") {\n";
+  size_t branch = kernel.find(branch_head, graph_func);
+  ASSERT_NE(branch, std::string::npos);
+  while (branch != std::string::npos) {
+    const size_t shadow_end = kernel.find("constexpr int64_t cv_branch_key =", branch);
+    ASSERT_NE(shadow_end, std::string::npos);
+    const size_t launch_call = kernel.find("_cv_launch_", shadow_end);
+    ASSERT_NE(launch_call, std::string::npos);
+    EXPECT_EQ(kernel.compare(kernel.find('<', launch_call), kCvLaunchTemplateArgs.size(), kCvLaunchTemplateArgs), 0);
+    branch = kernel.find(branch_head, branch + branch_head.size());
+  }
+}
+
+// 静态形态保持 _dyn_launch 包装直调图函数，legacy 不发射启动函数。
+void ExpectStaticAndLegacyLaunchForms(const codegen::Codegen &codegen, optimize::Optimizer &optimizer,
+                                      const ascir::FusedScheduledResult &fused, bool is_batch) {
+  codegen::CodegenResult legacy;
+  ASSERT_EQ(codegen.GenerateForInductor(fused, legacy, false), af::SUCCESS);
+  EXPECT_EQ(legacy.kernel.find("_cv_launch_"), std::string::npos);
+  auto static_graph = is_batch ? ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(false)
+                               : ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(false);
+  ascir::FusedScheduledResult static_fused;
+  ASSERT_EQ(optimizer.Optimize(static_graph, static_fused), af::SUCCESS);
+  codegen::CodegenResult static_result;
+  ASSERT_EQ(codegen.GenerateForInductor(static_fused, static_result, true), af::SUCCESS);
+  EXPECT_EQ(static_result.kernel.find("_cv_launch_"), std::string::npos);
+  EXPECT_NE(static_result.kernel.find("_dyn_launch<"), std::string::npos);
+}
+}  // namespace
+TEST_F(TestCodegenTiling, InductorRtLaunchSunkModeChainKeepsPlatformGating) {
+  for (const bool is_batch : {false, true}) {
+    SCOPED_TRACE(is_batch);
+    auto graph = is_batch ? ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(true)
+                          : ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+    ascir::FusedScheduledResult fused;
+    ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+    codegen::Codegen codegen(codegen::CodegenOptions{});
+    codegen::CodegenResult result;
+    ASSERT_EQ(codegen.GenerateForInductor(fused, result, true), af::SUCCESS);
+    ExpectSunkModeChainStructure(result.kernel, is_batch);
+
+    // Basic-only 平台（offset_x=avoid）恢复 api_level=1 的 Tensor-only 模式发射。
+    SetScheduledMatmulOffset(fused, 0x80);
+    codegen::CodegenResult basic_result;
+    ASSERT_EQ(codegen.GenerateForInductor(fused, basic_result, true), af::SUCCESS);
+    EXPECT_NE(basic_result.kernel.find(DispatchGuard(is_batch, "1, 1, 0, 0")), std::string::npos);
+  }
+}
+
+TEST_F(TestCodegenTiling, InductorRtLaunchSunkModeChainOutlinesCubeCallsIntoNoinlineLaunch) {
+  for (const bool is_batch : {false, true}) {
+    SCOPED_TRACE(is_batch);
+    auto graph = is_batch ? ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(true)
+                          : ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(true);
+    optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+    ascir::FusedScheduledResult fused;
+    ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+    codegen::Codegen codegen(codegen::CodegenOptions{});
+    codegen::CodegenResult result;
+    ASSERT_EQ(codegen.GenerateForInductor(fused, result, true), af::SUCCESS);
+    const std::string &kernel = result.kernel;
+    size_t graph_func = 0U;
+    ASSERT_NO_FATAL_FAILURE(ExpectRtLaunchGraphFunction(kernel, graph_func));
+    ASSERT_NO_FATAL_FAILURE(ExpectCubeCallsOutlinedIntoLaunchFunctions(kernel, graph_func, is_batch));
+    ASSERT_NO_FATAL_FAILURE(ExpectModeChainBranchesCallLaunchFunctions(kernel, graph_func, is_batch));
+    ASSERT_NO_FATAL_FAILURE(ExpectStaticAndLegacyLaunchForms(codegen, optimizer, fused, is_batch));
+  }
+}
+
 TEST_F(TestCodegenTiling, InductorRtLaunchDispatchShouldPruneTensorOnlyBasicModes) {
-  for (const bool is_dynamic : {false, true}) {
+  // 动态形态入口已坍缩为转置 4 臂直调（见 InductorRtLaunchEntrySunkFormKeepsPlatformGating），
+  // 分派表仅静态形态发射。
+  for (const bool is_dynamic : {false}) {
     SCOPED_TRACE(is_dynamic);
     auto graph = ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(is_dynamic);
     optimize::Optimizer optimizer(optimize::OptimizerOptions{});
@@ -9047,7 +9325,9 @@ TEST_F(TestCodegenTiling, InductorRtLaunchDispatchShouldPruneTensorOnlyBasicMode
 }
 
 TEST_F(TestCodegenTiling, InductorRtLaunchBatchDispatchShouldPruneTensorOnlyBasicModes) {
-  for (const bool is_dynamic : {false, true}) {
+  // 动态形态入口已坍缩为转置 4 臂直调（见 InductorRtLaunchEntrySunkFormKeepsPlatformGating），
+  // 分派表仅静态形态发射。
+  for (const bool is_dynamic : {false}) {
     SCOPED_TRACE(is_dynamic);
     auto graph = ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(is_dynamic);
     optimize::Optimizer optimizer(optimize::OptimizerOptions{});

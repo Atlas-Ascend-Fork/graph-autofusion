@@ -15,7 +15,7 @@
 #include "base/att_const_values.h"
 #include <algorithm>
 #include "common/platform_context.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "soc_perf_test_config.h"
 #define private public
 #include "expr_gen/generate_tiling_expr.h"

@@ -134,9 +134,8 @@ __aicore__ inline void FloorDivExtend(const AscendC::LocalTensor<T> &dst, const 
   constexpr uint32_t oneRepElm = static_cast<uint32_t>(AscendC::GetVecLen() / sizeof(T));
   uint16_t repeat_time = static_cast<uint16_t>(AscendC::CeilDivision(size, oneRepElm));
   if constexpr (AscendC::IsSameType<T, int64_t>::value) {
-    AscendC::Simt::VF_CALL<FloorDivInt64SimtCompute<T>>(AscendC::Simt::Dim3(FLOOR_DIV_THREAD_NUM),
-                                                        (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src1.GetPhyAddr(),
-                                                        (__ubuf__ T *)src2.GetPhyAddr(), size);
+    asc_vf_call<FloorDivInt64SimtCompute<T>>(dim3(FLOOR_DIV_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
+                                             (__ubuf__ T *)src1.GetPhyAddr(), (__ubuf__ T *)src2.GetPhyAddr(), size);
   } else if constexpr (AscendC::SupportType<T, int16_t, int32_t>()) {
     VF_CALL<FloorDivIntImplVF<T>>((__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ T *)src1.GetPhyAddr(),
                                   (__ubuf__ T *)src2.GetPhyAddr(), size, repeat_time);

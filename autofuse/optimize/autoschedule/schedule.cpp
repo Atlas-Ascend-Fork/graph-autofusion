@@ -13,7 +13,10 @@
 #include <queue>
 #include <set>
 #include "alignment_handler.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "platform/common/base_alignment_strategy.h"
 #include "schedule_utils.h"
 #include "node_cache_marker.h"
@@ -92,9 +95,30 @@ bool HasBroadcastExpansionOnNonVectorizedAxis(const af::AscNodePtr &brc_node, co
   return false;
 }
 
+bool IsExpandingBroadcastFromIndirectLoad(const af::AscNodePtr &brc_node, const af::AscNodePtr &pre_node,
+                                          const uint32_t pre_node_out_index) {
+  const bool is_il_or_simt = af::ops::IsOps<af::ascir_op::IndirectLoad>(pre_node) ||
+                             ascgen_utils::indirect_load::GetTemplateBehavior(pre_node).skips_main_schedule_tiling;
+  if (!is_il_or_simt) {
+    return false;
+  }
+  const auto &in_attr = pre_node->outputs[pre_node_out_index].attr;
+  const auto &out_attr = brc_node->outputs[0].attr;
+  if (in_attr.axis != out_attr.axis || in_attr.repeats.size() != out_attr.repeats.size()) {
+    return true;
+  }
+  for (size_t idx = 0UL; idx < in_attr.repeats.size(); ++idx) {
+    if (af::SymbolicUtils::StaticCheckEq(in_attr.repeats[idx], out_attr.repeats[idx]) != af::TriBool::kTrue) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsRedundantBroadcast(const ascir::ImplGraph &impl_graph, const af::AscNodePtr &brc_node,
                           const af::AscNodePtr &pre_node, const uint32_t pre_node_out_index) {
-  if (optimize::ScheduleUtils::IsIOBuffer(pre_node)) {
+  if (optimize::ScheduleUtils::IsIOBuffer(pre_node) ||
+      IsExpandingBroadcastFromIndirectLoad(brc_node, pre_node, pre_node_out_index)) {
     return false;
   }
   std::vector<af::Expression> in_vec_repeats;

@@ -205,12 +205,14 @@ TEST(CodegenKernel, TestRandCodegenBasicInfo) {
 
   // 测试 IncludeApiHeaderFiles（legacy 路径依赖 Philox 头文件）
   auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 5);
+  EXPECT_EQ(include_headers.size(), 7);
   EXPECT_EQ(include_headers[0], "basic_api/reg_compute/kernel_reg_compute_vec_binary_intf.h");
   EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_vec_data_reorder_intf.h");
   EXPECT_EQ(include_headers[2], "simt_api/cpp/kernel_simt_intf.h");
   EXPECT_EQ(include_headers[3], "utils/base/helpers.h");
   EXPECT_EQ(include_headers[4], "adv_api/math/philox.h");
+  EXPECT_EQ(include_headers[5], "simt_api/common_functions.h");
+  EXPECT_EQ(include_headers[6], "simt_api/math_functions.h");
   EXPECT_TRUE(codegen.IsScalarInputSupported({true, false}));
   EXPECT_FALSE(codegen.IsScalarInputSupported({false, false}));
   EXPECT_FALSE(codegen.IsScalarInputSupported({true, true}));
@@ -247,12 +249,14 @@ TEST(CodegenKernel, TestRandnCodegenBasicInfo) {
 
   // 测试 IncludeApiHeaderFiles（legacy 路径依赖 Philox 头文件）
   auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 5);
+  EXPECT_EQ(include_headers.size(), 7);
   EXPECT_EQ(include_headers[0], "basic_api/reg_compute/kernel_reg_compute_vec_binary_intf.h");
   EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_vec_data_reorder_intf.h");
   EXPECT_EQ(include_headers[2], "simt_api/cpp/kernel_simt_intf.h");
   EXPECT_EQ(include_headers[3], "utils/base/helpers.h");
   EXPECT_EQ(include_headers[4], "adv_api/math/philox.h");
+  EXPECT_EQ(include_headers[5], "simt_api/common_functions.h");
+  EXPECT_EQ(include_headers[6], "simt_api/math_functions.h");
 }
 
 // 测试 Rand 不同 dtype 支持

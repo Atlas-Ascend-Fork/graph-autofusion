@@ -96,9 +96,10 @@ TEST(CodegenKernel, TestRsqrtExtendCodegenBasicInfo) {
   EXPECT_EQ(headers[0], "rsqrt_reg_base.h");
 
   const auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 2U);
+  EXPECT_EQ(include_headers.size(), 3U);
   EXPECT_EQ(include_headers[0], "basic_api/kernel_operator_vec_unary_intf.h");
   EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_intf.h");
+  EXPECT_EQ(include_headers[2], "simt_api/math_functions.h");
 
   const auto tmp_bufs = codegen.CalcTmpBufSize(*rsqrt);
   EXPECT_EQ(tmp_bufs.size(), 1U);
@@ -120,9 +121,10 @@ TEST(CodegenKernel, TestRsqrtBlacklistCodegenBasicInfo) {
 
   // IncludeApiHeaderFiles 与基线一致，黑名单路径不改变生成的头文件依赖
   const auto include_headers = codegen.IncludeApiHeaderFiles();
-  EXPECT_EQ(include_headers.size(), 2U);
+  EXPECT_EQ(include_headers.size(), 3U);
   EXPECT_EQ(include_headers[0], "basic_api/kernel_operator_vec_unary_intf.h");
   EXPECT_EQ(include_headers[1], "basic_api/reg_compute/kernel_reg_compute_intf.h");
+  EXPECT_EQ(include_headers[2], "simt_api/math_functions.h");
 
   EXPECT_TRUE(codegen.CalcTmpBufSize(*rsqrt).empty());
 

@@ -30,7 +30,10 @@
 #include "common_utils.h"
 #include "graph_utils.h"
 #include "graph/symbolizer/symbolic.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_lowering_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "norm_utils.h"
 #include "optimize/graph_pass/pass_utils.h"
 #include "optimize/graph_pass/softmax_pattern_fusion_utils.h"
@@ -70,6 +73,7 @@ using indirect_load_detail::BuildSkPartitionOrder;
 using indirect_load_detail::CollectIndirectLoadEntry;
 using indirect_load_detail::CopyBoundaryTensorAttr;
 using indirect_load_detail::CopyWorkspaceTensorAttr;
+using indirect_load_detail::FindDomainExpandingBroadcast;
 using indirect_load_detail::FindUnemittableSimtEvaluatorNode;
 using indirect_load_detail::GenerateGroupCandidates;
 using indirect_load_detail::IndirectLoadGroup;
@@ -602,13 +606,21 @@ bool ShrinkSimtRegionForBoundaryFusion(af::AscGraph &graph, const af::AscNodePtr
 // 降级成立时置 true。
 // 第二个降级原因：post Reduce 尾链直接消费 IndirectLoad value。求值器只有一个 UB 目标
 // 且留给归约输入，归约后的普通向量代码读不到 value；边界化后 value 写入局部目标。
-void LogSimtBoundaryFusionFallback(const af::AscNodePtr &unemittable, const af::AscNodePtr &indirect_load,
-                                   const af::AscNodePtr &post_reduce) {
+void LogSimtBoundaryFusionFallback(const af::AscNodePtr &unemittable, const af::AscNodePtr &expanding_brc,
+                                   const af::AscNodePtr &indirect_load, const af::AscNodePtr &post_reduce) {
   if (unemittable != nullptr) {
     GELOGI(
         "[IndirectLoad] SIMT evaluator chain node[%s] has no scalar emission; fall back to boundary fusion "
         "(gather-only SIMT), post_reduce[%s], node[%s].",
         unemittable->GetNamePtr(), post_reduce == nullptr ? "none" : post_reduce->GetNamePtr(),
+        indirect_load->GetNamePtr());
+    return;
+  }
+  if (expanding_brc != nullptr) {
+    GELOGI(
+        "[IndirectLoad] SIMT evaluator chain Broadcast[%s] expands domain beyond IndirectLoad output; fall back to "
+        "boundary fusion (gather-only SIMT), post_reduce[%s], node[%s].",
+        expanding_brc->GetNamePtr(), post_reduce == nullptr ? "none" : post_reduce->GetNamePtr(),
         indirect_load->GetNamePtr());
     return;
   }
@@ -680,11 +692,13 @@ af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodeP
     return af::SUCCESS;
   }
   const auto unemittable = FindUnemittableSimtEvaluatorNode(graph, evaluator_chain);
+  const auto expanding_brc =
+      unemittable == nullptr ? FindDomainExpandingBroadcast(graph, indirect_load, evaluator_chain) : nullptr;
   // post Reduce 尾链由普通向量代码发射，只能读 UB 中的值。输出重定向会把尾链改读到归约
   // 输入链的 UB 目标时，标量求值器无法经唯一的 UB 目标同时给出 value 与归约输入，同样
   // 降级边界化。
   const bool value_consumed_by_tail = analysis.post_reduce != nullptr && IsTailRedirectedFromValue(indirect_load);
-  if (unemittable == nullptr && !value_consumed_by_tail) {
+  if (unemittable == nullptr && expanding_brc == nullptr && !value_consumed_by_tail) {
     return af::SUCCESS;
   }
   const size_t output_rank = indirect_load->outputs()[0]->attr.axis.size();
@@ -700,7 +714,7 @@ af::Status TrySimtBoundaryFusionFallback(af::AscGraph &graph, const af::AscNodeP
     return af::SUCCESS;
   }
   boundary_fusion = true;
-  LogSimtBoundaryFusionFallback(unemittable, indirect_load, analysis.post_reduce);
+  LogSimtBoundaryFusionFallback(unemittable, expanding_brc, indirect_load, analysis.post_reduce);
   if (analysis.post_reduce != nullptr) {
     // Reduce 之前的 producer 链不再由求值器折叠：首个访问到的 Store 直连 IL 时，
     // 从该 Store 回溯的闭包不含这条链，需并入待擦除集合，否则它保留 SIMT 角色而无人发射。
@@ -822,7 +836,7 @@ af::Status ApplyGraphPass(af::AscGraph &graph, const af::AscNodePtr &indirect_lo
 // - L3（UB 归并）：其余情形——各路 value 写 UB 局部目标，归并链向量代码执行。
 // 防漂移：此处仅做门控与角色标注；side load 寻址分类与输出链 tensor id 由 codegen 在
 // codegen 期图上用同一分类函数重建（节点名跨图副本稳定，视图/张量 id 会漂移）。
-// 寄存器压力模型常数与档位映射已上移至 indirect_load_utils.h（kSimtFusedRegister* /
+// 寄存器压力模型常数与档位映射已上移至 indirect_load/indirect_load_simt_resource_model.h（kSimtFusedRegister* /
 // SimtFusedRegisterDemand / SimtFusedThreadTier，位宽感知——调度期门控与 codegen 漂移
 // 防护共用；取值依据与推导见设计文档「寄存器压力模型」）。
 

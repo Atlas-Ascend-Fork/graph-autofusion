@@ -13,7 +13,8 @@
 #include "ascendc_ir.h"
 #include "ascir_ops.h"
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "task_generator/indirect_load/indirect_load_graph_utils.h"
 #include "task_generator/indirect_load/indirect_load_view_layout.h"
 

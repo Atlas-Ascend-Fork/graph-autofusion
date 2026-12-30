@@ -19,15 +19,7 @@ static_assert(sizeof(MatMulEmuBf16x9TilingData) <= sizeof(MatMulV3TilingDataCopy
               "BF16x9 tiling must fit the existing CV native payload storage");
 #endif
 #include "mat_mul_v3_common.h"
-#include "arch35/mat_mul_asw_block.h"
-#include "arch35/mat_mul_asw_kernel.h"
-#include "arch35/mat_mul_stream_k_block.h"
-#include "arch35/mat_mul_stream_k_kernel.h"
 #include "arch35/mat_mul_v3_full_load_kernel_helper.h"
-#include "arch35/mat_mul_full_load.h"
-#include "arch35/mm_extension_interface/mm_copy_cube_out.h"
-#include "arch35/mm_extension_interface/mm_custom_mm_policy.h"
-#include "arch35/mat_mul_fixpipe_opti.h"
 #include "arch35/block_scheduler_aswt.h"
 #include "arch35/block_scheduler_streamk.h"
 #include "arch35/mat_mul_streamk_basic_cmct.h"

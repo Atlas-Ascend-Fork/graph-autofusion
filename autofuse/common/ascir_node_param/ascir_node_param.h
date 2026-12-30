@@ -19,7 +19,10 @@
 #include <vector>
 
 #include "codegen_api_param/codegen_api_param.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_metadata.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_result.h"
 
 namespace ascir_param {
@@ -239,9 +242,20 @@ using IndirectLoadNodeParamsPtr = std::shared_ptr<IndirectLoadNodeParams>;
 IndirectLoadNodeParamsPtr GetIndirectLoadNodeParams(const af::AscNodePtr &node);
 af::Status ResetIndirectLoadNodeParams(const af::AscNodePtr &node);
 
-using AnySpecificParams = std::variant<std::monostate, ReduceNodeParams, VectorFuncNodeParams, CastNodeParams,
-                                       BroadcastNodeParams, CompareNodeParams, WhereNodeParams,
-                                       UnaryBitWidthChangeNodeParams, TransposeNodeParams, ArgmaxNodeParams>;
+struct GatherNodeParams {
+  int64_t tmp_buffer_id{-1};
+  int64_t axis{-1};
+  bool negative_index_support{false};
+  ge::Expression inner_stride;
+  std::vector<ge::Expression> params_shape;
+  std::vector<ge::Expression> indices_shape;
+  std::vector<ge::Expression> offset_strides;
+};
+
+using AnySpecificParams =
+    std::variant<std::monostate, ReduceNodeParams, VectorFuncNodeParams, CastNodeParams, BroadcastNodeParams,
+                 CompareNodeParams, WhereNodeParams, UnaryBitWidthChangeNodeParams, TransposeNodeParams,
+                 ArgmaxNodeParams, GatherNodeParams>;
 
 struct AscirNodeParams {
   // 扩展属性载荷版本，用于后续兼容。

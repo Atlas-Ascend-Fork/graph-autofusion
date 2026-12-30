@@ -12,6 +12,7 @@
 #define AUTOFUSE_OPTIMIZE_TASK_GENERATOR_INDIRECT_LOAD_INDIRECT_LOAD_SCORE_GENERATOR_H
 
 #include "task_generator/indirect_load/indirect_load_types.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace optimize {
 namespace indirect_load_detail {

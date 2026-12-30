@@ -23,7 +23,7 @@
 #include "platform_context.h"
 #include "platformv2.h"
 #include "un_alignment_strategy.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 using namespace std;
 using namespace ascir;

@@ -30,7 +30,11 @@
 #include "common/platform_context.h"
 #include "common/codegen_api_param/codegen_api_param.h"
 #include "common/ascir_node_param/ascir_node_param.h"
-#include "common/indirect_load_utils.h"
+#include "indirect_load/indirect_load_lowering_metadata.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "autofuse_config/auto_fuse_config.h"
 #include "att/base/arch_param.h"
 
@@ -245,7 +249,8 @@ const char *GetSimtSemanticRole(const indirect_load::SimtAddressPolicy policy) {
 }
 
 std::string BuildSimtSemanticFeature(const indirect_load::SimtAddressPolicy policy, const bool use_uint32_offset,
-                                     const bool boundary_fusion, const bool negative_index_support) {
+                                     const bool boundary_fusion, const bool negative_index_support,
+                                     const bool need_check_bound) {
   std::string feature = std::string(semantic::kSimtPrefix) + GetSimtSemanticRole(policy) + semantic::kOffsetPrefix +
                         (use_uint32_offset ? "32" : "64");
   // 边界化形态（SIMT 仅做 gather，输出链交普通 VF）与全链折叠形态 API 集不同，必须能在
@@ -259,6 +264,10 @@ std::string BuildSimtSemanticFeature(const indirect_load::SimtAddressPolicy poli
   if (negative_index_support) {
     feature += "/";
     feature += semantic::kNegIndex;
+  }
+  if (need_check_bound) {
+    feature += "/";
+    feature += semantic::kBoundsCheck;
   }
   return feature;
 }
@@ -305,6 +314,9 @@ std::string GetIndirectLoadSemanticName(const af::AscNodePtr &node) {
   // 的 /NegIndex 分量一致）；fused primary 按任一成员开启计入（HasIndirectLoadNegativeSupport）。
   if (ascgen_utils::indirect_load::HasIndirectLoadNegativeSupport(node)) {
     AppendSemanticPart(features, semantic::kNegIndex);
+  }
+  if (ascgen_utils::indirect_load::HasIndirectLoadNeedCheckBound(node)) {
+    AppendSemanticPart(features, semantic::kBoundsCheck);
   }
   return MakeTemplateSemanticName(semantic::kIndirectLoad, strategy, role, features);
 }

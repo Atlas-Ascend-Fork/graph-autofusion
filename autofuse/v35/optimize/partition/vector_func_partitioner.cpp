@@ -15,7 +15,7 @@
 #include "graph/utils/graph_utils.h"
 #include "common/checker.h"
 #include "common_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_utils.h"
 #include "common/util/mem_utils.h"
 #include "graph/symbolizer/symbolic_utils.h"

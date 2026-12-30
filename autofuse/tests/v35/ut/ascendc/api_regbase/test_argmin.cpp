@@ -286,6 +286,45 @@ TEST(TestApiArgmin, PackedInt64RaKeepsEarliestGlobalIndexAcrossRowsAndTail) {
   }
 }
 
+template <typename T>
+void RunAlignedRaPartialTailSuite() {
+  // 行跨距 32B 对齐且列数非整向量倍数：整向量前缀走 ArgReduceRaFullImpl，尾组走 ArgReduceRaImpl 掩码路径。
+  const std::array<uint32_t, 4> shapes[] = {{72, 65, 64, 0}, {96, 7, 7, 0}, {136, 33, 0, 0}, {200, 129, 97, 0}};
+  for (const auto &shape : shapes) {
+    for (const auto pattern : {MinPattern::kFinite, MinPattern::kTie, MinPattern::kNaN, MinPattern::kLimits}) {
+      SCOPED_TRACE(shape[0]);
+      SCOPED_TRACE(shape[1]);
+      SCOPED_TRACE(static_cast<int>(pattern));
+      // ArgMinExtend 不带 indexBase；带 value 的接口经 indexBase 验证全局索引偏移。
+      MinSingleCase<T> index_only(shape[0], shape[1], shape[2], shape[3], 0U);
+      ASSERT_NO_FATAL_FAILURE((index_only.template Fill<true>(pattern)));
+      index_only.template Execute<true, false>(shape[2], shape[3]);
+      ASSERT_NO_FATAL_FAILURE((index_only.template Verify<true, false>()));
+      MinSingleCase<T> with_value(shape[0], shape[1], shape[2], shape[3], 37U);
+      ASSERT_NO_FATAL_FAILURE((with_value.template Fill<true>(pattern)));
+      with_value.template Execute<true, true>(shape[2], shape[3]);
+      ASSERT_NO_FATAL_FAILURE((with_value.template Verify<true, true>()));
+    }
+  }
+}
+
+TEST(TestApiArgmin, AlignedRaPartialTailSplitsFullPrefixAndTailGroup) {
+  RunAlignedRaPartialTailSuite<float>();
+  RunAlignedRaPartialTailSuite<int32_t>();
+  // int64 值每向量 32 lane，列宽按 4/8/16 元素对齐覆盖尾组大小。
+  for (const uint32_t columns : {36U, 40U, 100U}) {
+    SCOPED_TRACE(columns);
+    MinSingleCase<int64_t> index_only(columns, 65U, 64U, 0U, 0U);
+    ASSERT_NO_FATAL_FAILURE((index_only.Fill<true>(MinPattern::kLimits)));
+    index_only.Execute<true, false>(64U, 0U);
+    ASSERT_NO_FATAL_FAILURE((index_only.Verify<true, false>()));
+    MinSingleCase<int64_t> with_value(columns, 65U, 64U, 0U, 37U);
+    ASSERT_NO_FATAL_FAILURE((with_value.Fill<true>(MinPattern::kLimits)));
+    with_value.Execute<true, true>(64U, 0U);
+    ASSERT_NO_FATAL_FAILURE((with_value.Verify<true, true>()));
+  }
+}
+
 TEST(TestApiArgmin, PackedInt64RaColumnWidthsPreserveExactValuesAndGuardedIndexOnlyOutputs) {
   for (const uint32_t columns : {1U, 2U, 4U, 8U, 16U}) {
     for (const uint32_t rows : {1U, 7U, 8U, 9U, 65U, 1040U}) {

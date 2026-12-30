@@ -81,8 +81,8 @@ __simt_callee__ __aicore__ inline void RandSeedOffsetDenseScalarCompute(const in
     const uint32_t uniformWord = (element % 2U) * 2U;
     const float uniform = RandUniform(results[uniformWord]);
     const float clamped_uniform = uniform < RAND_NORMAL_MIN_UNIFORM ? RAND_NORMAL_MIN_UNIFORM : uniform;
-    const float uniform_x = AscendC::Simt::Sqrt(-2.0F * AscendC::Simt::Log(clamped_uniform));
-    const float uniform_y = AscendC::Simt::Cos(RAND_TWO_PI * RandUniform(results[uniformWord + 1U]));
+    const float uniform_x = sqrtf(-2.0F * logf(clamped_uniform));
+    const float uniform_y = cosf(RAND_TWO_PI * RandUniform(results[uniformWord + 1U]));
     dst[index] = RandConvertFloat<T>(uniform_x * uniform_y);
   } else {
     dst[index] = RandConvertUniformWord<T>(results[element % 4U]);
@@ -119,9 +119,8 @@ template <typename T>
 __aicore__ inline void RandSeedOffsetDenseRowFallback(const AscendC::LocalTensor<T> &dst, const int64_t seed,
                                                       const AscendC::LocalTensor<int32_t> &offset,
                                                       const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandSeedOffsetDenseRowSimtFallback<T>>(AscendC::Simt::Dim3(RAND_THREAD_NUM),
-                                                                (__ubuf__ T *)dst.GetPhyAddr(),
-                                                                (__ubuf__ int32_t *)offset.GetPhyAddr(), seed, size);
+  asc_vf_call<RandSeedOffsetDenseRowSimtFallback<T>>(dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
+                                                     (__ubuf__ int32_t *)offset.GetPhyAddr(), seed, size);
 }
 
 template <typename T>
@@ -184,8 +183,8 @@ __aicore__ inline void RandSeedOffsetImpl(const AscendC::LocalTensor<T> &dst, co
       const uint32_t vectorCount = (size / kOneRepeatSize) * kOneRepeatSize;
       asc_vf_call<RandSeedOffsetVectorCompute<T>>(dstUb, offsetUb, seedScalar, size);
       if (vectorCount < size) {
-        AscendC::Simt::VF_CALL<RandSeedOffsetSimtTailCompute<T>>(AscendC::Simt::Dim3(RAND_THREAD_NUM), dstUb, offsetUb,
-                                                                 seedScalar, vectorCount, size);
+        asc_vf_call<RandSeedOffsetSimtTailCompute<T>>(dim3(RAND_THREAD_NUM), dstUb, offsetUb, seedScalar, vectorCount,
+                                                      size);
       }
       return;
     }
@@ -205,16 +204,15 @@ __aicore__ inline void RandSeedOffsetImpl(const AscendC::LocalTensor<T> &dst, co
       asc_vf_call<RandSeedOffsetVectorWordCompute>(wordUb, offsetUb, seedScalar, vectorCount);
       RandDenseUniformB16Cast<T>(dstUb, wordUb, vectorCount);
       if (vectorCount < size) {
-        AscendC::Simt::VF_CALL<RandSeedOffsetSimtTailCompute<T>>(AscendC::Simt::Dim3(RAND_THREAD_NUM), dstUb, offsetUb,
-                                                                 seedScalar, vectorCount, size);
+        asc_vf_call<RandSeedOffsetSimtTailCompute<T>>(dim3(RAND_THREAD_NUM), dstUb, offsetUb, seedScalar, vectorCount,
+                                                      size);
       }
       return;
     }
   }
-  AscendC::Simt::VF_CALL<RandSeedOffsetSimtCompute<T, kSeedIsScalar, kIsRandn>>(
-      AscendC::Simt::Dim3(RAND_THREAD_NUM), dstUb,
-      kSeedIsScalar ? (__ubuf__ int64_t *)nullptr : (__ubuf__ int64_t *)seed.GetPhyAddr(), offsetUb, seedScalar,
-      static_cast<int64_t>(size));
+  asc_vf_call<RandSeedOffsetSimtCompute<T, kSeedIsScalar, kIsRandn>>(
+      dim3(RAND_THREAD_NUM), dstUb, kSeedIsScalar ? (__ubuf__ int64_t *)nullptr : (__ubuf__ int64_t *)seed.GetPhyAddr(),
+      offsetUb, seedScalar, static_cast<int64_t>(size));
 }
 
 template <typename T, bool kIsRandn>
@@ -230,8 +228,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(RAND_THREAD_NUM) inline void RandFixedSimtCo
     } else if constexpr (kIsRandn) {
       const float uniform = RandUniform(results[0]);
       const float clamped_uniform = uniform < RAND_NORMAL_MIN_UNIFORM ? RAND_NORMAL_MIN_UNIFORM : uniform;
-      const float uniform_x = AscendC::Simt::Sqrt(-2.0F * AscendC::Simt::Log(clamped_uniform));
-      const float uniform_y = AscendC::Simt::Cos(RAND_TWO_PI * RandUniform(results[1]));
+      const float uniform_x = sqrtf(-2.0F * logf(clamped_uniform));
+      const float uniform_y = cosf(RAND_TWO_PI * RandUniform(results[1]));
       dst[i] = RandConvertFloat<T>(uniform_x * uniform_y);
     } else {
       dst[i] = RandConvertUniform<T>(RandUniform(results[0]));
@@ -255,8 +253,8 @@ inline __aicore__ void Rand(const AscendC::LocalTensor<T> &dst, const uint32_t s
     AscendC::PhiloxCounter philoxCounter = {0, 0, 0, 0};
     AscendC::PhiloxRandom<10>(dst, philoxKey, philoxCounter, size);
   } else if constexpr (std::is_same_v<T, half> || std::is_same_v<T, bfloat16_t>) {
-    AscendC::Simt::VF_CALL<RandFixedSimtCompute<T, false>>(AscendC::Simt::Dim3(RAND_THREAD_NUM),
-                                                           (__ubuf__ T *)dst.GetPhyAddr(), static_cast<int64_t>(size));
+    asc_vf_call<RandFixedSimtCompute<T, false>>(dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
+                                                static_cast<int64_t>(size));
   } else {
     AscendC::PhiloxKey philoxKey = {0, 0};
     AscendC::PhiloxCounter philoxCounter = {0, 0, 0, 0};
@@ -272,8 +270,8 @@ inline __aicore__ void Rand(const AscendC::LocalTensor<T> &dst, const uint32_t s
 template <typename T>
 inline __aicore__ void Randn(const AscendC::LocalTensor<T> &dst, const uint32_t size) {
   if constexpr (!std::is_same_v<T, uint32_t> && !std::is_same_v<T, int32_t>) {
-    AscendC::Simt::VF_CALL<RandFixedSimtCompute<T, true>>(AscendC::Simt::Dim3(RAND_THREAD_NUM),
-                                                          (__ubuf__ T *)dst.GetPhyAddr(), static_cast<int64_t>(size));
+    asc_vf_call<RandFixedSimtCompute<T, true>>(dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(),
+                                               static_cast<int64_t>(size));
     return;
   }
   Rand(dst, size);
@@ -315,8 +313,8 @@ __aicore__ inline void RandSeedOffsetDense(const AscendC::LocalTensor<T> &dst, c
   const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
   if (elementBase % 4U != 0U) {
     // Misaligned starts cannot reuse the official counter-aligned path without breaking vector store alignment.
-    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, false>>(
-        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    asc_vf_call<RandSeedOffsetDenseSimtCompute<T, false>>(dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed,
+                                                          elementBase, size);
     return;
   }
   // PhiloxRandom caps count at uint16_t; split longer tiles into counter-aligned segments so the stream stays
@@ -375,8 +373,8 @@ __aicore__ inline void RandSeedOffsetDense(const AscendC::LocalTensor<T> &dst, c
   // offset holds the absolute element index of the tile start; one counter feeds four uniforms.
   const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
   if (elementBase % 4U != 0U) {
-    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, false>>(
-        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    asc_vf_call<RandSeedOffsetDenseSimtCompute<T, false>>(dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed,
+                                                          elementBase, size);
     return;
   }
   AscendC::LocalTensor<uint32_t> wordTensor = tmpBuf.template ReinterpretCast<uint32_t>();
@@ -409,8 +407,8 @@ __aicore__ inline void RandnSeedOffsetDense(const AscendC::LocalTensor<T> &dst, 
   // offset holds the absolute element index of the tile start; one counter feeds two normals.
   const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
   if (elementBase % 2U != 0U) {
-    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, true>>(
-        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    asc_vf_call<RandSeedOffsetDenseSimtCompute<T, true>>(dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed,
+                                                         elementBase, size);
     return;
   }
   // One counter feeds two normals; segment on RAND_PHILOX_SEGMENT_SIZE (a multiple of 2) so each segment keeps
@@ -438,8 +436,8 @@ __aicore__ inline void RandnSeedOffsetDense(const AscendC::LocalTensor<T> &dst, 
   // offset holds the absolute element index of the tile start; one counter feeds two normals.
   const uint32_t elementBase = static_cast<uint32_t>(offset.GetValue(0));
   if (elementBase % 2U != 0U) {
-    AscendC::Simt::VF_CALL<RandSeedOffsetDenseSimtCompute<T, true>>(
-        AscendC::Simt::Dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed, elementBase, size);
+    asc_vf_call<RandSeedOffsetDenseSimtCompute<T, true>>(dim3(RAND_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), seed,
+                                                         elementBase, size);
     return;
   }
   auto floatTensor = tmpBuf.template ReinterpretCast<float>();

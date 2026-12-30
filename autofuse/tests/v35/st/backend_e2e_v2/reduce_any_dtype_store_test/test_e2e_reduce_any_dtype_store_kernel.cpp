@@ -24,21 +24,53 @@ extern "C" __global__ __aicore__ void KERNEL_NAME(GM_ADDR x, GM_ADDR y, GM_ADDR 
 
 class E2EBackendReduceAnyDtypeStoreCode : public testing::Test {};
 
+#ifndef REDUCE_TEST_ROWS
+#define REDUCE_TEST_ROWS 2
+#endif
+#ifndef REDUCE_TEST_COLS
+#define REDUCE_TEST_COLS 16
+#endif
+#ifndef REDUCE_TEST_RAW_VALUES
+#define REDUCE_TEST_RAW_VALUES 0
+#endif
+
+static void InitReduceAnyInput(ELEMENT_TYPE *input, int rows, int cols) {
+  if (rows <= 0 || cols <= 0) {
+    return;
+  }
+  for (int row = 0; row < rows; ++row) {
+    for (int col = 0; col < cols; ++col) {
+      const int i = row * cols + col;
+      if constexpr (REDUCE_TEST_RAW_VALUES) {
+        if (row == 0 || col == 0) {
+          input[i] = static_cast<ELEMENT_TYPE>(0);
+        } else if (col == 1) {
+          input[i] = static_cast<ELEMENT_TYPE>(2);
+        } else if (col == cols - 1) {
+          input[i] = static_cast<ELEMENT_TYPE>(255);
+        } else {
+          input[i] = static_cast<ELEMENT_TYPE>(1);
+        }
+      } else {
+        input[i] = static_cast<ELEMENT_TYPE>((row == 0 || col == 0) ? 0 : 1);
+      }
+    }
+  }
+}
+
 TEST_F(E2EBackendReduceAnyDtypeStoreCode, CalculateCorrect) {
 #ifdef REDUCE_ANY_FULL_PARALLEL
   constexpr int kRows = 48;
 #else
-  constexpr int kRows = 2;
+  constexpr int kRows = REDUCE_TEST_ROWS;
 #endif
-  constexpr int kCols = 16;
+  constexpr int kCols = REDUCE_TEST_COLS;
   constexpr int kInputSize = kRows * kCols;
   uint32_t block_dim = 48;
   AutofuseTilingData tiling_data;
   auto *input = static_cast<ELEMENT_TYPE *>(AscendC::GmAlloc(kInputSize * sizeof(ELEMENT_TYPE)));
   auto *output = static_cast<ELEMENT_TYPE *>(AscendC::GmAlloc(kRows * sizeof(ELEMENT_TYPE)));
-  for (int i = 0; i < kInputSize; i++) {
-    input[i] = static_cast<ELEMENT_TYPE>((i / kCols) == 0 ? 0 : ((i % kCols) == 0 ? 0 : 1));
-  }
+  InitReduceAnyInput(input, kRows, kCols);
   for (int i = 0; i < kRows; i++) {
     output[i] = static_cast<ELEMENT_TYPE>(1);
   }

@@ -17,7 +17,9 @@
 #include "common/checker.h"
 #include "common_utils.h"
 #include "graph/types_af.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_result.h"
 
 namespace ascir {

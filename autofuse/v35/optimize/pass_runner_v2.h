@@ -26,6 +26,7 @@
 #include "optimize/graph_pass/xor_sum_decompose_pass.h"
 #include "v35/optimize/graph_pass/continues_broadcast_optimization.h"
 #include "v35/optimize/graph_pass/same_source_broadcast_cse_pass.h"
+#include "optimize/graph_pass/cyclic_external_lift_pass.h"
 #include "v35/optimize/graph_pass/gather_to_load.h"
 #include "v35/optimize/graph_pass/split_concat_optimization_pass.h"
 #include "v35/optimize/graph_pass/fold_rand_offset_arange_pass.h"
@@ -42,6 +43,7 @@ class PassRunnerV2 final : public BasePassRunner {
     this->RegisterPass<SameSourceBroadcastCsePass>();
     this->RegisterPass<DuplicateElewiseCsePass>();
     this->RegisterPass<RedundantBroadcastEliminatePass>();
+    this->RegisterPass<CyclicExternalLiftPass>();
     this->RegisterPass<BroadcastBackwardPass>();
     this->RegisterPass<ScalarBroadcastOptimizationPass>();
     this->RegisterPass<MaskedFillInputReorderPass>();

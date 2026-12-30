@@ -21,13 +21,13 @@
 #include <vector>
 
 #include "ascir_ops.h"
+#include "ascir_ops_utils.h"
 #include "codegen.h"
 #include "common/platform_context.h"
 #include "fusion/autofuse_attrs.h"
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "graph/utils/graph_utils.h"
 #include "graph/utils/op_desc_utils.h"
-#include "indirect_load_utils.h"
 #include "optimize.h"
 #include "platform_context.h"
 

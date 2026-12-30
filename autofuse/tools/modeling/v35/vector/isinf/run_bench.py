@@ -241,8 +241,11 @@ def parse_case_profiling(case_dir):
                     ratio = parse_ratio(row["aiv_vec_ratio"])
                 except (ValueError, TypeError):
                     continue
-                if block_num <= 0 or total_cycles <= 0:
+                if total_cycles <= 0:
                     continue
+                if block_num <= 0:
+                    # Default to a single block when msprof reports no valid Block Num
+                    block_num = 1.0
                 values.append(total_cycles / block_num * ratio)
     return values
 

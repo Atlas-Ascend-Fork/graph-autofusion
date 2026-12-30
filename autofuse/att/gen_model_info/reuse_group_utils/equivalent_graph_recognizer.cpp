@@ -10,6 +10,7 @@
 #include "equivalent_graph_recognizer.h"
 #include "base/att_const_values.h"
 #include "common_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "l2_cache_hint_manager.h"
 #include "graph/ascendc_ir/utils/asc_tensor_utils.h"
 #include "graph_metadef/common/ge_common/util.h"
@@ -447,6 +448,15 @@ bool EquivalentGraphRecognizer::AreGraphNodesEquivalent(const std::vector<af::As
     const auto &graph2_node = graph2_nodes[i];
     GE_ASSERT_NOTNULL(graph1_node);
     GE_ASSERT_NOTNULL(graph2_node);
+    // 融合组的语义名只标识是否包含检查；复用时还必须逐成员匹配，不能错用其它成员的处理逻辑。
+    if (graph1_node->GetType() == ascgen_utils::template_semantic::kIndirectLoad &&
+        graph2_node->GetType() == ascgen_utils::template_semantic::kIndirectLoad &&
+        (ascgen_utils::indirect_load::GetNeedCheckBound(graph1_node) !=
+             ascgen_utils::indirect_load::GetNeedCheckBound(graph2_node) ||
+         ascgen_utils::indirect_load::GetNegativeIndexSupport(graph1_node) !=
+             ascgen_utils::indirect_load::GetNegativeIndexSupport(graph2_node))) {
+      return false;
+    }
     if (!IsInputNodeSame(graph1_node, graph2_node)) {
       return false;
     }

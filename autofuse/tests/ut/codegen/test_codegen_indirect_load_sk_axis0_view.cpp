@@ -32,7 +32,6 @@
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "graph/utils/graph_utils.h"
 #include "graph/utils/op_desc_utils.h"
-#include "indirect_load_utils.h"
 #include "optimize.h"
 #include "platform_context.h"
 

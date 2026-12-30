@@ -193,8 +193,8 @@ __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const AscendC
                                const AscendC::LocalTensor<int32_t> &counter, const AscendC::LocalTensor<T> &low,
                                const AscendC::LocalTensor<T> &high, const AscendC::LocalTensor<uint8_t> &tmp_buf,
                                const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, false, false, false>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
+  asc_vf_call<RandIntSimtCompute<T, false, false, false>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)low.GetPhyAddr(),
       (__ubuf__ int64_t *)high.GetPhyAddr(), 0, 0, 0, size);
 }
@@ -203,8 +203,8 @@ template <typename T>
 __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const AscendC::LocalTensor<T> &seed,
                                const AscendC::LocalTensor<int32_t> &counter, const T &low, const T &high,
                                const AscendC::LocalTensor<uint8_t> &tmp_buf, const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, false, true, true>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
+  asc_vf_call<RandIntSimtCompute<T, false, true, true>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)nullptr, (__ubuf__ int64_t *)nullptr, 0,
       static_cast<int64_t>(low), static_cast<int64_t>(high), size);
 }
@@ -213,8 +213,8 @@ template <typename T>
 __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const AscendC::LocalTensor<T> &seed,
                                const AscendC::LocalTensor<int32_t> &counter, const AscendC::LocalTensor<T> &low,
                                const T &high, const AscendC::LocalTensor<uint8_t> &tmp_buf, const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, false, false, true>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
+  asc_vf_call<RandIntSimtCompute<T, false, false, true>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)low.GetPhyAddr(), (__ubuf__ int64_t *)nullptr, 0, 0,
       static_cast<int64_t>(high), size);
 }
@@ -224,8 +224,8 @@ __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const AscendC
                                const AscendC::LocalTensor<int32_t> &counter, const T &low,
                                const AscendC::LocalTensor<T> &high, const AscendC::LocalTensor<uint8_t> &tmp_buf,
                                const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, false, true, false>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
+  asc_vf_call<RandIntSimtCompute<T, false, true, false>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)seed.GetPhyAddr(),
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)nullptr, (__ubuf__ int64_t *)high.GetPhyAddr(), 0,
       static_cast<int64_t>(low), 0, size);
 }
@@ -235,8 +235,8 @@ __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const T &seed
                                const AscendC::LocalTensor<int32_t> &counter, const AscendC::LocalTensor<T> &low,
                                const AscendC::LocalTensor<T> &high, const AscendC::LocalTensor<uint8_t> &tmp_buf,
                                const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, true, false, false>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
+  asc_vf_call<RandIntSimtCompute<T, true, false, false>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)low.GetPhyAddr(),
       (__ubuf__ int64_t *)high.GetPhyAddr(), static_cast<int64_t>(seed), 0, 0, size);
 }
@@ -245,8 +245,8 @@ template <typename T>
 __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const T &seed,
                                const AscendC::LocalTensor<int32_t> &counter, const T &low, const T &high,
                                const AscendC::LocalTensor<uint8_t> &tmp_buf, const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, true, true, true>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
+  asc_vf_call<RandIntSimtCompute<T, true, true, true>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)nullptr, (__ubuf__ int64_t *)nullptr,
       static_cast<int64_t>(seed), static_cast<int64_t>(low), static_cast<int64_t>(high), size);
 }
@@ -255,8 +255,8 @@ template <typename T>
 __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const T &seed,
                                const AscendC::LocalTensor<int32_t> &counter, const AscendC::LocalTensor<T> &low,
                                const T &high, const AscendC::LocalTensor<uint8_t> &tmp_buf, const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, true, false, true>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
+  asc_vf_call<RandIntSimtCompute<T, true, false, true>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)low.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
       static_cast<int64_t>(seed), 0, static_cast<int64_t>(high), size);
 }
@@ -266,8 +266,8 @@ __aicore__ inline void RandInt(const AscendC::LocalTensor<T> &dst, const T &seed
                                const AscendC::LocalTensor<int32_t> &counter, const T &low,
                                const AscendC::LocalTensor<T> &high, const AscendC::LocalTensor<uint8_t> &tmp_buf,
                                const uint32_t size) {
-  AscendC::Simt::VF_CALL<RandIntSimtCompute<T, true, true, false>>(
-      AscendC::Simt::Dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
+  asc_vf_call<RandIntSimtCompute<T, true, true, false>>(
+      dim3(RANDINT_THREAD_NUM), (__ubuf__ T *)dst.GetPhyAddr(), (__ubuf__ int64_t *)nullptr,
       (__ubuf__ int32_t *)counter.GetPhyAddr(), (__ubuf__ int64_t *)nullptr, (__ubuf__ int64_t *)high.GetPhyAddr(),
       static_cast<int64_t>(seed), static_cast<int64_t>(low), 0, size);
 }

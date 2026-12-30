@@ -23,7 +23,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(TAN_THREAD_NUM) inline void TanSimtCompute(_
 template <typename T>
 __aicore__ inline void TanExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                  const LocalTensor<uint8_t> &tmp_buf, const uint32_t calc_cnt) {
-  AscendC::Simt::VF_CALL<TanSimtCompute<T>>(AscendC::Simt::Dim3(TAN_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
-                                            (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
+  asc_vf_call<TanSimtCompute<T>>(dim3(TAN_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(), (__ubuf__ T *)dst.GetPhyAddr(),
+                                 calc_cnt);
 }
 #endif  // __ASCENDC_API_REGBASE_TAN_H__

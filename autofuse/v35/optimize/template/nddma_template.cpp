@@ -18,7 +18,9 @@
 #include "un_alignment_strategy.h"
 #include "tensor_layout_utils.h"
 #include "autoschedule/alignment_handler.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "common_utils.h"
 #include "platform/common/base_alignment_strategy.h"
 

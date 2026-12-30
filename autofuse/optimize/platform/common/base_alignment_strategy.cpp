@@ -12,7 +12,7 @@
 #include "common_utils.h"
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "graph/symbolizer/symbolic_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "platform/platform_factory.h"
 #include "graph/ascendc_ir/ascir_registry.h"
 

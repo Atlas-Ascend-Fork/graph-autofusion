@@ -17,12 +17,14 @@
 // #include "ascir.h"
 #include "ascir_ops_utils.h"
 #include "common_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
 #include "ascir_register.h"
 #include "codegen_api_param/codegen_api_param.h"
 #include "graph/types_af.h"
 #include "graph/tensor_af.h"
 #include "graph_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 using namespace af::ops;
 using namespace af::ascir_op;
@@ -246,6 +248,46 @@ TEST_F(CommonUtilsTest, TemplateSemanticNameMarksNegativeIndexAndClears) {
   EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SK");
   indirect_load.ir_attr.SetNegative_index_support(true);
   EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SK/NegIndex");
+}
+
+TEST_F(CommonUtilsTest, BoundsCheckKeepsLegacyNegativeIndexIdentitySeparate) {
+  using Policy = indirect_load::SimtAddressPolicy;
+  const auto checked = BuildSimtSemanticFeature(Policy::kStrided, true, true, true, true);
+  EXPECT_EQ(checked, "SIMT/Strided/Offset32/GatherOnly/NegIndex/BoundsCheck");
+  EXPECT_EQ(NormalizeTemplateSemanticName("IndirectLoad/" + checked),
+            "IndirectLoad/SIMT@Strided#Offset32|GatherOnly|NegIndex|BoundsCheck");
+  af::AscGraph graph("bounds_check");
+  af::ascir_op::IndirectLoad load("load");
+  const auto node = graph.AddNode(load);
+  ASSERT_NE(node, nullptr);
+  ASSERT_EQ(ascir::SetTemplateId(node, ascir::TemplateId::kIndirectLoadSK), af::SUCCESS);
+  load.ir_attr.SetNegative_index_support(true);
+  EXPECT_FALSE(indirect_load::GetNeedCheckBound(nullptr));
+  EXPECT_FALSE(indirect_load::GetNeedCheckBound(node));
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SK/NegIndex");
+  load.ir_attr.SetNeed_check_bound(true);
+  EXPECT_TRUE(indirect_load::GetNeedCheckBound(node));
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SK/NegIndex/BoundsCheck");
+  load.ir_attr.SetNeed_check_bound(false);
+  EXPECT_EQ(GetTemplateSemanticName(graph), "IndirectLoad/SK/NegIndex");
+}
+
+TEST_F(CommonUtilsTest, BoundsCheckOnSecondaryMemberAffectsFusedPrimaryOnlyAsAggregate) {
+  af::AscGraph graph("fused_bounds_check");
+  af::ascir_op::IndirectLoad primary("primary");
+  af::ascir_op::IndirectLoad member("member");
+  const auto node = graph.AddNode(primary);
+  ASSERT_NE(node, nullptr);
+  ASSERT_NE(graph.AddNode(member), nullptr);
+  ASSERT_EQ(indirect_load::SetSimtFusedPrimary(node, {"primary", "member"}), af::SUCCESS);
+  EXPECT_FALSE(indirect_load::HasIndirectLoadNeedCheckBound(node));
+  member.ir_attr.SetNegative_index_support(true);
+  member.ir_attr.SetNeed_check_bound(true);
+  EXPECT_FALSE(indirect_load::GetNeedCheckBound(node));
+  EXPECT_TRUE(indirect_load::HasIndirectLoadNeedCheckBound(node));
+  member.ir_attr.SetNeed_check_bound(false);
+  EXPECT_FALSE(indirect_load::HasIndirectLoadNeedCheckBound(node));
+  EXPECT_TRUE(indirect_load::HasIndirectLoadNegativeSupport(node));
 }
 
 TEST_F(CommonUtilsTest, TemplateSemanticNameNormalizesAtMetadataBoundary) {

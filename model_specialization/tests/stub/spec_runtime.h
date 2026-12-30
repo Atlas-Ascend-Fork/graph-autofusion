@@ -20,30 +20,15 @@
 #include "acl/acl.h"
 #include "acl/acl_rt_compile.h"
 
-#undef ACL_SUCCESS
-#undef ACL_ERROR_INVALID_PARAM
+#ifndef ACL_ERROR_BAD_ALLOC
+#define ACL_ERROR_BAD_ALLOC 200000
+#endif
 
-static const int ACL_ERROR_BAD_ALLOC = 200000;
-static const int ACL_ERROR_INTERNAL_ERROR = 500000;
-static const int ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY = 107039;
-
-static const int ACL_ERROR_FEATURE_UNSUPPORTED = 200006;
+#ifndef ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY
+#define ACL_ERROR_RT_INSUFFICIENT_INPUT_ARRAY 107039
+#endif
 
 extern "C" {
-typedef struct aclrtcKernelSpecRequest {
-  const char *resourceId;
-  const char *kernelEntry;
-  uint64_t argsCount;
-  const void *const *argsAddr;
-  const uint64_t *argsBytes;
-  const char *const *options;
-  uint64_t optionCount;
-  const char *const *skOptions;
-  uint64_t skOptionCount;
-  uint8_t reserved[256];
-} aclrtcKernelSpecRequest;
-
-aclError aclrtcKernelSpecialization(const aclrtcKernelSpecRequest *request, const char *outputPath);
 aclError aclrtBinaryLoadFromFile(const char *path, aclrtBinaryLoadOptions *options, aclrtBinHandle *binary);
 aclError aclrtFunctionGetParamCount(const void *function, size_t *count);
 aclError aclrtFunctionGetParamInfo(const void *function, size_t index, size_t *offset, size_t *size);

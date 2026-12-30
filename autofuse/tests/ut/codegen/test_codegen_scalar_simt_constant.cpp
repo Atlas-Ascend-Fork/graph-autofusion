@@ -13,7 +13,7 @@
 #include "ascendc_ir.h"
 #include "ascir_ops.h"
 #include "codegen_kernel.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 using namespace ge;
 using namespace af::ascir_op;

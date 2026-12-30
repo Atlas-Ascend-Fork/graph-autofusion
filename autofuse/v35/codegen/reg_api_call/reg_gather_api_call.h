@@ -33,6 +33,9 @@ class GatherRegApiCall : public ApiCall {
 
  private:
   Status GetGatherCase(const Tensor &x1, std::string &result) const;
+  // Passes the shape, axis and buffer arguments of the call to the performance model.
+  Status RecordGatherNodeParams(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis, const Tensor &x1,
+                                const Tensor &x2, const Tensor &y, int64_t tmp_buf_id) const;
   af::ComputeType compute_type;
   int64_t axis = 0;
   bool negative_index_support = false;

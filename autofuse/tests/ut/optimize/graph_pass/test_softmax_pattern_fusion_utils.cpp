@@ -15,7 +15,6 @@
 
 #include "ascir_ops.h"
 #include "graph/utils/graph_utils.h"
-#include "indirect_load_utils.h"
 #include "optimize/graph_pass/softmax_pattern_fusion_utils.h"
 
 namespace {

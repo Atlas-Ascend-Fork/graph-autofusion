@@ -25,8 +25,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ERFINV_THREAD_NUM) inline void ErfinvSimtCom
 template <typename T>
 __aicore__ inline void ErfinvExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src, const uint32_t calCount) {
   static_assert(AscendC::SupportType<T, float>(), "ErfinvExtend only supports float on current device!");
-  AscendC::Simt::VF_CALL<ErfinvSimtCompute<T>>(AscendC::Simt::Dim3(ERFINV_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
-                                               (__ubuf__ T *)dst.GetPhyAddr(), calCount);
+  asc_vf_call<ErfinvSimtCompute<T>>(dim3(ERFINV_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
+                                    (__ubuf__ T *)dst.GetPhyAddr(), calCount);
 }
 
 // MLIR bridge 现有映射固定 apiName 为 `Erfinv`，保留同名转发以兼容 MLIR 路径；legacy codegen 使用 ErfinvExtend。

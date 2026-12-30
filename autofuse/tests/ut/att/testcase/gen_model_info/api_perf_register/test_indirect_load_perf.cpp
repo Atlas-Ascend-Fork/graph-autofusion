@@ -22,6 +22,10 @@
 #include "reuse_group_utils/reuse_group_utils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace att {
 namespace {

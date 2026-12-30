@@ -15,6 +15,7 @@
 
 #include "ascendc_ir.h"
 #include "ascir_ops.h"
+#include "ascir_node_param/ascir_node_param.h"
 #include "ascir_ops_utils.h"
 #include "codegen_kernel.h"
 #include "graph/ascendc_ir/utils/asc_tensor_utils.h"
@@ -1474,9 +1475,10 @@ std::vector<af::AxisId> CreateGraphGatherWithComputeType_Failed(
   return current_axis;
 }
 
+// The params and indices inputs, a gather over them, the store and the output of the graph.
+// Returns the id of the indices axis.
 template <af::DataType T>
-std::vector<af::AxisId> CreateGraphAttrAxisIsLastAxisAndParamHasOnlyOneAxis(af::AscGraph &graph, codegen::Tiler &tiler,
-                                                                            int gather_axis = 0) {
+static af::AxisId AddGatherGraphNodes(af::AscGraph &graph, int gather_axis) {
   auto s0 = graph.CreateSizeVar("s0");
   auto s1 = graph.CreateSizeVar("s1");
 
@@ -1522,7 +1524,12 @@ std::vector<af::AxisId> CreateGraphAttrAxisIsLastAxisAndParamHasOnlyOneAxis(af::
   graph.AddNode(y_);
   y_.x = store_.y;
   y_.y.dtype = T;
+  return z1.id;
+}
 
+// API type of every node. Both inputs and the output are buffers, gather loads and store writes.
+template <af::DataType T>
+static void SetGatherNodeApiTypes(af::AscGraph &graph) {
   auto x1 = graph.FindNode("x1");
   x1->attr.api.compute_type = af::ComputeType::kComputeInvalid;
   x1->attr.api.type = af::ApiType::kAPITypeBuffer;
@@ -1549,13 +1556,23 @@ std::vector<af::AxisId> CreateGraphAttrAxisIsLastAxisAndParamHasOnlyOneAxis(af::
   y->attr.api.compute_type = af::ComputeType::kComputeInvalid;
   y->attr.api.type = af::ApiType::kAPITypeBuffer;
   y->attr.api.unit = af::ComputeUnit::kUnitNone;
+}
 
+// Parts of the indices axis after it is split into a tile and a block part.
+struct GatherSplitAxes {
+  af::AxisId tile;
+  af::AxisId block;
+  af::AxisId block_inner;
+};
+
+// Splits the indices axis and applies the split and the resulting order to the compute nodes.
+static GatherSplitAxes SplitGatherIndicesAxis(af::AscGraph &graph, codegen::Tiler &tiler, af::AxisId indices_axis) {
   // Scheduler
   auto axes = graph.GetAllAxis();
   auto z0_id = axes[0]->id;
   auto z1_id = axes[1]->id;
 
-  auto [z1T, z1t] = graph.TileSplit(z1.id);
+  auto [z1T, z1t] = graph.TileSplit(indices_axis);
   auto [z1TB, z1Tb] = graph.BlockSplit(z1T->id);
 
   for (auto node : graph.GetAllNodes()) {
@@ -1571,42 +1588,43 @@ std::vector<af::AxisId> CreateGraphAttrAxisIsLastAxisAndParamHasOnlyOneAxis(af::
   for (auto axis : graph.GetAllAxis()) {
     tiler.AddAxis(*axis);
   }
-
+  return {z1T->id, z1TB->id, z1Tb->id};
+}
+// The inner part of the block axis is the vectorized axis of gather and of store.
+template <af::DataType T>
+static void SetGatherVectorizedAxes(af::AscGraph &graph, af::AxisId block_inner) {
   auto size = af::GetSizeByDataType(T);
   vector<af::Expression> vectorized_strides{One};
-
-  // Vectorized/Loop axis
-  gather->attr.sched.loop_axis = z1Tb->id;
-  gather->outputs[0].attr.vectorized_axis = {z1Tb->id};
+  const auto gather = graph.FindNode("gather");
+  const auto store = graph.FindNode("store");
+  gather->attr.sched.loop_axis = block_inner;
+  gather->outputs[0].attr.vectorized_axis = {block_inner};
   gather->outputs[0].attr.vectorized_strides = vectorized_strides;
 
-  store->attr.sched.loop_axis = z1Tb->id;
-  store->outputs[0].attr.vectorized_axis = {z1Tb->id};
+  store->attr.sched.loop_axis = block_inner;
+  store->outputs[0].attr.vectorized_axis = {block_inner};
   store->outputs[0].attr.vectorized_strides = vectorized_strides;
+}
 
-  // Que/Buf alloc
-  x1->outputs[0].attr.mem.tensor_id = 0;
-  x1->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeGlobal;
-  x1->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareGM;
-  x1->outputs[0].attr.mem.position = af::Position::kPositionGM;
-  x1->outputs[0].attr.buf.id = af::kIdNone;
-  x1->outputs[0].attr.que.id = af::kIdNone;
-  x1->outputs[0].attr.mem.reuse_id = af::kIdNone;
-  x1->outputs[0].attr.opt.ref_tensor = af::kIdNone;
-  x1->outputs[0].attr.opt.merge_scope = af::kIdNone;
+// Places the output of a node in global memory as a buffer that is neither queued nor reused.
+template <typename NodePtr>
+static void SetNodeOutputInGlobalMemory(const NodePtr &node, int64_t tensor_id) {
+  node->outputs[0].attr.mem.tensor_id = tensor_id;
+  node->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareGM;
+  node->outputs[0].attr.mem.position = af::Position::kPositionGM;
+  node->outputs[0].attr.buf.id = af::kIdNone;
+  node->outputs[0].attr.que.id = af::kIdNone;
+  node->outputs[0].attr.mem.reuse_id = af::kIdNone;
+  node->outputs[0].attr.opt.ref_tensor = af::kIdNone;
+  node->outputs[0].attr.opt.merge_scope = af::kIdNone;
+}
 
-  x2->outputs[0].attr.mem.tensor_id = 1;
-  x2->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeGlobal;
-  x2->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareGM;
-  x2->outputs[0].attr.mem.position = af::Position::kPositionGM;
-  x2->outputs[0].attr.buf.id = af::kIdNone;
-  x2->outputs[0].attr.que.id = af::kIdNone;
-  x2->outputs[0].attr.mem.reuse_id = af::kIdNone;
-  x2->outputs[0].attr.opt.ref_tensor = af::kIdNone;
-  x2->outputs[0].attr.opt.merge_scope = af::kIdNone;
-
+// Global memory for both inputs and for the stored result, and a queue in UB for the gathered values.
+static void SetGatherMemory(af::AscGraph &graph) {
+  SetNodeOutputInGlobalMemory(graph.FindNode("x1"), 0);
+  SetNodeOutputInGlobalMemory(graph.FindNode("x2"), 1);
+  const auto gather = graph.FindNode("gather");
   gather->outputs[0].attr.mem.tensor_id = 2;
-  gather->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
   gather->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareUB;
   gather->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
   gather->outputs[0].attr.buf.id = af::kIdNone;
@@ -1616,19 +1634,19 @@ std::vector<af::AxisId> CreateGraphAttrAxisIsLastAxisAndParamHasOnlyOneAxis(af::
   gather->outputs[0].attr.que.buf_num = 2;
   gather->outputs[0].attr.opt.ref_tensor = af::kIdNone;
   gather->outputs[0].attr.opt.merge_scope = af::kIdNone;
+  SetNodeOutputInGlobalMemory(graph.FindNode("store"), 4);
+}
 
-  store->outputs[0].attr.mem.tensor_id = 4;
-  store->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeGlobal;
-  store->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareGM;
-  store->outputs[0].attr.mem.position = af::Position::kPositionGM;
-  store->outputs[0].attr.buf.id = af::kIdNone;
-  store->outputs[0].attr.que.id = af::kIdNone;
-  store->outputs[0].attr.mem.reuse_id = af::kIdNone;
-  store->outputs[0].attr.opt.ref_tensor = af::kIdNone;
-  store->outputs[0].attr.opt.merge_scope = af::kIdNone;
-
-  std::vector<af::AxisId> current_axis = {z1TB->id, z1Tb->id};
-  return current_axis;
+template <af::DataType T>
+static std::vector<af::AxisId> CreateGraphAttrAxisIsLastAxisAndParamHasOnlyOneAxis(af::AscGraph &graph,
+                                                                                   codegen::Tiler &tiler,
+                                                                                   int gather_axis = 0) {
+  const auto indices_axis = AddGatherGraphNodes<T>(graph, gather_axis);
+  SetGatherNodeApiTypes<T>(graph);
+  const auto axes = SplitGatherIndicesAxis(graph, tiler, indices_axis);
+  SetGatherVectorizedAxes<T>(graph, axes.block_inner);
+  SetGatherMemory(graph);
+  return {axes.block, axes.block_inner};
 }
 
 TEST(CodegenKernel, LoadGatherRegApiCall_ShouldReturnSuccess_WhenParamHasOnlyOneAxis) {
@@ -1659,6 +1677,40 @@ TEST(CodegenKernel, LoadGatherRegApiCall_ShouldReturnSuccess_WhenParamHasOnlyOne
   std::string result;
   auto status = call.Generate(tpipe, current_axis, result);
   EXPECT_EQ(status, af::SUCCESS);
+}
+
+TEST(CodegenKernel, LoadGatherRegApiCall_RecordsCompactTileForAtt) {
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  af::AscGraph graph("test");
+  auto current_axis = CreateGraphAttrAxisIsLastAxisAndParamHasOnlyOneAxis<af::DT_FLOAT>(graph, tiler, 0);
+  auto node = graph.FindNode("gather");
+  node->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  node->attr.tmp_buffers = {{{af::Symbol(16384), -1}, af::MemAttr(), 0}};
+  node->inputs[1].attr.dtype = af::DT_INT32;
+  auto &out = node->outputs[0].attr;
+  out.vectorized_axis = {out.axis.back()};
+  std::string position = "VECIN";
+  tpipe.ques.try_emplace(out.que.id, out.que.id, out.mem.position, position);
+  ASSERT_EQ(tpipe.AddTensor(node->inputs[0]), af::SUCCESS);
+  ASSERT_EQ(tpipe.AddTensor(node->inputs[1]), af::SUCCESS);
+  ASSERT_EQ(tpipe.AddTensor(node->outputs[0]), af::SUCCESS);
+  codegen::ApiTensor x1, x2;
+  x1.id = node->inputs[0].attr.mem.tensor_id;
+  x2.id = node->inputs[1].attr.mem.tensor_id;
+  codegen::GatherRegApiCall call("GatherExtend");
+  ASSERT_EQ(call.Init(node), af::SUCCESS);
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+  std::string result;
+  ASSERT_EQ(call.Generate(tpipe, current_axis, result), af::SUCCESS);
+  const auto params = ascir_param::GetAscirNodeParams(node);
+  ASSERT_NE(params, nullptr);
+  const auto *gather = ascir_param::GetSpecificParams<ascir_param::GatherNodeParams>(*params);
+  ASSERT_NE(gather, nullptr);
+  EXPECT_EQ(gather->tmp_buffer_id, 0);
+  EXPECT_EQ(gather->axis, 0);
+  EXPECT_EQ(gather->params_shape.size(), 1U);
 }
 
 TEST(CodegenKernel, LoadGatherRegApiCall_WhenAttrAxisIsNotLastAxisAndOneVecAxis) {
@@ -1977,6 +2029,12 @@ TEST(CodegenKernel, LoadGatherRegApiCall_WhenValueDtypeIsInt64) {
   auto status = call.Generate(tpipe, current_axis, result);
   EXPECT_EQ(status, af::SUCCESS);
   EXPECT_NE(result.find("GatherExtend<int64_t, int64_t"), std::string::npos);
+  const auto params = ascir_param::GetAscirNodeParams(node);
+  ASSERT_NE(params, nullptr);
+  const auto *gather = ascir_param::GetSpecificParams<ascir_param::GatherNodeParams>(*params);
+  ASSERT_NE(gather, nullptr);
+  EXPECT_EQ(gather->tmp_buffer_id, 0);
+  EXPECT_TRUE(gather->inner_stride.IsValid());
   const auto api_param = CodegenApiParam::GetNodeApiParam(node);
   ASSERT_NE(api_param, nullptr);
   EXPECT_EQ(api_param->semantic_feature, "Adaptive");

@@ -142,7 +142,7 @@ TEST(CodegenKernel, TestErfCppFloatSimtExprPropagatesNaN) {
   auto node = BuildUnarySimtGraph(graph, DT_FLOAT, DT_FLOAT, 0);
   af::ascir::ErfAscIrCodegenImplV2 codegen;
   EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
-  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "(v_0 != v_0) ? v_0 : (AscendC::Simt::Erf(static_cast<float>(v_0)))");
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "(v_0 != v_0) ? v_0 : (erff(static_cast<float>(v_0)))");
 }
 
 // torch.erfc（950 系列 C 接口版）：与 erf 对称，调用 erfcf。
@@ -160,7 +160,7 @@ TEST(CodegenKernel, TestErfcCppFloatSimtExprPropagatesNaN) {
   auto node = BuildUnarySimtGraph(graph, DT_FLOAT, DT_FLOAT, 1);
   af::ascir::ErfcAscIrCodegenImplV2 codegen;
   EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
-  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "(v_0 != v_0) ? v_0 : (AscendC::Simt::Erfc(static_cast<float>(v_0)))");
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "(v_0 != v_0) ? v_0 : (erfcf(static_cast<float>(v_0)))");
 }
 
 // 基类统一守卫覆盖全族：Rsqrt 为同族代表（1/Sqrt 的纯算术形态本不吞 NaN，守卫语义
@@ -170,7 +170,7 @@ TEST(CodegenKernel, TestRsqrtFloatSimtExprPropagatesNaN) {
   auto node = BuildUnarySimtGraph(graph, DT_FLOAT, DT_FLOAT, 2);
   af::ascir::RsqrtAscIrCodegenImplV2 codegen;
   EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
-  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "(v_0 != v_0) ? v_0 : (AscendC::Simt::Rsqrt(static_cast<float>(v_0)))");
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "(v_0 != v_0) ? v_0 : (rsqrtf(static_cast<float>(v_0)))");
 }
 
 // [C 数学库接口批量切换] 0491 erf_erfc 链上游算子的 CFunc 变体断言（Rsqrt 代表，
@@ -190,7 +190,7 @@ TEST(CodegenKernel, TestIsnanFloatSimtExprKeepsPredicateSemantics) {
   auto node = BuildUnarySimtGraph(graph, DT_FLOAT, DT_UINT8, 3);
   af::ascir::IsnanAscIrCodegenImplV2 codegen;
   EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
-  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "AscendC::Simt::IsNan(static_cast<float>(v_0))");
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "isnan(static_cast<float>(v_0))");
 }
 
 // torch.relu（950 系列 C 接口版）：ReluCFuncAscIrCodegenImplV2（按 SoC 注册分流至 3510）
@@ -221,7 +221,7 @@ TEST(CodegenKernel, TestReluCFuncIntSimtExprKeepsParentExpr) {
   auto node = BuildUnarySimtGraph(graph, DT_INT32, DT_INT32, 4);
   af::ascir::ReluCFuncAscIrCodegenImplV2 codegen;
   EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
-  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "AscendC::Simt::Max(v_0, static_cast<decltype(v_0)>(0))");
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "static_cast<decltype(v_0)>(max(static_cast<long long>(v_0), 0LL))");
 }
 
 // torch.relu（非 950 平台 C++ 接口版）：ReluAscIrCodegenImplV2（注册于 5102/9201/9202）
@@ -231,5 +231,6 @@ TEST(CodegenKernel, TestReluCppFloatSimtExprUnchanged) {
   auto node = BuildUnarySimtGraph(graph, DT_FLOAT, DT_FLOAT, 4);
   af::ascir::ReluAscIrCodegenImplV2 codegen;
   EXPECT_TRUE(codegen.IsSimtScalarSupported(*node));
-  EXPECT_EQ(GenSimtScalarExpr(codegen, *node), "AscendC::Simt::Max(v_0, static_cast<decltype(v_0)>(0))");
+  EXPECT_EQ(GenSimtScalarExpr(codegen, *node),
+            "(v_0 != v_0) ? v_0 : static_cast<decltype(v_0)>(fmaxf(static_cast<float>(v_0), 0.0f))");
 }

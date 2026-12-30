@@ -34,7 +34,8 @@
 #include "platform_context.h"
 #include "platform/v1/platformv1.h"
 #include "ascgraph_info_complete.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_result.h"
 #include "task_generator/indirect_load_schedule_case_generator.h"
 
@@ -4426,6 +4427,108 @@ TEST_F(AutoSchedulerUT, Autoschedule_remove_broadcast_add_non_vectorized_axis) {
   auto reduce_missing_axis = graph.FindNode("reduce_missing_axis");
   ASSERT_NE(reduce_missing_axis, nullptr);
   EXPECT_EQ(reduce_missing_axis->GetInDataAnchor(0)->GetPeerOutAnchor()->GetOwnerNode()->GetName(), "load0");
+}
+
+static void Construct_ExpandingBroadcastAfterIndirectLoad(af::AscGraph &graph) {
+  const auto c128 = graph.CreateSizeVar(128);
+  const auto c4 = graph.CreateSizeVar(4);
+  const auto c8 = graph.CreateSizeVar(8);
+  const auto c512 = graph.CreateSizeVar(512);
+  const auto z0 = graph.CreateAxis("a0", c128);
+  const auto z1 = graph.CreateAxis("a1", c4);
+  const auto z2 = graph.CreateAxis("a2", c8);
+  const auto outer = graph.CreateAxis("outer", c512);
+  af::ascir_op::Data d0("d0", graph);
+  d0.ir_attr.SetIndex(0);
+  d0.y.dtype = ge::DT_INT64;
+  af::ascir_op::Data d1("d1", graph);
+  d1.ir_attr.SetIndex(1);
+  d1.y.dtype = ge::DT_BOOL;
+  af::ascir_op::IndirectLoad il("il");
+  graph.AddNode(il);
+  il.x1 = d1.y;
+  il.x2 = d0.y;
+  il.attr.api.compute_type = af::ComputeType::kComputeGather;
+  il.y.dtype = ge::DT_BOOL;
+  *il.y.axis = {z0.id, z1.id, z2.id};
+  *il.y.repeats = {c128, One, c8};
+  *il.y.strides = {c8, Zero, One};
+  *il.y.vectorized_axis = {z2.id};
+  af::ascir_op::Broadcast brc0("brc0");
+  graph.AddNode(brc0);
+  brc0.x = il.y;
+  brc0.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  brc0.y.dtype = ge::DT_BOOL;
+  *brc0.y.axis = {outer.id, z2.id};
+  *brc0.y.repeats = {c512, c8};
+  *brc0.y.strides = {c8, One};
+  *brc0.y.vectorized_axis = {z2.id};
+  af::ascir_op::Store st0("st0");
+  graph.AddNode(st0);
+  st0.x = brc0.y;
+  st0.attr.api.compute_type = af::ComputeType::kComputeStore;
+  st0.y.dtype = ge::DT_BOOL;
+}
+
+TEST_F(AutoSchedulerUT, Autoschedule_keep_expanding_broadcast_after_indirect_load) {
+  af::AscGraph graph("KeepExpandingBroadcastAfterIndirectLoad");
+  Construct_ExpandingBroadcastAfterIndirectLoad(graph);
+  EXPECT_EQ(Scheduler::RemoveRedundantBroadcastNode(graph), af::SUCCESS);
+  auto brc0 = graph.FindNode("brc0");
+  ASSERT_NE(brc0, nullptr);
+  auto st0 = graph.FindNode("st0");
+  ASSERT_NE(st0, nullptr);
+  EXPECT_EQ(st0->GetInDataAnchor(0)->GetPeerOutAnchor()->GetOwnerNode()->GetName(), "brc0");
+}
+
+static void Construct_NonExpandingBroadcastAfterIndirectLoad(af::AscGraph &graph) {
+  const auto c128 = graph.CreateSizeVar(128);
+  const auto c4 = graph.CreateSizeVar(4);
+  const auto c8 = graph.CreateSizeVar(8);
+  const auto c32 = graph.CreateSizeVar(32);
+  const auto z0 = graph.CreateAxis("a0", c128);
+  const auto z1 = graph.CreateAxis("a1", c4);
+  const auto z2 = graph.CreateAxis("a2", c8);
+  af::ascir_op::Data d0("d0", graph);
+  d0.ir_attr.SetIndex(0);
+  d0.y.dtype = ge::DT_INT64;
+  af::ascir_op::Data d1("d1", graph);
+  d1.ir_attr.SetIndex(1);
+  d1.y.dtype = ge::DT_BOOL;
+  af::ascir_op::IndirectLoad il("il");
+  graph.AddNode(il);
+  il.x1 = d1.y;
+  il.x2 = d0.y;
+  il.attr.api.compute_type = af::ComputeType::kComputeGather;
+  il.y.dtype = ge::DT_BOOL;
+  *il.y.axis = {z0.id, z1.id, z2.id};
+  *il.y.repeats = {c128, c4, c8};
+  *il.y.strides = {c32, c8, One};
+  *il.y.vectorized_axis = {z2.id};
+  af::ascir_op::Broadcast brc0("brc0");
+  graph.AddNode(brc0);
+  brc0.x = il.y;
+  brc0.attr.api.compute_type = af::ComputeType::kComputeBroadcast;
+  brc0.y.dtype = ge::DT_BOOL;
+  *brc0.y.axis = {z0.id, z1.id, z2.id};
+  *brc0.y.repeats = {c128, c4, c8};
+  *brc0.y.strides = {c32, c8, One};
+  *brc0.y.vectorized_axis = {z2.id};
+  af::ascir_op::Store st0("st0");
+  graph.AddNode(st0);
+  st0.x = brc0.y;
+  st0.attr.api.compute_type = af::ComputeType::kComputeStore;
+  st0.y.dtype = ge::DT_BOOL;
+}
+
+TEST_F(AutoSchedulerUT, Autoschedule_remove_non_expanding_broadcast_after_indirect_load) {
+  af::AscGraph graph("RemoveNonExpandingBroadcastAfterIndirectLoad");
+  Construct_NonExpandingBroadcastAfterIndirectLoad(graph);
+  EXPECT_EQ(Scheduler::RemoveRedundantBroadcastNode(graph), af::SUCCESS);
+  EXPECT_EQ(graph.FindNode("brc0"), nullptr);
+  auto st0 = graph.FindNode("st0");
+  ASSERT_NE(st0, nullptr);
+  EXPECT_EQ(st0->GetInDataAnchor(0)->GetPeerOutAnchor()->GetOwnerNode()->GetName(), "il");
 }
 
 TEST_F(AutoSchedulerUT, Autoschedule_scheduler_gather_3axis) {

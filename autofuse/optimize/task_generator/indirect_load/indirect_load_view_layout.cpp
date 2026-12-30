@@ -25,6 +25,10 @@
 #include "ascgraph_info_complete.h"
 #include "schedule_result.h"
 #include "utils/axis_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_layout.h"
+#include "indirect_load/indirect_load_simd_metadata.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 
 namespace optimize {
 namespace indirect_load_detail {
@@ -1307,14 +1311,19 @@ static bool JoinsOuterTensorMergeCheck(const af::AscNodePtr &node) {
 static std::set<af::AxisId> FindBroadcastProjectionAxes(const af::AscNodePtr &indirect_load,
                                                         const std::vector<af::AscNodePtr> &merge_check_nodes,
                                                         const std::vector<af::AxisId> &prefix_axes) {
+  (void)indirect_load;
   const std::set<af::AxisId> prefix_set(prefix_axes.begin(), prefix_axes.end());
   std::set<af::AxisId> dense_axes;
-  const auto &out_attr = indirect_load->outputs()[0]->attr;
-  if (out_attr.axis.size() == out_attr.repeats.size()) {
-    for (size_t i = 0UL; i < out_attr.axis.size(); ++i) {
-      if (prefix_set.count(out_attr.axis[i]) != 0UL &&
-          af::SymbolicUtils::StaticCheckEq(out_attr.repeats[i], af::sym::kSymbolOne) != af::TriBool::kTrue) {
-        dense_axes.emplace(out_attr.axis[i]);
+  for (const auto &node : merge_check_nodes) {
+    for (const auto &output : node->outputs()) {
+      if (output == nullptr || output->attr.axis.size() != output->attr.repeats.size()) {
+        continue;
+      }
+      for (size_t i = 0UL; i < output->attr.axis.size(); ++i) {
+        if (prefix_set.count(output->attr.axis[i]) != 0UL &&
+            af::SymbolicUtils::StaticCheckEq(output->attr.repeats[i], af::sym::kSymbolOne) != af::TriBool::kTrue) {
+          dense_axes.emplace(output->attr.axis[i]);
+        }
       }
     }
   }
@@ -1558,6 +1567,44 @@ af::AscNodePtr FindUnemittableSimtEvaluatorNode(const af::AscGraph &graph, const
       continue;
     }
     if (!CanEmitSimtScalar(node)) {
+      return node;
+    }
+  }
+  return nullptr;
+}
+
+static bool IsBroadcastExpandingBeyondView(const af::AscTensorAttr &brc_out, const af::AscTensorAttr &base_out) {
+  if (brc_out.axis.size() != brc_out.repeats.size() || base_out.axis.size() != base_out.repeats.size()) {
+    return false;
+  }
+  for (size_t i = 0UL; i < brc_out.axis.size(); ++i) {
+    if (af::SymbolicUtils::StaticCheckEq(brc_out.repeats[i], af::ops::One) == af::TriBool::kTrue) {
+      continue;
+    }
+    const auto it = std::find(base_out.axis.begin(), base_out.axis.end(), brc_out.axis[i]);
+    if (it == base_out.axis.end()) {
+      return true;
+    }
+    const size_t base_idx = static_cast<size_t>(std::distance(base_out.axis.begin(), it));
+    if (af::SymbolicUtils::StaticCheckEq(brc_out.repeats[i], base_out.repeats[base_idx]) != af::TriBool::kTrue) {
+      return true;
+    }
+  }
+  return false;
+}
+
+af::AscNodePtr FindDomainExpandingBroadcast(const af::AscGraph &graph, const af::AscNodePtr &indirect_load,
+                                            const NodeSet &evaluator_nodes) {
+  if (indirect_load == nullptr || indirect_load->outputs().empty() || indirect_load->outputs()[0] == nullptr) {
+    return nullptr;
+  }
+  const auto &il_out = indirect_load->outputs()[0]->attr;
+  for (const af::AscNodePtr &node : graph.GetAllNodes()) {
+    if (evaluator_nodes.count(node.get()) == 0UL || !af::ops::IsOps<af::ascir_op::Broadcast>(node) ||
+        node->outputs().empty() || node->outputs()[0] == nullptr) {
+      continue;
+    }
+    if (IsBroadcastExpandingBeyondView(node->outputs()[0]->attr, il_out)) {
       return node;
     }
   }

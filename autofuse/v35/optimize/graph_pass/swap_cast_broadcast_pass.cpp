@@ -68,7 +68,7 @@ bool IsLoadCastBroadcastPattern(const af::AscNodePtr &cast_node, const af::AscNo
 }
 
 // 广播结果被IndirectLoad消费时不允许交换: 间接加载模板按load->cast->brc的链形状
-// 识别index语义(SIMD/SIMT快速路径的地址计算协议, 见indirect_load_utils), 交换index
+// 识别index语义(SIMD/SIMT快速路径的地址计算协议, 见 indirect_load/indirect_load_simt_metadata.h), 交换index
 // 广播链会破坏其地址计算, 导致取数错误。
 bool HasIndirectLoadConsumer(const af::AscNodePtr &brc_node) {
   for (const auto &out_node : brc_node->GetOutDataNodes()) {

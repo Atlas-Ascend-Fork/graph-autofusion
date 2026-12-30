@@ -35,6 +35,8 @@ class ConcatFusionCaseGenerator : public FusionCaseGenerator {
   Status Generate(ascir::HintGraph &graph, std::vector<ascir::ImplGraph> &graphs,
                   std::vector<std::string> &score_functions) override;
   ConcatFusionCaseGenerator &SetConvertToStoreMode();
+  // A graph with a gather then relies on its cost model instead of the concat preference scores.
+  ConcatFusionCaseGenerator &SetNoConcatPreferenceForGather();
   [[nodiscard]] bool HasLoadStoreConversion() const override {
     return true;
   }
@@ -96,6 +98,7 @@ class ConcatFusionCaseGenerator : public FusionCaseGenerator {
   bool split_concat_ = false;
   bool has_recompute_ = false;
   bool has_dyn_small_tail_ = false;
+  bool no_concat_preference_for_gather_ = false;
 };
 }  // namespace optimize
 

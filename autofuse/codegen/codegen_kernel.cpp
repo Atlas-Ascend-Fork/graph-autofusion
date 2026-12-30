@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <functional>
+#include <set>
 #include <stack>
 #include "attr_utils.h"
 #include "ascir_ops.h"
@@ -27,7 +28,8 @@
 #include "backend/backend_spec.h"
 #include "graph/symbolizer/symbolic_utils.h"
 #include "ascendc_api_registry.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "optimize/platform/platform_factory.h"
 #include "optimize/schedule_utils.h"
 #include "common/platform_context.h"
@@ -4118,6 +4120,13 @@ __aicore__ inline void CvMaterializeBmmInput(GM_ADDR source, GM_ADDR destination
             if (observe_input_api) {
               RecordBmmInputPackApi(node, register_pack);
             }
+            // Inductor includes individual API headers, not kernel_operator.h. Declare the assertion
+            // before embedding the checked device helpers, without changing unchecked kernels.
+            if (node->GetType() == ascgen_utils::template_semantic::kIndirectLoad &&
+                ascgen_utils::indirect_load::GetNeedCheckBound(node) &&
+                api_header_list.insert("utils/debug/asc_assert.h").second) {
+              ss << "#include \"utils/debug/asc_assert.h\"\n";
+            }
             for (const auto &header_str : impl->IncludeApiHeaderFiles()) {
               if (api_header_list.count(header_str) == 0) {
                 api_header_list.insert(header_str);
@@ -4177,101 +4186,118 @@ std::string Kernel::IncludeAndDefines(const ascir::FusedScheduledResult &fused_s
   return ss.str();
 }
 
+namespace {
+// 核函数模板头：cube 融合核按形态选择模板参数——conv2d 为 tiling/布局参数；Inductor
+// rtLaunch 动态形态只保留图常量转置 A_TRANS/B_TRANS（模式位核内运行时解码），静态形态为
+// 7 参（constexpr 直调）；Inductor legacy 为 11 参（含 TILING_DATA_T 与 FUSION/UB/MIX 模式）；
+// GE 为 7 参。非 cube 融合核无模板头。
+void AppendKernelFuncTemplateHeader(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
+                                    bool is_inductor, bool is_conv2d, bool launch_decouple) {
+  if (!ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
+    return;
+  }
+  if (is_conv2d) {
+    ss << "template<int8_t FmapTiling, int8_t WeightTiling, int8_t L1PingPong, int8_t L0PingPong, int8_t "
+          "OutputOrder, int8_t IterOrder, int8_t GroupType, int8_t EnableSmallChannel, int8_t WeightUbTrans, "
+          "int8_t FmapCopyMode, int8_t InnerBatch, int8_t DisContinuous, int8_t BatchOne, int8_t NoPad, int8_t "
+          "SmallWeight, int8_t SmallKernel> "
+       << std::endl;
+  } else if (!is_inductor) {
+    ss << "template <int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t BATCH_MODEL, int8_t MODEL, int8_t "
+          "FULL_LOAD, int8_t L0C2OUT_MODEL>"
+       << std::endl;
+  } else if (launch_decouple && !IsStaticSchedResult(fused_schedule_result)) {
+    // 动态模式下沉：tiling key 模式位（API/BATCH_MODEL/MODEL/FULL_LOAD/L0C2OUT）退出模板参数，
+    // 核内运行时解码 + 模式链字面量分派（每图 1 实例）；仅保留图常量转置 A_TRANS/B_TRANS。
+    // 静态形态保持 7 参（constexpr 直调）。
+    ss << "template <int8_t A_TRANS, int8_t B_TRANS>" << std::endl;
+  } else if (launch_decouple) {
+    // rtLaunch：mode 三元组与 TILING_DATA_T 退出模板参数（11→7），核内改运行时分支；
+    // tiling 形参统一为非模板 CVAutofuseTilingData。
+    ss << "template <int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t BATCH_MODEL, int8_t MODEL, "
+          "int8_t FULL_LOAD, int8_t L0C2OUT_MODEL>"
+       << std::endl;
+  } else {
+    ss << "template <typename TILING_DATA_T, int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t "
+          "BATCH_MODEL, int8_t MODEL, int8_t "
+          "FULL_LOAD, int8_t L0C2OUT_MODEL, int8_t FUSION_MODE, int8_t UB_MODE, int8_t MIX_MODE>"
+       << std::endl;
+  }
+}
+
+// 函数修饰符：rtLaunch 模板核函数去 __global__ 由分派入口调用，须 always_inline 进入口帧——
+// 入口→非内联大帧模板的两层调用会使 Tensor 路径 AIC 块 SIMT 栈溢出静默死。
+void AppendKernelFuncQualifiers(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
+                                bool is_inductor, bool is_conv2d, bool launch_decouple) {
+  if (!ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
+    ss << "extern \"C\" __global__ __aicore__ ";
+  } else if (launch_decouple && is_inductor && !is_conv2d) {
+    ss << "__aicore__ inline __attribute__((always_inline)) ";
+  } else {
+    ss << "__global__ __aicore__ ";
+  }
+}
+
+// 输入输出形参：ListTensor 形态为 inputs/outputs 描述符；否则按节点逐个声明，标量输入为值参。
+af::Status AppendKernelFuncIoParams(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
+                                    bool use_list_tensor) {
+  if (use_list_tensor) {
+    ss << GM_ADDR("inputs").AsArg() << ", " << GM_ADDR("outputs").AsArg() << ", ";
+    return af::SUCCESS;
+  }
+  for (auto &input : fused_schedule_result.input_nodes) {
+    if (!IsOps<ScalarData>(input)) {
+      ss << GM_ADDR(GenValidName(input->GetName())).AsArg() << ", ";
+      continue;
+    }
+    std::string dtype_name;
+    GE_ASSERT_SUCCESS(Tensor::DtypeName(input->outputs[0].attr.dtype, dtype_name), "data type:%d failed",
+                      static_cast<int32_t>(input->outputs[0].attr.dtype));
+    ss << dtype_name << " " << GenValidName(input->GetName()) << ", ";
+  }
+  for (auto &output : fused_schedule_result.output_nodes) {
+    ss << GM_ADDR(GenValidName(output->GetName())).AsArg() << ", ";
+  }
+  return af::SUCCESS;
+}
+
+// tiling 形参：Inductor cube 融合核 rtLaunch 形态统一为非模板 CVAutofuseTilingData 引用且恒
+// 存在（核内运行时 fusion 分支需读 t；静态 const 场景形参绑定 kConstTilingData）；legacy 形态
+// 为 TILING_DATA_T（静态 const 场景以宏包住，动态 BMM 输入视图另有 cv_input_plan）；Inductor
+// 非 cube 核为 AutofuseTilingData；GE 为 gm_tiling_data 指针。
+af::Status AppendKernelFuncTilingParam(std::stringstream &ss, const ascir::FusedScheduledResult &fused_schedule_result,
+                                       bool is_inductor, bool launch_decouple) {
+  const bool is_static = IsStaticSchedResult(fused_schedule_result);
+  if (!is_inductor) {
+    ss << ", " << GM_ADDR("gm_tiling_data").AsArg();
+  } else if (!ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
+    ss << ", AutofuseTilingData t";
+  } else if (launch_decouple) {
+    ss << ", const CVAutofuseTilingData &t";
+  } else {
+    ss << (is_static ? "\n#ifndef INDUCTOR_CONST_TILING_DATA\n, " : ", ");
+    ss << "TILING_DATA_T t";
+    if (!IsFrontendStaticSchedResult(fused_schedule_result) && FindBmmInputView(fused_schedule_result) != nullptr) {
+      ss << ", CVTilingData cv_input_plan";
+    }
+    if (is_static) {
+      ss << "\n#endif\n";
+    }
+  }
+  return af::SUCCESS;
+}
+}  // namespace
+
 std::string Kernel::KernelFuncDeclare(const std::string &graph_name,
                                       const ascir::FusedScheduledResult &fused_schedule_result, bool use_list_tensor,
                                       bool is_inductor, bool is_conv2d, bool launch_decouple) {
   std::stringstream ss;
-  if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
-    if (is_conv2d) {
-      ss << "template<int8_t FmapTiling, int8_t WeightTiling, int8_t L1PingPong, int8_t L0PingPong, int8_t "
-            "OutputOrder, int8_t IterOrder, int8_t GroupType, int8_t EnableSmallChannel, int8_t WeightUbTrans, "
-            "int8_t FmapCopyMode, int8_t InnerBatch, int8_t DisContinuous, int8_t BatchOne, int8_t NoPad, int8_t "
-            "SmallWeight, int8_t SmallKernel> "
-         << std::endl;
-    } else {
-      if (is_inductor) {
-        // rtLaunch：mode 三元组与 TILING_DATA_T 退出模板参数（11→7），核内改运行时
-        // 分支；tiling 形参统一为非模板 CVAutofuseTilingData。
-        if (launch_decouple) {
-          ss << "template <int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t BATCH_MODEL, int8_t MODEL, "
-                "int8_t FULL_LOAD, int8_t L0C2OUT_MODEL>"
-             << std::endl;
-        } else {
-          ss << "template <typename TILING_DATA_T, int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t "
-                "BATCH_MODEL, int8_t MODEL, int8_t "
-                "FULL_LOAD, int8_t L0C2OUT_MODEL, int8_t FUSION_MODE, int8_t UB_MODE, int8_t MIX_MODE>"
-             << std::endl;
-        }
-      } else {
-        ss << "template <int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t BATCH_MODEL, int8_t MODEL, int8_t "
-              "FULL_LOAD, int8_t L0C2OUT_MODEL>"
-           << std::endl;
-      }
-    }
-    // rtLaunch：模板核函数去 __global__ 由分派入口调用，须 always_inline 进入口帧——
-    // 入口→非内联大帧模板的两层调用会使 Tensor 路径 AIC 块 SIMT 栈溢出静默死。
-    if (launch_decouple && is_inductor && !is_conv2d) {
-      ss << "__aicore__ inline __attribute__((always_inline)) ";
-    } else {
-      const char *flags[] = {"__global__", "__aicore__"};
-      for (auto flag : flags) {
-        ss << flag << " ";
-      }
-    }
-  } else {
-    const char *flags[] = {"extern \"C\"", "__global__", "__aicore__"};
-    for (auto flag : flags) {
-      ss << flag << " ";
-    }
-  }
+  AppendKernelFuncTemplateHeader(ss, fused_schedule_result, is_inductor, is_conv2d, launch_decouple);
+  AppendKernelFuncQualifiers(ss, fused_schedule_result, is_inductor, is_conv2d, launch_decouple);
   ss << "void " << CamelToLowerSneak(graph_name) << "(";
-
-  if (use_list_tensor) {
-    ss << GM_ADDR("inputs").AsArg() << ", " << GM_ADDR("outputs").AsArg() << ", ";
-  } else {
-    for (auto &input : fused_schedule_result.input_nodes) {
-      if (IsOps<ScalarData>(input)) {
-        std::string dtype_name;
-        GE_ASSERT_SUCCESS(Tensor::DtypeName(input->outputs[0].attr.dtype, dtype_name), "data type:%d failed",
-                          static_cast<int32_t>(input->outputs[0].attr.dtype));
-        ss << dtype_name << " " << GenValidName(input->GetName()) << ", ";
-      } else {
-        ss << GM_ADDR(GenValidName(input->GetName())).AsArg() << ", ";
-      }
-    }
-    for (auto &output : fused_schedule_result.output_nodes) {
-      ss << GM_ADDR(GenValidName(output->GetName())).AsArg() << ", ";
-    }
-  }
+  GE_ASSERT_SUCCESS(AppendKernelFuncIoParams(ss, fused_schedule_result, use_list_tensor));
   ss << GM_ADDR("workspace").AsArg();
-  if (is_inductor) {
-    if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result)) {
-      // rtLaunch：tiling 形参统一为非模板 CVAutofuseTilingData 引用且恒存在（核内
-      // 运行时 fusion 分支需读 t；静态 const 场景形参绑定 kConstTilingData）。
-      if (launch_decouple) {
-        ss << ", const CVAutofuseTilingData &t";
-      } else {
-        if (IsStaticSchedResult(fused_schedule_result)) {
-          ss << "\n#ifndef INDUCTOR_CONST_TILING_DATA\n, ";
-        } else {
-          ss << ", ";
-        }
-        ss << "TILING_DATA_T t";
-        if (!IsFrontendStaticSchedResult(fused_schedule_result) && FindBmmInputView(fused_schedule_result) != nullptr) {
-          ss << ", CVTilingData cv_input_plan";
-        }
-        if (IsStaticSchedResult(fused_schedule_result)) {
-          ss << "\n#endif\n";
-        }
-      }
-    } else {
-      ss << ", ";
-      ss << "AutofuseTilingData t";
-    }
-  } else {
-    ss << ", ";
-    ss << GM_ADDR("gm_tiling_data").AsArg();
-  }
+  GE_ASSERT_SUCCESS(AppendKernelFuncTilingParam(ss, fused_schedule_result, is_inductor, launch_decouple));
   ss << ")";
   return ss.str();
 }
@@ -4470,7 +4496,8 @@ Status Kernel::GenMulGroupKernelWithRegTilingKey(const ascir::FusedScheduledResu
                             "Generate kernel by node failed");
           if (IsCVFusionUBGraph(schedule_graphs[k], cv_fusion_type)) {
             GE_CHK_STATUS_RET(
-                kernel.GenerateVecFuncOfCVFusion(ss, vector_no_db_flag, IsConv2DFusedScheduled(fused_schedule_result)),
+                kernel.GenerateVecFuncOfCVFusion(ss, vector_no_db_flag, IsConv2DFusedScheduled(fused_schedule_result),
+                                                 false, false, "", false, config.launch_decouple),
                 "Gen CV fusion Func failed");
           } else {
             std::string tmp;
@@ -4587,35 +4614,464 @@ Status Kernel::GenCommonVectorImpl(const ascir::FusedScheduledResult &fused, con
   return af::SUCCESS;
 }
 
-Status Kernel::GenCubeCommonFuncForScheduleGroup(const ascir::FusedScheduledResult &fused_schedule_result,
-                                                 const size_t graph_id, const size_t common_index,
-                                                 const size_t group_index, const CodegenConfig &config,
-                                                 std::stringstream &ss, std::stringstream &res_ss,
-                                                 const bool use_list_tensor,
-                                                 std::unordered_set<const std::string *> &kernel_file_ptr) {
-  const auto &scheduled = fused_schedule_result.node_idx_to_scheduled_results[graph_id][common_index];
+namespace {
+// 分派入口形参与模板核函数形参同名同序（GE 分派入口同款）：io 形参由节点名生成，
+// 实参直接同名直传，避免 AutofuseLaunch 形态下 input0/output0 索引名 + cast 的中转。
+af::Status GenCvEntryIoParamsAndArgs(const ascir::FusedScheduledResult &fused_schedule_result, std::string &params,
+                                     std::string &args) {
+  std::stringstream params_ss;
+  std::stringstream args_ss;
+  for (auto &input : fused_schedule_result.input_nodes) {
+    const std::string input_name = GenValidName(input->GetName());
+    if (IsOps<ScalarData>(input)) {
+      std::string dtype_name;
+      GE_ASSERT_SUCCESS(Tensor::DtypeName(input->outputs[0].attr.dtype, dtype_name), "data type:%d failed",
+                        static_cast<int32_t>(input->outputs[0].attr.dtype));
+      params_ss << dtype_name << " " << input_name << ", ";
+    } else {
+      params_ss << GM_ADDR(input_name).AsArg() << ", ";
+    }
+    args_ss << input_name << ", ";
+  }
+  for (auto &output : fused_schedule_result.output_nodes) {
+    const std::string output_name = GenValidName(output->GetName());
+    params_ss << GM_ADDR(output_name).AsArg() << ", ";
+    args_ss << output_name << ", ";
+  }
+  params = params_ss.str();
+  args = args_ss.str();
+  return af::SUCCESS;
+}
+
+// cube_tiling_key 位域表：batch（BMM）与 matmul 两种位域布局。
+struct CvBitField {
+  const char *name;
+  int shift;
+  const char *mask;
+};
+
+const std::vector<CvBitField> &GetCvBatchBitFields() {
+  static const std::vector<CvBitField> fields = {
+      {"BATCH_API_LEVEL", 0, "0xF"},     {"BATCH_A_TRANS", 4, "0x3"}, {"BATCH_B_TRANS", 6, "0x3"},
+      {"BATCH_ITER_MODEL", 8, "0xF"},    {"BMODEL", 12, "0xF"},       {"BATCH_FULL_LOAD", 16, "0xF"},
+      {"BATCH_L0C2OUT_MODEL", 20, "0xF"}};
+  return fields;
+}
+
+const std::vector<CvBitField> &GetCvMatmulBitFields() {
+  static const std::vector<CvBitField> fields = {
+      {"API_LEVEL", 0, "0xF"}, {"A_TRANS", 4, "0x3"},    {"B_TRANS", 6, "0x3"},       {"BATCH_MODEL", 8, "0xF"},
+      {"MODEL", 12, "0xF"},    {"FULL_LOAD", 16, "0xF"}, {"L0C2OUT_MODEL", 20, "0xF"}};
+  return fields;
+}
+
+// 分派入口内的 cube_tiling_key 位域解码段：静态 const 场景读 kConstTilingData 保持
+// constexpr（分发折叠），动态场景经（&cv_tiling）成员访问逐字段 load。mode 三元组
+// 退出分发（核内运行时分支自读），本段只产出数值模板实参。
+std::string GenCvEntryTemplateArgsDecoding(bool is_batch, const std::string &const_prefix,
+                                           const std::string &dyn_prefix) {
+  const std::vector<CvBitField> &bit_fields = is_batch ? GetCvBatchBitFields() : GetCvMatmulBitFields();
+  std::stringstream ss;
+  ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
+  ss << "  constexpr int64_t tiling_key = " << const_prefix << ".cube_tiling_key;" << std::endl;
+  for (const auto &field : bit_fields) {
+    ss << "  constexpr int8_t " << field.name << " = static_cast<int8_t>((tiling_key >> " << field.shift << ") & "
+       << field.mask << ");" << std::endl;
+  }
+  ss << "#else" << std::endl;
+  ss << "  int64_t tiling_key = " << dyn_prefix << "->cube_tiling_key;" << std::endl;
+  for (const auto &field : bit_fields) {
+    ss << "  int8_t " << field.name << " = (tiling_key >> " << field.shift << ") & " << field.mask << ";" << std::endl;
+  }
+  ss << "#endif" << std::endl;
+  return ss.str();
+}
+
+struct CvDispatchBranch {
+  int api_level;
+  int model;
+  int full_load;
+  int l0c2out_model;
+  int iter_model;
+  const char *matmul_tiling;
+};
+
+const std::vector<CvDispatchBranch> &GetCvMatmulDispatchBranches() {
+  // api_level=2（Tensor）分支不可缺：缺失时 Tensor key 落兜底 return 静默空跑（输出全 0）。
+  static const std::vector<CvDispatchBranch> branches = {
+      {1, 0, 0, 0, 0, "MatMulV3BasicTilingData"},    {1, 5, 0, 0, 0, "MatMulV3BasicTilingData"},
+      {1, 6, 0, 0, 0, "MatMulV3BasicTilingData"},    {1, 0, 2, 0, 0, "MatMulV3BasicTilingData"},
+      {1, 0, 1, 0, 0, "MatMulV3BasicTilingData"},    {1, 1, 0, 0, 0, "MatMulV3BasicTilingData"},
+      {1, 1, 0, 2, 0, "MatMulV3BasicTilingData"},    {1, 7, 0, 0, 0, "MatMulV3BasicTilingData"},
+      {1, 7, 0, 2, 0, "MatMulV3BasicTilingData"},    {1, 2, 0, 0, 0, "MatMulV3KEqZeroBasicTilingData"},
+      {1, 0, 2, 1, 0, "MatMulV3BasicTilingData"},    {1, 0, 0, 1, 0, "MatMulV3BasicTilingData"},
+      {1, 0, 0, 2, 0, "MatMulV3BasicTilingData"},    {1, 0, 2, 2, 0, "MatMulV3BasicTilingData"},
+      {1, 3, 0, 0, 0, "MatMulToMulBasicTilingData"}, {1, 4, 0, 0, 0, "MatMulFmaTilingData"},
+      {2, 0, 0, 0, 0, "MatMulV3BasicTilingData"},    {2, 5, 0, 0, 0, "MatMulV3BasicTilingData"},
+      {2, 6, 0, 0, 0, "MatMulV3BasicTilingData"},    {2, 0, 2, 0, 0, "MatMulV3BasicTilingData"},
+      {2, 0, 1, 0, 0, "MatMulV3BasicTilingData"},    {2, 1, 0, 0, 0, "MatMulV3BasicTilingData"},
+      {2, 1, 0, 2, 0, "MatMulV3BasicTilingData"},    {2, 7, 0, 0, 0, "MatMulV3BasicTilingData"},
+      {2, 7, 0, 2, 0, "MatMulV3BasicTilingData"},    {2, 0, 2, 1, 0, "MatMulV3BasicTilingData"},
+      {2, 0, 0, 1, 0, "MatMulV3BasicTilingData"},    {2, 0, 0, 2, 0, "MatMulV3BasicTilingData"},
+      {2, 0, 2, 2, 0, "MatMulV3BasicTilingData"}};
+  return branches;
+}
+
+const std::vector<CvDispatchBranch> &GetCvBatchDispatchBranches() {
+  // 同上：api_level=2 分支不可缺。BroadcastBatch（ITER=kBroadcastBatchModel）有原生
+  // Common 实现但无 CV UB epilogue，仅 api_level=2 的 key 可达。
+  static const std::vector<CvDispatchBranch> branches = {{0, 0, 0, 0, 0, "BatchMatMulV3TilingData"},
+                                                         {1, 0, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {1, 0, 1, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {1, 0, 2, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {1, 0, 0, 0, 1, "BatchMatMulV3IterBatchBasicTilingData"},
+                                                         {1, 1, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {1, 1, 0, 2, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {0, 0, 0, 0, 1, "BatchMatMulV3TilingData"},
+                                                         {1, 0, 0, 2, 1, "BatchMatMulV3IterBatchBasicTilingData"},
+                                                         {1, 0, 0, 0, 3, "BatchMatMulV3MergeBatchBasicTilingData"},
+                                                         {1, 0, 0, 0, 2, "BatchMatMulToMulBasicTilingData"},
+                                                         {1, 2, 0, 0, 0, "MatMulV3KEqZeroBasicTilingData"},
+                                                         {2, 0, 0, 0, 5, "CvBatchBroadcastTiling"},
+                                                         {2, 0, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {2, 0, 1, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {2, 0, 2, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {2, 0, 0, 0, 1, "BatchMatMulV3IterBatchBasicTilingData"},
+                                                         {2, 1, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {2, 1, 0, 2, 0, "BatchMatMulV3BasicTilingData"},
+                                                         {2, 0, 0, 2, 1, "BatchMatMulV3IterBatchBasicTilingData"}};
+  return branches;
+}
+
+// Tensor-only 模式发射门控：这些模式的 key 在 Tensor 平台只以 api_level=2 出现，
+// Basic-only 平台（offset_x=avoid）才回落 api_level=1。
+bool IsCvTensorOnlyMode(const CvDispatchBranch &branch, bool is_batch) {
+  if (is_batch) {
+    return branch.model == kStreamKModel;  // Stream-K
+  }
+  // Slice/Basic-Split-K/Stream-K/SK-Split-K 及 B-full-load 的 1V1/1V2 fixpipe
+  return branch.model == kStreamKModel || branch.model == kSliceModel || branch.model == kBasicSplitKModel ||
+         branch.model == kSkSplitKModel ||
+         (branch.model == 0 && branch.full_load == kBFullLoad && branch.l0c2out_model != 0);
+}
+
+// 模式链启动函数：模式链分支若直接内联 cube 调用，各模式的 cube 特化（cube 接口自身
+// always_inline）会随图函数扁平化进同一函数，并在通用入口与 _cube 入口各优化一遍，后端
+// SROA 等 pass 耗时按分支数线性放大。动态形态下把分支内的 cube 调用改写为对 noinline
+// 启动函数的调用：cube 调用文本原样移入启动函数体，分支只保留模式判断与调用。启动函数
+// 为文件作用域模板（7 个模式位为模板参数，取分支内 constexpr 同名遮蔽值），实参经转发
+// 引用包透传；名称按调用文本哈希得到，同一图内文本相同的调用点共用，重复发射经宏守卫
+// 去重（与静态形态 _dyn_launch 包装同款）。入口到 cube 重代码之间只有这一层不内联调用。
+constexpr char kCvLaunchTemplateArgs[] = "<API_LEVEL, A_TRANS, B_TRANS, BATCH_MODEL, MODEL, FULL_LOAD, L0C2OUT_MODEL>";
+
+bool IsCvIdentifierChar(char c) {
+  return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+bool IsCvCubeApiName(const std::string &name) {
+  return name.rfind("mat_mul_v3", 0U) == 0U || name.rfind("batch_mat_mul_v3", 0U) == 0U;
+}
+
+// 定位 from 之后首个 cube 模板调用 `api<...>(args)`：模板实参列表收尾 '>' 后紧跟实参左括号
+// （INDUCTOR_TILING_DATA 条件编译只重复被调名，'>(' 之前没有其他 '>'），name_begin 为被调名
+// 起点，args_begin/args_end 为实参列表首尾（不含括号）。
+bool FindCvCubeTemplateCall(const std::string &text, size_t from, size_t &name_begin, size_t &args_begin,
+                            size_t &args_end) {
+  const size_t size = text.size();
+  for (size_t i = from; i < size; ++i) {
+    if (!IsCvIdentifierChar(text[i]) || (i > 0U && IsCvIdentifierChar(text[i - 1U]))) {
+      continue;
+    }
+    size_t name_end = i;
+    while (name_end < size && IsCvIdentifierChar(text[name_end])) {
+      ++name_end;
+    }
+    const size_t args_open =
+        IsCvCubeApiName(text.substr(i, name_end - i)) ? text.find(">(", name_end) : std::string::npos;
+    if (args_open == std::string::npos) {
+      continue;
+    }
+    args_begin = args_open + 2U;
+    size_t depth = 1U;
+    for (args_end = args_begin; args_end < size; ++args_end) {
+      if (text[args_end] == '(') {
+        ++depth;
+      } else if (text[args_end] == ')' && --depth == 0U) {
+        break;
+      }
+    }
+    if (args_end < size) {
+      name_begin = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+void AppendCvLaunchFunctionDef(std::stringstream &ss, const std::string &launch_name, const std::string &call_head) {
+  const std::string defined_guard = launch_name + "_defined";
+  ss << "#ifndef " << defined_guard << std::endl;
+  ss << "#define " << defined_guard << std::endl;
+  ss << "template <int8_t API_LEVEL, int8_t A_TRANS, int8_t B_TRANS, int8_t BATCH_MODEL, int8_t MODEL, int8_t "
+        "FULL_LOAD, "
+        "int8_t L0C2OUT_MODEL, typename... Args>"
+     << std::endl;
+  ss << "__aicore__ __attribute__((noinline)) void " << launch_name << "(Args &&...args) {" << std::endl;
+  ss << call_head << "(static_cast<Args &&>(args)...);" << std::endl;
+  ss << "}" << std::endl;
+  ss << "#endif" << std::endl;
+}
+
+// cube 调用名可能位于条件编译内（INDUCTOR_TILING_DATA 下模板实参有两种写法，#ifdef 行在
+// 调用名之前、#else/#endif 行在调用头之内）：调用头须从其前面的 #if 指令行起算，移入启动
+// 函数的条件编译块才自平衡。
+size_t ExtendCvCallBeginToDirectives(const std::string &text, size_t name_begin) {
+  const size_t line_begin = text.rfind('\n', name_begin) + 1U;
+  // 被调名不是所在行的首个非空白字符（同一行前面还有其他代码）时不回溯。
+  if (text.find_first_not_of(" \t", line_begin) != name_begin) {
+    return name_begin;
+  }
+  size_t begin = line_begin;
+  while (begin >= 2U && text[begin - 1U] == '\n') {
+    const size_t prev_begin = text.rfind('\n', begin - 2U) + 1U;
+    const size_t first_non_space = text.find_first_not_of(" \t", prev_begin);
+    if (first_non_space >= begin - 1U || text.compare(first_non_space, 3U, "#if") != 0) {
+      break;
+    }
+    begin = prev_begin;
+  }
+  return begin;
+}
+
+// 调用头内的条件编译块须自平衡（#if 类指令行数等于 #endif 行数）。
+bool IsCvDirectiveBalanced(const std::string &text) {
+  size_t opens = 0U;
+  size_t closes = 0U;
+  size_t pos = text.find('#');
+  while (pos != std::string::npos) {
+    if (text.find_first_not_of(" \t", text.rfind('\n', pos) + 1U) == pos) {
+      if (text.compare(pos, 3U, "#if") == 0) {
+        ++opens;
+      } else if (text.compare(pos, 6U, "#endif") == 0) {
+        ++closes;
+      }
+    }
+    pos = text.find('#', pos + 1U);
+  }
+  return opens == closes;
+}
+
+// 把 call_text 中的每个 cube 模板调用改写为启动函数调用，启动函数定义写入 definitions。
+// 未识别到 cube 调用时返回空串（调用方保持原样发射）。
+std::string RewriteCvCallsToLaunchFunctions(const std::string &call_text, const std::string &graph_name,
+                                            std::stringstream &definitions) {
+  std::string rewritten;
+  size_t scan = 0U;
+  bool found = false;
+  while (scan < call_text.size()) {
+    size_t name_begin = 0U;
+    size_t args_begin = 0U;
+    size_t args_end = 0U;
+    if (!FindCvCubeTemplateCall(call_text, scan, name_begin, args_begin, args_end)) {
+      break;
+    }
+    size_t call_begin = ExtendCvCallBeginToDirectives(call_text, name_begin);
+    // 调用头止于模板实参列表收尾的 '>'（不含实参左括号），定义体再接转发实参列表。
+    const size_t head_end = args_begin - 1U;
+    if (!IsCvDirectiveBalanced(call_text.substr(call_begin, head_end - call_begin))) {
+      call_begin = name_begin;
+      if (!IsCvDirectiveBalanced(call_text.substr(call_begin, head_end - call_begin))) {
+        GELOGW("CV mode chain launch rewrite skips unbalanced cube call, graph: %s", graph_name.c_str());
+        rewritten += call_text.substr(scan, args_end + 1U - scan);
+        scan = args_end + 1U;
+        continue;
+      }
+    }
+    const std::string call_head = call_text.substr(call_begin, head_end - call_begin);
+    const std::string args = call_text.substr(args_begin, args_end - args_begin);
+    uint64_t hash = 14695981039346656037ULL;
+    for (const char c : call_head + args) {
+      hash ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
+      hash *= 1099511628211ULL;
+    }
+    std::stringstream name_ss;
+    name_ss << graph_name << "_cv_launch_" << std::hex << hash;
+    const std::string launch_name = name_ss.str();
+    AppendCvLaunchFunctionDef(definitions, launch_name, call_head);
+    rewritten += call_text.substr(scan, call_begin - scan) + launch_name + kCvLaunchTemplateArgs + "(" + args + ")";
+    scan = args_end + 1U;
+    found = true;
+  }
+  if (!found) {
+    return "";
+  }
+  return rewritten + call_text.substr(scan);
+}
+
+// 模式下沉：把 cube 调用文本包进模式链。分支条件用图函数作用域内运行时解码的
+// 模式局部量（API_LEVEL/BATCH_MODEL/MODEL/FULL_LOAD/L0C2OUT_MODEL），分支体内以
+// 同名 constexpr 局部量遮蔽后按字面量作模板实参调用（调用文本无需改写）；
+// CV_MM/BMM_DISPATCH_SUPPORTED if constexpr 守卫与入口分派同口径，平台不可达
+// 分支不实例化。发射门控（Tensor-only/avoid）与 IsCvTensorOnlyMode 同口径。
+// context 语境守卫再按 constexpr 分支 key 裁剪 fusion/mix 不可达体（tiling 按
+// 宿主选择规则设置 fusion/ub/mix：期望 mix = is_cv_safety_fusion_mode(key)、
+// UB 能力 = is_cv_ub_supported_key(key)，均编译期可判——与 legacy 逐发射点
+// is_cv_dispatch_supported 守卫同语义，主单元 cube 特化 ~84→~24）。
+// 单个模式链分支：分支条件用图函数作用域内的运行时模式局部量判等，分支体内以同名
+// constexpr 局部量遮蔽后发射调用。模式实参以文本给出：常规分支取分派表数值，BF16x9
+// 仿真分支取平台宏。
+void AppendCvModeChainBranch(std::stringstream &ss, bool first, const std::string &api_level,
+                             const std::string &batch_model, const std::string &model, const std::string &full_load,
+                             const std::string &l0c2out_model, const std::string &guard_call,
+                             const std::string &call_text, CvFusionContext context) {
+  ss << (first ? "if" : "} else if") << " (API_LEVEL == " << api_level << " && BATCH_MODEL == " << batch_model
+     << " && MODEL == " << model << " && FULL_LOAD == " << full_load << " && L0C2OUT_MODEL == " << l0c2out_model
+     << ") {" << std::endl;
+  ss << "  if constexpr (" << guard_call << ") {" << std::endl;
+  ss << "    constexpr int8_t API_LEVEL = " << api_level << ";" << std::endl;
+  ss << "    constexpr int8_t BATCH_MODEL = " << batch_model << ";" << std::endl;
+  ss << "    constexpr int8_t MODEL = " << model << ";" << std::endl;
+  ss << "    constexpr int8_t FULL_LOAD = " << full_load << ";" << std::endl;
+  ss << "    constexpr int8_t L0C2OUT_MODEL = " << l0c2out_model << ";" << std::endl;
+  ss << "    constexpr int64_t cv_branch_key = API_LEVEL | (A_TRANS << 4) | (B_TRANS << 6) | (BATCH_MODEL << 8) | "
+        "(MODEL << 12) | (FULL_LOAD << 16) | (L0C2OUT_MODEL << 20);"
+     << std::endl;
+  const bool guard_fusion = context != CvFusionContext::kNone;
+  if (context == CvFusionContext::kUb) {
+    ss << "    if constexpr (is_cv_ub_supported_key(cv_branch_key)) {" << std::endl;
+  } else if (guard_fusion) {
+    ss << "    if constexpr (is_cv_safety_fusion_mode(cv_branch_key) == " << static_cast<int>(context) << ") {"
+       << std::endl;
+  }
+  ss << call_text << std::endl;
+  if (guard_fusion) {
+    ss << "    }" << std::endl;
+  }
+  ss << "  }" << std::endl;
+}
+
+std::string WrapCvCallWithModeChain(const std::string &call_text, bool is_batch, bool avoid_tensor_api,
+                                    CvFusionContext context) {
+  const auto &branches = is_batch ? GetCvBatchDispatchBranches() : GetCvMatmulDispatchBranches();
+  const std::string key_prefix = is_batch ? "CV_BMM_DISPATCH_SUPPORTED" : "CV_MM_DISPATCH_SUPPORTED";
+  std::stringstream ss;
+  bool first = true;
+  for (const auto &branch : branches) {
+    if (IsCvTensorOnlyMode(branch, is_batch) && branch.api_level != kTensorApiLevel && !avoid_tensor_api) {
+      continue;
+    }
+    const std::string guard_call =
+        is_batch ? key_prefix + "(" + std::to_string(branch.api_level) + ", " + std::to_string(branch.model) + ", " +
+                       std::to_string(branch.full_load) + ", " + std::to_string(branch.l0c2out_model) + ", " +
+                       std::to_string(branch.iter_model) + ")"
+                 : key_prefix + "(" + std::to_string(branch.api_level) + ", " + std::to_string(branch.model) + ", " +
+                       std::to_string(branch.full_load) + ", " + std::to_string(branch.l0c2out_model) + ")";
+    AppendCvModeChainBranch(ss, first, std::to_string(branch.api_level),
+                            is_batch ? std::to_string(branch.iter_model) : "0", std::to_string(branch.model),
+                            std::to_string(branch.full_load), std::to_string(branch.l0c2out_model), guard_call,
+                            call_text, context);
+    first = false;
+  }
+  if (!is_batch) {
+    // BF16x9 仿真模式不在常规分派表内，与入口分派的 AppendInductorEmuBf16x9Dispatch 同口径补齐，
+    // 否则动态形态下该 key 无可达分支、cube 不会被调用。
+    ss << "#ifdef MAT_MUL_EMU_BF16X9" << std::endl;
+    AppendCvModeChainBranch(ss, first, "MAT_MUL_TENSOR_LEVEL", "0", "MAT_MUL_EMU_BF16X9", "MAT_MUL_NO_FULL_LOAD",
+                            "MAT_MUL_ON_THE_FLY",
+                            "CV_MM_DISPATCH_SUPPORTED(MAT_MUL_TENSOR_LEVEL, MAT_MUL_EMU_BF16X9, "
+                            "MAT_MUL_NO_FULL_LOAD, MAT_MUL_ON_THE_FLY)",
+                            call_text, context);
+    ss << "#endif" << std::endl;
+  }
+  ss << "}" << std::endl;
+  return ss.str();
+}
+
+// 模式下沉包裹入口：仅动态 rtLaunch 图包裹（静态形态保持 7 参模板 + 编译期常量调用，
+// 不包裹）；is_batch 与 avoid_tensor_api 由图属性推导，与分派入口同口径。分支内的 cube
+// 调用改写为 noinline 启动函数调用，启动函数定义（文件作用域）写入 definitions。
+std::string MaybeWrapCvCallWithModeChain(const std::string &call_text,
+                                         const ascir::FusedScheduledResult &fused_schedule_result, bool launch_decouple,
+                                         CvFusionContext context, std::stringstream &definitions) {
+  if (!launch_decouple || IsStaticSchedResult(fused_schedule_result)) {
+    return call_text;
+  }
+  bool is_batch = false;
+  bool is_conv = false;
+  std::string input_type;
+  std::string output_type;
+  ascgen_utils::MatMulAttr matmul_attr;
+  GE_ASSERT_SUCCESS(
+      ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr));
+  const bool avoid_tensor_api = is_conv || matmul_attr.offset_x == kAvoidTensorApiOffset;
+  const std::string launch_calls = RewriteCvCallsToLaunchFunctions(
+      call_text, GenValidName(fused_schedule_result.fused_graph_name.GetString()), definitions);
+  if (launch_calls.empty()) {
+    GELOGW("CV mode chain launch rewrite found no cube call, graph: %s",
+           fused_schedule_result.fused_graph_name.GetString());
+  }
+  return WrapCvCallWithModeChain(launch_calls.empty() ? call_text : launch_calls, is_batch, avoid_tensor_api, context);
+}
+}  // namespace
+
+Status Kernel::GenCommonCubeFuncForScheduleGroup(const ascir::FusedScheduledResult &fused_schedule_result,
+                                                 const ascir::ImplGraph &graph, bool enable_group_parallel,
+                                                 ascir::CubeTemplateType cube_type, const CodegenConfig &config,
+                                                 const std::string &output, std::stringstream &ss,
+                                                 std::stringstream &res_ss, bool use_list_tensor,
+                                                 std::unordered_set<const std::string *> &kernel_file_ptr,
+                                                 CvFusionContext context) {
+  Kernel kernel(graph.GetName());
+  kernel.SetUsingAttCalcQBTSizeConfig(config.using_att_calc_qbt_size);
+  kernel.SetUseListTensor(use_list_tensor);
+  kernel.tiler.SetTilingCaseId(0U);
+  kernel.tiler.EnableGroupParallel(enable_group_parallel);
+  kernel.tpipe.cv_fusion_type = cube_type;
+  kernel.tpipe.is_inductor = config.is_inductor;
+  GE_ASSERT_SUCCESS(Kernel::ParseGraph(graph, fused_schedule_result, kernel));
+  const bool is_dynamic = !IsFrontendStaticSchedResult(fused_schedule_result) || config.is_inductor;
+  GE_ASSERT_SUCCESS(kernel.GenerateKernelByNode(graph, ss, kernel_file_ptr, is_dynamic));
+  // rtLaunch：kCommon cube 调用类型实参须统一 CVAutofuseTilingData（7 参模板作用域
+  // 无 TILING_DATA_T，见 GenCubeCommonTilingSingleFuncCall 注释）。
+  res_ss << MaybeWrapCvCallWithModeChain(
+      kernel.GenCubeCommonTilingSingleFuncCall(graph, output, is_dynamic, config.launch_decouple),
+      fused_schedule_result, config.launch_decouple, context, ss);
+  return af::SUCCESS;
+}
+
+Status Kernel::AppendCommonDirectOutputCall(const ascir::FusedScheduledResult &fused_schedule_result,
+                                            const ascir::ImplGraph &graph, const ascir::ImplGraph &direct_graph,
+                                            size_t index, const ascir::ScheduledResult &scheduled,
+                                            const CommonOutputReusePlan &plan, const CodegenConfig &config,
+                                            ascir::TensorId cube_output_id, bool use_list_tensor, std::stringstream &ss,
+                                            std::stringstream &direct_calls,
+                                            std::unordered_set<const std::string *> &kernel_file_ptr, size_t graph_id,
+                                            size_t common_index, size_t group_index) {
+  GE_ASSERT_SUCCESS(
+      GenCommonVectorImpl(fused_schedule_result, direct_graph, config, index, scheduled.enable_group_parallel,
+                          use_list_tensor, cube_output_id, scheduled.schedule_groups, &plan,
+                          plan.reuses_vector_output ? plan.output_name : "", ss, direct_calls, kernel_file_ptr));
+  if (IsLogEnable(GE_MODULE_NAME, DLOG_INFO)) {
+    // The device address guard selects the branch; the ATT candidate keeps its parent name.
+    GELOGI(
+        "[DFX] CV Common templates: graph=%zu result=%zu group=%zu tiling_key=%zu "
+        "implementation=%s fallback_semantic_name=%s reuse_semantic_name=%s selection=runtime_guard",
+        graph_id, common_index, group_index, index, graph.GetName().c_str(),
+        NormalizeTemplateSemanticName(GetTemplateSemanticName(graph)).c_str(),
+        NormalizeTemplateSemanticName(GetTemplateSemanticName(direct_graph)).c_str());
+  }
+  return af::SUCCESS;
+}
+
+Status Kernel::GenCommonVectorFuncForScheduleGroup(const ascir::FusedScheduledResult &fused_schedule_result,
+                                                   size_t graph_id, size_t common_index, size_t group_index,
+                                                   const ascir::ScheduledResult &scheduled,
+                                                   const std::shared_ptr<const CommonOutputReusePlan> &plan,
+                                                   const CodegenConfig &config, std::stringstream &ss,
+                                                   std::stringstream &res_ss, bool use_list_tensor,
+                                                   std::unordered_set<const std::string *> &kernel_file_ptr) {
   const auto &groups = scheduled.schedule_groups;
   const auto &graphs = groups[group_index].impl_graphs;
-  const auto plan = CommonOutputReusePlan::Create(fused_schedule_result, scheduled, use_list_tensor);
-  GE_ASSERT_TRUE(!graphs.empty());
-  if (ascgen_utils::IsCubeType(graphs[0])) {
-    Kernel kernel(graphs[0].GetName());
-    kernel.SetUsingAttCalcQBTSizeConfig(config.using_att_calc_qbt_size);
-    kernel.SetUseListTensor(use_list_tensor);
-    kernel.tiler.SetTilingCaseId(0U);
-    kernel.tiler.EnableGroupParallel(scheduled.enable_group_parallel);
-    kernel.tpipe.cv_fusion_type = scheduled.cube_type;
-    kernel.tpipe.is_inductor = config.is_inductor;
-    GE_ASSERT_SUCCESS(Kernel::ParseGraph(graphs[0], fused_schedule_result, kernel));
-    const bool is_dynamic = !IsFrontendStaticSchedResult(fused_schedule_result) || config.is_inductor;
-    GE_ASSERT_SUCCESS(kernel.GenerateKernelByNode(graphs[0], ss, kernel_file_ptr, is_dynamic));
-    const auto output = plan == nullptr ? GetCommonCvCubeReuseOutputName(groups, group_index)
-                                        : "(cv_reuse_common_output ? " + plan->output_name + " : workspace)";
-    // rtLaunch：kCommon cube 调用类型实参须统一 CVAutofuseTilingData（7 参模板作用域
-    // 无 TILING_DATA_T，见 GenCubeCommonTilingSingleFuncCall 注释）。
-    res_ss << kernel.GenCubeCommonTilingSingleFuncCall(graphs[0], output, is_dynamic, config.launch_decouple);
-    return af::SUCCESS;
-  }
   std::stringstream original_calls;
   std::stringstream direct_calls;
   const auto override_name = plan == nullptr ? GetCommonCvVectorReuseOutputName(groups, group_index) : "";
@@ -4637,19 +5093,9 @@ Status Kernel::GenCubeCommonFuncForScheduleGroup(const ascir::FusedScheduledResu
                                           use_list_tensor, cube_output_id, groups, nullptr, override_name, ss,
                                           original_calls, kernel_file_ptr));
     if (direct_graph != nullptr) {
-      GE_ASSERT_SUCCESS(GenCommonVectorImpl(fused_schedule_result, *direct_graph, config, i,
-                                            scheduled.enable_group_parallel, use_list_tensor, cube_output_id, groups,
-                                            plan.get(), plan->reuses_vector_output ? plan->output_name : "", ss,
-                                            direct_calls, kernel_file_ptr));
-      if (IsLogEnable(GE_MODULE_NAME, DLOG_INFO)) {
-        // The device address guard selects the branch; the ATT candidate keeps its parent name.
-        GELOGI(
-            "[DFX] CV Common templates: graph=%zu result=%zu group=%zu tiling_key=%zu "
-            "implementation=%s fallback_semantic_name=%s reuse_semantic_name=%s selection=runtime_guard",
-            graph_id, common_index, group_index, i, graphs[i].GetName().c_str(),
-            NormalizeTemplateSemanticName(GetTemplateSemanticName(graphs[i])).c_str(),
-            NormalizeTemplateSemanticName(GetTemplateSemanticName(*direct_graph)).c_str());
-      }
+      GE_ASSERT_SUCCESS(AppendCommonDirectOutputCall(fused_schedule_result, graphs[i], *direct_graph, i, scheduled,
+                                                     *plan, config, cube_output_id, use_list_tensor, ss, direct_calls,
+                                                     kernel_file_ptr, graph_id, common_index, group_index));
     }
   }
   if (plan != nullptr && !plan->uses_legacy_vector_output) {
@@ -4660,6 +5106,26 @@ Status Kernel::GenCubeCommonFuncForScheduleGroup(const ascir::FusedScheduledResu
     res_ss << original_calls.str();
   }
   return af::SUCCESS;
+}
+
+Status Kernel::GenCubeCommonFuncForScheduleGroup(
+    const ascir::FusedScheduledResult &fused_schedule_result, const size_t graph_id, const size_t common_index,
+    const size_t group_index, const CodegenConfig &config, std::stringstream &ss, std::stringstream &res_ss,
+    const bool use_list_tensor, std::unordered_set<const std::string *> &kernel_file_ptr, CvFusionContext context) {
+  const auto &scheduled = fused_schedule_result.node_idx_to_scheduled_results[graph_id][common_index];
+  const auto &groups = scheduled.schedule_groups;
+  const auto &graphs = groups[group_index].impl_graphs;
+  const auto plan = CommonOutputReusePlan::Create(fused_schedule_result, scheduled, use_list_tensor);
+  GE_ASSERT_TRUE(!graphs.empty());
+  if (ascgen_utils::IsCubeType(graphs[0])) {
+    const auto output = plan == nullptr ? GetCommonCvCubeReuseOutputName(groups, group_index)
+                                        : "(cv_reuse_common_output ? " + plan->output_name + " : workspace)";
+    return GenCommonCubeFuncForScheduleGroup(fused_schedule_result, graphs[0], scheduled.enable_group_parallel,
+                                             scheduled.cube_type, config, output, ss, res_ss, use_list_tensor,
+                                             kernel_file_ptr, context);
+  }
+  return GenCommonVectorFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index, scheduled,
+                                             plan, config, ss, res_ss, use_list_tensor, kernel_file_ptr);
 }
 
 Status Kernel::GenCubeCommonFuncForAIV(const ascir::FusedScheduledResult &fused_schedule_result, const size_t graph_id,
@@ -4680,7 +5146,8 @@ Status Kernel::GenCubeCommonFuncForAIV(const ascir::FusedScheduledResult &fused_
   if (!IsEmptyTensorSence(fused_schedule_result)) {
     vec_ss << "    GET_TILING_DATA(t, gm_tiling_data);" << std::endl;
     GE_ASSERT_SUCCESS(GenCubeCommonFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index,
-                                                        config, ss, vec_ss, use_list_tensor, kernel_file_ptr));
+                                                        config, ss, vec_ss, use_list_tensor, kernel_file_ptr,
+                                                        CvFusionContext::kNone));
   }
   vec_ss << "}" << std::endl;
   return af::SUCCESS;
@@ -4704,7 +5171,8 @@ Status Kernel::GenCubeCommonFuncForAICMix(const ascir::FusedScheduledResult &fus
   cube_ss << "        vec_wss =  CV_VEC_WSS;" << std::endl;
   cube_ss << "    #endif" << std::endl;
   GE_ASSERT_SUCCESS(GenCubeCommonFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index,
-                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr));
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr,
+                                                      CvFusionContext::kNone));
   cube_ss << "    if ASCEND_IS_AIC {" << std::endl;
   cube_ss << "      SyncAll<false>();" << std::endl;
   cube_ss << "    }" << std::endl;
@@ -4727,10 +5195,130 @@ Status Kernel::GenCubeCommonFuncForAIC(const ascir::FusedScheduledResult &fused_
   cube_ss << "        vec_wss =  CV_VEC_WSS;" << std::endl;
   cube_ss << "    #endif" << std::endl;
   GE_ASSERT_SUCCESS(GenCubeCommonFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index,
-                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr));
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr,
+                                                      CvFusionContext::kNone));
   cube_ss << "    SyncAll<false>();" << std::endl;
   cube_ss << "}" << std::endl;
   return af::SUCCESS;
+}
+
+Status Kernel::GenCommonCubeMixChainOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result,
+                                               size_t graph_id, size_t common_index, size_t group_index,
+                                               const CodegenConfig &config, std::stringstream &ss,
+                                               std::stringstream &cube_ss, bool use_list_tensor,
+                                               std::unordered_set<const std::string *> &kernel_file_ptr,
+                                               bool launch_decouple, bool compile_time_mix_mode) {
+  // rtLaunch 双单元交叉门控：前端仅 mix_mode==2 时选 aiv handle（见设计约束），
+  // AIV 单元（-D AF_AIV_UNIT）只保留 mix==2 的 kCommon 体，mix==1/0 分支不可达，
+  // 整体裁掉（连同其 cube 调用点的实例化）；主单元（-D AF_MIX_UNIT）行为不变。
+  // legacy/GE 两宏均未定义，三段全保留，文本与门控前逐字节一致。
+  if (launch_decouple) {
+    cube_ss << "#ifndef AF_AIV_UNIT" << std::endl;
+  }
+  cube_ss << (compile_time_mix_mode ? "if constexpr (MIX_MODE == 1) {" : "if (cv_tiling_data.mix_mode == 1) {")
+          << std::endl;
+  GE_ASSERT_SUCCESS(GenCubeCommonFuncForAICMixDynamic(fused_schedule_result, graph_id, common_index, group_index,
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr));
+  cube_ss << (compile_time_mix_mode ? "} else if constexpr (MIX_MODE == 2) {"
+                                    : "} else if (cv_tiling_data.mix_mode == 2) {")
+          << std::endl;
+  if (launch_decouple) {
+    cube_ss << "#else" << std::endl;
+    cube_ss << (compile_time_mix_mode ? "if constexpr (MIX_MODE == 2) {" : "if (cv_tiling_data.mix_mode == 2) {")
+            << std::endl;
+    cube_ss << "#endif" << std::endl;
+  }
+  // 主单元死路径裁剪：前端 mix_mode==2 恒走 aiv_handle，MIX 入口的 mix==2 分支
+  // 不可达——主单元编译命令注入 -D AF_MIX_UNIT 裁剪。
+  if (launch_decouple) {
+    cube_ss << "#ifndef AF_MIX_UNIT" << std::endl;
+  }
+  GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIVMixDynamic(fused_schedule_result, graph_id, common_index, group_index,
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr));
+  if (launch_decouple) {
+    cube_ss << "#endif" << std::endl;
+  }
+  return af::SUCCESS;
+}
+
+Status Kernel::GenCommonCubeMixZeroOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result, size_t graph_id,
+                                              size_t common_index, size_t group_index, const CodegenConfig &config,
+                                              std::stringstream &ss, std::stringstream &cube_ss, bool use_list_tensor,
+                                              std::unordered_set<const std::string *> &kernel_file_ptr,
+                                              bool launch_decouple) {
+  // 共享闭括号：MIX/legacy 形态下关闭 else-if(mix==2)，AIV 形态下关闭 if(mix==2)。
+  cube_ss << "}" << std::endl;
+  // AIV 单元死路径裁剪：前端仅 mix_mode==2 选 aiv handle，else(mix==0) 分支
+  // 在 AIV 单元不可达，整段（含闭括号）裁掉。共享闭括号已关闭 if(mix==2)，
+  // 此处只发 else 头（不得再带闭括号）。
+  if (launch_decouple) {
+    cube_ss << "#ifndef AF_AIV_UNIT" << std::endl;
+  }
+  cube_ss << "else {" << std::endl;
+  GE_ASSERT_SUCCESS(GenCubeCommonFuncForAICDynamic(fused_schedule_result, graph_id, common_index, group_index, config,
+                                                   ss, cube_ss, use_list_tensor, kernel_file_ptr));
+  cube_ss << "}" << std::endl;
+  if (launch_decouple) {
+    cube_ss << "#endif" << std::endl;
+  }
+  return af::SUCCESS;
+}
+
+Status Kernel::GenCommonCubeGroupOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result, size_t graph_id,
+                                            size_t common_index, size_t group_index, const CodegenConfig &config,
+                                            std::stringstream &ss, bool use_list_tensor,
+                                            std::unordered_set<const std::string *> &kernel_file_ptr, bool is_dynamic,
+                                            bool launch_decouple, bool compile_time_mix_mode, std::string &calls) {
+  std::stringstream cube_ss;
+  if (is_dynamic) {
+    GE_ASSERT_SUCCESS(GenCommonCubeMixChainOfCVFusion(fused_schedule_result, graph_id, common_index, group_index,
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr,
+                                                      launch_decouple, compile_time_mix_mode));
+    GE_ASSERT_SUCCESS(GenCommonCubeMixZeroOfCVFusion(fused_schedule_result, graph_id, common_index, group_index, config,
+                                                     ss, cube_ss, use_list_tensor, kernel_file_ptr, launch_decouple));
+  } else {
+    cube_ss << "#ifdef CV_SAFETY_FUSION_MIX_MODE" << std::endl;
+    GE_ASSERT_SUCCESS(GenCubeCommonFuncForAICMix(fused_schedule_result, graph_id, common_index, group_index, config, ss,
+                                                 cube_ss, use_list_tensor, kernel_file_ptr));
+    cube_ss << "#else" << std::endl;
+    GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIC(fused_schedule_result, graph_id, common_index, group_index, config, ss,
+                                              cube_ss, use_list_tensor, kernel_file_ptr));
+    cube_ss << "#endif" << std::endl;
+  }
+  calls = cube_ss.str();
+  return af::SUCCESS;
+}
+
+Status Kernel::GenCommonVectorGroupOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result, size_t graph_id,
+                                              size_t common_index, size_t group_index, const CodegenConfig &config,
+                                              std::stringstream &ss, bool use_list_tensor,
+                                              std::unordered_set<const std::string *> &kernel_file_ptr, bool is_dynamic,
+                                              std::string &calls) {
+  std::stringstream vec_ss;
+  if (is_dynamic) {
+    GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIVDynamic(fused_schedule_result, graph_id, common_index, group_index, config,
+                                                     ss, vec_ss, use_list_tensor, kernel_file_ptr));
+  } else {
+    GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIV(fused_schedule_result, graph_id, common_index, group_index, config, ss,
+                                              vec_ss, use_list_tensor, kernel_file_ptr));
+  }
+  calls = vec_ss.str();
+  return af::SUCCESS;
+}
+
+Status Kernel::GenCommonGroupCallsOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result, size_t graph_id,
+                                             size_t common_index, size_t group_index, const ascir::ScheduleGroup &group,
+                                             const CodegenConfig &config, std::stringstream &ss, bool use_list_tensor,
+                                             std::unordered_set<const std::string *> &kernel_file_ptr, bool is_dynamic,
+                                             bool launch_decouple, bool compile_time_mix_mode, std::string &calls) {
+  // 区别cube group和vector group，cube group只有一张schedule_graphs
+  if (ascgen_utils::IsCubeType(group.impl_graphs[0])) {
+    return GenCommonCubeGroupOfCVFusion(fused_schedule_result, graph_id, common_index, group_index, config, ss,
+                                        use_list_tensor, kernel_file_ptr, is_dynamic, launch_decouple,
+                                        compile_time_mix_mode, calls);
+  }
+  return GenCommonVectorGroupOfCVFusion(fused_schedule_result, graph_id, common_index, group_index, config, ss,
+                                        use_list_tensor, kernel_file_ptr, is_dynamic, calls);
 }
 
 Status Kernel::GenCubeCommonFuncOfCVFusion(const ascir::FusedScheduledResult &fused_schedule_result,
@@ -4749,69 +5337,16 @@ Status Kernel::GenCubeCommonFuncOfCVFusion(const ascir::FusedScheduledResult &fu
       !IsConv2DFusedScheduled(fused_schedule_result) && !(config.is_inductor && launch_decouple);
   std::vector<std::vector<std::string>> per_group_func_calls;
   for (size_t j = 0U; j < schedule_groups.size(); j++) {
-    std::vector<std::string> func_calls;
-    auto schedule_graphs = schedule_groups[j].impl_graphs;
-    GE_ASSERT_TRUE(!schedule_graphs.empty(), "schedule_graphs is empty");
-    bool is_cube_group = ascgen_utils::IsCubeType(schedule_graphs[0]);
-    if (is_cube_group) {
-      // 区别cube group和vector group，cube group只有一张schedule_graphs
-      std::stringstream cube_ss;
-      if (is_dynamic) {
-        cube_ss << (compile_time_mix_mode ? "if constexpr (MIX_MODE == 1) {" : "if (cv_tiling_data.mix_mode == 1) {")
-                << std::endl;
-        GE_ASSERT_SUCCESS(GenCubeCommonFuncForAICMixDynamic(fused_schedule_result, graph_id, common_index, j, config,
-                                                            ss, cube_ss, use_list_tensor, kernel_file_ptr));
-        cube_ss << (compile_time_mix_mode ? "} else if constexpr (MIX_MODE == 2) {"
-                                          : "} else if (cv_tiling_data.mix_mode == 2) {")
-                << std::endl;
-        // 主单元死路径裁剪：前端 mix_mode==2 恒走 aiv_handle，MIX 入口的 mix==2 分支
-        // 不可达——主单元编译命令注入 -D AF_MIX_UNIT 裁剪。
-        if (launch_decouple) {
-          cube_ss << "#ifndef AF_MIX_UNIT" << std::endl;
-        }
-        GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIVMixDynamic(fused_schedule_result, graph_id, common_index, j, config,
-                                                            ss, cube_ss, use_list_tensor, kernel_file_ptr));
-        if (launch_decouple) {
-          cube_ss << "#endif" << std::endl;
-        }
-      } else {
-        cube_ss << "#ifdef CV_SAFETY_FUSION_MIX_MODE" << std::endl;
-        GE_ASSERT_SUCCESS(GenCubeCommonFuncForAICMix(fused_schedule_result, graph_id, common_index, j, config, ss,
-                                                     cube_ss, use_list_tensor, kernel_file_ptr));
-      }
-      if (is_dynamic) {
-        cube_ss << "} else {" << std::endl;
-        GE_ASSERT_SUCCESS(GenCubeCommonFuncForAICDynamic(fused_schedule_result, graph_id, common_index, j, config, ss,
-                                                         cube_ss, use_list_tensor, kernel_file_ptr));
-      } else {
-        cube_ss << "#else" << std::endl;
-        GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIC(fused_schedule_result, graph_id, common_index, j, config, ss, cube_ss,
-                                                  use_list_tensor, kernel_file_ptr));
-      }
-      if (is_dynamic) {
-        cube_ss << "}" << std::endl;
-      } else {
-        cube_ss << "#endif" << std::endl;
-      }
-      func_calls.emplace_back(cube_ss.str());
+    GE_ASSERT_TRUE(!schedule_groups[j].impl_graphs.empty(), "schedule_graphs is empty");
+    std::string group_calls;
+    GE_ASSERT_SUCCESS(GenCommonGroupCallsOfCVFusion(fused_schedule_result, graph_id, common_index, j,
+                                                    schedule_groups[j], config, ss, use_list_tensor, kernel_file_ptr,
+                                                    is_dynamic, launch_decouple, compile_time_mix_mode, group_calls));
+    // 保证cube处理代码在vector之前
+    if (ascgen_utils::IsCubeType(schedule_groups[j].impl_graphs[0])) {
+      per_group_func_calls.insert(per_group_func_calls.cbegin(), std::vector<std::string>{group_calls});
     } else {
-      std::stringstream vec_ss;
-      if (is_dynamic) {
-        GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIVDynamic(fused_schedule_result, graph_id, common_index, j, config, ss,
-                                                         vec_ss, use_list_tensor, kernel_file_ptr));
-      } else {
-        GE_ASSERT_SUCCESS(GenCubeCommonFuncForAIV(fused_schedule_result, graph_id, common_index, j, config, ss, vec_ss,
-                                                  use_list_tensor, kernel_file_ptr));
-      }
-      func_calls.emplace_back(vec_ss.str());
-    }
-    if (!func_calls.empty()) {
-      if (is_cube_group) {
-        // 保证cube处理代码在vector之前
-        per_group_func_calls.insert(per_group_func_calls.cbegin(), std::move(func_calls));
-      } else {
-        per_group_func_calls.emplace_back(std::move(func_calls));
-      }
+      per_group_func_calls.emplace_back(std::vector<std::string>{group_calls});
     }
   }
   const auto output_reuse =
@@ -4873,7 +5408,8 @@ Status Kernel::GenMulGroupKernelWithParseTilingData(const ascir::FusedScheduledR
           func_calls.emplace_back(kernel.GenCubeTilingFuncCall(schedule_graphs[k]));
         } else if (cv_fusion_type == ascir::CubeTemplateType::kUBFuse) {
           GE_CHK_STATUS_RET(
-              kernel.GenerateVecFuncOfCVFusion(ss, vector_no_db_flag, IsConv2DFusedScheduled(fused_schedule_result)),
+              kernel.GenerateVecFuncOfCVFusion(ss, vector_no_db_flag, IsConv2DFusedScheduled(fused_schedule_result),
+                                               false, false, "", false, config.launch_decouple),
               "Gen CV fusion Func failed");
           GE_CHK_STATUS_RET(kernel.InitCVFusionAddr(ss1, vector_no_db_flag), "Init CV Fusion Addr failed");
           vector_no_db_flag = false;  // 和schedule约定，不开db的vector在前面
@@ -4959,7 +5495,8 @@ Status Kernel::GenCubeCommonFuncForAIVDynamic(const ascir::FusedScheduledResult 
   vec_ss << "    }" << std::endl;
   if (!IsEmptyTensorSence(fused_schedule_result)) {
     GE_ASSERT_SUCCESS(GenCubeCommonFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index,
-                                                        config, ss, vec_ss, use_list_tensor, kernel_file_ptr));
+                                                        config, ss, vec_ss, use_list_tensor, kernel_file_ptr,
+                                                        CvFusionContext::kMix2));
   }
   vec_ss << "}" << std::endl;
   return af::SUCCESS;
@@ -4983,7 +5520,8 @@ Status Kernel::GenCubeCommonFuncForAICDynamic(const ascir::FusedScheduledResult 
   cube_ss << "        vec_wss = cv_tiling_data.cv_vec_wss;" << std::endl;
   cube_ss << "    }" << std::endl;
   GE_ASSERT_SUCCESS(GenCubeCommonFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index,
-                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr));
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr,
+                                                      CvFusionContext::kMix0));
   cube_ss << "    SyncAll<false>();" << std::endl;
   cube_ss << "}" << std::endl;
   return af::SUCCESS;
@@ -5008,7 +5546,8 @@ Status Kernel::GenCubeCommonFuncForAICMixDynamic(const ascir::FusedScheduledResu
   cube_ss << "        vec_wss =  cv_tiling_data.cv_vec_wss;" << std::endl;
   cube_ss << "    }" << std::endl;
   GE_ASSERT_SUCCESS(GenCubeCommonFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index,
-                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr));
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr,
+                                                      CvFusionContext::kMix1));
   cube_ss << "    if ASCEND_IS_AIC {" << std::endl;
   cube_ss << "      SyncAll<false>();" << std::endl;
   cube_ss << "    }" << std::endl;
@@ -5026,7 +5565,8 @@ Status Kernel::GenCubeCommonFuncForAIVMixDynamic(const ascir::FusedScheduledResu
   cube_ss << "        vec_wss =  cv_tiling_data.cv_vec_wss;" << std::endl;
   cube_ss << "    }" << std::endl;
   GE_ASSERT_SUCCESS(GenCubeCommonFuncForScheduleGroup(fused_schedule_result, graph_id, common_index, group_index,
-                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr));
+                                                      config, ss, cube_ss, use_list_tensor, kernel_file_ptr,
+                                                      CvFusionContext::kMix2));
   cube_ss << "    SyncAll<true>();" << std::endl;
   return af::SUCCESS;
 }
@@ -5121,21 +5661,49 @@ struct Kernel::CvKernelContext {
   }
 };
 
+namespace {
+// 设备侧 fusion/UB 判定 helper（is_cv_safety_fusion_mode / is_cv_ub_supported_key）发射：
+// GE 侧 constexpr 路径与动态 rtLaunch 模式链语境裁剪共用（两处发射条件互斥）。
+af::Status AppendCvDeviceModeHelperDefs(std::stringstream &definitions,
+                                        const ascir::FusedScheduledResult &fused_schedule_result) {
+  bool is_batch = false;
+  bool is_conv = false;
+  std::string input_type;
+  std::string output_type;
+  ascgen_utils::MatMulAttr matmul_attr;
+  GE_ASSERT_SUCCESS(
+      ascgen_utils::GetCubeInfo(fused_schedule_result, is_batch, is_conv, input_type, output_type, matmul_attr));
+  AppendCvSafetyMixModeHelperDefs(definitions, is_batch, true);
+  // native_iterbatch 与 constexpr 路径同口径（宿主选择规则须与设备侧判定一致）。
+  AppendCvUbSupportedKeyHelperDef(definitions, is_batch ? "false" : "sizeof(" + output_type + ") == sizeof(float)",
+                                  true, is_batch && ascir::HasCvBroadcast(fused_schedule_result));
+  return af::SUCCESS;
+}
+
+// 模式下沉（动态 rtLaunch）：tiling key 模式位退出模板参数后，图函数体内运行时解码为模式
+// 局部量，供模式链分支条件与 cube 调用（经 constexpr 同名遮蔽）使用。解码口径与分派入口
+// 位域布局一致（A_TRANS/B_TRANS 为模板参数，不在此解码）。
+void AppendCvModeBitsDecoding(std::stringstream &body) {
+  body << "const int64_t cv_mode_tiling_key = gm_tiling_data.extern_tiling_data.cube_tiling_key;" << std::endl;
+  body << "int8_t API_LEVEL = static_cast<int8_t>((cv_mode_tiling_key >> 0) & 0xF);" << std::endl;
+  body << "int8_t BATCH_MODEL = static_cast<int8_t>((cv_mode_tiling_key >> 8) & 0xF);" << std::endl;
+  body << "int8_t MODEL = static_cast<int8_t>((cv_mode_tiling_key >> 12) & 0xF);" << std::endl;
+  body << "int8_t FULL_LOAD = static_cast<int8_t>((cv_mode_tiling_key >> 16) & 0xF);" << std::endl;
+  body << "int8_t L0C2OUT_MODEL = static_cast<int8_t>((cv_mode_tiling_key >> 20) & 0xF);" << std::endl;
+}
+}  // namespace
+
 Status Kernel::AppendCvKernelTilingPrologue(CvKernelContext &ctx) {
   if (ctx.specialize_ge_matmul) {
-    bool is_batch = false;
-    bool is_conv = false;
-    std::string input_type;
-    std::string output_type;
-    ascgen_utils::MatMulAttr matmul_attr;
-    GE_ASSERT_SUCCESS(ascgen_utils::GetCubeInfo(ctx.result, is_batch, is_conv, input_type, output_type, matmul_attr));
-    AppendCvSafetyMixModeHelperDefs(ctx.definitions, is_batch, true);
-    AppendCvUbSupportedKeyHelperDef(ctx.definitions,
-                                    is_batch ? "false" : "sizeof(" + output_type + ") == sizeof(float)", true,
-                                    is_batch && ascir::HasCvBroadcast(ctx.result));
+    GE_ASSERT_SUCCESS(AppendCvDeviceModeHelperDefs(ctx.definitions, ctx.result));
     ctx.body << "constexpr int64_t cv_cube_tiling_key = API_LEVEL | (A_TRANS << 4) | (B_TRANS << 6) | "
                 "(BATCH_MODEL << 8) | (MODEL << 12) | (FULL_LOAD << 16) | (L0C2OUT_MODEL << 20);\n"
                 "constexpr int MIX_MODE = is_cv_safety_fusion_mode(cv_cube_tiling_key);\n";
+  }
+  if (ctx.fusion_mode_runtime && !IsStaticSchedResult(ctx.result)) {
+    // 模式下沉：模式链分支的语境裁剪需要设备侧 fusion/UB 判定 helper。GE 侧设备版在
+    // specialize_ge_matmul 分支发射（!is_inductor），与本条件互斥不冲突。
+    GE_ASSERT_SUCCESS(AppendCvDeviceModeHelperDefs(ctx.definitions, ctx.result));
   }
   if (ctx.config.is_inductor) {
     ctx.body << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
@@ -5150,6 +5718,9 @@ Status Kernel::AppendCvKernelTilingPrologue(CvKernelContext &ctx) {
     const auto tiling_type = IsConv2DFusedScheduled(ctx.result) ? "CVAutofuseTilingData" : "CVVectorTilingData";
     ctx.body << "GET_TILING_DATA_WITH_STRUCT(" << tiling_type << ", cv_tiling, gm_tiling_data);" << std::endl;
     ctx.body << "const auto &cv_tiling_data = cv_tiling.cv_tiling_data;" << std::endl;
+  }
+  if (ctx.fusion_mode_runtime && !IsStaticSchedResult(ctx.result)) {
+    AppendCvModeBitsDecoding(ctx.body);
   }
   return af::SUCCESS;
 }
@@ -5248,11 +5819,14 @@ Status Kernel::GenCvKernelImpl(CvKernelContext &ctx, size_t graph_id, size_t i, 
   const bool need_sync_all =
       NeedSyncAll(kernel.has_workspace_node && j != schedule_groups.size() - 1, scheduled_result, j);
   if (ascgen_utils::IsCubeType(schedule_graphs[k])) {
-    func_calls.emplace_back(kernel.GenCubeTilingFuncCall(schedule_graphs[k], true, ctx.fusion_mode_runtime));
+    // 模式下沉：cube 调用经模式链包裹（语境裁剪见 WrapCvCallWithModeChain）
+    func_calls.emplace_back(
+        MaybeWrapCvCallWithModeChain(kernel.GenCubeTilingFuncCall(schedule_graphs[k], true, ctx.fusion_mode_runtime),
+                                     ctx.result, ctx.fusion_mode_runtime, CvFusionContext::kUb, ctx.definitions));
   } else if (cv_fusion_type == ascir::CubeTemplateType::kUBFuse) {
     GE_CHK_STATUS_RET(
         kernel.GenerateVecFuncOfCVFusion(ctx.definitions, vector_no_db_flag, IsConv2DFusedScheduled(ctx.result), true,
-                                         ctx.config.is_inductor),
+                                         ctx.config.is_inductor, "", false, ctx.fusion_mode_runtime),
         "Gen CV fusion Func failed");
     GE_CHK_STATUS_RET(kernel.InitCVFusionAddr(ctx.body, vector_no_db_flag, true, ctx.config.is_inductor,
                                               IsConv2DFusedScheduled(ctx.result), "", ctx.fusion_mode_runtime),
@@ -5375,8 +5949,11 @@ Status Kernel::GenCVKernelFuncWithMulGroup(const ascir::FusedScheduledResult &fu
     Kernel kernel(graph.GetName());
     GE_ASSERT_SUCCESS(Kernel::ParseGraph(graph, fused_schedule_result, kernel));
     const auto output = GenValidName(fused_schedule_result.output_nodes.front()->GetName());
-    const auto native_call =
-        kernel.GenCubeCommonTilingSingleFuncCall(graph, output, ge_fixpipe, ctx.launch_decouple_enabled, true);
+    // 模式下沉：动态 rtLaunch 形态下模式位为运行时局部量，cube 模板实参须经模式链取得 constexpr 遮蔽
+    // （开关与模式量发射条件 fusion_mode_runtime 同口径；静态/GE 形态原样返回）。
+    const auto native_call = MaybeWrapCvCallWithModeChain(
+        kernel.GenCubeCommonTilingSingleFuncCall(graph, output, ge_fixpipe, ctx.launch_decouple_enabled, true),
+        fused_schedule_result, ctx.fusion_mode_runtime, CvFusionContext::kNone, ctx.definitions);
     AppendCvFixpipeReluBranch(ss1, native_call, ge_fixpipe, fused_schedule_result, ctx.fusion_mode_runtime);
   }
   GE_ASSERT_SUCCESS(AppendCvKernelFusionBranch(ctx));
@@ -5575,9 +6152,10 @@ CubeTilingOptions GetCubeTilingOptions(const ascir::ImplGraph &impl_graph) {
   }
   return options;
 }
-Status AppendCvUbTilingCaseCall(const Kernel &cube, Kernel &vector, const CubeTilingOptions &cube_options, bool non_db,
-                                bool is_inductor, bool launch_decouple, const std::string &callback, uint64_t &case_id,
-                                std::stringstream &calls) {
+Status AppendCvUbTilingCaseCall(const ascir::FusedScheduledResult &fused_schedule_result, const Kernel &cube,
+                                Kernel &vector, const CubeTilingOptions &cube_options, bool non_db, bool is_inductor,
+                                bool launch_decouple, const std::string &callback, uint64_t &case_id,
+                                std::stringstream &definitions, std::stringstream &calls) {
   const bool ub_mode_runtime = is_inductor && launch_decouple;
   if (is_inductor) {
     calls << (ub_mode_runtime ? "if (t.cv_tiling_data.ub_mode == " : "if constexpr (UB_MODE == ") << (non_db ? 0 : 1)
@@ -5595,7 +6173,9 @@ Status AppendCvUbTilingCaseCall(const Kernel &cube, Kernel &vector, const CubeTi
   options.is_cv_fuse = true;
   options.is_db = !non_db;
   options.launch_decouple = launch_decouple;
-  calls << cube.GenCubeTilingSingleFuncCall(options, callback);
+  // 模式下沉：cube 调用经模式链包裹（语境裁剪见 WrapCvCallWithModeChain）
+  calls << MaybeWrapCvCallWithModeChain(cube.GenCubeTilingSingleFuncCall(options, callback), fused_schedule_result,
+                                        launch_decouple, CvFusionContext::kUb, definitions);
   calls << "}\n";
   if (is_inductor) {
     calls << "}\n";
@@ -5647,9 +6227,9 @@ Status Kernel::GenGeDynamicCvUbFuncs(const ascir::FusedScheduledResult &fused_sc
       GE_ASSERT_SUCCESS(Kernel::ParseGraph(graph, fused_schedule_result, vector));
       GE_ASSERT_SUCCESS(vector.GenerateKernelByNode(graph, ss, kernel_file_ptr, true));
       GE_ASSERT_SUCCESS(vector.GenerateVecFuncOfCVFusion(ss, non_db, false, true, config.is_inductor, callback,
-                                                         static_inductor_shape));
-      GE_ASSERT_SUCCESS(AppendCvUbTilingCaseCall(cube, vector, cube_options, non_db, config.is_inductor,
-                                                 launch_decouple, callback, case_id, calls));
+                                                         static_inductor_shape, config.launch_decouple));
+      GE_ASSERT_SUCCESS(AppendCvUbTilingCaseCall(fused_schedule_result, cube, vector, cube_options, non_db,
+                                                 config.is_inductor, launch_decouple, callback, case_id, ss, calls));
     }
   }
   return af::SUCCESS;
@@ -6393,10 +6973,21 @@ static std::string GenGeStaticCvBroadcastGuard(const TPipe &tpipe, bool is_induc
 
 Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_no_db_flag, bool is_conv2d,
                                          bool is_dynamic, bool is_inductor, const std::string &callback_name,
-                                         bool static_inductor_shape) {
+                                         bool static_inductor_shape, bool launch_decouple) {
   this->tpipe.is_inductor = is_inductor;
   const auto broadcast_guard = GenGeStaticCvBroadcastGuard(tpipe, is_inductor, is_dynamic, is_conv2d);
   std::string tiling_data_type = "AutofuseTilingData";
+  // rtLaunch AIV 编译单元门控：本函数发射的 cmct/cube tiling 头与 CV 回调类
+  // （向量 epilogue 上下文）仅被核内 fusion 的 UB 分支引用，AIV 单元（-D AF_AIV_UNIT）
+  // 已裁该分支，整体跳过解析；主单元/legacy/GE 不定义该宏，输出逐字节不变。
+  // 仅 rtLaunch 形态发射（launch_decouple），legacy 源零变化。
+  // #else 分支保留前向声明，供 cube 模板默认参数（typename FusionOp = ...）解析。
+  const std::string vector_class = callback_name.empty()
+                                       ? (is_dynamic && !vector_no_db_flag ? "AutoFusionVectorDB" : "AutoFusionVector")
+                                       : callback_name;
+  if (launch_decouple) {
+    result << "#ifndef AF_AIV_UNIT" << std::endl;
+  }
   if (vector_no_db_flag) {
     if (is_conv2d) {
       result << R"(
@@ -6420,9 +7011,6 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
     result << (broadcast_guard.empty() ? (vector_no_db_flag ? "#ifdef CV_UB_NO_DB\n" : "#ifdef CV_UB_DB\n")
                                        : broadcast_guard);
   }
-  const std::string vector_class = callback_name.empty()
-                                       ? (is_dynamic && !vector_no_db_flag ? "AutoFusionVectorDB" : "AutoFusionVector")
-                                       : callback_name;
   result << "class " << vector_class << " {\n  public:\n";
   result << "    __aicore__ inline " << vector_class << "() {};\n";
 
@@ -6894,6 +7482,11 @@ Status Kernel::GenerateVecFuncOfCVFusion(std::stringstream &result, bool vector_
   result << "};" << std::endl;
   if (!is_dynamic) {
     result << "#endif" << std::endl;  // Static CV callback selection
+  }
+  if (launch_decouple) {
+    result << "#else" << std::endl;
+    result << "class " << vector_class << ";" << std::endl;
+    result << "#endif" << std::endl;  // AF_AIV_UNIT
   }
   return af::SUCCESS;
 }
@@ -7723,146 +8316,6 @@ std::string Kernel::GenKernelFuncCallForInductor(const ascir::FusedScheduledResu
 }
 
 namespace {
-// 分派入口形参与模板核函数形参同名同序（GE 分派入口同款）：io 形参由节点名生成，
-// 实参直接同名直传，避免 AutofuseLaunch 形态下 input0/output0 索引名 + cast 的中转。
-af::Status GenCvEntryIoParamsAndArgs(const ascir::FusedScheduledResult &fused_schedule_result, std::string &params,
-                                     std::string &args) {
-  std::stringstream params_ss;
-  std::stringstream args_ss;
-  for (auto &input : fused_schedule_result.input_nodes) {
-    const std::string input_name = GenValidName(input->GetName());
-    if (IsOps<ScalarData>(input)) {
-      std::string dtype_name;
-      GE_ASSERT_SUCCESS(Tensor::DtypeName(input->outputs[0].attr.dtype, dtype_name), "data type:%d failed",
-                        static_cast<int32_t>(input->outputs[0].attr.dtype));
-      params_ss << dtype_name << " " << input_name << ", ";
-    } else {
-      params_ss << GM_ADDR(input_name).AsArg() << ", ";
-    }
-    args_ss << input_name << ", ";
-  }
-  for (auto &output : fused_schedule_result.output_nodes) {
-    const std::string output_name = GenValidName(output->GetName());
-    params_ss << GM_ADDR(output_name).AsArg() << ", ";
-    args_ss << output_name << ", ";
-  }
-  params = params_ss.str();
-  args = args_ss.str();
-  return af::SUCCESS;
-}
-
-// cube_tiling_key 位域表：batch（BMM）与 matmul 两种位域布局。
-struct CvBitField {
-  const char *name;
-  int shift;
-  const char *mask;
-};
-
-const std::vector<CvBitField> &GetCvBatchBitFields() {
-  static const std::vector<CvBitField> fields = {
-      {"BATCH_API_LEVEL", 0, "0xF"},     {"BATCH_A_TRANS", 4, "0x3"}, {"BATCH_B_TRANS", 6, "0x3"},
-      {"BATCH_ITER_MODEL", 8, "0xF"},    {"BMODEL", 12, "0xF"},       {"BATCH_FULL_LOAD", 16, "0xF"},
-      {"BATCH_L0C2OUT_MODEL", 20, "0xF"}};
-  return fields;
-}
-
-const std::vector<CvBitField> &GetCvMatmulBitFields() {
-  static const std::vector<CvBitField> fields = {
-      {"API_LEVEL", 0, "0xF"}, {"A_TRANS", 4, "0x3"},    {"B_TRANS", 6, "0x3"},       {"BATCH_MODEL", 8, "0xF"},
-      {"MODEL", 12, "0xF"},    {"FULL_LOAD", 16, "0xF"}, {"L0C2OUT_MODEL", 20, "0xF"}};
-  return fields;
-}
-
-// 分派入口内的 cube_tiling_key 位域解码段：静态 const 场景读 kConstTilingData 保持
-// constexpr（分发折叠），动态场景经（&cv_tiling）成员访问逐字段 load。mode 三元组
-// 退出分发（核内运行时分支自读），本段只产出数值模板实参。
-std::string GenCvEntryTemplateArgsDecoding(bool is_batch, const std::string &const_prefix,
-                                           const std::string &dyn_prefix) {
-  const std::vector<CvBitField> &bit_fields = is_batch ? GetCvBatchBitFields() : GetCvMatmulBitFields();
-  std::stringstream ss;
-  ss << "#ifdef INDUCTOR_CONST_TILING_DATA" << std::endl;
-  ss << "  constexpr int64_t tiling_key = " << const_prefix << ".cube_tiling_key;" << std::endl;
-  for (const auto &field : bit_fields) {
-    ss << "  constexpr int8_t " << field.name << " = static_cast<int8_t>((tiling_key >> " << field.shift << ") & "
-       << field.mask << ");" << std::endl;
-  }
-  ss << "#else" << std::endl;
-  ss << "  int64_t tiling_key = " << dyn_prefix << "->cube_tiling_key;" << std::endl;
-  for (const auto &field : bit_fields) {
-    ss << "  int8_t " << field.name << " = (tiling_key >> " << field.shift << ") & " << field.mask << ";" << std::endl;
-  }
-  ss << "#endif" << std::endl;
-  return ss.str();
-}
-
-struct CvDispatchBranch {
-  int api_level;
-  int model;
-  int full_load;
-  int l0c2out_model;
-  int iter_model;
-  const char *matmul_tiling;
-};
-
-const std::vector<CvDispatchBranch> &GetCvMatmulDispatchBranches() {
-  // api_level=2（Tensor）分支不可缺：缺失时 Tensor key 落兜底 return 静默空跑（输出全 0）。
-  static const std::vector<CvDispatchBranch> branches = {
-      {1, 0, 0, 0, 0, "MatMulV3BasicTilingData"},    {1, 5, 0, 0, 0, "MatMulV3BasicTilingData"},
-      {1, 6, 0, 0, 0, "MatMulV3BasicTilingData"},    {1, 0, 2, 0, 0, "MatMulV3BasicTilingData"},
-      {1, 0, 1, 0, 0, "MatMulV3BasicTilingData"},    {1, 1, 0, 0, 0, "MatMulV3BasicTilingData"},
-      {1, 1, 0, 2, 0, "MatMulV3BasicTilingData"},    {1, 7, 0, 0, 0, "MatMulV3BasicTilingData"},
-      {1, 7, 0, 2, 0, "MatMulV3BasicTilingData"},    {1, 2, 0, 0, 0, "MatMulV3KEqZeroBasicTilingData"},
-      {1, 0, 2, 1, 0, "MatMulV3BasicTilingData"},    {1, 0, 0, 1, 0, "MatMulV3BasicTilingData"},
-      {1, 0, 0, 2, 0, "MatMulV3BasicTilingData"},    {1, 0, 2, 2, 0, "MatMulV3BasicTilingData"},
-      {1, 3, 0, 0, 0, "MatMulToMulBasicTilingData"}, {1, 4, 0, 0, 0, "MatMulFmaTilingData"},
-      {2, 0, 0, 0, 0, "MatMulV3BasicTilingData"},    {2, 5, 0, 0, 0, "MatMulV3BasicTilingData"},
-      {2, 6, 0, 0, 0, "MatMulV3BasicTilingData"},    {2, 0, 2, 0, 0, "MatMulV3BasicTilingData"},
-      {2, 0, 1, 0, 0, "MatMulV3BasicTilingData"},    {2, 1, 0, 0, 0, "MatMulV3BasicTilingData"},
-      {2, 1, 0, 2, 0, "MatMulV3BasicTilingData"},    {2, 7, 0, 0, 0, "MatMulV3BasicTilingData"},
-      {2, 7, 0, 2, 0, "MatMulV3BasicTilingData"},    {2, 0, 2, 1, 0, "MatMulV3BasicTilingData"},
-      {2, 0, 0, 1, 0, "MatMulV3BasicTilingData"},    {2, 0, 0, 2, 0, "MatMulV3BasicTilingData"},
-      {2, 0, 2, 2, 0, "MatMulV3BasicTilingData"}};
-  return branches;
-}
-
-const std::vector<CvDispatchBranch> &GetCvBatchDispatchBranches() {
-  // 同上：api_level=2 分支不可缺。BroadcastBatch（ITER=kBroadcastBatchModel）有原生
-  // Common 实现但无 CV UB epilogue，仅 api_level=2 的 key 可达。
-  static const std::vector<CvDispatchBranch> branches = {{0, 0, 0, 0, 0, "BatchMatMulV3TilingData"},
-                                                         {1, 0, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {1, 0, 1, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {1, 0, 2, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {1, 0, 0, 0, 1, "BatchMatMulV3IterBatchBasicTilingData"},
-                                                         {1, 1, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {1, 1, 0, 2, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {0, 0, 0, 0, 1, "BatchMatMulV3TilingData"},
-                                                         {1, 0, 0, 2, 1, "BatchMatMulV3IterBatchBasicTilingData"},
-                                                         {1, 0, 0, 0, 3, "BatchMatMulV3MergeBatchBasicTilingData"},
-                                                         {1, 0, 0, 0, 2, "BatchMatMulToMulBasicTilingData"},
-                                                         {1, 2, 0, 0, 0, "MatMulV3KEqZeroBasicTilingData"},
-                                                         {2, 0, 0, 0, 5, "CvBatchBroadcastTiling"},
-                                                         {2, 0, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {2, 0, 1, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {2, 0, 2, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {2, 0, 0, 0, 1, "BatchMatMulV3IterBatchBasicTilingData"},
-                                                         {2, 1, 0, 0, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {2, 1, 0, 2, 0, "BatchMatMulV3BasicTilingData"},
-                                                         {2, 0, 0, 2, 1, "BatchMatMulV3IterBatchBasicTilingData"}};
-  return branches;
-}
-
-// Tensor-only 模式发射门控：这些模式的 key 在 Tensor 平台只以 api_level=2 出现，
-// Basic-only 平台（offset_x=avoid）才回落 api_level=1。
-bool IsCvTensorOnlyMode(const CvDispatchBranch &branch, bool is_batch) {
-  if (is_batch) {
-    return branch.model == kStreamKModel;  // Stream-K
-  }
-  // Slice/Basic-Split-K/Stream-K/SK-Split-K 及 B-full-load 的 1V1/1V2 fixpipe
-  return branch.model == kStreamKModel || branch.model == kSliceModel || branch.model == kBasicSplitKModel ||
-         branch.model == kSkSplitKModel ||
-         (branch.model == 0 && branch.full_load == kBFullLoad && branch.l0c2out_model != 0);
-}
-
 // 动态链 noinline 包装（文件作用域，双入口经宏守卫去重）：防止全部分派点
 // always_inline 扁平化进入口形成巨型单函数导致编译时间放大。
 void AppendCvEntryDynLaunchWrapper(std::stringstream &ss, const std::string &graph_name, const std::string &io_params,
@@ -7879,9 +8332,10 @@ void AppendCvEntryDynLaunchWrapper(std::stringstream &ss, const std::string &gra
 }
 
 // 入口签名与 tiling 形参：tiling 尾参仅在动态shape场景下随launch命令搬运；静态const场景
-// kernel 读 kConstTilingData，形参整体裁剪。位域解码段由 GenCvEntryTemplateArgsDecoding 发射。
+// kernel 读 kConstTilingData，形参整体裁剪。位域解码段由调用方按形态发射：静态形态
+// 发全量解码（constexpr 直调用），模式下沉动态形态只发转置 2 位（SunkDynamicPath）。
 void AppendCvEntrySignature(std::stringstream &ss, const std::string &entry_name, const std::string &io_params,
-                            const std::string &kernel_task_type, bool is_aiv_entry, bool is_batch) {
+                            const std::string &kernel_task_type, bool is_aiv_entry) {
   ss << "extern \"C\" __global__ __aicore__ void " << entry_name << "(" << io_params;
   ss << GM_ADDR("workspace").AsArg() << std::endl;
   ss << "#ifndef INDUCTOR_CONST_TILING_DATA" << std::endl;
@@ -7897,7 +8351,6 @@ void AppendCvEntrySignature(std::stringstream &ss, const std::string &entry_name
   // 值参位于 launch 参数区（非 __gm__），直接引用绑定。
   ss << "  const CVAutofuseTilingData &cv_tiling = tiling_data;" << std::endl;
   ss << "#endif" << std::endl;
-  ss << GenCvEntryTemplateArgsDecoding(is_batch, "cv_tiling.extern_tiling_data", "(&cv_tiling)");
 }
 
 // 静态 const：解码值为 constexpr，直接作模板实参单点实例化；#else 保留动态回退全表分派
@@ -8008,6 +8461,47 @@ void AppendCvEntryModeChain(std::stringstream &ss, bool is_batch, bool avoid_ten
   }
   ss << "}" << std::endl;
 }
+
+constexpr int kTransposeOptionCount = 2;
+// 动态（模式下沉）：模式位由图函数体内运行时解码 + 模式链接管（见
+// WrapCvCallWithModeChain），入口只解码转置位做 4 臂直调（CV_TRANSPOSE_SUPPORTED
+// 编译期裁剪不可达臂的图实例化）。每臂独立 if constexpr 块，臂间无同作用域前置
+// if——用普通 if（命中即 return，臂条件互斥），不得用 else if。
+void AppendCvEntrySunkDynamicPath(std::stringstream &ss, const std::string &graph_name, const std::string &io_args,
+                                  bool is_batch) {
+  const char *at_name = is_batch ? "BATCH_A_TRANS" : "A_TRANS";
+  const char *bt_name = is_batch ? "BATCH_B_TRANS" : "B_TRANS";
+  ss << "  const int64_t cv_entry_tiling_key = (&cv_tiling)->extern_tiling_data.cube_tiling_key;" << std::endl;
+  ss << "  int8_t " << at_name << " = static_cast<int8_t>((cv_entry_tiling_key >> 4) & 0x3);" << std::endl;
+  ss << "  int8_t " << bt_name << " = static_cast<int8_t>((cv_entry_tiling_key >> 6) & 0x3);" << std::endl;
+  for (int at = 0; at < kTransposeOptionCount; at++) {
+    for (int bt = 0; bt < kTransposeOptionCount; bt++) {
+      ss << "  if constexpr (CV_TRANSPOSE_SUPPORTED(" << at << ", " << bt << ")) {" << std::endl;
+      ss << "    if (" << at_name << " == " << at << " && " << bt_name << " == " << bt << ") {" << std::endl;
+      ss << "      " << graph_name << "<" << at << ", " << bt << ">(" << io_args << "workspace, cv_tiling);"
+         << std::endl;
+      ss << "      return;" << std::endl;
+      ss << "    }" << std::endl;
+      ss << "  }" << std::endl;
+    }
+  }
+}
+
+// 入口分派体（通用入口与 Fixpipe ReLU 的 AIC-only 入口共用）：静态形态发全量位域解码 +
+// 分派宏 + 模式链（模式链末尾关闭入口函数）；动态（模式下沉）形态只解码转置位做 4 臂直调。
+void AppendCvEntryDispatchBody(std::stringstream &ss, const std::string &graph_name, const std::string &io_args,
+                               bool is_batch, bool is_static, bool avoid_tensor_api, const std::string &dispatch_name,
+                               const std::string &launch_single_name) {
+  if (!is_static) {
+    AppendCvEntrySunkDynamicPath(ss, graph_name, io_args, is_batch);
+    ss << "}" << std::endl;
+    return;
+  }
+  ss << GenCvEntryTemplateArgsDecoding(is_batch, "cv_tiling.extern_tiling_data", "(&cv_tiling)");
+  AppendCvEntryLaunchMacros(ss, graph_name, io_args, is_batch, is_static, launch_single_name);
+  AppendCvEntryDispatchMacro(ss, is_batch, dispatch_name, launch_single_name);
+  AppendCvEntryModeChain(ss, is_batch, avoid_tensor_api, is_static, dispatch_name, launch_single_name);
+}
 }  // namespace
 
 std::string Kernel::GenCvDispatchEntryForInductor(const ascir::FusedScheduledResult &fused_schedule_result,
@@ -8016,9 +8510,6 @@ std::string Kernel::GenCvDispatchEntryForInductor(const ascir::FusedScheduledRes
   const std::string entry_name = is_aiv_entry ? graph_name + "_aiv" : graph_name;
   const bool is_static = IsStaticSchedResult(fused_schedule_result);
   bool is_batch = false;
-  // Tensor-only 模式发射门控：tiling 按平台能力返回 Tensor 或 Basic key（Basic-only 经
-  // offset_x 编码），Stream-K/SK-Split-K/Slice/Split-K 及 B-full-load 1V1/1V2 在 Tensor
-  // 平台仅出现在 api_level=2 的 key 中。
   bool avoid_tensor_api = false;
   {
     bool is_conv = false;
@@ -8035,23 +8526,24 @@ std::string Kernel::GenCvDispatchEntryForInductor(const ascir::FusedScheduledRes
   GE_ASSERT_SUCCESS(GenCvEntryIoParamsAndArgs(fused_schedule_result, io_params, io_args), "Gen CV entry io failed");
 
   std::stringstream ss;
+  // noinline 包装必须在入口签名之前发射（文件作用域模板定义，不能出现在入口函数体内）。
+  if (is_static) {
+    AppendCvEntryDynLaunchWrapper(ss, graph_name, io_params, io_args);
+  }
   const std::string dispatch_name = is_batch ? "_DISPATCH_BATCH_MATMUL" : "_DISPATCH_MATMUL";
   const std::string launch_single_name = is_batch ? "_LAUNCH_BATCH_MATMUL" : "_LAUNCH_MATMUL";
-  AppendCvEntryDynLaunchWrapper(ss, graph_name, io_params, io_args);
-  AppendCvEntrySignature(ss, entry_name, io_params, kernel_task_type, is_aiv_entry, is_batch);
-  AppendCvEntryLaunchMacros(ss, graph_name, io_args, is_batch, is_static, launch_single_name);
-  AppendCvEntryDispatchMacro(ss, is_batch, dispatch_name, launch_single_name);
-  AppendCvEntryModeChain(ss, is_batch, avoid_tensor_api, is_static, dispatch_name, launch_single_name);
+  AppendCvEntrySignature(ss, entry_name, io_params, kernel_task_type, is_aiv_entry);
+  AppendCvEntryDispatchBody(ss, graph_name, io_args, is_batch, is_static, avoid_tensor_api, dispatch_name,
+                            launch_single_name);
   if (!is_aiv_entry && FindInductorFixpipeReluCube(fused_schedule_result).impl != nullptr) {
     // The generic entry has MIX metadata even when tiling selects native
     // Fixpipe. Publish an AIC-only entry in the same binary for that branch.
-    AppendCvEntrySignature(ss, graph_name + "_cube", io_params, kKernelTaskTypeAICOnly, false, is_batch);
+    AppendCvEntrySignature(ss, graph_name + "_cube", io_params, kKernelTaskTypeAICOnly, false);
     ss << "#ifdef INDUCTOR_CONST_TILING_DATA\n"
           "  if constexpr (cv_tiling.extern_tiling_data.cv_tiling_data.fusion_mode != 2) { return; }\n"
           "#else\n  if (cv_tiling.cv_tiling_data.fusion_mode != 2) { return; }\n#endif\n";
-    AppendCvEntryLaunchMacros(ss, graph_name, io_args, is_batch, is_static, launch_single_name);
-    AppendCvEntryDispatchMacro(ss, is_batch, dispatch_name, launch_single_name);
-    AppendCvEntryModeChain(ss, is_batch, avoid_tensor_api, is_static, dispatch_name, launch_single_name);
+    AppendCvEntryDispatchBody(ss, graph_name, io_args, is_batch, is_static, avoid_tensor_api, dispatch_name,
+                              launch_single_name);
   }
   return ss.str();
 }

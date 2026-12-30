@@ -15,7 +15,7 @@
 #include "ascir_ops_utils.h"
 #include "ascgraph_info_complete.h"
 #include "ascir_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_template_attrs.h"
 #include "schedule_utils.h"
 #include "schedule_result.h"
 #include "graph/symbolizer/symbolic_utils.h"

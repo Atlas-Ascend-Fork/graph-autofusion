@@ -12,7 +12,8 @@
 #include "codegen_tiling_data.h"
 #include "codegen_tiling_utils.h"
 #include "codegen_kernel.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_simt_group.h"
 
 #include <algorithm>
 #include <initializer_list>

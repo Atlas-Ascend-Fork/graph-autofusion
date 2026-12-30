@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from datetime import datetime, timezone
@@ -2034,14 +2035,20 @@ def child_case(args: argparse.Namespace) -> int:
 
 
 def selected_cases(case_filter: str | None) -> list[Case]:
-    if not case_filter:
+    if case_filter is None:
         return list(MATRIX)
     wanted = {item.strip() for item in case_filter.split(",") if item.strip()}
+    if not wanted:
+        raise ValueError("case filter must contain at least one selector")
+    unmatched = wanted.copy()
     result: list[Case] = []
     for case in MATRIX:
-        case_keys = {case.name, case.kind, case.family, case.mode_variant}
-        if case_keys & wanted:
+        matches = wanted & {case.name, case.kind, case.family, case.mode_variant}
+        if matches:
             result.append(case)
+            unmatched.difference_update(matches)
+    if unmatched:
+        raise ValueError(f"unknown case filter: {', '.join(sorted(unmatched))}")
     return result
 
 
@@ -2106,7 +2113,9 @@ def main() -> int:
         "--autofuse-prefix",
         help="Installed graph_autofusion/overlay root containing python/site-packages, lib64, and tools",
     )
-    parser.add_argument("--run-dir")
+    parser.add_argument(
+        "--run-dir", help="New run directory or existing empty directory"
+    )
     parser.add_argument("--case-filter")
     parser.add_argument(
         "--mode", choices=("env-probe", "dry-run", "run"), default="env-probe"
@@ -2129,20 +2138,32 @@ def main() -> int:
     if args.child_case:
         return child_case(args)
 
+    try:
+        selected = selected_cases(args.case_filter)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     repo_root = resolve_repo_root(args.repo_root)
     autofuse_prefix = (
         Path(args.autofuse_prefix).expanduser().resolve()
         if args.autofuse_prefix
         else None
     )
-    timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
-    run_dir = (
-        Path(args.run_dir).expanduser().resolve()
-        if args.run_dir
-        else (repo_root / "temp" / "inductor_cv_validation" / timestamp).resolve()
-    )
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "logs").mkdir(parents=True, exist_ok=True)
+    try:
+        if args.run_dir:
+            run_dir = Path(args.run_dir).expanduser().resolve()
+            run_dir.mkdir(parents=True, exist_ok=True)
+            if any(run_dir.iterdir()):
+                parser.error(f"run directory is not empty: {run_dir}")
+        else:
+            timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
+            run_root = (repo_root / "temp" / "inductor_cv_validation").resolve()
+            run_root.mkdir(parents=True, exist_ok=True)
+            run_dir = Path(tempfile.mkdtemp(prefix=f"{timestamp}.", dir=run_root))
+        # Claim a caller-supplied empty directory before writing any evidence.
+        (run_dir / "logs").mkdir()
+    except OSError as exc:
+        parser.error(f"cannot initialize run directory: {exc}")
     copy_self(run_dir)
 
     torchair_base, torchair_package, torchair_source = normalize_torchair_experimental(
@@ -2253,7 +2274,6 @@ def main() -> int:
     env_report["matmul_v3_header_probe"] = matmul_v3_header_probe(
         probe_env, selected_cann
     )
-    selected = selected_cases(args.case_filter)
     if (
         args.mode == "run"
         and any(case.expect_cv for case in selected)

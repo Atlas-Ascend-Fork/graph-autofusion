@@ -108,8 +108,9 @@ std::unique_ptr<BackendSpec> PlatformV2::GetBackendSpec() const {
 
 Status PlatformV2::GenerateTasks(ascir::ImplGraph &optimize_graph, const OptimizerOptions &options,
                                  std::vector<ScheduleTask> &tasks) const {
-  GE_ASSERT_SUCCESS(ConcatFusionCaseGenerator().GeneratorTask(optimize_graph, tasks, options),
-                    "Failed to generate tasks for concat");
+  GE_ASSERT_SUCCESS(
+      ConcatFusionCaseGenerator().SetNoConcatPreferenceForGather().GeneratorTask(optimize_graph, tasks, options),
+      "Failed to generate tasks for concat");
   GE_ASSERT_SUCCESS(IndirectLoadScheduleCaseGenerator().GeneratorTask(optimize_graph, tasks, options),
                     "Failed to generate tasks for IndirectLoad");
   GE_ASSERT_SUCCESS(SplitFusionCaseGenerator().GeneratorTask(optimize_graph, tasks, options),

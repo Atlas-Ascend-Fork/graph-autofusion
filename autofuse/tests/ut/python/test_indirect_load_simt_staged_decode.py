@@ -12,7 +12,7 @@ The fused-group kernel does not decode each member as one chain. It shares layer
 decomposition, depends on the output view only) and layer 2 (index strides) between members and emits
 layer 3 (input strides) once per fully shared group. Every address policy provides its own overloads of
 these entries, through both pointer qualifiers. This host-only test compiles the decode section of the
-production header with g++ (device attributes blanked, ``Simt::UintDiv`` emulated) and checks for all six
+production header with g++ (device attributes blanked, ``asc_uintdiv`` emulated) and checks for all six
 policies that the layer-wise result equals the member-side ``GetAddress`` and plain coordinate arithmetic,
 mirroring the definition extraction in test_indirect_load_simt_dispatch.py.
 """
@@ -34,14 +34,12 @@ DRIVER_HEAD = r"""
 #define __simt_callee__
 #define __aicore__
 #define __ubuf__
-namespace Simt {
-// 设备上的 UintDiv（dav_3510 的 UintDivImpl）：取 value × magic 的高半部分，加回 value 后右移 shift，
+// 设备上的 C 接口 asc_uintdiv（dav_3510 的 UintDivImpl）：取 value × magic 的高半部分，加回 value 后右移 shift，
 // 结果即 value / divisor；magic/shift 由 IndirectLoadGetUintDivMagicAndShift 按除数预算。
-template <typename T> T UintDiv(T value, T magic, T shift) {
+template <typename T> T asc_uintdiv(T value, T magic, T shift) {
   const T high = static_cast<T>((static_cast<unsigned __int128>(value) * magic) >> (sizeof(T) * 8U));
   return static_cast<T>(value + high) >> shift;
 }
-}  // namespace Simt
 """
 
 DRIVER_BODY = r"""

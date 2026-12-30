@@ -53,10 +53,10 @@ Autofuse 相关代码修改后，Inductor CV fusion 不能只用构建通过、�
 
 ## 运行目录和产物
 
-默认 run 目录为仓库根目录：
+省略 --run-dir 时，runner 在仓库根目录下原子创建带时间戳和唯一后缀的目录。
 
 ```text
-temp/inductor_cv_validation/<timestamp>/
+temp/inductor_cv_validation/<timestamp>.<suffix>/
 ```
 
 首次使用前必须确认 `.gitignore` 包含 `/temp/`；没有则先补充。验证脚本、日志、cache、dump、生成代码、summary 放在同一个 run 目录下，便于复查。失败产物必须保留。
@@ -65,6 +65,7 @@ temp/inductor_cv_validation/<timestamp>/
 
 - 仓库根目录必须通过当前工作目录、`git rev-parse --show-toplevel` 或脚本参数确定，不能写死。
 - `RUN_DIR`、case 目录、cache、debug、dump 都必须落在本次 run 目录下。
+- 显式传入 --run-dir 时使用新目录或空目录。非空目录会在写入任何产物前被拒绝。
 - 历史 `temp/inductor_cv_validation/*` 只能作为 case 设计和失败模式参考，不能复用为当前结果。
 - 在新环境验证本 skill 时，应忽略或移走历史 run 目录并新建 run 目录；只有用户明确要求清理时才删除历史失败现场。
 - 每次正式验证都必须使用新 shell 或等价 clean 环境，清空 `LD_PRELOAD`、`ENABLE_TILING_SHIM` 和旧 cache 相关变量；这不是只用于新环境演练的可选项。
@@ -129,6 +130,7 @@ cmake --build build --target test_codegen -j 8
 - 如果用户只要求 smoke，需要明确写成“冒烟验证”，不得扩展为“Inductor CV fusion 验证通过”；正式结论必须跑完整矩阵。
 - `scripts/run_inductor_cv_matrix.py` 的矩阵必须由 core、template_coverage、mixed_dtype、extended 和自动 `vv_only_*` families 组成；如果 dry-run 只显示约 12 项，说明 skill 回退到旧压缩矩阵，不能作为正式验证入口。
 - 正式验证中 `--case-filter` 只能用于调试 subset；最终报告必须显示全矩阵，任何 skip、未跑、未触发、mode 未命中或证据缺失都使总体验证结论为“未完成验证”。
+- --case-filter 接受逗号分隔的 case 名、kind、family 或 mode_variant。runner 对已知选择项取并集，遇到未知选择项或空列表会在创建运行目录前报错。
 - 缺少任一矩阵项脚本时，必须在 `temp/inductor_cv_validation/<timestamp>/script/` 自动新增脚本。
 - 每个 case 必须输出结构化结果行，例如 `CASE_RESULT {...}`，至少包含 `name`、`kind`、`dynamic`、`dtype`、`shape`、`stride`、`seed`、`fusion_mode`、`ub_mode`、`mix_mode`、`max_abs_diff`、`mean_abs_diff`、`max_rel_diff`、`fail_count`、`ok`、`stage`、`case_dir`、`command`、`exit_code`、`start_time`、`end_time`、`artifact_paths`。
 - 如果某个 mode 组合无法触发，必须说明尝试的 shape、生成物证据和无法触发原因，不能静默跳过。
@@ -235,7 +237,9 @@ os.environ.pop("ENABLE_TILING_SHIM", None)
 - 每个 case 后执行 `torch.npu.synchronize()`。
 - case 定义必须包含 `name`、`kind`、`family`、`mode_variant`、`dynamic`、`dtype`、`shape`、`atol/rtol`、`expect_cv`、预期 `fusion_mode/ub_mode/mix_mode`，template coverage case 还必须记录 `expected_template` / `expected_tiling_key`。
 - case 定义不能换成通用 conv/pool CV smoke；本 skill 的 CV 指 TorchInductor + Autofuse 的 MM/BMM/VV/fragment08 CV fusion 矩阵。
-- 动态 shape case 至少使用两组实际输入 shape 或明确记录当前脚本为何只能跑一组；需要确认 guard/cache 没有复用旧 specialized kernel。
+- 动态 shape 的编译请求、不同输入的运行结果和编译工件复用分别记录。现有 runner 按 case.variants 提供输入，并在同一进程中复用同一个 torch.compile callable。每个 variant 记录实际 shape、stride、数值结果及对应的守卫或编译日志。
+- 可以运行至少两组不同的有效 shape 时，检查每组输入实际采用的编译工件。发生重新编译时记录触发条件，将该结果计为对应 shape 的数值与结构证据。只有能证明多个 shape 命中同一份有效工件且守卫通过，才报告跨形状复用。
+- 只有一组有效输入时，说明缺少其他 shape 的原因，并在报告中标为动态编译单输入覆盖。启动参数 dynamic=True 只表明请求了动态编译。
 - 每个 case 必须打印一行 `CASE_RESULT` JSON，字段至少包括 `name`、`kind`、`family`、`mode_variant`、`op`、`dynamic`、`dtype`、`shape`、`stride`、`seed`、`expect_cv`、`expected_template`、`expected_tiling_key`、`fusion_mode`、`ub_mode`、`mix_mode`、`max_abs_diff`、`mean_abs_diff`、`max_rel_diff`、`fail_count`、`numeric_ok`、`structure_ok`、`ok`、`stage`、`case_dir`、`command`、`exit_code`、`start_time`、`end_time`、`artifact_paths`、`cv_artifacts`。
 - `stage` 只能使用枚举：`env`、`build`、`deploy`、`fusion_codegen`、`ascendc_compile`、`kernel_load`、`launch_sync`、`numeric`、`summary`。
 - 子进程必须设置 timeout；timeout、signal 或非零 `exit_code` 均为失败，不能记为 skipped。
@@ -257,8 +261,12 @@ os.environ.pop("ENABLE_TILING_SHIM", None)
 | AscendC 编译 | `asc_kernel.py` 执行成功并产出 `kernel.so` | 编译命令、无 `CompileError`、存在 `kernel.so` |
 | kernel load | `kernel.so` 可被 wrapper/runtime 加载 | 日志无 `Kernel load failed`；必要时用 `ctypes.CDLL(<kernel.so>)` 获取真实 loader 结果 |
 | launch/sync | kernel 真实 launch 并同步完成 | 日志包含 `Start launch kernel`、`Start sync kernel`、`Succeed sync kernel` |
-| mode/template | 覆盖了预期模板和 mode | wrapper/summary 中的 `fusion_mode`、`ub_mode`、`mix_mode`、tiling key、fallback 信息 |
+| mode/template | 本次 case 实际执行了矩阵要求的模板和 mode | Tiling 日志或生成物中的实选 tiling key、对应模板分支、`fusion_mode`、`ub_mode`、`mix_mode` 和实际 fallback |
 | 数值 | 输出和 eager/reference 在 dtype 阈值内 | `CASE_RESULT` 中 `ok=true`、`max_abs_diff`、`mean_abs_diff`、`max_rel_diff`、`fail_count`、最大误差 index、`atol/rtol` |
+
+模板覆盖需要区分计划和实际执行。matrix_plan.json 与 CASE_RESULT 中的 expected_template、expected_tiling_key 来自 case 定义。报告应另列实选 key、对应模板、当前输入和原证位置。动态 wrapper 含多个分支时，用该次调用的 Tiling 日志确认实际命中分支。
+
+需要证明的实选 key 或模板缺证时，将模板覆盖记为未确认。数值通过和预期字段一致都不能替代这项检查。
 
 通过标准：
 

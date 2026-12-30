@@ -23,7 +23,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(SIN_THREAD_NUM) inline void SinSimtCompute(_
 template <typename T>
 __aicore__ inline void SinExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                  const LocalTensor<uint8_t> &tmp_buf, const uint32_t calc_cnt) {
-  AscendC::Simt::VF_CALL<SinSimtCompute<T>>(AscendC::Simt::Dim3(SIN_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
-                                            (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
+  asc_vf_call<SinSimtCompute<T>>(dim3(SIN_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(), (__ubuf__ T *)dst.GetPhyAddr(),
+                                 calc_cnt);
 }
 #endif  // __ASCENDC_API_REGBASE_SIN_H__

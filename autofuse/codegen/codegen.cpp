@@ -371,10 +371,12 @@ std::string RemoveSubDirInclude(const std::string &kernel_str) {
   std::string line;
   while (std::getline(ss, line)) {
     auto shouldRemove = [&line]() {
+      const bool keep_simt_c_api =
+          line == "#include \"simt_api/common_functions.h\"" || line == "#include \"simt_api/device_functions.h\"";
       return line.compare(0, kBasicApiInclude.size(), kBasicApiInclude) == 0 ||
              line.compare(0, kAdvApiInclude.size(), kAdvApiInclude) == 0 ||
              line.compare(0, kMicroApiInclude.size(), kMicroApiInclude) == 0 ||
-             line.compare(0, kSimtApiInclude.size(), kSimtApiInclude) == 0 ||
+             (!keep_simt_c_api && line.compare(0, kSimtApiInclude.size(), kSimtApiInclude) == 0) ||
              line.compare(0, kUtilsStdInclude.size(), kUtilsStdInclude) == 0;
     };
     if (!shouldRemove()) {

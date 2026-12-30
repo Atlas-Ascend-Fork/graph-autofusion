@@ -35,7 +35,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ATANH_THREAD_NUM) inline void AtanhSimtCompu
 template <typename T>
 __aicore__ inline void AtanhExtend(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                    const LocalTensor<uint8_t> &tmp_buf, const uint32_t calc_cnt) {
-  AscendC::Simt::VF_CALL<AtanhSimtCompute<T>>(AscendC::Simt::Dim3(ATANH_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
-                                              (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
+  asc_vf_call<AtanhSimtCompute<T>>(dim3(ATANH_THREAD_NUM), (__ubuf__ T *)src.GetPhyAddr(),
+                                   (__ubuf__ T *)dst.GetPhyAddr(), calc_cnt);
 }
 #endif  // __ASCENDC_API_REGBASE_ATANH_H__

@@ -24,7 +24,9 @@
 #include "graph/ascendc_ir/utils/asc_graph_utils.h"
 #include "graph/utils/graph_utils.h"
 #include "graph/utils/op_desc_utils.h"
-#include "indirect_load_utils.h"
+#include "indirect_load/indirect_load_graph_query.h"
+#include "indirect_load/indirect_load_simt_group.h"
+#include "indirect_load/indirect_load_simt_resource_model.h"
 #include "optimize.h"
 #include "platform_context.h"
 
@@ -200,9 +202,9 @@ std::shared_ptr<af::AscGraph> BuildSharedIndexDualGatherGraph(const bool with_po
     indirect_load1.x1 = input1_load.y;
     indirect_load1.x2 = index_load.y;
     indirect_load1.ir_attr.SetAxis(1);
-    // [负索引支持] 成员开关独立：mixed 形态下成员 1 关闭（false），成员 0 保持 true。
+    // Mirror the frontend: each member enables wrapping and bounds checking together.
     indirect_load1.ir_attr.SetNegative_index_support(!mixed_negative_support);
-    indirect_load1.ir_attr.SetNeed_check_bound(true);
+    indirect_load1.ir_attr.SetNeed_check_bound(!mixed_negative_support);
     indirect_load1.ir_attr.SetMax(input_width);
     indirect_load1.y.dtype = ge::DT_FLOAT16;
     indirect_load1.attr.sched.axis = axes;
@@ -692,6 +694,9 @@ TEST(IndirectLoadCodegenFusedGroupTest, MixedNegativeSupportEmitsPerMemberSizeFi
   EXPECT_NE(mixed_has_size0, mixed_has_size1)
       << "member switches differ, so exactly one wrap-around size field must be emitted:\n"
       << mixed_kernel;
+  const std::string check = "IndirectLoadSimtCheckBound<true>(raw_idx";
+  EXPECT_EQ(mixed_kernel.find(check + "0,") != std::string::npos, mixed_has_size0);
+  EXPECT_EQ(mixed_kernel.find(check + "1,") != std::string::npos, mixed_has_size1);
 }
 
 TEST(IndirectLoadCodegenFusedGroupTest, PostReduceFusedSimtGroupUsesPerTileInvocation) {

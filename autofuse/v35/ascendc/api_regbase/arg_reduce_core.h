@@ -236,9 +236,10 @@ __simd_vf__ inline void ArgReduceRowImpl(__ubuf__ int32_t *indexDst, __ubuf__ T 
 // RA column reduction: each active lane owns one output column.
 template <typename T, bool withValue, bool isMax>
 __simd_vf__ inline void ArgReduceRaImpl(__ubuf__ int32_t *indexDst, __ubuf__ T *src, uint32_t dimA, uint32_t validR,
-                                        uint32_t indexBase, __ubuf__ T *valueDst = nullptr) {
+                                        uint32_t indexBase, __ubuf__ T *valueDst, uint32_t rowPitch) {
   using IndexT = std::conditional_t<sizeof(T) == sizeof(int64_t), int64_t, int32_t>;
   constexpr uint32_t vlSize = GetVecLen() / sizeof(T);
+  const uint32_t pitch = rowPitch == 0U ? dimA : rowPitch;
   Reg::RegTensor<T> bestValue, currentValue;
   Reg::RegTensor<IndexT> bestIndex;
   for (uint32_t a = 0; a < dimA; a += vlSize) {
@@ -248,10 +249,10 @@ __simd_vf__ inline void ArgReduceRaImpl(__ubuf__ int32_t *indexDst, __ubuf__ T *
     ArgReduceLoadRow(bestValue, src + a, count);
     Reg::Duplicate(bestIndex, static_cast<IndexT>(indexBase), mask);
     for (uint32_t r = 1; r < validR; ++r) {
-      if (dimA % (ONE_BLK_SIZE / sizeof(T)) == 0) {
-        ArgReduceLoadRow(currentValue, src + r * dimA + a, count);
+      if (pitch % (ONE_BLK_SIZE / sizeof(T)) == 0U) {
+        ArgReduceLoadRow(currentValue, src + r * pitch + a, count);
       } else {
-        ArgReduceLoadRow<T, false>(currentValue, src + r * dimA + a, count);
+        ArgReduceLoadRow<T, false>(currentValue, src + r * pitch + a, count);
       }
       ArgReduceUpdateInOrder<T, IndexT, isMax>(bestValue, bestIndex, currentValue, static_cast<IndexT>(indexBase + r),
                                                mask);
@@ -267,9 +268,11 @@ __simd_vf__ inline void ArgReduceRaImpl(__ubuf__ int32_t *indexDst, __ubuf__ T *
 // Full-VL RA keeps optional historical accumulation inside the same VF.
 template <typename T, bool withValue, uint32_t aGroups, bool accumulate, bool isMax>
 __simd_vf__ inline void ArgReduceRaFullImpl(__ubuf__ int32_t *indexDst, __ubuf__ T *src, uint32_t dimA, uint32_t validR,
-                                            uint32_t indexBase, __ubuf__ T *valueDst = nullptr, bool firstTile = true) {
+                                            uint32_t indexBase, __ubuf__ T *valueDst, bool firstTile,
+                                            uint32_t rowPitch) {
   using IndexT = std::conditional_t<sizeof(T) == sizeof(int64_t), int64_t, int32_t>;
   constexpr uint32_t vlSize = GetVecLen() / sizeof(T);
+  const uint32_t pitch = rowPitch == 0U ? dimA : rowPitch;
   Reg::MaskReg mask = Reg::CreateMask<T, Reg::MaskPattern::ALL>();
   Reg::RegTensor<T> bestValue[aGroups], currentValue[aGroups];
   Reg::RegTensor<IndexT> bestIndex[aGroups];
@@ -285,7 +288,7 @@ __simd_vf__ inline void ArgReduceRaFullImpl(__ubuf__ int32_t *indexDst, __ubuf__
     for (uint16_t r = 1; r < static_cast<uint16_t>(validR); ++r) {
 #pragma unroll
       for (uint32_t g = 0; g < aGroups; ++g) {
-        Reg::LoadAlign(currentValue[g], src + r * dimA + a + g * vlSize);
+        Reg::LoadAlign(currentValue[g], src + r * pitch + a + g * vlSize);
       }
 #pragma unroll
       for (uint32_t g = 0; g < aGroups; ++g) {
