@@ -16,6 +16,9 @@ target_link_libraries(super_kernel_aot_profiling_process PRIVATE
     intf_llt_options ascendsk_st super_kernel_aot_stub
 )
 add_executable(super_kernel_aot_stest ${ST_SOURCES})
+target_include_directories(super_kernel_aot_stest PRIVATE
+    ${GRAPH_AUTOFUSION_ROOT_DIR}/super_kernel/src/aot
+)
 add_dependencies(super_kernel_aot_stest super_kernel_aot_profiling_process)
 target_compile_definitions(super_kernel_aot_stest PRIVATE
     SK_PROFILING_PROCESS_PATH="$<TARGET_FILE:super_kernel_aot_profiling_process>"

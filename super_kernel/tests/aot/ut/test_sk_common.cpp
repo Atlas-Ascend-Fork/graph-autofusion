@@ -716,6 +716,7 @@ TEST_F(SkCommonSocTest, InitSkRuntimeConfig_A6SelectsArchitectureAndClock) {
           const bool dt = std::string(soc) == "Ascend960DT_test";
           EXPECT_EQ(config.kernelArch, dt ? SkKernelArch::DAV_9201 : SkKernelArch::DAV_9202);
           EXPECT_EQ(config.eventCoreNum, dt ? SK_EVENT_DAV_9201_CORE_NUM : SK_EVENT_DAV_9202_CORE_NUM);
+          EXPECT_EQ(config.eventCoreNum, 140U);
           constexpr uint32_t A6_HWTS_FREQUENCY_MHZ = 1000U;
           EXPECT_EQ(config.tickUsMultiplier, A6_HWTS_FREQUENCY_MHZ);
           ExitIsolatedSkRuntimeConfigTest();

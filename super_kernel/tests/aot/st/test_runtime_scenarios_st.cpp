@@ -11,6 +11,8 @@
 #include "mix_elf_fixture.h"
 #include "runtime/kernel.h"
 #include "st_process.h"
+#include "sk_common.h"
+#include "securec.h"
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
@@ -58,6 +60,25 @@ aclskOption SimtOption(char *value) {
   return option;
 }
 }  // namespace
+
+TEST_F(AotSystemTest, A6EntryArgsReserve140CounterSlots) {
+  if (RunInA6Process()) {
+    return;
+  }
+
+  sk::test::Model model;
+  auto stream = model.AddStream();
+  model.AddKernel(stream, "a6_counter_slots");
+  ASSERT_EQ(aclskOptimize(model.Handle(), nullptr), ACL_SUCCESS);
+
+  const auto entries = Entries(model, stream);
+  ASSERT_EQ(entries.size(), 1U);
+  ASSERT_GE(entries[0].args.size(), sizeof(SkHeaderInfo));
+
+  SkHeaderInfo header{};
+  ASSERT_EQ(memcpy_s(&header, sizeof(header), entries[0].args.data(), sizeof(header)), EOK);
+  EXPECT_EQ(header.dfxOffset - header.counterOffset, 140U * sizeof(SkCounterInfo));
+}
 
 TEST_F(AotSystemTest, SimtEntryPropagatesDynamicUbufLaunchAttribute) {
   if (RunInSimtProcess()) {
