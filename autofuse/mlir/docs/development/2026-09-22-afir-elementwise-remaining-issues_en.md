@@ -183,7 +183,7 @@ Six phases. Within a phase, items can run in parallel; cross-phase dependencies 
 
 - **One clarification first**: `Identity` is a value of `TransferPlanKind`, naming the route where "the op has no `sched`
   attribute, or `buildScheduledPlan` failed, and the indexing map is identity / default"
-  ([Analysis/TransferPlan.cpp:174](../../dialect/AFIR/Analysis/TransferPlan.cpp#L174)).
+  ([Analysis/TransferPlan.cpp:569](../../dialect/AFIR/Analysis/TransferPlan.cpp)).
   **The production path takes `ScheduledContiguous`, which puts no restriction on rank at all**; what follows concerns only
   the unscheduled route.
 - **Symptom**: under the `Identity` plan, binary and ternary capability require all tiles to have `rank == 1`
@@ -191,7 +191,7 @@ Six phases. Within a phase, items can run in parallel; cross-phase dependencies 
   [TernaryElementwise.cpp](../../conversion/AFIRToAscendC/Implementations/TernaryElementwise.cpp)),
   which is **deliberate** (`afir-to-ascendc-binary-l2-invalid.mlir` carries a negative case named
   `unsupported_add_rank` — but see below; that negative case is in fact fake).
-  **The unary path lacks this one**: [UnaryElementwise.cpp:174](../../conversion/AFIRToAscendC/Implementations/UnaryElementwise.cpp#L174)
+  **The unary path lacks this one**: [UnaryElementwise.cpp:239](../../conversion/AFIRToAscendC/Implementations/UnaryElementwise.cpp)
   takes the plan, checks only `failed()`, and drops it.
 - **Failure shape**: `afir.abs` fed a `2x8xf16` block is judged supported and lowers, emitting count
   `GetSize()` (the total element count); `afir.add` of the same shape reports unsupported on the spot. The three routes claim to be isomorphic,
@@ -345,7 +345,7 @@ This is the largest unverified surface in this batch of changes, more important 
   directly containing a `Scalar` node is untouched, the graph reaches MLIR as-is, and the ODS rejects it on the spot
   (`operand #0 must be Tensor or MemRef of ... but got 'f32'`).
 - **Two places in the plan were wrong; recorded**:
-  1. **`is_scalar_latter` is out of this item's scope.** [binary_api_call.cpp:76](../../../codegen/api_call/elewise/binary_api_call.cpp#L76)
+  1. **`is_scalar_latter` is out of this item's scope.** [binary_api_call.cpp:76](../../../codegen/api_call/elewise/binary_api_call.cpp)
      emits it only for `Div` / `Sub` / `DivExtend` / `SubExtend`; the rest take the `else` branch and emit
      `Adds(y, x1, (T)scalar, count)` **without template arguments**. All 8 swap ops sit in the `else`.
   2. **All 8 swap ops are commutative** (add / mul / maximum / minimum / eq / ne /
@@ -396,7 +396,7 @@ The originally recorded scene had two errors, both pointing to the same operatio
    [TilingStub.cpp](../../test/e2e/cpu/support/TilingStub.cpp), whose `CodegenTiling`
    **`return false` unconditionally**. So any graph falling back to legacy tiling reports
    `codegen_tiling.cpp:872` — a harness property, unrelated to `Scalar` or ATT.
-2. **The order was reversed.** [codegen.cpp:399](../../../codegen/codegen.cpp#L399): `GenerateForInductor`
+2. **The order was reversed.** [codegen.cpp:399](../../../codegen/codegen.cpp): `GenerateForInductor`
    's first act is `RunMlirCodegen`; only when it returns `kNotSupported` does tiling run. So the real chain is
    "the MLIR path declines first, then lands on that stub", not "tiling runs before the bridge".
 3. **The originally given reproduction command carried this fault itself**: a manually run generator has neither
@@ -589,7 +589,7 @@ This item has two halves, and the second half matters more than the first.
   `autofuse/v35/` and `autofuse/ascir/`, has its own direct cases
   (`tests/ut/ascir/reg_func/test_reg_func_masked_fill.cpp`), and `mlir-test.sh` cannot run that suite.
   In other words it is another repo area with another verification set, outside this item's boundary.
-- **Second half (the assertion cannot catch it)**: [BridgeOperationRegistryTest.cpp:92](../../test/ut/bridge/BridgeOperationRegistryTest.cpp#L92)
+- **Second half (the assertion cannot catch it)**: [BridgeOperationRegistryTest.cpp:240](../../test/ut/bridge/BridgeOperationRegistryTest.cpp)
   's `BufferFormSetIsCoveredByAscendCImplementations` checks
   `registry.containsSourceOp(sourceOp)` — **registered on either side counts as passing**. Consequently:
   - `Broadcast` (neither side) was caught and had to go into the explicit exemption list, which itself has a reverse assertion;
@@ -741,7 +741,7 @@ Below is the pre-wiring research record, kept as the basis.
 
 **Conclusion first: this is not an omission — the admission is deliberate; what was missed is the unwritten other half.**
 
-- `headersMatchFamily` ([ElementwiseApiFamily.h:158](../../conversion/AFIRToAscendC/Implementations/ElementwiseApiFamily.h#L158))
+- `headersMatchFamily` ([ElementwiseApiFamily.h:205](../../conversion/AFIRToAscendC/Implementations/ElementwiseApiFamily.h))
   unconditionally returns true when **both** the extension-header and leading-header lists are empty, ignoring family. This branch has been there since the earliest
   `headerMatchesFamily`, with a comment saying "an empty name (standard call, no leading header) holds for any family"
   — it exists so that things like `abs.tensor` (`RegBased` + the standard `AscendC::Abs`) can pass, and is **necessary**.

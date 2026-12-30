@@ -377,7 +377,7 @@ The built-in ApiCalls of the main framework (autofuse/codegen/api_call/) are org
 | Comparison and selection | `CompareApiCall`, `WhereApiCall`, `ClipByValueApiCall` |
 | Reduction | `ReduceApiCall` |
 | Data rearrangement | `TransposeApiCall`, `BroadcastApiCall`, `ConcatApiCall`, `GatherApiCall` |
-| Others | `PadApiCall`, `RemovePadApiCall`, `Ub2UbApiCall`, etc. |
+| Others | `PadApiCall`, `RemovePadApiCall`, `Ub2ubApiCall`, etc. |
 
 ### 6.5 v35 Platform Extension Layer
 
