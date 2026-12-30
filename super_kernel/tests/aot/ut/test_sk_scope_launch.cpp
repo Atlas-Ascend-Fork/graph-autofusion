@@ -11,6 +11,8 @@
 #include <gtest/gtest.h>
 #include "mockcpp/mockcpp.hpp"
 #include <memory>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #define private public
@@ -18,6 +20,7 @@
 #include "sk_common.h"
 #include "super_kernel.h"
 #include "securec.h"
+#include "ut_common_stubs.h"
 
 class SkScopeLaunchTest : public testing::Test {
  protected:
@@ -93,7 +96,16 @@ TEST_F(SkScopeLaunchTest, ScopeBeginAndEndReturnConsistentResult) {
 }
 
 TEST_F(SkScopeLaunchTest, Dav9202DoesNotFallBackToLegacyScopeMarkers) {
-  MOCKER(GetCurrentSkKernelArch).stubs().will(returnValue(SkKernelArch::DAV_9202));
-  EXPECT_EQ(aclskScopeBegin("scope", nullptr), ACL_ERROR_FEATURE_UNSUPPORTED);
-  EXPECT_EQ(aclskScopeEnd("scope", nullptr), ACL_ERROR_FEATURE_UNSUPPORTED);
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        SkUtSetAclrtGetSocName("Ascend960PR_test");
+        InitSkRuntimeConfig();
+        EXPECT_EQ(GetCurrentSkKernelArch(), SkKernelArch::DAV_9202);
+        EXPECT_EQ(aclskScopeBegin("scope", nullptr), ACL_ERROR_FEATURE_UNSUPPORTED);
+        EXPECT_EQ(aclskScopeEnd("scope", nullptr), ACL_ERROR_FEATURE_UNSUPPORTED);
+        std::fflush(nullptr);
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
