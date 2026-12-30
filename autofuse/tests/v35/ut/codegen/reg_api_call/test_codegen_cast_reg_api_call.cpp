@@ -21,6 +21,7 @@
 #include "common_utils.h"
 #include "utils/api_call_factory.h"
 #include "cast_v2_api_call.h"
+#include "ascir/generator/v2_ascir_codegen_impl.h"
 #include "ascir_node_param/ascir_node_param.h"
 #include "floor_to_int_api_call.h"
 #include "round_to_int_api_call.h"
@@ -579,5 +580,142 @@ TEST(CastV2ApiCallTest, CastV2ApiCall_WithMaskMode) {
         "{ConvertToUint32((16 * CeilDiv(t->s2, 16))), ConvertToUint32(1)}, "
         "{ConvertToUint32((16 * CeilDiv(t->s2, 16))), ConvertToUint32(1)});\n";
     EXPECT_EQ(result, expect);
+  }
+}
+
+namespace {
+// 构造 Scalar(常量 half 标量) -> Cast 的一维图，返回 cast 节点；cast 输出 dtype 由 out_dtype 指定。
+af::AscNodePtr BuildConstScalarCastGraph(af::AscGraph &graph, const af::Expression &s0, const af::Axis &z0,
+                                         af::DataType out_dtype, ge::DataType in_dtype = ge::DT_FLOAT16) {
+  af::ascir_op::Scalar scalar_op("scalar", graph);
+  af::ascir_op::Cast cast_op("cast");
+  graph.AddNode(scalar_op);
+  graph.AddNode(cast_op);
+  scalar_op.ir_attr.SetValue("0");
+  scalar_op.y.dtype = in_dtype;
+  // 广播标量：各轴 size 为 1、stride 为 0
+  *scalar_op.y.axis = {z0.id};
+  *scalar_op.y.repeats = {One};
+  *scalar_op.y.strides = {Zero};
+  cast_op.x = scalar_op.y;
+  *cast_op.y.axis = {z0.id};
+  *cast_op.y.repeats = {s0};
+  *cast_op.y.strides = {One};
+  auto cast = graph.FindNode("cast");
+  auto scalar = graph.FindNode("scalar");
+  scalar->outputs[0].attr.vectorized_axis = {z0.id};
+  scalar->outputs[0].attr.vectorized_strides = {Zero};
+  cast->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  cast->attr.api.type = af::ApiType::kAPITypeCompute;
+  cast->attr.api.unit = af::ComputeUnit::kUnitVector;
+  cast->attr.sched.loop_axis = z0.id;
+  cast->outputs[0].attr.vectorized_axis = {z0.id};
+  cast->outputs[0].attr.vectorized_strides = {One};
+  cast->outputs[0].attr.dtype = out_dtype;
+  cast->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  cast->outputs[0].attr.mem.tensor_id = 1;
+  cast->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  cast->outputs[0].attr.que.id = 2;
+  cast->outputs[0].attr.opt.merge_scope = af::kIdNone;
+  return cast;
+}
+
+// 常量标量输入 + 指定输出 dtype 的 CastV2ApiCall 生成文本
+std::string GenConstScalarCast(af::DataType out_dtype) {
+  af::AscGraph graph("test_const_scalar_cast");
+  auto s0 = graph.CreateSizeVar("s0");
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto cast = BuildConstScalarCastGraph(graph, s0, z0, out_dtype);
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(cast->outputs[0]);
+  tiler.AddAxis(z0);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  codegen::CastV2ApiCall call("CastExtend");
+  EXPECT_EQ(call.Init(cast), 0);
+  call.tmp_buf_id[-1] = 0;
+  std::string x_dtype_name;
+  std::string y_dtype_name;
+  codegen::Tensor::DtypeName(ge::DT_FLOAT16, x_dtype_name);
+  codegen::Tensor::DtypeName(out_dtype, y_dtype_name);
+  codegen::Tensor x_tensor("0", graph.FindNode("scalar")->outputs[0], x_dtype_name, "scalar_0");
+  codegen::Tensor y_tensor(cast->outputs[0], y_dtype_name);
+  EXPECT_EQ(x_tensor.Init(), 0);
+  EXPECT_EQ(y_tensor.Init(), 0);
+  std::string result;
+  EXPECT_EQ(call.Generate(tpipe, {z0.id}, {x_tensor}, {y_tensor}, result), 0);
+  return result;
+}
+}  // namespace
+
+TEST(CastV2ApiCallTest, CastV2ApiCallConstScalarToInt4DuplicatesToTmpThenCast) {
+  const std::string result = GenConstScalarCast(ge::DT_INT4);
+  // int4x2_t 不支持 static_cast<int4x2_t>(scalar)，常量需先 Duplicate 成 half 广播到 tmp 再 CastExtend。
+  std::string expect =
+      "Duplicate(tmp_buf_0.template ReinterpretCast<half>()[0], static_cast<half>(0), local_1_actual_size);\n"
+      "AscendC::PipeBarrier<PIPE_V>();\n"
+      "CastExtend(local_1[(int64_t)z0], tmp_buf_0.template ReinterpretCast<half>()[0], "
+      "{ConvertToUint32(local_1_actual_size)}, {ConvertToUint32(1)}, {ConvertToUint32(1)});\n";
+  EXPECT_EQ(result, expect);
+}
+
+TEST(CastV2ApiCallTest, CastV2ApiCallConstScalarToFloatKeepsDuplicateShortcut) {
+  const std::string result = GenConstScalarCast(ge::DT_FLOAT);
+  EXPECT_EQ(result, std::string{"Duplicate(local_1[(int64_t)z0], static_cast<float>(0), local_1_actual_size);\n"});
+}
+
+TEST(CastV2ApiCallTest, CalcCastTmpSizeV2OnlyForConstScalarToInt4) {
+  af::ascir::CastAscIrCodegenImplV2 codegen;
+  {
+    // 常量 half 广播缓冲：sizeof(half) * 输出元素数，经 GetTmpBuffer 取上限
+    af::AscGraph graph("test_cast_tmp_size");
+    auto s0 = graph.CreateSizeVar("s0");
+    auto z0 = graph.CreateAxis("z0", s0);
+    auto cast = BuildConstScalarCastGraph(graph, s0, z0, ge::DT_INT4);
+    const auto tmp_buffers = codegen.CalcTmpBufSize(*cast);
+    ASSERT_EQ(tmp_buffers.size(), 1U);
+    const auto expect_size = af::ascir::GetTmpBuffer(af::sym::Align(af::Symbol(2) * s0, 32))[0]->size;
+    EXPECT_STREQ(tmp_buffers[0]->size.Str().get(), expect_size.Str().get());
+  }
+  {
+    // 非 int4 输出不申请 tmp：常量直接走 Duplicate 捷径
+    af::AscGraph graph("test_cast_tmp_size_float");
+    auto s0 = graph.CreateSizeVar("s0");
+    auto z0 = graph.CreateAxis("z0", s0);
+    auto cast = BuildConstScalarCastGraph(graph, s0, z0, ge::DT_FLOAT);
+    EXPECT_TRUE(codegen.CalcTmpBufSize(*cast).empty());
+  }
+  {
+    // 常量 uint8 输入：tmp 按输入 dtype 大小申请（sizeof(uint8) * 输出元素数）
+    af::AscGraph graph("test_cast_tmp_size_u8");
+    auto s0 = graph.CreateSizeVar("s0");
+    auto z0 = graph.CreateAxis("z0", s0);
+    auto cast = BuildConstScalarCastGraph(graph, s0, z0, ge::DT_INT4, ge::DT_UINT8);
+    const auto tmp_buffers = codegen.CalcTmpBufSize(*cast);
+    ASSERT_EQ(tmp_buffers.size(), 1U);
+    const auto expect_size = af::ascir::GetTmpBuffer(af::sym::Align(af::Symbol(1) * s0, 32))[0]->size;
+    EXPECT_STREQ(tmp_buffers[0]->size.Str().get(), expect_size.Str().get());
+  }
+  {
+    // int4 输出但输入非常量（Load）：直接 CastExtend，无需 tmp
+    af::AscGraph graph("test_cast_tmp_size_load");
+    auto s0 = graph.CreateSizeVar("s0");
+    auto z0 = graph.CreateAxis("z0", s0);
+    Data x_op("x", graph);
+    Load load_op("load");
+    af::ascir_op::Cast cast_op("cast");
+    graph.AddNode(load_op);
+    graph.AddNode(cast_op);
+    load_op.x = x_op.y;
+    load_op.attr.sched.axis = {z0.id};
+    *load_op.y.axis = {z0.id};
+    *load_op.y.repeats = {s0};
+    *load_op.y.strides = {One};
+    cast_op.x = load_op.y;
+    *cast_op.y.axis = {z0.id};
+    *cast_op.y.repeats = {s0};
+    *cast_op.y.strides = {One};
+    cast_op.y.dtype = ge::DT_INT4;
+    EXPECT_TRUE(codegen.CalcTmpBufSize(*graph.FindNode("cast")).empty());
   }
 }
