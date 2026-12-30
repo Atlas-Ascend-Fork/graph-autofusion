@@ -39,7 +39,7 @@ The analysis method in this document applies only to cases that satisfy all of t
 | No. | Condition | Description |
 | --- | --- | --- |
 | 1 | Analysis object | Whole-network models, network segments, or test cases with AF enabled |
-| 2 | Hardware generation | Both A2/A3 and A5 are involved |
+| 2 | Hardware generation | Atlas A2 series products, Atlas A3 series products, and Ascend 950PR&950DT series products are involved |
 | 3 | Operator type | `reduce_sum`, `reduce_mean`, and `reduce_prod`. Most norm operators are also lowered into combinations of `reduce_sum`/`reduce_mean` |
 | 4 | Data type | bf16, fp16, and fp32 |
 
@@ -92,9 +92,9 @@ Taking the precision error of AF compared with the single operator as an example
 
 **(2) Binary accumulation**
 
-- **Applicable generation**: The binary accumulation difference only involves A5, not A3.
+- **Applicable generation**: The binary accumulation difference only involves Ascend 950PR&950DT series products, not Atlas A3 series products.
 - **Verification method C**: When the results measured by verification methods A and B are always slightly worse than those of the single operator (the error of a single-reduce segment is at the 0.001% level), it can basically be confirmed that the difference is caused by binary accumulation.
-- **Follow-up plan**: This capability will be filled in later.
+- **Follow-up plan**: On Ascend 950PR&950DT series products, the multi-round accumulation of Sum / Mean / Prod in Autofuse now uses binary accumulation (carry merge); see [Reduce Operator](./design/features/reduce.md). Because its summation tree is not identical to that of the single operator, the difference changes from "always slightly worse than the single operator" to a small difference in a random direction, which can be handled as a random precision error.
 
 ---
 
@@ -111,4 +111,4 @@ Taking the precision error of AF compared with the single operator as an example
 2. **When reproduction is difficult, refer to empirical values**: In terms of error type and error result, this type of error is reflected only when the R axis is at the K level (on the order of thousands).
 3. **Change the approach and evaluate the sensitivity of the network to the error**: Confirm whether the network is really sensitive to errors of this level.
    - If the network is sensitive even to errors at the level of normal "random precision errors", that is quite abnormal. The network may have fallen into an overfitting state and lost the flexibility for subsequent evolution.
-   - The basis is: even the single operator itself cannot guarantee binary-consistent precision results between different generations such as A3 and A5.
+   - The basis is: even the single operator itself cannot guarantee binary-consistent precision results between different generations such as Atlas A3 series products and Ascend 950PR&950DT series products.

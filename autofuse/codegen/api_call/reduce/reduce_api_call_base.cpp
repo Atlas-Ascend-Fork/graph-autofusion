@@ -189,7 +189,7 @@ af::Status BuildReduceInput(const ReduceShadowBuildContext &ctx, codegen::Reduce
   GE_ASSERT_TRUE(dtype_size > 0, "Invalid reduce input dtype size, dtype[%d].", static_cast<int32_t>(ctx.input->dtype));
   input.dtype_size = static_cast<uint32_t>(dtype_size);
   input.pattern = GetCodegenReducePattern(*ctx.output);
-  input.need_multi_reduce = IsNeedMultiReduce(ctx.tpipe->tiler, *ctx.input, *ctx.output, ctx.axis_id);
+  input.need_multi_reduce = IsNeedMultiReduceInCodegen(ctx.tpipe->tiler, *ctx.input, *ctx.output, ctx.axis_id);
   input.merge_times = input.need_multi_reduce ? ctx.tpipe->tiler.GetAxis(ctx.axis_id).size_expr : ge::Symbol(1U);
   if (ctx.node != nullptr) {
     GE_ASSERT_SUCCESS(FillReduceReuseSource(ctx.node, input.reuse));
@@ -240,7 +240,8 @@ ReduceShadowCheckContext BuildReduceShadowCheckContext(const ReduceCodegenShadow
     ctx.legacy.pattern = GetCodegenReducePattern(*input.output);
   }
   if (input.tpipe != nullptr && input.input != nullptr && input.output != nullptr) {
-    ctx.legacy.need_multi_reduce = IsNeedMultiReduce(input.tpipe->tiler, *input.input, *input.output, input.axis_id);
+    ctx.legacy.need_multi_reduce =
+        IsNeedMultiReduceInCodegen(input.tpipe->tiler, *input.input, *input.output, input.axis_id);
   }
   ctx.legacy.has_reuse = input.has_reuse;
   ctx.legacy.is_reuse_source = input.is_reuse_source;
@@ -427,7 +428,7 @@ void ReduceMergedSizeCodeGen(const TPipe &tpipe, std::vector<std::string> &lines
                                     lines);
 }
 
-bool IsNeedMultiReduce(const Tiler &tiler, const Tensor &input, const Tensor &output, ascir::AxisId axis_id) {
+bool IsNeedMultiReduceInCodegen(const Tiler &tiler, const Tensor &input, const Tensor &output, ascir::AxisId axis_id) {
   int64_t total_count = 0;
   int64_t valid_count = 0;
   std::function<void(ascir::AxisId)> recursive_functor = [&tiler, &input, &output, &total_count, &valid_count,
