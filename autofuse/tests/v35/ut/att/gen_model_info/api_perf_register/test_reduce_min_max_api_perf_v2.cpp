@@ -458,6 +458,38 @@ TEST_F(UTestReduceMinMaxApiPerfV2, ReduceProdInt64ArB64UsesMeasuredTreeCost) {
             EvaluateReduceCycles(symbolic_rows_perf, {{rows, CreateExpr(84)}}));
 }
 
+TEST_F(UTestReduceMinMaxApiPerfV2, ReduceProdInt64ArB64SmallRUsesMeasuredRowCost) {
+  constexpr double kAlignedConstant = 60.99493478260882;
+  constexpr double kAlignedRow = 102.64361739130432;
+  constexpr double kUnalignedConstant = 79.54642753623197;
+  constexpr double kUnalignedRow = 89.85769710144926;
+  constexpr double kOverUnalignedConstant = 112.96839130434773;
+  constexpr double kOverUnalignedRow = 107.07502898550727;
+  auto expect_cost = [](const Expr &rows, const Expr &inner, double constant, double row) {
+    auto context = MakeArContext(kInt64, {rows, inner});
+    PerfOutputInfo perf;
+    EXPECT_EQ(ascendcapi_v2::ReduceProdPerf(context, perf), af::SUCCESS);
+    EXPECT_NEAR(EvaluateReduceCycles(perf), constant + row * 42.0, 0.01);
+  };
+
+  expect_cost(CreateExpr(42), CreateExpr(32), kAlignedConstant, kAlignedRow);
+  expect_cost(CreateExpr(42), CreateExpr(64), kAlignedConstant, kAlignedRow);
+  expect_cost(CreateExpr(42), CreateExpr(16), kUnalignedConstant, kUnalignedRow);
+  expect_cost(CreateExpr(42), CreateExpr(48), kOverUnalignedConstant, kOverUnalignedRow);
+
+  const Expr rows = CreateExpr("prod_rows");
+  const Expr inner = CreateExpr("prod_inner");
+  auto symbolic_context = MakeArContext(kInt64, {rows, inner});
+  PerfOutputInfo symbolic_perf;
+  ASSERT_EQ(ascendcapi_v2::ReduceProdPerf(symbolic_context, symbolic_perf), af::SUCCESS);
+  EXPECT_NEAR(EvaluateReduceCycles(symbolic_perf, {{rows, CreateExpr(42)}, {inner, CreateExpr(32)}}),
+              kAlignedConstant + kAlignedRow * 42.0, 0.01);
+  EXPECT_NEAR(EvaluateReduceCycles(symbolic_perf, {{rows, CreateExpr(42)}, {inner, CreateExpr(16)}}),
+              kUnalignedConstant + kUnalignedRow * 42.0, 0.01);
+  EXPECT_NEAR(EvaluateReduceCycles(symbolic_perf, {{rows, CreateExpr(42)}, {inner, CreateExpr(48)}}),
+              kOverUnalignedConstant + kOverUnalignedRow * 42.0, 0.01);
+}
+
 TEST_F(UTestReduceMinMaxApiPerfV2, AscendCApiReduceSumSupportsAscendC3510Dtypes) {
   const std::vector<std::string> dtypes = {kInt32, kUInt32, kFloat32, kInt64, kUInt64};
 

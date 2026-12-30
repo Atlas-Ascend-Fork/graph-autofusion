@@ -208,3 +208,28 @@ flowchart TD
 ### 校准结果
 
 独立微基准覆盖 `dimA=1/2/4/8/16/32/84`、内轴 8–15336，训练集 mean relative error 3.9%（最大 11.5%），独立留出集 mean 3.8%（最大 5.6%），见私仓 `vector/reduce/results/int64-prod-ar-b64-v1/report.md`。对目标形状 84×168（非对齐路径）预测 11063.8 cycles，实测 11376.1；84×128（对齐）预测 9900.8 cycles，实测 9432.2；结果用例 `prod_dy_0027` 默认选解由较慢的 result1 切回 result0，上板 43.7us 对 no_af 65.8us。UT 见 `UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost`。
+
+## INT64 prod AR B64 小 R 分支校准
+
+前一轮 over-VL 校准跳过了 `last<=64`（拟合脚本 `if last<=64: continue`），小 R 仍沿用通用 VF 指令表：
+该表对 `DeInterleave`/`Mul` 只累加吞吐并对 latency 取一次最大值，低估了 `ReduceARLessThanVL` 逐行 6 轮
+串行折叠的成本约 5 倍。`tc_af_inductor_prod_0003`（`prod(int8[12,7,1024], dim=-1)`）默认选中两阶段 RCore
+模板（Phase1 `a0t=42, a1t=32, a1Tt=2, block_dim=32`），实测每核平均 VEC 约 9590 cycles，原模型 group0 VEC
+仅 3112.61；其中 reduce 节点公式 `28 + 21*rows` 对 `rows=42` 为 910 cycles/call，微基准实测 4456.07 cycles/call。
+设备分派（`reduce_prod_3510_impl.h::ReduceProdARB64ReuseSourceCompute`）为：
+
+- `last % 32 == 0` 且 `last <= 64`：`ReduceARImpl` → `ReduceARLessThanVL`（逐行 6 轮 `DeInterleave`/`Mul`）；
+- `last < 32` 非 32 倍数：`ReduceARReuseSourceUnAlignedVF`；
+- `32 < last < 64` 非 32 倍数：`ReduceAROverVLReuseSourceUnAlignedB64`（`mainR=32`）。
+
+对 `reuse=true` 的 int64 AR Prod，按 `dimA`（rows）线性校准三个域：
+`aligned_less = 60.99493478260882 + 102.64361739130432 * rows`，
+`unaligned_less = 79.54642753623197 + 89.85769710144926 * rows`，
+`unaligned_over = 112.96839130434773 + 107.07502898550727 * rows`。
+模型非对齐分支的 less-than-VL/over-VL 分界同步改为 32（对齐分支仍为 64）；非复用、其他 dtype 和 `last>64`
+保持原公式。微基准 `probe.asc` 覆盖 `dimA=1/2/4/8/16/32/42/84`、`last=8..64`，另用未参与拟合的
+`probe_validate.asc`（`dimA=6/12/24/48/63`）做独立留出：训练 mean 0.1%–3.6%（max 7.6%），独立留出
+mean 0.1%–2.0%（max 3.0%）。证据见私仓 `vector/reduce/results/int64-prod-ar-b64-small-r-v1/report.md`。
+修复后 `tc_af_inductor_prod_0003` 默认选解由 result1 切换为 result2（`a0t=14, block_dim=6`），
+关闭 PGO（TOPN=1）且独立缓存下 af 5.525us / no_af 7.714us（ratio 1.396，Pass）。UT 见
+`UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64SmallRUsesMeasuredRowCost`。

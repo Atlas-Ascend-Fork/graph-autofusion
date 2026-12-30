@@ -71,3 +71,7 @@ ra_bfloat16_0_65535,bfloat16,0,64,65535,symbolic inner == constant inner,UTestRe
 ra_bfloat16_1_65535,bfloat16,1,64,65535,symbolic inner == constant inner,UTestReduceMinMaxApiPerfV2.RaNormalSymbolicInnerAxisMatchesRuntimeBranches
 ar_prod_int64_84_128,int64,1,84,128,aligned vector-width AR prod cost 9900.8119,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost
 ar_prod_int64_84_168,int64,1,84,168,unaligned vector-width AR prod cost 11063.8000,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost
+ar_prod_int64_smallr_aligned_42_32,int64,1,42,32,aligned less-than-VL row cost,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64SmallRUsesMeasuredRowCost
+ar_prod_int64_smallr_aligned_42_64,int64,1,42,64,aligned less-than-VL boundary,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64SmallRUsesMeasuredRowCost
+ar_prod_int64_smallr_unaligned_42_16,int64,1,42,16,unaligned small-R row cost,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64SmallRUsesMeasuredRowCost
+ar_prod_int64_smallr_unaligned_over_42_48,int64,1,42,48,32<last<64 unaligned over-VL row cost,UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64SmallRUsesMeasuredRowCost

@@ -192,3 +192,28 @@ For `Prod` AR B64 Reduce, production `reduce_prod_3510_impl.h::ReduceProdARB64Re
 For reused AR B64 over-VL `Prod`, the model now uses the measured instruction-structure cost `const + rows·p_row + const_unaligned_load·load_unaligned + p_tree_mul·(tailMuls + inplaceIters + 7·mainUnits)·rows`, where `inplaceIters = ceil(tailR / 64)` and `mainUnits` is the sum of `loopRNum` over `mainTimes` rounds; aligned loads add no unaligned-load term. Constants were fitted from an isolated `ReduceProdExtend<int64_t, AR, true>` microbenchmark. The prod alignment guard uses `Mod(last, 32) == 0` rather than byte alignment; non-reuse and other dtypes keep the existing model.
 
 The microbenchmark covers `dimA=1/2/4/8/16/32/84` and inner extents 8–15336, with train mean relative error 3.9% (max 11.5%) and independent holdout mean 3.8% (max 5.6%) (see the private archive `vector/reduce/results/int64-prod-ar-b64-v1/report.md`). For 84×168 it predicts 11063.8 cycles versus 11376.1 measured; for 84×128 it predicts 9900.8 versus 9432.2. `prod_dy_0027` now selects result0 by default and passes at 43.7 us versus 65.8 us for no_af. UT coverage is `UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64UsesMeasuredTreeCost`.
+
+## INT64 prod AR B64 small-R Branch Calibration
+
+The previous over-VL calibration skipped `last<=64` (the fit script used `if last<=64: continue`), so small-R
+still used the generic VF instruction table. That table sums issue throughput and takes one maximum latency,
+which underestimates the serial per-row six-fold `DeInterleave`/`Mul` chain in `ReduceARLessThanVL` by about 5x.
+For `tc_af_inductor_prod_0003` (`prod(int8[12,7,1024], dim=-1)`), the default two-phase RCore template
+(Phase1 `a0t=42, a1t=32, a1Tt=2, block_dim=32`) measures about 9590 VEC cycles per core versus 3112.61 modeled;
+the reduce node formula `28 + 21*rows` gives 910 cycles/call for `rows=42`, while the microbenchmark measures
+4456.07 cycles/call. Production dispatch (`reduce_prod_3510_impl.h::ReduceProdARB64ReuseSourceCompute`) is:
+`last%32==0 && last<=64` uses `ReduceARLessThanVL`; `last<32` non-multiple uses `ReduceARReuseSourceUnAlignedVF`;
+`32<last<64` non-multiple uses `ReduceAROverVLReuseSourceUnAlignedB64` (`mainR=32`).
+
+For reuse-source int64 AR Prod, the three domains are fitted linearly in rows (`dimA`):
+`aligned_less = 60.99493478260882 + 102.64361739130432 * rows`,
+`unaligned_less = 79.54642753623197 + 89.85769710144926 * rows`,
+`unaligned_over = 112.96839130434773 + 107.07502898550727 * rows`.
+The non-aligned dispatch threshold is synchronized to 32 (aligned stays 64); non-reuse, other dtypes and
+`last>64` keep the existing formulas. `probe.asc` covers `dimA=1/2/4/8/16/32/42/84` and `last=8..64`;
+an unfitted independent holdout (`dimA=6/12/24/48/63` in `probe_validate.asc`) gives mean 0.1%–2.0% (max 3.0%)
+error; training mean is 0.1%–3.6% (max 7.6%). Evidence is in the private archive
+`vector/reduce/results/int64-prod-ar-b64-small-r-v1/report.md`. After the fix, the default selection of
+`tc_af_inductor_prod_0003` changes from result1 to result2 (`a0t=14, block_dim=6`), passing with PGO disabled
+(TOPN=1) and an isolated cache at 5.525 us versus 7.714 us no_af (ratio 1.396). UT:
+`UTestReduceMinMaxApiPerfV2.ReduceProdInt64ArB64SmallRUsesMeasuredRowCost`.
