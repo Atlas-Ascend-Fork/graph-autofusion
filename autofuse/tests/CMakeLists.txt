@@ -487,6 +487,10 @@ target_include_directories(optimize PUBLIC
 # Host compiler optimization is unnecessary for this test-only library.
 # Keep cold, coverage-enabled builds from spending memory on -O2 optimization.
 target_compile_options(optimize PRIVATE -fPIC -Werror -fno-common -Wextra -Wfloat-equal -O0 -Wall)
+# cse_pass.cpp 通过 ascendc_ir::proto::AscIrAttrDef 序列化 ir_attr（与 ascir_utils.cpp 同一套用法），
+# protobuf 头/库以 google=ascend_private 命名空间编译；不定义会让 liboptimize.so 引用
+# google::protobuf::Arena 符号、链接 UT 时报 undefined reference。与 ascir 目标（ascir/meta/CMakeLists.txt）保持一致。
+target_compile_definitions(optimize PRIVATE google=ascend_private)
 
 if (ENABLE_OPEN_SRC)
     target_link_libraries(optimize PUBLIC

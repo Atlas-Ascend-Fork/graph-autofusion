@@ -14,6 +14,7 @@
 #include "optimize/platform/common/pass_runner.h"
 #include "optimize/graph_pass/bool_select_cast_elimination_pass.h"
 #include "optimize/graph_pass/broadcast_backward_pass.h"
+#include "optimize/graph_pass/cse_pass.h"
 #include "optimize/graph_pass/redundant_broadcast_eliminate_pass.h"
 #include "optimize/graph_pass/broadcast_const_to_store.h"
 #include "optimize/graph_pass/cyclic_external_lift_pass.h"
@@ -43,6 +44,7 @@ class PassRunnerV1 final : public BasePassRunner {
     this->RegisterPass<ExpandDimsForAllReducePass>();
     this->RegisterPass<CompareSelectBitMaskPass>();
     this->RegisterPass<FloorDivOperandDtypeConsistencyPass>();
+    this->RegisterPass<CsePass>();
   }
 };
 }  // namespace optimize

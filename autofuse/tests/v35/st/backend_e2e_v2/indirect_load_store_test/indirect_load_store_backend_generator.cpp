@@ -2650,7 +2650,10 @@ void ExpectComplexBrcRewrite(af::AscGraph &graph, const af::AscNodePtr &input_ad
   ASSERT_TRUE(af::ops::IsOps<af::ascir_op::Add>(input_add));
   ASSERT_TRUE(af::ops::IsOps<af::ascir_op::VectorFunc>(index_vf));
   ASSERT_TRUE(af::ops::IsOps<af::ascir_op::VectorFunc>(post_vf));
-  EXPECT_EQ(index_vf->inputs.Size(), 3UL);
+  // index 路径的两个 Scalar 值都是 "0"（BuildComplexIndexPath），CsePass 会合并等价 Scalar 及其
+  // 后续等价 Broadcast，VF 的外部输入由 3 个（index_load + scalar0 + scalar1）降为 2 个
+  // （index_load + scalar0）；output 路径的两个 Scalar 值不同（0.5/1.0），post_vf 仍为 3 个。
+  EXPECT_EQ(index_vf->inputs.Size(), 2UL);
   EXPECT_EQ(post_vf->inputs.Size(), 3UL);
   EXPECT_EQ(graph.FindNode("input_broadcast"), nullptr);
   ASSERT_EQ(input_add->inputs.Size(), 2UL);
