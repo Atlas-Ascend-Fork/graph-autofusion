@@ -24,6 +24,8 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/superkernel-0.1.0-py3-none-any.whl ${I
         COMPONENT graph-autofusion
 )
 
+# Keep ASC Debug builds optimized so compatibility-mode dead branches are eliminated.
+set(CMAKE_ASC_FLAGS_DEBUG_INIT "-O3 -g")
 find_cann_package(ASC REQUIRED PATHS $ENV{ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
 enable_language(ASC)
 
