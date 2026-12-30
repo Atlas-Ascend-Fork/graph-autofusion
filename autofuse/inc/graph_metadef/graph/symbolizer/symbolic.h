@@ -45,7 +45,8 @@ enum class ExprType : uint32_t {
 enum class StrType : size_t {
   kStrCpp = 0,
   kStrExpr = 1,  // kStrExpr和kStrCpp只有在处理除法的时候有区别，例如Div(a,b): kStrExpr返回a/b，kStrCpp返回Rational(a,b)
-  kStrEnd = 2,
+  kStrCodegen = 2,  // 设备侧kernel代码生成：Ceiling(expr * Rational(p, q)) 降为整数 CeilDiv
+  kStrEnd = 3,
 };
 
 class Expression {

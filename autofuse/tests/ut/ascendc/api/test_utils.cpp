@@ -17,12 +17,34 @@ using namespace AscendC;
 #include "utils.h"
 #include <cstdint>
 #include <climits>
+#include <type_traits>
 
 class TestUtilsApi : public testing::Test {};
 TEST(TestUtilsApi, TestCeilRational) {
   ASSERT_EQ(Ceiling(1.1f), 2);
   ASSERT_EQ((32 * Ceiling(Rational(1, 32) * 31)), 32);
   ASSERT_EQ((32 * Ceiling(Rational(1, 32) * 60)), 64);
+}
+
+TEST(TestUtilsApi, TestCeilDiv) {
+  ASSERT_EQ(CeilDiv(203, 7), 29);
+  ASSERT_EQ(CeilDiv(7, 7), 1);
+  ASSERT_EQ(CeilDiv(0, 7), 0);
+  ASSERT_EQ(CeilDiv(1, 7), 1);
+  ASSERT_EQ(CeilDiv(29, 7), 5);
+  ASSERT_EQ(CeilDiv(203U, 7), 29);
+  ASSERT_EQ(CeilDiv(-7, 3), -2);
+  ASSERT_EQ(CeilDiv(-8, 3), -2);
+  ASSERT_EQ(CeilDiv(-1, 3), 0);
+}
+
+TEST(TestUtilsApi, CeilDivKeepsOperandType) {
+  static_assert(std::is_same<decltype(CeilDiv(static_cast<uint32_t>(203), 7)), uint32_t>::value,
+                "CeilDiv(uint32_t, int) should keep unsigned int type to avoid narrowing");
+  static_assert(std::is_same<decltype(CeilDiv(static_cast<uint32_t>(203), static_cast<uint32_t>(7))), uint32_t>::value,
+                "CeilDiv(uint32_t, uint32_t) should return uint32_t");
+  static_assert(std::is_same<decltype(CeilDiv(static_cast<int64_t>(203), 7)), int64_t>::value,
+                "CeilDiv(int64_t, int) should return int64_t");
 }
 
 TEST(TestUtilsApi, Floor_ShouldReturnInt64_WhenNumIsFloat) {

@@ -36,6 +36,19 @@ constexpr inline __aicore__ unsigned int Ceiling(int num) {
   return num;
 }
 
+// Exact integer ceil(a / b), b > 0. Avoid float32 Rational/Ceiling precision loss.
+template <typename T1, typename T2>
+constexpr inline __aicore__ auto CeilDiv(T1 a, T2 b) -> decltype(a / b) {
+  using RetT = decltype(a / b);
+  const int64_t dividend = static_cast<int64_t>(a);
+  const int64_t divisor = static_cast<int64_t>(b);
+  if (dividend >= 0) {
+    return static_cast<RetT>((dividend / divisor) + ((dividend % divisor) != 0));
+  }
+  // C++ integer division truncates toward zero, which equals ceil for negative dividends.
+  return static_cast<RetT>(dividend / divisor);
+}
+
 constexpr inline __aicore__ int64_t Floor(float num) {
   float epsilon = 1e-6;
   if (num >= epsilon) {

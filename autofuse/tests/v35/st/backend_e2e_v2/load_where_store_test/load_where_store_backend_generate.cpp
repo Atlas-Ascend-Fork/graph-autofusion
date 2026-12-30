@@ -49,7 +49,7 @@ TEST_F(TestBackendLoadWhereStoreE2e, LoadWhereStoreE2eCodegen) {
     EXPECT_NE(kernel.find("WhereExtend<false, false>(local_8[0], local_7[0], local_6[0], local_5[0], "
                           "{static_cast<uint16_t>(z0z1t_actual_size)"),
               std::string::npos);
-    EXPECT_NE(kernel.find("{static_cast<uint16_t>(((8 * Ceiling((Rational(1 , 8) * t->z2t_size))))/(1)), "
+    EXPECT_NE(kernel.find("{static_cast<uint16_t>((8 * CeilDiv(t->z2t_size, 8))), "
                           "static_cast<uint16_t>(1)}"),
               std::string::npos);
   });

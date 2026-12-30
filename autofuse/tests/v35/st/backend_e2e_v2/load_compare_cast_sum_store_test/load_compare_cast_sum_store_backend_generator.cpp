@@ -50,7 +50,7 @@ TEST_F(TestBackendLoadCompareCastSumStoreE2e, LoadCompareCastSumStoreE2eCodegen)
     EXPECT_NE(kernel.find("CompareExtend<float, 2, CMPMODE::GE>"), std::string::npos);
     EXPECT_NE(kernel.find("{static_cast<uint16_t>(z1t_actual_size), static_cast<uint16_t>(z2t_actual_size)}"),
               std::string::npos);
-    EXPECT_NE(kernel.find("{static_cast<uint16_t>(((32 * Ceiling((Rational(1 , 32) * t->z2t_size))))/(1)), "
+    EXPECT_NE(kernel.find("{static_cast<uint16_t>((32 * CeilDiv(t->z2t_size, 32))), "
                           "static_cast<uint16_t>(1)}"),
               std::string::npos);
     EXPECT_NE(kernel.find("ReduceSumExtend<float, AscendC::Pattern::Reduce::RA, true>"), std::string::npos);

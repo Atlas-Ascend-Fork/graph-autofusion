@@ -21,6 +21,11 @@ std::string SymbolicUtils::ToString(const Expression &e) {
   return (ret != nullptr) ? ret.get() : kInvalidExpr;
 }
 
+std::string SymbolicUtils::ToCodegenString(const Expression &e) {
+  auto ret = e.Str(StrType::kStrCodegen);
+  return (ret != nullptr) ? ret.get() : kInvalidExpr;
+}
+
 TriBool SymbolicUtils::StaticCheckEq(const Expression &e1, const Expression &e2) {
   return StaticCheckBool(sym::Eq(e1.Simplify(), e2.Simplify()));
 }
@@ -49,8 +54,8 @@ std::string SymbolicUtils::AsNumerDenomToString(const Expression &x) {
   Expression numer;
   Expression denom;
   x.AsNumerDenom(numer, denom);
-  auto numer_str = ToString(numer);
-  auto denom_str = ToString(denom);
+  auto numer_str = ToCodegenString(numer);
+  auto denom_str = ToCodegenString(denom);
   if (numer_str == kInvalidExpr || denom_str == kInvalidExpr) {
     return kInvalidExpr;
   }

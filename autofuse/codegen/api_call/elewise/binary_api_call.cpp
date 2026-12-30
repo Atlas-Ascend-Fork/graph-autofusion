@@ -178,44 +178,32 @@ std::string BinaryApiCall::GetAscendApiName(const std::string &api_name) {
   return api_name.find(prefix) != std::string::npos ? api_name : prefix + api_name;
 }
 
-Status BinaryApiCall::BrcInlineGenerate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
-                                        const std::vector<std::reference_wrapper<const Tensor>> &inputs,
-                                        const std::vector<std::reference_wrapper<const Tensor>> &outputs,
-                                        std::string &result) const {
-  const auto &x1 = inputs[0].get();
-  const auto &x2 = inputs[1].get();
-
-  const auto &y = outputs[0].get();
-
+namespace {
+void PrepareBrcInlineParams(const Tensor &x1, const Tensor &x2, const Tensor &y,
+                            const std::vector<uint8_t> &input_idx_2_brc_inline,
+                            std::vector<af::Expression> &meger_shape, af::Expression &v_strides) {
   std::vector<af::Expression> i0_v_repeates;
   std::vector<af::Expression> i1_v_repeates;
-
   for (size_t i = 0UL; i < x1.vectorized_axis.size(); ++i) {
     auto pos1 = x1.vectorized_axis_pos[i];
     auto pos2 = x2.vectorized_axis_pos[i];
     i0_v_repeates.push_back(x1.axis_size[pos1]);
     i1_v_repeates.push_back(x2.axis_size[pos2]);
   }
-
   GELOGD("input0_v_stride: %s, input1_v_stride: %s", VectorToStr(x1.vectorized_strides).c_str(),
          VectorToStr(x2.vectorized_strides).c_str());
 
   std::vector<af::Expression> i0_meger_repeates;
   std::vector<af::Expression> i1_meger_repeates;
-
   if (input_idx_2_brc_inline[0] != 0) {
     MergeBrcAxisRepeats(i0_v_repeates, i1_v_repeates, x2.vectorized_strides, i0_meger_repeates, i1_meger_repeates);
   } else {
     MergeBrcAxisRepeats(i1_v_repeates, i0_v_repeates, x1.vectorized_strides, i1_meger_repeates, i0_meger_repeates);
   }
+  meger_shape = (input_idx_2_brc_inline[0] != 0) ? i1_meger_repeates : i0_meger_repeates;
 
-  auto &meger_shape = (input_idx_2_brc_inline[0] != 0) ? i1_meger_repeates : i0_meger_repeates;
-
-  std::string shape =
-      "{" + tpipe.tiler.ActualSize(meger_shape[0]) + ", " + af::SymbolicUtils::ToString(meger_shape[1]) + "}";
-
-  af::Expression v_strides = af::sym::kSymbolZero;
-  auto &x_in = (input_idx_2_brc_inline[0] != 0) ? x1 : x2;
+  v_strides = af::sym::kSymbolZero;
+  const auto &x_in = (input_idx_2_brc_inline[0] != 0) ? x1 : x2;
   for (size_t i = 0UL; i < x_in.vectorized_axis_pos.size(); ++i) {
     const uint32_t axis_ids = x_in.vectorized_axis_pos[i];
     af::Expression cur_axis_strides = y.vectorized_strides[i];
@@ -227,6 +215,23 @@ Status BinaryApiCall::BrcInlineGenerate(const TPipe &tpipe, const std::vector<as
                      ? cur_axis_strides
                      : v_strides);
   }
+}
+}  // namespace
+
+Status BinaryApiCall::BrcInlineGenerate(const TPipe &tpipe, const std::vector<ascir::AxisId> &current_axis,
+                                        const std::vector<std::reference_wrapper<const Tensor>> &inputs,
+                                        const std::vector<std::reference_wrapper<const Tensor>> &outputs,
+                                        std::string &result) const {
+  const auto &x1 = inputs[0].get();
+  const auto &x2 = inputs[1].get();
+  const auto &y = outputs[0].get();
+
+  std::vector<af::Expression> meger_shape;
+  af::Expression v_strides;
+  PrepareBrcInlineParams(x1, x2, y, input_idx_2_brc_inline, meger_shape, v_strides);
+
+  std::string shape =
+      "{" + tpipe.tiler.ActualSize(meger_shape[0]) + ", " + af::SymbolicUtils::ToCodegenString(meger_shape[1]) + "}";
 
   stringstream ss;
   std::string dtype_name;

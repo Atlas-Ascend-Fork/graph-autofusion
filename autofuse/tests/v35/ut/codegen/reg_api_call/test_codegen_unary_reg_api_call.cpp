@@ -204,16 +204,9 @@ TEST(CodegenKernel, UnaryApicallIsNanCvStageUsesInputDtypeAlignedCount) {
                                 "}\n"});
 }
 
-TEST(CodegenKernel, UnaryApicallIsNanThrowingFor) {
-  af::AscGraph graph("test_graph");
-
-  auto s0 = graph.CreateSizeVar("s0");
-  auto s1 = graph.CreateSizeVar("s1");
-  auto s2 = graph.CreateSizeVar("s2");
-  auto z0 = graph.CreateAxis("z0", s0);
-  auto z1 = graph.CreateAxis("z1", s1);
-  auto z2 = graph.CreateAxis("z2", s2);
-
+namespace {
+void BuildIsNanThrowingForGraph(af::AscGraph &graph, const af::Expression &s0, const af::Expression &s1,
+                                const af::Expression &s2, const af::Axis &z0, const af::Axis &z1, const af::Axis &z2) {
   Data x_op("x", graph);
   Load load_op("load");
   af::ascir_op::Isnan isnan("isnan");
@@ -225,25 +218,23 @@ TEST(CodegenKernel, UnaryApicallIsNanThrowingFor) {
   *load_op.y.axis = {z0.id, z1.id, z2.id};
   *load_op.y.repeats = {s0, s1, s2};
   *load_op.y.strides = {s1 * s2, s2, One};
-
   isnan.x = load_op.y;
   *isnan.y.axis = {z0.id, z1.id, z2.id};
   *isnan.y.repeats = {s0, s1, s2};
   *isnan.y.strides = {s1 * s2, s2, One};
+}
 
+void InitIsNanThrowingForAttrs(af::AscGraph &graph, const af::Axis &z0, const af::Axis &z1, const af::Axis &z2) {
   auto load = graph.FindNode("load");
   load->attr.api.compute_type = af::ComputeType::kComputeLoad;
   load->attr.api.type = af::ApiType::kAPITypeCompute;
   load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
   load->attr.sched.loop_axis = z0.id;
-
-  auto size = af::GetSizeByDataType(af::DT_FLOAT16);
   load->outputs[0].attr.vectorized_axis = {z1.id, z2.id};
   load->outputs[0].attr.vectorized_strides = {af::sym::Align(z2.size, 16), One};
   load->outputs[0].attr.dtype = af::DT_FLOAT;
   load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
   load->outputs[0].attr.mem.tensor_id = 0;
-  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
   load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
   load->outputs[0].attr.que.id = 1;
   load->outputs[0].attr.opt.merge_scope = af::kIdNone;
@@ -262,36 +253,51 @@ TEST(CodegenKernel, UnaryApicallIsNanThrowingFor) {
   isnan_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
   isnan_node->outputs[0].attr.que.id = 2;
   isnan_node->outputs[0].attr.opt.merge_scope = af::kIdNone;
+}
 
+std::string RunIsNanThrowingForCall(af::AscGraph &graph, af::AxisId loop_axis) {
+  auto load = graph.FindNode("load");
+  auto isnan_node = graph.FindNode("isnan");
   codegen::Tiler tiler;
   codegen::TPipe tpipe("tpipe", tiler);
   tpipe.CollectQues(graph);
   tpipe.AddTensor(load->outputs[0]);
   tpipe.AddTensor(isnan_node->outputs[0]);
-
-  tiler.AddAxis(z0);
-  tiler.AddAxis(z1);
-  tiler.AddAxis(z2);
-  tiler.AddSizeVar(af::SizeVar(s0));
-  tiler.AddSizeVar(af::SizeVar(s1));
-  tiler.AddSizeVar(af::SizeVar(s2));
-  std::vector<af::AxisId> current_axis;
-  current_axis.push_back(z0.id);
-
+  for (const auto &axis : graph.GetAllAxis()) {
+    tiler.AddAxis(*axis);
+  }
+  for (const auto &size_var : graph.GetAllSizeVar()) {
+    tiler.AddSizeVar(af::SizeVar(size_var->expr));
+  }
   codegen::ApiTensor x1;
   x1.id = load->outputs[0].attr.mem.tensor_id;
   codegen::UnaryBitWidthChangeApiCallV2 call("IsNan");
   EXPECT_EQ(call.Init(isnan_node), 0);
   call.inputs.push_back(&x1);
-
   std::string result;
-  call.Generate(tpipe, current_axis, result);
+  call.Generate(tpipe, std::vector<af::AxisId>{loop_axis}, result);
+  return result;
+}
+}  // namespace
+
+TEST(CodegenKernel, UnaryApicallIsNanThrowingFor) {
+  af::AscGraph graph("test_graph");
+
+  auto s0 = graph.CreateSizeVar("s0");
+  auto s1 = graph.CreateSizeVar("s1");
+  auto s2 = graph.CreateSizeVar("s2");
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+  auto z2 = graph.CreateAxis("z2", s2);
+  BuildIsNanThrowingForGraph(graph, s0, s1, s2, z0, z1, z2);
+  InitIsNanThrowingForAttrs(graph, z0, z1, z2);
+
+  std::string result = RunIsNanThrowingForCall(graph, z0.id);
   std::cout << result << std::endl;
-  EXPECT_EQ(result,
-            std::string{"LocalTensor<bool> local_3_cast = local_3.template ReinterpretCast<bool>();\n"
-                        "for(int outer_for_0 = 0; outer_for_0 < t->s1; outer_for_0++) {\n"
-                        "IsNan(local_3_cast[outer_for_0 * ((16 * Ceiling((Rational(1 , 16) * t->s2))))/(1)], "
-                        "local_0[outer_for_0 * ((16 * Ceiling((Rational(1 , 16) * t->s2))))/(1)], t->s2);\n\n}\n"});
+  EXPECT_EQ(result, std::string{"LocalTensor<bool> local_3_cast = local_3.template ReinterpretCast<bool>();\n"
+                                "for(int outer_for_0 = 0; outer_for_0 < t->s1; outer_for_0++) {\n"
+                                "IsNan(local_3_cast[outer_for_0 * (16 * CeilDiv(t->s2, 16))], "
+                                "local_0[outer_for_0 * (16 * CeilDiv(t->s2, 16))], t->s2);\n\n}\n"});
 }
 
 TEST(CodegenKernel, UnaryApicallIsFinite) {

@@ -66,3 +66,31 @@ TEST_F(TilerTest, ActualSize_ShouldReturnIntCastedConstExpr_WhenSizeIsRational) 
   codegen::Tiler tiler;
   EXPECT_EQ(tiler.ActualSize(size, false), "(3)/(2)");
 }
+
+TEST_F(TilerTest, Size_ShouldLowerCeilingRationalToCeilDiv) {
+  ascir::SizeExpr size = af::sym::Ceiling(af::sym::Rational(1, 7) * af::Symbol("s0"));
+  codegen::Tiler tiler;
+  EXPECT_EQ(tiler.Size(size, false), "CeilDiv(s0, 7)");
+}
+
+TEST_F(TilerTest, Size_ShouldLowerNestedCeilingRationalToCeilDiv) {
+  ascir::SizeExpr size = af::sym::Mul(af::Symbol(16), af::sym::Ceiling(af::sym::Rational(1, 7) * af::Symbol("s0")));
+  codegen::Tiler tiler;
+  EXPECT_EQ(tiler.Size(size, false), "(16 * CeilDiv(s0, 7))");
+}
+
+TEST_F(TilerTest, ActualSize_ShouldLowerCeilingRationalToCeilDiv) {
+  ascir::SizeExpr size = af::sym::Ceiling(af::sym::Rational(1, 7) * af::Symbol("s0"));
+  codegen::Tiler tiler;
+  EXPECT_EQ(tiler.ActualSize(size, false), "CeilDiv(s0, 7)");
+}
+
+TEST_F(TilerTest, Size_ShouldLowerCeilingExpressionWithRationalCoefficientToCeilDiv) {
+  auto numerator =
+      af::sym::Sub(af::sym::Add(af::sym::Mul(af::Symbol(7), af::Symbol("s170")), af::Symbol(5)), af::Symbol("s78"));
+  ascir::SizeExpr size = af::sym::Ceiling(af::sym::Mul(numerator, af::sym::Rational(1, 7)));
+  codegen::Tiler tiler;
+  std::string result = tiler.Size(size, false);
+  EXPECT_NE(result.find("CeilDiv("), std::string::npos);
+  EXPECT_EQ(result.find("Rational"), std::string::npos);
+}

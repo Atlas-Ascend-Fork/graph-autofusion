@@ -25,6 +25,11 @@ class SymbolicUtils {
   static std::string ToString(const Expression &e);
 
   /**
+   * @brief 序列化为设备侧kernel可用的C++表达式，Ceiling(expr * Rational(p, q)) 会降为 CeilDiv
+   */
+  static std::string ToCodegenString(const Expression &e);
+
+  /**
    * @brief
    * 基于之前生成的guard信息判断e1与e2是否相等，仅基于已有guard做校验，不生产新的guard，主要用于内存优化等编译态优化时判断使用
    * @param e1 表达式1
