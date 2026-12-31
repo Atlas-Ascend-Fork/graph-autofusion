@@ -820,31 +820,9 @@ uint32_t CalculateProdArLessThanVlFolds(const std::string &dtype, const Expr &di
          kProdArLessThanVlBaseFoldCount;
 }
 
-// The int64 AR prod less-than-VL and small-R unaligned paths execute
-// ReduceProd<T, RegTraitNumTwo> row by row: each row issues six serial
-// DeInterleave/Mul folds. The generic instruction table only sums issue
-// throughput and uses one max latency, so it underestimates the serial fold cost.
-// Coefficients were fitted to ReduceProdExtend<int64_t, AR, true> on an isolated
-// microbenchmark (train dimA<=8: mean 3.1% / max 7.6%; independent holdout:
-// mean 1.3%-2.0% / max 3.0%) and are applied only to reuse-source int64 prod.
-constexpr double kProdB64SmallRAlignedConstCycles = 60.99493478260882;
-constexpr double kProdB64SmallRAlignedRowCycles = 102.64361739130432;
-constexpr double kProdB64SmallRUnalignedConstCycles = 79.54642753623197;
-constexpr double kProdB64SmallRUnalignedRowCycles = 89.85769710144926;
-constexpr double kProdB64OverVlUnalignedConstCycles = 112.96839130434773;
-constexpr double kProdB64OverVlUnalignedRowCycles = 107.07502898550727;
-
 af::Status BuildProdArLessThanVlCost(const ReduceApiPerfContext &context, const ReduceOpCostModel &model, bool b64,
                                      bool unaligned, const Expr &count, const Expr &repeat_ele, Expr &cost) {
   const auto &nd = context.node_detail;
-  if (IsProdReduce(model) && b64 && context.is_reuse_source) {
-    const Expr rows = GetArSegmentFirst(nd);
-    const double constant = unaligned ? kProdB64SmallRUnalignedConstCycles : kProdB64SmallRAlignedConstCycles;
-    const double slope = unaligned ? kProdB64SmallRUnalignedRowCycles : kProdB64SmallRAlignedRowCycles;
-    cost = CreateExpr(constant) + CreateExpr(slope) * rows;
-    cost.Simplify();
-    return af::SUCCESS;
-  }
   const std::string &dtype = nd.input_dtype[0];
   Expr repeat_time = CreateExpr(0);
   GE_ASSERT_SUCCESS(CeilDivByPositiveConstExpr(count, repeat_ele, "repeat_ele", repeat_time));
@@ -989,15 +967,7 @@ af::Status BuildProdB64OverVlCost(const ReduceApiPerfContext &context, bool unal
   const Expr rows = GetArSegmentFirst(nd);
   auto builder = [rows, unaligned](uint32_t main_r, const Expr &tail_r, Expr &case_cost) -> af::Status {
     if (main_r < kB64FoldElements) {
-      if (unaligned) {
-        // 32 < inner < 64 non-multiple-of-32 routes to
-        // ReduceAROverVLReuseSourceUnAlignedB64 with mainR=32.
-        case_cost =
-            CreateExpr(kProdB64OverVlUnalignedConstCycles) + CreateExpr(kProdB64OverVlUnalignedRowCycles) * rows;
-        case_cost.Simplify();
-      } else {
-        case_cost = CreateExpr(0);
-      }
+      case_cost = CreateExpr(0);
       return af::SUCCESS;
     }
     const uint32_t base = main_r / kB64FoldElements;
@@ -1102,13 +1072,7 @@ bool IsConstLe(const Expr &lhs, const Expr &rhs) {
 af::Status BuildArReduceCost(const ReduceApiPerfContext &context, const ReduceOpCostModel &model, bool b64,
                              bool unaligned, PerfOutputInfo &perf, Expr &cost) {
   const auto &nd = context.node_detail;
-  Expr vl_size = b64 ? GetB64RepeatEle(nd.input_dtype[0]) : GetNormalVlSize(nd.input_dtype[0]);
-  if (IsProdReduce(model) && b64 && context.is_reuse_source && unaligned) {
-    // ReduceProdARB64ReuseSourceCompute only uses less-than-VL below one
-    // physical int64 vector (32 lanes); wider non-multiple widths use
-    // ReduceAROverVLReuseSourceUnAlignedB64.
-    vl_size = CreateExpr(kInt64VectorLanes);
-  }
+  const Expr vl_size = b64 ? GetB64RepeatEle(nd.input_dtype[0]) : GetNormalVlSize(nd.input_dtype[0]);
   if (!nd.input_dims[1].IsConstExpr()) {
     Expr less_cost = CreateExpr(0);
     Expr over_cost = CreateExpr(0);
