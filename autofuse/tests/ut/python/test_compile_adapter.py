@@ -1230,3 +1230,39 @@ def test_parse_compile_args_keeps_cv_core_limits_explicit(compile_adapter_module
         ["--output_file=x.so"], "all", None
     )
     assert (defaults.aic_num, defaults.aiv_num) == (0, 0)
+
+
+def test_parse_compile_args_reads_device_unit(compile_adapter_module):
+    def parse(argv):
+        args, _, _ = compile_adapter_module.prepare_compile_context(
+            argv, "device_obj", None
+        )
+        return args.device_unit
+
+    assert parse(["--output_file=x.so"]) == ""
+    assert parse(["--output_file=x.so", "--device_unit=aic"]) == "aic"
+    assert parse(["--output_file=x.so", "--device_unit=aiv"]) == "aiv"
+    # 非法取值不在参数解析阶段退出进程，由后端校验并报 CompileError。
+    assert parse(["--output_file=x.so", "--device_unit=both"]) == "both"
+
+
+def test_build_kernel_obj_passes_device_unit_to_backend(compile_adapter_module, tmpdir):
+    seen = []
+    compile_adapter_module.ascendc_compile.main = seen.append
+    argv = [f"--output_file={tmpdir.join('kernel.so')}", f"--output_path={tmpdir}"]
+
+    compile_adapter_module.build_kernel_obj("tiling", "kernel", argv)
+    compile_adapter_module.build_kernel_obj("tiling", "kernel", argv, unit="aiv")
+    compile_adapter_module.build_kernel_obj("tiling", "kernel", argv, unit="")
+
+    assert [(args.stage, args.device_unit) for args in seen] == [
+        ("device_obj", ""),
+        ("device_obj", "aiv"),
+        ("device_obj", ""),
+    ]
+    # 非法取值在进入后端前即报 CompileError，而不是由参数解析抛出 SystemExit。
+    with pytest.raises(
+        compile_adapter_module.ascendc_compile.CompileError, match="device unit"
+    ):
+        compile_adapter_module.build_kernel_obj("tiling", "kernel", argv, unit="both")
+    assert len(seen) == 3

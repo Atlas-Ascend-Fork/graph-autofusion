@@ -1307,8 +1307,43 @@ def test_main_device_obj_returns_aiv_artifact(ascendc_compile_module, tmpdir):
     assert out["stage"] == "device_obj"
     assert out["kernel_obj_path"] == "/tmp/main.o"
     assert out["kernel_obj_path_aiv"] == "/tmp/aiv.o"
+
+
+@pytest.mark.parametrize("unit", ["aic", "aiv"])
+def test_main_device_obj_compiles_only_selected_unit(
+    ascendc_compile_module, tmpdir, unit
+):
+    args, temp_dir = _make_dual_unit_args(tmpdir, with_aiv=True)
+    args.temp_dir = temp_dir
+    args.device_unit = unit
+    ascendc_compile_module.module.bake_const_tiling_before_device_compile = (
+        lambda *unused_args, **unused_kwargs: True
+    )
+    calls = []
+    ascendc_compile_module.module.compile_device_obj = (
+        lambda unused_args, unused_temp_dir: calls.append("Device") or "/tmp/main.o"
+    )
+    ascendc_compile_module.module.compile_aiv_device_obj = (
+        lambda unused_args, unused_temp_dir: calls.append("DeviceAiv") or "/tmp/aiv.o"
+    )
+
+    out = ascendc_compile_module.main(args)
+
+    expected = ["Device"] if unit == "aic" else ["DeviceAiv"]
+    assert calls == expected
+    assert out["kernel_obj_path"] == ("/tmp/main.o" if unit == "aic" else None)
+    assert out["kernel_obj_path_aiv"] == ("/tmp/aiv.o" if unit == "aiv" else None)
     assert out["kernel_source_path"] == args.device_files
     assert out["baked"] is True
+
+
+def test_main_device_obj_rejects_unsupported_unit(ascendc_compile_module, tmpdir):
+    args, temp_dir = _make_dual_unit_args(tmpdir, with_aiv=True)
+    args.temp_dir = temp_dir
+    args.device_unit = "both"
+
+    with pytest.raises(ascendc_compile_module.CompileError, match="device unit"):
+        ascendc_compile_module.main(args)
 
 
 def test_try_static_shape_compile_records_stage_when_force_unknown(

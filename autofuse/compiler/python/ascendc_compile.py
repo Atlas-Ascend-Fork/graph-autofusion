@@ -1084,6 +1084,32 @@ def compile_dual_device_objs(args: argparse.Namespace, temp_dir):
         return main_future.result(), aiv_future.result()
 
 
+_DEVICE_UNITS = ("aic", "aiv")
+
+
+def validate_device_unit(unit):
+    """校验按单元编译的取值：只支持 aic、aiv，为空表示不指定单元。"""
+    if unit and unit not in _DEVICE_UNITS:
+        raise CompileError(
+            f"Unsupported device unit '{unit}', expected one of: {', '.join(_DEVICE_UNITS)}"
+        )
+
+
+def compile_device_obj_unit(args: argparse.Namespace, temp_dir):
+    """device_obj 阶段按 args.device_unit 选择编译单元，返回 (主obj|None, AIV obj|None)。
+
+    指定 aic 或 aiv 时只编译该单元，供外层（torchair）把两个单元拆到不同进程并发；
+    未指定时沿用双单元并行编译。
+    """
+    unit = getattr(args, "device_unit", "")
+    validate_device_unit(unit)
+    if unit == "aiv":
+        return None, compile_aiv_device_obj(args, temp_dir)
+    if unit == "aic":
+        return compile_device_obj(args, temp_dir), None
+    return compile_dual_device_objs(args, temp_dir)
+
+
 @inductor_compile_duration("CompileDeviceObjAiv")
 def compile_aiv_device_obj(args: argparse.Namespace, temp_dir):
     """编译 AIV 分派入口编译单元（bin_aiv 的 .aicore_binary 来源）。
@@ -1905,8 +1931,9 @@ def main(args):
                 args, tiling_obj_paths, args.temp_dir
             )
             # 主/AIV 双单元编译；AIV 由"源存在"驱动（torchair device_obj 阶段不传
-            # bin_mode 也能编好，link 兜底进来时零成本复用）。
-            kernel_obj_path, kernel_obj_path_aiv = compile_dual_device_objs(
+            # bin_mode 也能编好，link 兜底进来时零成本复用）。前端按单元拆分进程时
+            # 只编译指定单元。
+            kernel_obj_path, kernel_obj_path_aiv = compile_device_obj_unit(
                 args, args.temp_dir
             )
             return {

@@ -167,6 +167,12 @@ def parse_compile_args(argv):
         type=str,
         help="AIV dispatch-entry device object (rtLaunch dual-bin CV).",
     )
+    parser.add_argument(
+        "--device_unit",
+        default="",
+        type=str,
+        help="Compile only this device unit (aic or aiv) in the device_obj stage.",
+    )
     parser.add_argument("--shared_cv_wrapper_so", default="", type=str)
     parser.add_argument("--const_tiling_baked", default=False, type=str2bool)
     # 使用 parse_known_args 容忍上层透传的未声明参数，避免触发 SystemExit 终止编译。
@@ -933,9 +939,23 @@ def build_tiling_obj(tiling_def_code, tiling_impl_code, argv: List[str]):
 
 
 def build_kernel_obj(
-    tiling_def_code, kernel_impl_code, argv: List[str], *, tiling_repr=None
+    tiling_def_code,
+    kernel_impl_code,
+    argv: List[str],
+    *,
+    tiling_repr=None,
+    unit=None,
 ):
-    """编译 device 侧 kernel 代码为 .o，不链接。供外层（torchair）并行调度。"""
+    """编译 device 侧 kernel 代码为 .o，不链接。供外层（torchair）并行调度。
+
+    unit 为 "aic" 或 "aiv" 时只编译该编译单元，外层可把两个单元拆到不同进程并发；
+    缺省时主单元与 AIV 单元在本调用内并行编译。并发编译不同单元时，每次调用都必须指定
+    output_path 且互不相同：各单元在其中写入源码和中间文件，未指定时产物在编译结束后即被清理。
+    unit 取值非法时抛出 CompileError。
+    """
+    ascendc_compile.validate_device_unit(unit)
+    if unit:
+        argv = [*argv, f"--device_unit={unit}"]
     return compile_core(
         {
             SOURCES_TILING_STRUCT: tiling_def_code,

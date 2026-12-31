@@ -34,7 +34,12 @@ def compile_adapter_module():
     def _noop_main(args):
         return None
 
+    def _validate_device_unit(unit):
+        if unit and unit not in ("aic", "aiv"):
+            raise CompileError(f"Unsupported device unit '{unit}'")
+
     ascendc_compile_module.CompileError = CompileError
+    ascendc_compile_module.validate_device_unit = _validate_device_unit
     ascendc_compile_module.main = _noop_main
     with load_compile_module(
         MODULE_NAME,
