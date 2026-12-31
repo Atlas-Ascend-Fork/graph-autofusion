@@ -13,6 +13,7 @@
 #include "ascir_ops_utils.h"
 #include "common_utils.h"
 #include "common/platform_context.h"
+#include "optimize/platform/platform_factory.h"
 #include "optimize/pre_process/pre_process.h"
 
 #include <cstdint>
@@ -222,6 +223,22 @@ bool CanPackBmmInput(const ge::AscNodePtr &view) {
 }
 
 using namespace ascgen_utils;
+
+bool UseVvWorkspaceBase(const ascir::FusedScheduledResult &result) {
+  if (ascgen_utils::IsCubeFusedScheduled(result)) {
+    return false;
+  }
+  const auto *platform = optimize::PlatformFactory::GetInstance().GetPlatform();
+  return platform != nullptr && platform->GetPlatformConfig().use_vv_workspace_base;
+}
+
+bool UseGeMatmulSsbuf(const ascir::FusedScheduledResult &result) {
+  if (!ascgen_utils::IsCubeFusedScheduled(result) || ascgen_utils::IsConv2DFusedScheduled(result)) {
+    return false;
+  }
+  const auto *platform = optimize::PlatformFactory::GetInstance().GetPlatform();
+  return platform != nullptr && platform->GetPlatformConfig().use_matmul_ssbuf;
+}
 
 std::string GetMixedCvKernelTaskType(bool is_conv) {
   std::string npu_arch;

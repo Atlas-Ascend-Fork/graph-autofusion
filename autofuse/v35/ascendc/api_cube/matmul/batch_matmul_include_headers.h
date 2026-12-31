@@ -28,4 +28,13 @@
 #include "arch35/batch_mat_mul_v3_matmul2mul_cmct.h"
 #include "arch35/mat_mul_input_k_eq_zero_clear_output.h"
 
+__aicore__ inline GM_ADDR GetBmmUserWorkspace(GM_ADDR workspace) {
+#ifdef AF_MATMUL_CV_SSBUF
+  // Common already passed base + vec_wss. GetUserWorkspace would discard the Vector offset.
+  return workspace;
+#else
+  return AscendC::GetUserWorkspace(workspace);
+#endif
+}
+
 #endif  // BATCH_MATMUL_INCLUDE_HEADERS_H

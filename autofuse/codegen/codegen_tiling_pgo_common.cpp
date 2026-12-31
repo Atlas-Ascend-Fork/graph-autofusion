@@ -882,13 +882,10 @@ void TilingLib::GenPgoProfilingBatchSetup(std::stringstream &ss) const {
 }
 
 void TilingLib::GenPgoGetProfilingBatch(const ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss,
-                                        bool direct_link) const {
+                                        const std::string &prologue) const {
   ss << "extern \"C\" long int PGOGetProfilingBatch(" << PGOSearchFuncInputOutputCallBackDef(fused_schedule_result)
      << "void* stream, uint64_t workspace_size, std::vector<AutofuseTilingDataPerf> *profiles) {" << std::endl;
-  if (!direct_link) {
-    ss << "  PgoDsoCallGuard dso_guard;" << std::endl;
-    ss << "  if (!dso_guard) { return FAILED; }" << std::endl;
-  }
+  ss << prologue;
   GenPgoProfilingBatchSetup(ss);
   GenPgoProfilingBatchRetry(ss);
   GenPgoProfilingBatchFailure(ss);
@@ -1068,13 +1065,10 @@ void TilingLib::GenPgoProfilingWorkspaceCleanup(std::stringstream &ss) const {
 }
 
 void TilingLib::GenPgoGetProfiling(const ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss,
-                                   bool direct_link) const {
+                                   const std::string &prologue) const {
   ss << "extern \"C\" long int PGOGetProfiling(" << PGOSearchFuncInputOutputCallBackDef(fused_schedule_result)
      << "void *stream, uint64_t workspace_size, AutofuseTilingData *tiling_data, double *outCostTime) {" << std::endl;
-  if (!direct_link) {
-    ss << "  PgoDsoCallGuard dso_guard;" << std::endl;
-    ss << "  if (!dso_guard) { return FAILED; }" << std::endl;
-  }
+  ss << prologue;
   GenPgoProfilingSetup(ss);
   GenPgoProfilingLaunch(ss);
   GenPgoProfilingWorkspaceCleanup(ss);

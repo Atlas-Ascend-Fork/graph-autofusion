@@ -310,7 +310,7 @@ class TilingLib {
                                      bool track_config) const;
   void GenPgoAutofuseTilingPgoSelection(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                         std::stringstream &ss, bool track_config) const;
-  void GenPgoAutofuseTilingWorkspace(std::stringstream &ss, bool track_config, bool is_inductor_scene) const;
+  void GenPgoAutofuseTilingWorkspace(std::stringstream &ss, bool track_config) const;
   std::string GenPgoAutofuseTiling(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                    codegen::PgoShapeStringStream &pgo_shape_dim, const std::string &tiling,
                                    bool is_inductor_scene) const;
@@ -324,8 +324,7 @@ class TilingLib {
   std::string GenPgoTilingSearch(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                  codegen::PgoShapeStringStream &pgo_shape_dim, const std::string &tiling) const;
   std::string GenProfilingAllTilingData(std::string tiling_data_list_name, std::string tiling_data_perf_list_name,
-                                        const ::ascir::FusedScheduledResult &fused_schedule_result,
-                                        bool is_inductor_scene) const;
+                                        const ::ascir::FusedScheduledResult &fused_schedule_result) const;
   std::string GenGetMaxBlockDimFromInput(const std::string &core_num) const;
   std::string GenPgoTilingSearchByCoreNum(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                           codegen::PgoShapeStringStream &pgo_shape_dim, const std::string &tiling,
@@ -381,14 +380,14 @@ class TilingLib {
   void GenPgoProfilingBatchFailure(std::stringstream &ss) const;
   void GenPgoProfilingBatchCleanup(std::stringstream &ss) const;
   void GenPgoGetProfilingBatch(const ::ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss,
-                               bool direct_link = false) const;
+                               const std::string &prologue) const;
   void GenPgoDirectProfilingCallback(std::stringstream &ss) const;
   void GenPgoProfilingCallback(std::stringstream &ss) const;
   void GenPgoProfilingSetup(std::stringstream &ss) const;
   void GenPgoProfilingLaunch(std::stringstream &ss) const;
   void GenPgoProfilingWorkspaceCleanup(std::stringstream &ss) const;
   void GenPgoGetProfiling(const ::ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss,
-                          bool direct_link = false) const;
+                          const std::string &prologue) const;
   void GenPgoFunc(const ::ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss) const;
   void GenPgoStaticFunc(const ::ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss) const;
   void GenPgoProfiling(const ::ascir::FusedScheduledResult &fused_schedule_result, std::stringstream &ss) const;
@@ -428,7 +427,8 @@ class TilingLib {
                                         const ::ascir::FusedScheduledResult &fused_schedule_result,
                                         const ::ascir::FusedScheduledResult &elemwise_schedule_result,
                                         const std::map<std::string, std::string> &shape_info, const std::string &tiling,
-                                        const std::string &pgo_dir, const std::string &extern_c) const;
+                                        const std::string &pgo_dir, const std::string &extern_c,
+                                        bool needs_workspace_prefix) const;
   std::string GenExternTilingFunc(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                   const ::ascir::FusedScheduledResult &elemwise_schedule_result,
                                   const std::map<std::string, std::string> &shape_info, const std::string tiling,
@@ -445,9 +445,10 @@ class TilingLib {
                                    std::unordered_map<std::string, std::string> &ori_sym_tiling_map) const;
   std::string GenCheckStaticShapeFunc(bool is_static) const;
   std::string GenGetWorkspaceSizeFunc(const std::string &tiling,
-                                      const ::ascir::FusedScheduledResult &fused_schedule_result) const;
-  std::string GenImplGraphWorkspaceSize(const ::ascir::ImplGraph &graph, const std::string &tiling_data,
-                                        uint32_t index) const;
+                                      const ::ascir::FusedScheduledResult &fused_schedule_result,
+                                      size_t ub_case_count = 0U) const;
+  std::string GenImplGraphWorkspaceSize(const ::ascir::ImplGraph &graph, const std::string &tiling_data, uint32_t index,
+                                        bool is_ub_case) const;
   std::string GenDfxInputSymbolInfo(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                     const std::map<std::string, std::string> &shape_info) const;
   std::string GenFindBestTilingKeyFunc(const ::ascir::FusedScheduledResult &fused_schedule_result,
@@ -498,7 +499,7 @@ class TilingLib {
   std::string GenExternTilingFuncBody(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                       const ::ascir::FusedScheduledResult &elemwise_schedule_result,
                                       const std::map<std::string, std::string> &shape_info, const std::string &tiling,
-                                      const std::string &pgo_dir) const;
+                                      const std::string &pgo_dir, bool needs_workspace_prefix) const;
   Status ExtractMatMulCubeInfoFromImplGraph(const ge::AscGraph &impl_graph, MatMulCubeInfo &cube_info) const;
   Status ExtractMatMulCubeInfoFromFusedResult(const ::ascir::FusedScheduledResult &fused_schedule_result,
                                               MatMulCubeInfo &cube_info) const;

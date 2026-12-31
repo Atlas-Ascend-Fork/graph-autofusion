@@ -22,7 +22,6 @@ class TestBackendWorkspaceUint64Tiling : public testing::Test {};
 
 TEST_F(TestBackendWorkspaceUint64Tiling, ThreeLargeWorkspaceOffsetsWithoutAllocation) {
   constexpr uint64_t kWorkspaceBytes = 0x90000000ULL;
-  constexpr uint64_t kReservedWorkspaceBytes = 16ULL * 1024ULL * 1024ULL;
   AutofuseTilingData tiling_data = {};
   uint64_t workspace_size = 0;
   uint32_t block_dim = 0;
@@ -34,5 +33,7 @@ TEST_F(TestBackendWorkspaceUint64Tiling, ThreeLargeWorkspaceOffsetsWithoutAlloca
   EXPECT_EQ(workspace_offsets[2] - workspace_offsets[1], kWorkspaceBytes);
   EXPECT_GE(workspace_offsets[2], 2 * kWorkspaceBytes);
   EXPECT_GT(workspace_offsets[2], std::numeric_limits<uint32_t>::max());
-  EXPECT_GE(workspace_size, 3 * kWorkspaceBytes + kReservedWorkspaceBytes);
+  ASSERT_GE(workspace_size, kWorkspaceBytes);
+  ASSERT_GE(workspace_size - kWorkspaceBytes, workspace_offsets[2]);
+  EXPECT_LT(workspace_size - kWorkspaceBytes - workspace_offsets[2], 16ULL * 1024ULL * 1024ULL);
 }

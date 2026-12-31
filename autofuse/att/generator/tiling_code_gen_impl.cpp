@@ -3689,17 +3689,6 @@ void TilingCodeGenImpl::GenPGOSearchTilingKeyUniqGroupBatch() {
   tiling_func_.AddLine("      workspaceSize = workspaceSizeTmp;");
   tiling_func_.AddLine("    }");
   tiling_func_.AddLine("  }");
-  tiling_func_.AddLine("  uint64_t workspaceSizeWithBatch = 0U;");
-  tiling_func_.AddLine(
-      "  if (__builtin_add_overflow(workspaceSize, 16ULL * 1024ULL * 1024ULL, &workspaceSizeWithBatch)) {");
-  tiling_func_.AddLine(
-      "    OP_LOGE(OP_NAME, \"Workspace size overflow in PGO batch profiling, workspace size = %zu bytes, extra = "
-      "%zu bytes, max = %zu bytes.\", static_cast<size_t>(workspaceSize), "
-      "static_cast<size_t>(16ULL * 1024ULL * 1024ULL), static_cast<size_t>(UINT64_MAX));");
-  tiling_func_.AddLine("    free(memory);");
-  tiling_func_.AddLine("    return false;");
-  tiling_func_.AddLine("  }");
-  tiling_func_.AddLine("  workspaceSize = workspaceSizeWithBatch;");
   tiling_func_.AddLine("  if (PgoConfig::Instance().batch_callback != nullptr) {");
   tiling_func_.AddLine(
       "    if (PgoConfig::Instance().batch_callback(PgoConfig::Instance().tensor_args, stream, "
@@ -5279,10 +5268,6 @@ af::Status TilingCodeGenImpl::GenPGOGetScheduleResultPerGroup(
   tiling_func_.AddLine("      if (candidate_offset < valid_candidates.size() && valid_candidates[candidate_offset]) {");
   tiling_func_.AddLine("        valid_tiling_data_list.push_back(std::move(tiling_data_list_tmp[candidate_index]));");
   tiling_func_.AddLine("      }");
-  tiling_func_.AddLine("    }");
-  tiling_func_.AddLine("    if (__builtin_add_overflow(workspaceSize, 16ULL * 1024ULL * 1024ULL, &workspaceSize)) {");
-  tiling_func_.AddLine("      OP_LOGE(OP_NAME, \"Workspace size overflow in PGO group profiling.\");");
-  tiling_func_.AddLine("      return false;");
   tiling_func_.AddLine("    }");
   tiling_func_.AddLine("    if (PgoConfig::Instance().batch_callback && !valid_tiling_data_list.empty()) {");
   tiling_func_.AddLine(
@@ -7252,12 +7237,6 @@ af::Status TilingCodeGenImpl::GenPGOReuseGroupTilingWrapper() {
   tiling_func_.AddLine("  if (!GetWorkspaceSize(autofuse_tiling_data_tmp, workspaceSize)) {");
   tiling_func_.AddLine("    return false;");
   tiling_func_.AddLine("  }");
-  if (!config_.is_inductor_scene) {
-    tiling_func_.AddLine("  if (__builtin_add_overflow(workspaceSize, 16ULL * 1024ULL * 1024ULL, &workspaceSize)) {");
-    tiling_func_.AddLine("    OP_LOGE(OP_NAME, \"Workspace size overflow in PGO reuse group profiling.\");");
-    tiling_func_.AddLine("    return false;");
-    tiling_func_.AddLine("  }");
-  }
   std::string invoke_code;
   GE_ASSERT_SUCCESS(GenEnableGroupParallelPgoInvoke("autofuse_tiling_data_tmp", false, "      ", invoke_code));
   tiling_func_.AddLine("  if (PgoConfig::Instance().single_callback) {");

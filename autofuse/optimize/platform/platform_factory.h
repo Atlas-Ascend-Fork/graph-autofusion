@@ -40,15 +40,11 @@ class PlatformFactory {
 template <typename T>
 class PlatformRegistrar {
  public:
-  PlatformRegistrar(const std::string &platform_name, bool is_default_enabled);
+  template <typename... Args>
+  explicit PlatformRegistrar(const std::string &platform_name, Args... args) {
+    PlatformFactory::GetInstance().RegisterPlatform(platform_name, [args...] { return std::make_unique<T>(args...); });
+  }
 };
-
-template <typename T>
-PlatformRegistrar<T>::PlatformRegistrar(const std::string &platform_name, bool is_default_enabled) {
-  PlatformFactory::GetInstance().RegisterPlatform(
-      platform_name,
-      [is_default_enabled]() -> std::unique_ptr<BasePlatform> { return std::make_unique<T>(is_default_enabled); });
-}
 }  // namespace optimize
 
 #endif

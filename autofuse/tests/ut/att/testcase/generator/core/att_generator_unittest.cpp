@@ -2420,10 +2420,6 @@ static const std::string kExpectPGOCode =
         workspaceSize = workspaceSizeTmp;
       }
     }
-    if (__builtin_add_overflow(workspaceSize, 16ULL * 1024ULL * 1024ULL, &workspaceSize)) {
-      OP_LOGE(OP_NAME, "Workspace size overflow in PGO group profiling.");
-      return false;
-    }
     if (PgoConfig::Instance().batch_callback) {
       if (PgoConfig::Instance().batch_callback(PgoConfig::Instance().tensor_args, stream, workspaceSize, &tiling_data_list_tmp) != 0) {
         return false;
@@ -2465,10 +2461,6 @@ static const std::string kExpectPGOCode =
       if (workspaceSizeTmp > workspaceSize) {
         workspaceSize = workspaceSizeTmp;
       }
-    }
-    if (__builtin_add_overflow(workspaceSize, 16ULL * 1024ULL * 1024ULL, &workspaceSize)) {
-      OP_LOGE(OP_NAME, "Workspace size overflow in PGO group profiling.");
-      return false;
     }
     if (PgoConfig::Instance().batch_callback) {
       if (PgoConfig::Instance().batch_callback(PgoConfig::Instance().tensor_args, stream, workspaceSize, &tiling_data_list_tmp) != 0) {

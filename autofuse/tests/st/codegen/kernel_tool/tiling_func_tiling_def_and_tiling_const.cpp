@@ -46,7 +46,6 @@ extern "C" int64_t AutofuseTiling(int64_t s2, int64_t s3, AutofuseTilingData *ti
   }
   *blockDim = tiling->get_block_dim();
   *workspaceSize = GetWorkspaceSize(*tiling);
-  *workspaceSize += 16 * 1024 * 1024;
 
   return 0;
 }
@@ -64,7 +63,6 @@ extern "C" int64_t AutofuseTilingWithConfig(const char *config_file, int64_t s2,
   *blockDim = tiling->get_block_dim();
   using namespace optiling;
   *workspaceSize = GetWorkspaceSize(*tiling);
-  *workspaceSize += 16 * 1024 * 1024;
 
   return 0;
 }

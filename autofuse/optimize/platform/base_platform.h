@@ -23,6 +23,8 @@ struct PlatformConfig {
   size_t max_que_num = 4U;
   bool is_support_compat_mode = false;
   bool is_default_enabled = false;
+  bool use_vv_workspace_base = false;
+  bool use_matmul_ssbuf = false;
 };
 
 class BasePlatform {

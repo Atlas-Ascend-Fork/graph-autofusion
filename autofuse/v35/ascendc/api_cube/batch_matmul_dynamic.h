@@ -80,7 +80,7 @@ __aicore__ inline __attribute__((always_inline)) void batch_mat_mul_v3(GM_ADDR a
                                                                        GM_ADDR tilingGM
 #endif
 ) {
-  __gm__ uint8_t *user = GetUserWorkspace(workspaceGM);
+  __gm__ uint8_t *user = GetBmmUserWorkspace(workspaceGM);
 
   constexpr bool aTran = (BATCH_A_TRANS == 1);
   constexpr bool bTran = (BATCH_B_TRANS == 1);
@@ -235,7 +235,7 @@ __aicore__ inline __attribute__((always_inline)) void batch_mat_mul_v3_fusion(GM
                                                                               GM_ADDR tilingGM,
 #endif
                                                                               typename FusionOp::Params *param) {
-  __gm__ uint8_t *user = GetUserWorkspace(workspaceGM);
+  __gm__ uint8_t *user = GetBmmUserWorkspace(workspaceGM);
 
   constexpr bool aTran = (BATCH_A_TRANS == 1);
   constexpr bool bTran = (BATCH_B_TRANS == 1);
@@ -367,7 +367,7 @@ __aicore__ inline __attribute__((always_inline)) void batch_mat_mul_v3_fusion_db
                                                                                  GM_ADDR tilingGM,
 #endif
                                                                                  typename FusionOp::Params *param) {
-  __gm__ uint8_t *user = GetUserWorkspace(workspaceGM);
+  __gm__ uint8_t *user = GetBmmUserWorkspace(workspaceGM);
 
   constexpr bool aTran = (BATCH_A_TRANS == 1);
   constexpr bool bTran = (BATCH_B_TRANS == 1);

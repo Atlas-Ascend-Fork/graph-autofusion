@@ -272,6 +272,36 @@ def test_matmul_host_headers_include_native_workspace(
         assert "#define CUBE_TILING_KEY 65\n" in header
 
 
+@pytest.mark.parametrize("workspace_size", [0, 0x120000000])
+def test_conv_host_headers_include_native_workspace(
+    compile_module, monkeypatch, tmp_path, workspace_size
+):
+    monkeypatch.setattr(compile_module, "static_shape_cv_compile", lambda **kwargs: 0)
+    context = compile_module.StaticCompileContext(
+        "kernel", str(tmp_path), "graph", 56, False, "", ""
+    )
+    info = SimpleNamespace(
+        tiling_key=65, file_content="", static_workspace_size=workspace_size
+    )
+    tensor = {"dtype": "float16"}
+    cube_info = [
+        2,
+        False,
+        28,
+        [False],
+        False,
+        False,
+        False,
+        False,
+        [tensor, tensor],
+        [tensor],
+    ]
+    compile_module.create_conv_tiling_data(context, info, cube_info, {})
+    for directory in [tmp_path / "host", tmp_path / "host/cv_common"]:
+        header = (directory / "autofuse_cube_tiling_data.h").read_text()
+        assert f"#define CUBE_WORKSPACE_SIZE {workspace_size}ULL\n" in header
+
+
 @pytest.mark.parametrize("wrapper", [list, tuple])
 @pytest.mark.parametrize("dtype", ["float16", "float32"])
 def test_bmm_basic_relu_wrapped_inputs(compile_module, monkeypatch, wrapper, dtype):

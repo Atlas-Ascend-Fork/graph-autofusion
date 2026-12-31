@@ -1012,6 +1012,12 @@ Status AppendKernelFuncPrologueByTilingKey(const ascir::FusedScheduledResult &fu
       finished = true;
     } else {
       ss1 << "  GET_TILING_DATA(t, gm_tiling_data);" << std::endl;
+      if (UseVvWorkspaceBase(fused_schedule_result)) {
+        // compile_op passes a shifted pointer. CPU simulation already receives the allocation base.
+        ss1 << "#if defined(AUTO_FUSE_DEVICE) && !defined(ASCENDC_CPU_DEBUG)\n"
+               "  workspace = GetSysWorkSpacePtr();\n"
+               "#endif\n";
+      }
     }
   } else if (ascgen_utils::IsCubeCommonFusedScheduled(fused_schedule_result)) {
     // cv 兜底模板需要在具体cube实现前先引入含有模板宏定义的头文件防止核类型启动错误
@@ -4200,6 +4206,18 @@ std::string Kernel::IncludeAndDefines(const ascir::FusedScheduledResult &fused_s
                                       const std::string &kernel_task_type, bool use_tensor_desc, bool is_inductor) {
   std::stringstream ss;
 
+  if (!is_inductor && UseGeMatmulSsbuf(fused_schedule_result)) {
+    // compile_op includes the kernel before selecting usrWorkspace. Both it and the Cube headers need SSBUF.
+    ss << "#if defined(AUTO_FUSE_DEVICE) && !defined(ASCENDC_CPU_DEBUG)\n"
+          "#ifndef ENABLE_CV_COMM_VIA_SSBUF\n"
+          "#define ENABLE_CV_COMM_VIA_SSBUF 1\n"
+          "#endif\n"
+          "#if !ENABLE_CV_COMM_VIA_SSBUF || __MIX_CORE_AIC_RATION__ == 1\n"
+          "#error \"GE MatMul without a workspace prefix requires SSBUF communication\"\n"
+          "#endif\n"
+          "#define AF_MATMUL_CV_SSBUF 1\n"
+          "#endif\n";
+  }
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) && !IsConv2DFusedScheduled(fused_schedule_result) &&
       GetMixedCvKernelTaskType(false) == kKernelTaskTypeMixAICOneOne) {
     ss << "#define AF_MATMUL_CV_SINGLE_AIV 1\n";

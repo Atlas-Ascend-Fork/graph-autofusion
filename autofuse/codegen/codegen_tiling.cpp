@@ -176,9 +176,6 @@ void GenInductorCvSafetyFallback(std::stringstream &ss, uint64_t count, const st
   ss << indent << "  return -1;" << std::endl;
   ss << indent << "}" << std::endl;
   ss << indent << "tiling->stage_size_name = GET_CV_STAGE_SIZE(tiling->tiling_data);" << std::endl;
-  ss << indent << "tiling->tiling_data.set_tiling_key(tiling->tiling_data.get_tiling_key() - " << common_begin << ");"
-     << std::endl;
-  ss << indent << "// Rebase the selected Common key after the " << common_begin << " UB cases." << std::endl;
   ss << indent << "const bool is_cv_safety_aiv_only = is_cv_safety_aiv_only_mode(cube_tiling_key);" << std::endl;
   ss << indent << "const bool use_launch_aic_num = is_cv_safety_blockidx_scheduled_mode(cube_tiling_key);" << std::endl;
   ss << indent << "uint32_t vec_block_dim = tiling->tiling_data.get_block_dim();" << std::endl;
@@ -186,6 +183,9 @@ void GenInductorCvSafetyFallback(std::stringstream &ss, uint64_t count, const st
   ss << indent << "if (!GetWorkspaceSize(tiling->tiling_data, vec_wss)) {" << std::endl;
   ss << indent << "  return -1;" << std::endl;
   ss << indent << "}" << std::endl;
+  // GetWorkspaceSize indexes the full ATT candidate list. Only the device key is relative to Common.
+  ss << indent << "tiling->tiling_data.set_tiling_key(tiling->tiling_data.get_tiling_key() - " << common_begin << ");"
+     << std::endl;
   ss << indent
      << "*blockDim = is_cv_safety_aiv_only ? std::max(cube_block_dim, vec_block_dim) : "
         "std::max(cube_block_dim, (vec_block_dim + kCvTaskRatio - 1U) / kCvTaskRatio);"
@@ -1182,7 +1182,9 @@ std::string TilingLib::TilingFuncDefForInductor(const ascir::FusedScheduledResul
   } else {
     ss << this->GenGetTilingSizeFunc(fused_schedule_result, graph_name, tiling_data_name, true) << std::endl;
   }
-  ss << this->GenGetWorkspaceSizeFunc(tiling_data_name, elemwise_schedule_result) << std::endl;
+  ss << this->GenGetWorkspaceSizeFunc(tiling_data_name, elemwise_schedule_result,
+                                      GetCvUbBufferPolicies(fused_schedule_result).size())
+     << std::endl;
   ss << this->GenTilingFuncForInductor(fused_schedule_result, elemwise_schedule_result, tiling_func_name,
                                        tiling_data_name)
      << std::endl;
@@ -1208,7 +1210,9 @@ std::string TilingLib::TilingFuncDef(const ascir::FusedScheduledResult &fused_sc
   } else {
     ss << this->GenGetTilingSizeFunc(fused_schedule_result, graph_name, tiling_data_name) << std::endl;
   }
-  ss << this->GenGetWorkspaceSizeFunc(tiling_data_name, elemwise_schedule_result) << std::endl;
+  ss << this->GenGetWorkspaceSizeFunc(tiling_data_name, elemwise_schedule_result,
+                                      GetCvUbBufferPolicies(fused_schedule_result).size())
+     << std::endl;
   ss << this->GenTilingFunc(shape_info, elemwise_schedule_result, tiling_func_name, tiling_data_name, core_num)
      << std::endl;
   ss << kTilingHeadCceKtTestGuard << std::endl;
@@ -1266,7 +1270,7 @@ void TilingLib::TilingMappingSymbolToTiling(const ascir::FusedScheduledResult &f
 }
 
 std::string TilingLib::GenImplGraphWorkspaceSize(const ascir::ImplGraph &graph, const std::string &tiling_data,
-                                                 uint32_t index) const {
+                                                 uint32_t index, bool is_ub_case) const {
   std::stringstream ss;
   std::vector<af::AscNodePtr> ws_nodes;
   af::Expression ws_size = af::Symbol(0);
@@ -1279,6 +1283,12 @@ std::string TilingLib::GenImplGraphWorkspaceSize(const ascir::ImplGraph &graph, 
 
   ss << (index == 0U ? "    if (" : " else if(") << tiling_data << ".tiling_key == " << std::to_string(index) << ") {"
      << std::endl;
+  // A sole Workspace -> Load in a UB callback receives the Cube fragment as a LocalTensor.
+  // Keep the complete layout if other tensors may depend on its GM offset.
+  if (is_ub_case && ws_nodes.size() == 1U && ws_nodes.front()->GetInDataNodesSize() == 0U &&
+      ws_nodes.front()->GetOutDataNodesSize() == 1U && IsOps<Load>(*ws_nodes.front()->GetOutDataNodes().begin())) {
+    ws_nodes.clear();
+  }
   ws_size = ascgen_utils::CalculateWorkspaceSize(ws_nodes);
   std::vector<af::Expression> ori_symbols = ws_size.FreeSymbols();
   std::vector<std::pair<af::Expression, std::string>> symbol_tiling_vars;
@@ -1315,7 +1325,8 @@ std::string TilingLib::GenImplGraphWorkspaceSize(const ascir::ImplGraph &graph, 
 }
 
 std::string TilingLib::GenGetWorkspaceSizeFunc(const std::string &tiling,
-                                               const ascir::FusedScheduledResult &fused_schedule_result) const {
+                                               const ascir::FusedScheduledResult &fused_schedule_result,
+                                               size_t ub_case_count) const {
   std::stringstream ss;
 
   std::unordered_map<std::string, std::string> ori_sym_tiling_map;
@@ -1334,7 +1345,7 @@ std::string TilingLib::GenGetWorkspaceSizeFunc(const std::string &tiling,
         (scheduled_results[0].schedule_groups.size() == 1)) {
       auto schedule_graphs = scheduled_results[0].schedule_groups[0].impl_graphs;
       for (uint32_t i = 0; i < schedule_graphs.size(); i++) {
-        ss << GenImplGraphWorkspaceSize(schedule_graphs[i], "t", i);
+        ss << GenImplGraphWorkspaceSize(schedule_graphs[i], "t", i, i < ub_case_count);
       }
     } else {
       for (uint32_t i = 0; i < scheduled_results.size(); i++) {
@@ -1346,7 +1357,7 @@ std::string TilingLib::GenGetWorkspaceSizeFunc(const std::string &tiling,
           for (uint32_t k = 0; k < schedule_graphs.size(); k++) {
             std::string filed_name = "t.graph" + std::to_string(graph_id) + "_result" + std::to_string(i) + "_g" +
                                      std::to_string(j) + "_tiling_data";
-            ss << GenImplGraphWorkspaceSize(schedule_graphs[k], filed_name, k);
+            ss << GenImplGraphWorkspaceSize(schedule_graphs[k], filed_name, k, false);
           }
         }
         ss << "  }";
@@ -2016,8 +2027,7 @@ std::string TilingLib::GenTilingFunc(const std::map<std::string, std::string> &s
   }
   ss << "  *blockDim = tiling->get_block_dim();" << std::endl;  // Only consider 48 for now
   AppendTilingBlockDimExportGuard(ss);
-  ss << "  if (!GetWorkspaceSize(*tiling, *workspaceSize) ||" << std::endl;
-  ss << "      !CheckedWorkspaceAdd(*workspaceSize, 16ULL * 1024ULL * 1024ULL, *workspaceSize)) {" << std::endl;
+  ss << "  if (!GetWorkspaceSize(*tiling, *workspaceSize)) {" << std::endl;
   ss << "    return -1;" << std::endl;
   ss << "  }" << std::endl;
   ss << std::endl;
@@ -2037,8 +2047,7 @@ std::string TilingLib::GenTilingFunc(const std::map<std::string, std::string> &s
   return ss.str();
 }
 
-// 生成 AfTilingParseData 结构体定义，按场景包含 aic_num 与 api_workspace_size 字段。
-static void AppendTilingParseStructDef(std::stringstream &ss, bool is_cv, bool needs_api_workspace) {
+static void AppendTilingParseStructDef(std::stringstream &ss, bool is_cv, bool needs_workspace_prefix) {
   ss << "bool version_is_ASCEND950 = false;" << std::endl;
   ss << "struct AfTilingParseData{" << std::endl;
   ss << " uint32_t aiv_num;" << std::endl;
@@ -2046,8 +2055,8 @@ static void AppendTilingParseStructDef(std::stringstream &ss, bool is_cv, bool n
     ss << " uint32_t aic_num;\n";
   }
   ss << " uint64_t ub_size;" << std::endl;
-  if (needs_api_workspace) {
-    ss << " uint64_t api_workspace_size;" << std::endl;
+  if (needs_workspace_prefix) {
+    ss << " uint32_t workspace_prefix;" << std::endl;
   }
   ss << "};" << std::endl;
 }
@@ -2077,10 +2086,10 @@ static void AppendTilingParseUbSizeAdjust(std::stringstream &ss) {
      << std::endl;
 }
 
-static void GetTilingParse(std::string &tiling_parse, int &vector_core_num, bool needs_api_workspace, bool is_cv,
-                           uint32_t aicore_num) {
+static void GetTilingParse(std::string &tiling_parse, int &vector_core_num, bool is_cv, uint32_t aicore_num,
+                           bool needs_workspace_prefix) {
   std::stringstream ss;
-  AppendTilingParseStructDef(ss, is_cv, needs_api_workspace);
+  AppendTilingParseStructDef(ss, is_cv, needs_workspace_prefix);
 
   ss << "extern \"C\" ge::graphStatus TilingParse(gert::SymbolTilingParseContext *context) {" << std::endl;
   ss << " auto platform = context->GetPlatFormInfos();" << std::endl;
@@ -2115,8 +2124,8 @@ static void GetTilingParse(std::string &tiling_parse, int &vector_core_num, bool
   }
   AppendTilingParseUbSizeAdjust(ss);
   ss << " (*tiling_parse_data)->ub_size = ub_size;" << std::endl;
-  if (needs_api_workspace) {
-    ss << " (*tiling_parse_data)->api_workspace_size = ascendc_platform.GetLibApiWorkSpaceSize();" << std::endl;
+  if (needs_workspace_prefix) {
+    ss << " (*tiling_parse_data)->workspace_prefix = ascendc_platform.GetLibApiWorkSpaceSize();" << std::endl;
   }
   ss << " return ge::GRAPH_SUCCESS;" << std::endl;
   ss << "}" << std::endl;
@@ -2269,6 +2278,7 @@ static void AppendCubeFusionInitCode(std::stringstream &ss, const std::string &s
         "ge::GRAPH_FAILED; }"
      << std::endl;
 
+  ss << "  if (ws_size < 0) { return ge::GRAPH_FAILED; }" << std::endl;
   ss << "  limit.ub_size = (uint32_t)parse->ub_size;" << std::endl;
   ss << "  auto ret = ge::GRAPH_SUCCESS;" << std::endl;
   if (!is_ub_fused) {
@@ -2392,17 +2402,14 @@ void TilingLib::AppendCubeFusionUbModeCode(std::stringstream &ss,
   ss << "  ret = select_cv_tiling();" << std::endl;
   ss << "  if (ret != 0) {return ge::GRAPH_FAILED;}" << std::endl;
   ss << "  context->SetBlockDim(block_dim);" << std::endl;
-  ss << "  *context->GetWorkspaceSizes(1) = workspace_size;" << std::endl;
 }
 
 static void AppendCubeFusionCommonCode(std::stringstream &ss, const std::string &shape_dim_param) {
   ss << "  ret = AutofuseTilingWithConfig(config_file, " << shape_dim_param
      << "&(tiling_data->tiling_data), &workspace_size, &block_dim, &limit);" << std::endl;
   ss << "  if (ret != 0) {return ge::GRAPH_FAILED;}" << std::endl;
-  ss << "  uint64_t vec_wss = 0U;" << std::endl;
-  ss << "  uint64_t total_workspace_size = 0U;" << std::endl;
-  ss << "  if (!GetWorkspaceSize(tiling_data->tiling_data, vec_wss) ||" << std::endl;
-  ss << "      !CheckedWorkspaceAdd(vec_wss, static_cast<uint64_t>(ws_size), total_workspace_size)) {" << std::endl;
+  ss << "  const uint64_t vec_wss = workspace_size;" << std::endl;
+  ss << "  if (!CheckedWorkspaceAdd(vec_wss, static_cast<uint64_t>(ws_size), workspace_size)) {" << std::endl;
   ss << "    return ge::GRAPH_FAILED;" << std::endl;
   ss << "  }" << std::endl;
   ss << "  const bool aiv_only = is_cv_safety_aiv_only_mode(cube_tiling_key);" << std::endl;
@@ -2411,7 +2418,6 @@ static void AppendCubeFusionCommonCode(std::stringstream &ss, const std::string 
         "- 1U) / kCvTaskRatio);"
      << std::endl;
   ss << "  context->SetBlockDim(launch_block_dim);" << std::endl;
-  ss << "  *context->GetWorkspaceSizes(1) = static_cast<int64_t>(total_workspace_size);" << std::endl;
   ss << "  tiling_data->cv_tiling_data.fusion_mode = 1;" << std::endl;
   ss << "  tiling_data->cv_tiling_data.ub_mode = 0;" << std::endl;
   ss << "  tiling_data->cv_tiling_data.mix_mode = is_cv_safety_fusion_mode(cube_tiling_key);" << std::endl;
@@ -2446,13 +2452,14 @@ static void AppendGeDynamicFixpipeTiling(std::stringstream &ss, const ascir::Fus
         "  if (const int64_t key = cube_tiling_key; "
      << GenCvFixpipeReluKeyExpr(fused)
      << ") {\n"
-        "    uint64_t total_workspace_size = 0U;\n"
-        "    if (!CheckedWorkspaceAdd(static_cast<uint64_t>(ws_size), parse->api_workspace_size, "
-        "total_workspace_size)) { return ge::GRAPH_FAILED; }\n"
         "    context->SetBlockDim(cube_block_dim);\n"
         "    context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));\n"
         "    context->SetLocalMemorySize(0);\n"
-        "    *context->GetWorkspaceSizes(1) = total_workspace_size;\n"
+        "    workspace_size = static_cast<uint64_t>(ws_size);\n";
+  if (!UseGeMatmulSsbuf(fused)) {
+    ss << "    if (!EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, 0U)) { return ge::GRAPH_FAILED; }\n";
+  }
+  ss << "    *context->GetWorkspaceSizes(1) = workspace_size;\n"
         "    return ge::GRAPH_SUCCESS;\n"
         "  }\n"
         "#endif\n";
@@ -2476,14 +2483,6 @@ std::string TilingLib::GenCubeFusionTilingBody(const ascir::FusedScheduledResult
   } else {
     AppendCubeFusionCommonCode(ss, shape_dim_param);
   }
-  // Reserve the platform API workspace in addition to the generated user workspace.
-  ss << "  uint64_t workspace_with_api_size = 0U;" << std::endl;
-  ss << "  if (!CheckedWorkspaceAdd(*context->GetWorkspaceSizes(1), parse->api_workspace_size, "
-        "workspace_with_api_size)) {"
-     << std::endl;
-  ss << "    return ge::GRAPH_FAILED;" << std::endl;
-  ss << "  }" << std::endl;
-  ss << "  *context->GetWorkspaceSizes(1) = workspace_with_api_size;" << std::endl;
   ss << GenLocalMemorySizeCode();
   ss << GenWorkspaceNodeCheckCode(elemwise_schedule_result, "tiling_data->tiling_data.graph0_tiling_key");
   ss << "  OP_LOGI(OP_NAME, \"CV tiling: cube_key=%ld, block_dim=%u, fusion_mode=%u, ub_mode=%u\", "
@@ -2523,22 +2522,11 @@ std::string TilingLib::GenNonCubeFusionTilingBody(const ascir::FusedScheduledRes
           "#endif\n"
           "#ifdef CV_VEC_WSS\n"
           "  // The static kernel consumes the compiled Vector workspace layout.\n"
-          "  uint64_t static_workspace_size = 0U;\n"
-          "  if (!CheckedWorkspaceAdd(CV_VEC_WSS, 16ULL * 1024ULL * 1024ULL, static_workspace_size)) {\n"
-          "    return ge::GRAPH_FAILED;\n"
-          "  }\n"
-          "  workspace_size = std::max(workspace_size, static_workspace_size);\n"
+          "  workspace_size = std::max<uint64_t>(workspace_size, CV_VEC_WSS);\n"
           "#endif\n";
   }
   ss << "  context->SetBlockDim(block_dim);" << std::endl;
 
-  if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) &&
-      !ascgen_utils::IsJustCubeFixpip(fused_schedule_result) &&
-      !ascgen_utils::IsCubeCommonFusedScheduled(fused_schedule_result)) {
-    ss << "  *context->GetWorkspaceSizes(1) = 16 * 1024 * 1024;" << std::endl;
-  } else {
-    ss << "  *context->GetWorkspaceSizes(1) = workspace_size;" << std::endl;
-  }
   ss << GenLocalMemorySizeCode();
   ss << GenWorkspaceNodeCheckCode(fused_schedule_result);
 
@@ -2567,7 +2555,8 @@ std::string TilingLib::GenNonCubeFusionTilingBody(const ascir::FusedScheduledRes
 std::string TilingLib::GenExternTilingFuncBody(const ascir::FusedScheduledResult &fused_schedule_result,
                                                const ascir::FusedScheduledResult &elemwise_schedule_result,
                                                const std::map<std::string, std::string> &shape_info,
-                                               const std::string &tiling, const std::string &pgo_dir) const {
+                                               const std::string &tiling, const std::string &pgo_dir,
+                                               bool needs_workspace_prefix) const {
   std::stringstream ss;
   std::stringstream shape_dim_def;
   std::stringstream shape_dim_param;
@@ -2585,11 +2574,21 @@ std::string TilingLib::GenExternTilingFuncBody(const ascir::FusedScheduledResult
   } else {
     ss << "  static const char* config_file = nullptr;" << std::endl;
   }
-  if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) &&
-      !IsFrontendStaticSchedResult(fused_schedule_result)) {
-    return ss.str() + GenCubeFusionTilingBody(fused_schedule_result, elemwise_schedule_result, shape_dim_param.str());
+  const bool is_cube = ascgen_utils::IsCubeFusedScheduled(fused_schedule_result);
+  const bool is_dynamic_cube = is_cube && !IsFrontendStaticSchedResult(fused_schedule_result);
+  if (is_dynamic_cube) {
+    ss << GenCubeFusionTilingBody(fused_schedule_result, elemwise_schedule_result, shape_dim_param.str());
+  } else {
+    ss << GenNonCubeFusionTilingBody(elemwise_schedule_result, tiling, shape_dim_param.str());
   }
-  return ss.str() + GenNonCubeFusionTilingBody(elemwise_schedule_result, tiling, shape_dim_param.str());
+  if (needs_workspace_prefix) {
+    // Native tiling returns Cube payload bytes. A single GE prefix precedes both user regions.
+    const char *external_size = is_cube && !is_dynamic_cube ? "CUBE_WORKSPACE_SIZE" : "0U";
+    ss << "  if (!EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, " << external_size
+       << ")) { return ge::GRAPH_FAILED; }" << std::endl;
+  }
+  ss << "  *context->GetWorkspaceSizes(1) = workspace_size;" << std::endl;
+  return ss.str();
 }
 
 // 生成 Cube 静态场景的 TilingFunc 主体与 TilingFuncVec 函数签名，workspace 按宿主任务形态决定挂接位置。
@@ -2598,18 +2597,16 @@ void TilingLib::AppendExternCubeStaticTilingFunc(std::stringstream &ss,
                                                  const ascir::FusedScheduledResult &elemwise_schedule_result,
                                                  const std::map<std::string, std::string> &shape_info,
                                                  const std::string &tiling, const std::string &pgo_dir,
-                                                 const std::string &extern_c) const {
+                                                 const std::string &extern_c, bool needs_workspace_prefix) const {
   ss << extern_c << " ge::graphStatus TilingFunc(gert::TilingSymbolEvalContext *context)" << std::endl;
   ss << "{" << std::endl;
-  ss << GenExternTilingFuncBody(fused_schedule_result, elemwise_schedule_result, shape_info, tiling, pgo_dir);
-  if (!ascgen_utils::IsConv2DFusedScheduled(fused_schedule_result)) {
-    // GE static tasks add Cube workspace to TilingFuncVec separately; Host tasks use TilingFunc directly.
-    ss << "  if (!CheckedWorkspaceAdd(*context->GetWorkspaceSizes(1), CUBE_WORKSPACE_SIZE, workspace_size)) {"
-       << std::endl;
-    ss << "    return ge::GRAPH_FAILED;" << std::endl;
-    ss << "  }" << std::endl;
-    ss << "  *context->GetWorkspaceSizes(1) = workspace_size;" << std::endl;
-  }
+  ss << GenExternTilingFuncBody(fused_schedule_result, elemwise_schedule_result, shape_info, tiling, pgo_dir,
+                                needs_workspace_prefix);
+  // GE static tasks add Cube workspace to TilingFuncVec separately. Host tasks use TilingFunc directly.
+  ss << "  if (!CheckedWorkspaceAdd(workspace_size, CUBE_WORKSPACE_SIZE, workspace_size)) {" << std::endl;
+  ss << "    return ge::GRAPH_FAILED;" << std::endl;
+  ss << "  }" << std::endl;
+  ss << "  *context->GetWorkspaceSizes(1) = workspace_size;" << std::endl;
   ss << "  context->SetBlockDim(CUBE_BLOCK_DIM);" << std::endl;
   ss << "  context->SetTilingKey(static_cast<uint64_t>(CUBE_TILING_KEY));" << std::endl;
   ss << "  return ret;" << std::endl;
@@ -2656,24 +2653,27 @@ std::string TilingLib::GenExternTilingFunc(const ascir::FusedScheduledResult &fu
   ss << GetTilingContextDef() << std::endl;
   std::string tiling_parse_def;
   int vector_core_num = std::atoi(core_num.c_str());
-  const bool needs_api_workspace = ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) &&
-                                   !ascgen_utils::IsConv2DFusedScheduled(fused_schedule_result) &&
-                                   !IsFrontendStaticSchedResult(fused_schedule_result);
   const bool is_cv = ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) &&
                      !ascgen_utils::IsJustCubeFixpip(fused_schedule_result);
-  GetTilingParse(tiling_parse_def, vector_core_num, needs_api_workspace, is_cv, aicore_num);
+  const bool needs_workspace_prefix =
+      !UseVvWorkspaceBase(fused_schedule_result) && !UseGeMatmulSsbuf(fused_schedule_result);
+  GetTilingParse(tiling_parse_def, vector_core_num, is_cv, aicore_num, needs_workspace_prefix);
   ss << tiling_parse_def << std::endl;
+  if (needs_workspace_prefix) {
+    ss << kWorkspacePrefixHelper;
+  }
   const std::string graph_name =
       CamelToLowerSneak(ascgen_utils::GenValidName(fused_schedule_result.fused_graph_name.GetString()));
   if (ascgen_utils::IsCubeFusedScheduled(fused_schedule_result) && IsFrontendStaticSchedResult(fused_schedule_result)) {
     AppendExternCubeStaticTilingFunc(ss, fused_schedule_result, elemwise_schedule_result, shape_info, tiling, pgo_dir,
-                                     extern_c);
+                                     extern_c, needs_workspace_prefix);
   } else {
     ss << extern_c << " ge::graphStatus TilingFunc(gert::TilingSymbolEvalContext *context)" << std::endl;
   }
   ss << "{" << std::endl;
   if (!IsEmptyTensorSence(elemwise_schedule_result)) {
-    ss << GenExternTilingFuncBody(fused_schedule_result, elemwise_schedule_result, shape_info, tiling, pgo_dir);
+    ss << GenExternTilingFuncBody(fused_schedule_result, elemwise_schedule_result, shape_info, tiling, pgo_dir,
+                                  needs_workspace_prefix);
     ss << "  return ret;" << std::endl;
   } else {
     ss << "  context->SetBlockDim(1);" << std::endl;

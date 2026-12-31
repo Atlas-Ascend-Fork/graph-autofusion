@@ -22,6 +22,20 @@ struct MatMulAttr;
 }
 
 namespace codegen {
+// GE tiling and the standalone PGO runner allocate for the same compile_op wrapper.
+constexpr char kWorkspacePrefixHelper[] = R"(
+inline bool EnsureWorkspacePrefix(uint64_t &size, uint32_t prefix, uint64_t external_size) {
+  // Static GE adds the native Cube payload to TilingFuncVec's result outside this function.
+  if (size == 0U && external_size == 0U) {
+    return true;
+  }
+  if (prefix == UINT32_MAX || __builtin_add_overflow(size, prefix, &size)) {
+    return false;
+  }
+  return size <= UINT64_MAX - external_size;
+}
+)";
+
 __attribute__((visibility("hidden"))) std::vector<ge::Expression> GetCvBroadcastOutputShape(
     const ascir::FusedScheduledResult &result);
 
@@ -57,6 +71,10 @@ __attribute__((visibility("hidden"))) bool CanPackBmmInput(const ge::AscNodePtr 
 // Emit a fail-fast guard after the host ABI writes *blockDim. A zero value
 // would request zero cores at launch and is never a valid tiling result.
 void AppendTilingBlockDimExportGuard(std::stringstream &ss);
+// GE tiling, its AscendC entry and standalone PGO must agree on the workspace base.
+__attribute__((visibility("hidden"))) bool UseVvWorkspaceBase(const ascir::FusedScheduledResult &result);
+// GE MatMul/BMM use the same SSBUF contract for the AscendC stub and all tiling entry points.
+__attribute__((visibility("hidden"))) bool UseGeMatmulSsbuf(const ascir::FusedScheduledResult &result);
 std::string GetMixedCvKernelTaskType(bool is_conv);
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &result);
 std::string GetKernelTaskType(const ascir::FusedScheduledResult &result, bool is_inductor);

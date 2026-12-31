@@ -1506,6 +1506,8 @@ def build_pgo_compile_command(source_file, output_file):
         "-laihac_codegen",
         "-lascendcl",
         "-lruntime",
+        "-ltiling_api",
+        "-lplatform",
         "-lunified_dlog",
         "-lc_sec",
         "-ldl",
@@ -2729,6 +2731,7 @@ def create_conv_tiling_data(compile_context, tiling_info, cube_info, cube_attrib
 // conv2d
 #include "conv/utils/conv2d_v2_tiling_def.h"
 #include <algorithm>
+#define CUBE_WORKSPACE_SIZE {tiling_info.static_workspace_size}ULL
 const int32_t cube_output_type_size = {cube_output_type_size};
 GET_TILING_DATA_PTR_WITH_STRUCT({struct_name}, tmpTilingData, tmpTilingGM);
 """
@@ -2925,6 +2928,7 @@ def ascbc_conv_kernel_tiling_pro(
     )
     tiling_info.tiling_data = run_info["tiling_data"]
     tiling_info.tiling_key = run_info["tiling_key"]
+    tiling_info.static_workspace_size = sum(run_info["workspaces"])
     tiling_key_list[0] = tiling_info.tiling_key
     cube_block_dim = run_info["block_dim"]
     tiling_info.file_content = gen_static_shape_v2(

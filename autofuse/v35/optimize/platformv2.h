@@ -16,7 +16,7 @@
 namespace optimize {
 class PlatformV2 : public BasePlatform {
  public:
-  explicit PlatformV2(bool is_default_enabled);
+  explicit PlatformV2(bool is_default_enabled, bool use_matmul_ssbuf = false);
   ~PlatformV2() override = default;
   af::Status PartitionSubFunctions(af::AscGraph &impl_graph) override;
   std::unique_ptr<BaseAlignmentStrategy> GetAlignmentStrategy() override;

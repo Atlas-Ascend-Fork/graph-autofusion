@@ -23,9 +23,7 @@ extern "C" void GetWorkspaceOffsets(const AutofuseTilingData *tiling_data, uint6
 
 namespace {
 constexpr uint64_t kWorkspaceBytes = 4096ULL;
-constexpr uint64_t kReservedWorkspaceBytes = 16ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kMinimumWorkspaceBytes = 3 * kWorkspaceBytes + kReservedWorkspaceBytes;
-constexpr uint64_t kMaximumWorkspaceBytes = 32ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaximumWorkspaceBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr size_t kInputCount = 65536U;
 constexpr size_t kOutputCount = 1024U;
 constexpr float kExpectedOutput = 192.0F;
@@ -44,8 +42,9 @@ TEST_F(TestBackendWorkspaceUint64MultiReduceE2e, SmallWorkspaceReducesCorrectly)
   EXPECT_EQ(workspace_offsets[1] - workspace_offsets[0], kWorkspaceBytes);
   EXPECT_EQ(workspace_offsets[2] - workspace_offsets[1], kWorkspaceBytes);
   EXPECT_GE(workspace_offsets[2], 2 * kWorkspaceBytes);
-  EXPECT_GE(workspace_size, kMinimumWorkspaceBytes);
-  ASSERT_LE(workspace_size, kMaximumWorkspaceBytes);
+  ASSERT_LT(workspace_size, kMaximumWorkspaceBytes);
+  ASSERT_GE(workspace_size, kWorkspaceBytes);
+  ASSERT_GE(workspace_size - kWorkspaceBytes, workspace_offsets[2]);
 
   float *input = static_cast<float *>(AscendC::GmAlloc(kInputCount * sizeof(float)));
   float *output = static_cast<float *>(AscendC::GmAlloc(kOutputCount * sizeof(float)));

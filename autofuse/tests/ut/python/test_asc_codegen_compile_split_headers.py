@@ -200,6 +200,11 @@ def test_pgo_compile_command_links_autofuse_collector(
     )
 
     assert "-laihac_codegen" in command
+    assert (
+        command.index("-ltiling_api")
+        < command.index("-lplatform")
+        < command.index("-lunified_dlog")
+    )
     assert "-L/opt/cann/lib64" in command
     assert "-Wl,-rpath,/opt/cann/lib64" in command
 

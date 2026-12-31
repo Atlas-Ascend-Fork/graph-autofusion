@@ -155,7 +155,7 @@ __global__ __aicore__ void batch_mat_mul_v3(
     GM_ADDR aGM, GM_ADDR bGM, GM_ADDR biasGM, GM_ADDR offsetWGM, GM_ADDR cGM, GM_ADDR workspaceGM, GM_ADDR tilingGM)
 #endif
 {
-  __gm__ uint8_t *user = GetUserWorkspace(workspaceGM);
+  __gm__ uint8_t *user = GetBmmUserWorkspace(workspaceGM);
 
 #ifdef CV_RELU_FIXPIP_MODE
   constexpr uint64_t activation = OP_TYPE_RELU_VALUE;

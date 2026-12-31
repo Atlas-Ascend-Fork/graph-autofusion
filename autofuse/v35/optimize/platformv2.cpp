@@ -30,9 +30,11 @@
 namespace optimize {
 constexpr size_t kMaxVecQueNum = 14UL;
 
-PlatformV2::PlatformV2(bool is_default_enabled) {
+PlatformV2::PlatformV2(bool is_default_enabled, bool use_matmul_ssbuf) {
   config_.max_que_num = kMaxVecQueNum;
   config_.is_support_compat_mode = true;
+  config_.use_vv_workspace_base = true;
+  config_.use_matmul_ssbuf = use_matmul_ssbuf;
   config_.is_default_enabled = is_default_enabled;
 }
 
@@ -134,11 +136,11 @@ std::set<std::string> PlatformV2::BroadcastTypes() const {
   return {af::ascir_op::Broadcast::Type, af::ascir_op::Nddma::Type};
 }
 
-#define REGISTER_PLATFORM_V2(platform_name, suffix, is_default_enabled) \
-  static PlatformRegistrar<PlatformV2> registrar_##suffix(platform_name, is_default_enabled)
+#define REGISTER_PLATFORM_V2(platform_name, suffix, is_default_enabled, use_matmul_ssbuf) \
+  static PlatformRegistrar<PlatformV2> registrar_##suffix(platform_name, is_default_enabled, use_matmul_ssbuf)
 
-REGISTER_PLATFORM_V2("3510", v2, true);
-REGISTER_PLATFORM_V2("5102", V2_1, false);
-REGISTER_PLATFORM_V2("9201", V2_3, false);
-REGISTER_PLATFORM_V2("9202", V2_2, false);
+REGISTER_PLATFORM_V2("3510", v2, true, true);
+REGISTER_PLATFORM_V2("5102", V2_1, false, false);
+REGISTER_PLATFORM_V2("9201", V2_3, false, false);
+REGISTER_PLATFORM_V2("9202", V2_2, false, false);
 }  // namespace optimize

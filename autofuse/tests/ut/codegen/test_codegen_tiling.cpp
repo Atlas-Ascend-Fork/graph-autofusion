@@ -504,12 +504,9 @@ static void CreateElemwiseGraphWithReluDynamic(af::AscGraph &graph) {
   x1Local->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
 }
 
-static void CreateMatmulElemwiseDynamicGraph(af::AscGraph &graph) {
-  auto s0 = graph.CreateSizeVar("s0");
-  auto s1 = graph.CreateSizeVar("s1");
-  auto z0 = graph.CreateAxis("z0", s0);
-  auto z1 = graph.CreateAxis("z1", s1);
-
+static void CreateMatmulAbsInput(af::AscGraph &graph, const af::Axis &z0, const af::Axis &z1, af::ascir_op::Abs &abs) {
+  const auto &s0 = z0.size;
+  const auto &s1 = z1.size;
   af::ascir_op::Data data0("data0", graph);
   data0.attr.sched.axis = {z0.id, z1.id};
   data0.y.dtype = ge::DT_FLOAT;
@@ -527,7 +524,6 @@ static void CreateMatmulElemwiseDynamicGraph(af::AscGraph &graph) {
   *load0.y.strides = {s1, af::ops::One};
   *load0.y.repeats = {s0, s1};
 
-  af::ascir_op::Abs abs("abs");
   graph.AddNode(abs);
   abs.x = load0.y;
   abs.attr.sched.axis = {z0.id, z1.id};
@@ -536,7 +532,12 @@ static void CreateMatmulElemwiseDynamicGraph(af::AscGraph &graph) {
   *abs.y.repeats = {s0, s1};
   *abs.y.strides = {s1, af::ops::One};
   abs.attr.api.compute_type = af::ComputeType::kComputeElewise;
+}
 
+static void CreateMatmulScalarAdd(af::AscGraph &graph, const af::Axis &z0, const af::Axis &z1, af::ascir_op::Abs &abs,
+                                  af::ascir_op::Add &add_op) {
+  const auto &s0 = z0.size;
+  const auto &s1 = z1.size;
   af::ascir_op::Scalar scalar0("scalar0", graph);
   scalar0.attr.sched.axis = {z0.id, z1.id};
   scalar0.ir_attr.SetValue("0");
@@ -561,7 +562,6 @@ static void CreateMatmulElemwiseDynamicGraph(af::AscGraph &graph) {
   *broadcast1.y.repeats = {s0, s1};
   *broadcast1.y.strides = {s1, af::ops::One};
 
-  af::ascir_op::Add add_op("add");
   add_op.attr.sched.axis = {z0.id, z1.id};
   add_op.x1 = abs.y;
   add_op.x2 = broadcast1.y;
@@ -569,7 +569,12 @@ static void CreateMatmulElemwiseDynamicGraph(af::AscGraph &graph) {
   *add_op.y.axis = {z0.id, z1.id};
   *add_op.y.repeats = {s0, s1};
   *add_op.y.strides = {s1, af::ops::One};
+}
 
+static void CreateMatmulBroadcastInput(af::AscGraph &graph, const af::Axis &z0, const af::Axis &z1,
+                                       af::ascir_op::Broadcast &broadcast3) {
+  const auto &s0 = z0.size;
+  const auto &s1 = z1.size;
   af::ascir_op::Data data1("data1", graph);
   data1.y.dtype = ge::DT_FLOAT;
   data1.attr.sched.axis = {z0.id, z1.id};
@@ -595,13 +600,26 @@ static void CreateMatmulElemwiseDynamicGraph(af::AscGraph &graph) {
   *broadcast2.y.repeats = {af::ops::One, s1};
   *broadcast2.y.strides = {af::ops::Zero, af::ops::One};
 
-  af::ascir_op::Broadcast broadcast3("broadcast3");
   broadcast3.x = broadcast2.y;
   broadcast3.attr.sched.axis = {z0.id, z1.id};
   *broadcast3.y.axis = {z0.id, z1.id};
   broadcast3.y.dtype = ge::DT_FLOAT;
   *broadcast3.y.repeats = {s0, s1};
   *broadcast3.y.strides = {s1, af::ops::One};
+}
+
+static void CreateMatmulElemwiseGraph(af::AscGraph &graph, bool dynamic) {
+  auto s0 = dynamic ? graph.CreateSizeVar("s0") : graph.CreateSizeVar(64);
+  auto s1 = dynamic ? graph.CreateSizeVar("s1") : graph.CreateSizeVar(64);
+  auto z0 = graph.CreateAxis("z0", s0);
+  auto z1 = graph.CreateAxis("z1", s1);
+
+  af::ascir_op::Abs abs("abs");
+  CreateMatmulAbsInput(graph, z0, z1, abs);
+  af::ascir_op::Add add_op("add");
+  CreateMatmulScalarAdd(graph, z0, z1, abs, add_op);
+  af::ascir_op::Broadcast broadcast3("broadcast3");
+  CreateMatmulBroadcastInput(graph, z0, z1, broadcast3);
 
   af::ascir_op::Mul mul("mul");
   mul.attr.sched.axis = {z0.id, z1.id};
@@ -1217,6 +1235,14 @@ static void VerifyDynamicShapeTiling(const std::map<std::string, std::string> &r
   ASSERT_NE(tiling_data_pos, std::string::npos);
 }
 
+static size_t CountOccurrences(const std::string &text, const std::string &pattern) {
+  size_t count = 0U;
+  for (size_t pos = text.find(pattern); pos != std::string::npos; pos = text.find(pattern, pos + pattern.size())) {
+    ++count;
+  }
+  return count;
+}
+
 static void VerifyConv2dElemwiseTiling(const std::map<std::string, std::string> &res) {
   auto pos = res.at("tiling_def_and_tiling_const").find("extern \"C\" int64_t FindBestTilingKey");
   ASSERT_NE(pos, std::string::npos);
@@ -1229,11 +1255,14 @@ static void VerifyConv2dElemwiseTiling(const std::map<std::string, std::string> 
   ASSERT_NE(tiling_parse_pos, std::string::npos);
   auto get_size_pos = res.at("tiling_def_and_tiling_const").find("extern \"C\" size_t GetTilingDataSize()");
   ASSERT_NE(get_size_pos, std::string::npos);
-  auto workspace_pos = res.at("tiling_def_and_tiling_const").find("*context->GetWorkspaceSizes(1) = 16 * 1024 * 1024");
-  ASSERT_NE(workspace_pos, std::string::npos);
-  auto tiling_data_pos = res.at("tiling_def_and_tiling_const").find("AutofuseTilingData");
+  const auto &source = res.at("tiling_def_and_tiling_const");
+  EXPECT_EQ(
+      CountOccurrences(source, "EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, CUBE_WORKSPACE_SIZE)"),
+      2U);
+  EXPECT_EQ(CountOccurrences(source, "CheckedWorkspaceAdd(workspace_size, CUBE_WORKSPACE_SIZE, workspace_size)"), 1U);
+  auto tiling_data_pos = source.find("AutofuseTilingData");
   ASSERT_NE(tiling_data_pos, std::string::npos);
-  auto block_dim_pos = res.at("tiling_def_and_tiling_const").find("set_block_dim");
+  auto block_dim_pos = source.find("set_block_dim");
   ASSERT_NE(block_dim_pos, std::string::npos);
 }
 
@@ -1249,7 +1278,8 @@ static void VerifyConv2DBiasElemwiseTiling(const std::map<std::string, std::stri
   ASSERT_NE(get_size_pos, std::string::npos);
   auto tiling_data_pos = res.at("tiling_def_and_tiling_const").find("AutofuseTilingData");
   ASSERT_NE(tiling_data_pos, std::string::npos);
-  auto workspace_pos = res.at("tiling_def_and_tiling_const").find("*context->GetWorkspaceSizes(1) = 16 * 1024 * 1024");
+  auto workspace_pos = res.at("tiling_def_and_tiling_const")
+                           .find("EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, CUBE_WORKSPACE_SIZE)");
   ASSERT_NE(workspace_pos, std::string::npos);
 }
 
@@ -1291,7 +1321,7 @@ class TestCodegenTiling : public testing::Test, public codegen::TilingLib {
     ge::RuntimeStub::SetInstance(stub);
 
     af::AscGraph graph("matmul_elemwise_pro");
-    CreateMatmulElemwiseDynamicGraph(graph);
+    CreateMatmulElemwiseGraph(graph, true);
 
     af::AscGraph mm_graph("mutmul");
     CreateMatmulGraph(mm_graph, true);
@@ -2120,6 +2150,9 @@ constexpr char kInductorAivOnlyLaunchStubs[] = R"(
 #include <cstdint>
 #define OP_LOGE(...) ((void)0)
 struct VectorTiling {
+  uint32_t key;
+  uint32_t get_tiling_key() const { return key; }
+  void set_tiling_key(uint32_t value) { key = value; }
   uint32_t blocks;
   uint32_t get_block_dim() const { return blocks; }
 };
@@ -2130,7 +2163,10 @@ struct Tiling {
     uint64_t cv_vec_wss;
   } cv_tiling_data;
 };
-bool GetWorkspaceSize(const VectorTiling &, uint64_t &size) { size = 0; return true; }
+bool GetWorkspaceSize(const VectorTiling &t, uint64_t &size) {
+  size = t.get_tiling_key() == 5U ? 4096U : 0U;
+  return true;
+}
 bool CheckedWorkspaceAdd(uint64_t a, uint64_t b, uint64_t &sum) { sum = a + b; return true; }
 )";
 }  // namespace
@@ -2268,6 +2304,23 @@ TEST_F(TestCodegenTiling, SingleGroupWorkspaceSymbolTest) {
   EXPECT_NE(code.find("if (!CheckedWorkspaceAlign(ws_size, 512U, ws_size))"), std::string::npos);
 }
 
+static void VerifyCvWorkspaceSize(const std::string &cv) {
+  const std::string fixture = R"(
+#include <cstdint>
+#define OP_LOGE(...) ((void)0)
+namespace optiling {}
+struct AutofuseTilingData { uint32_t tiling_key; };
+)";
+  const std::string check = R"(
+int main() {
+  uint64_t size = UINT64_MAX;
+  if (!GetWorkspaceSize({0}, size) || size != 0) { return 1; }
+  return GetWorkspaceSize({1}, size) && size == 1024 ? 0 : 2;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(fixture + cv + check));
+}
+
 TEST_F(TestCodegenTiling, SingleGroupWorkspaceValueTest) {
   ascir::ImplGraph graph0("test_graph0");
   auto s0 = graph0.CreateSizeVar(150);
@@ -2314,6 +2367,15 @@ TEST_F(TestCodegenTiling, SingleGroupWorkspaceValueTest) {
   EXPECT_NE(code.find("uint64_t ws_size = 0;"), std::string::npos);
   EXPECT_NE(code.find("if (!CheckedWorkspaceAdd(ws_size, 640, ws_size))"), std::string::npos);
   EXPECT_NE(code.find("if (!CheckedWorkspaceAlign(ws_size, 512U, ws_size))"), std::string::npos);
+
+  // The same link is a LocalTensor for UB and a real GM tensor for the appended Common candidate.
+  auto &scheduled = fused_schedule_result.node_idx_to_scheduled_results.front().front();
+  scheduled.cube_type = ascir::CubeTemplateType::kUBFuse;
+  const auto ub_count = this->GetCvUbBufferPolicies(fused_schedule_result).size();
+  ASSERT_EQ(ub_count, 1U);
+  scheduled.schedule_groups.front().impl_graphs.push_back(graph0);
+  const auto cv = this->GenGetWorkspaceSizeFunc("AutofuseTilingData", fused_schedule_result, ub_count);
+  VerifyCvWorkspaceSize(cv);
 }
 
 TEST_F(TestCodegenTiling, TfTilingWithConfigShouldUseParsedUbSizeDirectly) {
@@ -2353,6 +2415,8 @@ TEST_F(TestCodegenTiling, TilingParseShouldReserveUbExceptAscend910And910B) {
             std::string::npos);
   EXPECT_EQ(tiling_impl.find("api_workspace_size"), std::string::npos);
   EXPECT_EQ(tiling_impl.find("GetLibApiWorkSpaceSize"), std::string::npos);
+  EXPECT_EQ(tiling_impl.find("EnsureWorkspacePrefix"), std::string::npos);
+  EXPECT_NE(tiling_impl.find("*context->GetWorkspaceSizes(1) = workspace_size;"), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, GetWorkspaceSizeGuardsDynamicDenominator) {
@@ -3760,131 +3824,7 @@ void CreateMatmulGraph(af::AscGraph &graph, bool is_dynamic = false) {
 TEST_F(TestCodegenTiling, TestMatmulElemwiseFuse) {
   af::AscGraph graph("matmul_elemwise_pro");
 
-  auto s0 = graph.CreateSizeVar(64);
-  auto s1 = graph.CreateSizeVar(64);
-  auto z0 = graph.CreateAxis("z0", s0);
-  auto z1 = graph.CreateAxis("z1", s1);
-
-  af::ascir_op::Data data0("data0", graph);
-  data0.attr.sched.axis = {z0.id, z1.id};
-  data0.y.dtype = ge::DT_FLOAT;
-  *data0.y.axis = {z0.id, z1.id};
-  data0.attr.api.compute_type = af::ComputeType::kComputeInvalid;
-  *data0.y.strides = {s1, af::ops::One};
-  *data0.y.repeats = {s0, s1};
-  data0.ir_attr.SetIndex(0);
-
-  af::ascir_op::Load load0("load0");
-  load0.attr.sched.axis = {z0.id, z1.id};
-  load0.x = data0.y;
-  *load0.y.axis = {z0.id, z1.id};
-  load0.y.dtype = ge::DT_FLOAT;
-  *load0.y.strides = {s1, af::ops::One};
-  *load0.y.repeats = {s0, s1};
-
-  af::ascir_op::Abs abs("abs");
-  graph.AddNode(abs);
-  abs.x = load0.y;
-  abs.attr.sched.axis = {z0.id, z1.id};
-  abs.y.dtype = ge::DT_FLOAT;
-  *abs.y.axis = {z0.id, z1.id};
-  *abs.y.repeats = {s0, s1};
-  *abs.y.strides = {s1, af::ops::One};
-  abs.attr.api.compute_type = af::ComputeType::kComputeElewise;
-
-  af::ascir_op::Scalar scalar0("scalar0", graph);
-  scalar0.attr.sched.axis = {z0.id, z1.id};
-  scalar0.ir_attr.SetValue("0");
-  scalar0.y.dtype = ge::DT_FLOAT;
-  *scalar0.y.axis = {z0.id, z1.id};
-  *scalar0.y.repeats = {af::ops::One, af::ops::One};
-  *scalar0.y.strides = {af::ops::Zero, af::ops::Zero};
-
-  af::ascir_op::Broadcast broadcast0("broadcast0");
-  broadcast0.x = scalar0.y;
-  broadcast0.attr.sched.axis = {z0.id, z1.id};
-  *broadcast0.y.axis = {z0.id, z1.id};
-  broadcast0.y.dtype = ge::DT_FLOAT;
-  *broadcast0.y.repeats = {af::ops::One, s1};
-  *broadcast0.y.strides = {af::ops::Zero, af::ops::One};
-
-  af::ascir_op::Broadcast broadcast1("broadcast1");
-  broadcast1.x = broadcast0.y;
-  broadcast1.attr.sched.axis = {z0.id, z1.id};
-  *broadcast1.y.axis = {z0.id, z1.id};
-  broadcast1.y.dtype = ge::DT_FLOAT;
-  *broadcast1.y.repeats = {s0, s1};
-  *broadcast1.y.strides = {s1, af::ops::One};
-
-  af::ascir_op::Add add_op("add");
-  add_op.attr.sched.axis = {z0.id, z1.id};
-  add_op.x1 = abs.y;
-  add_op.x2 = broadcast1.y;
-  add_op.y.dtype = ge::DT_FLOAT;
-  *add_op.y.axis = {z0.id, z1.id};
-  *add_op.y.repeats = {s0, s1};
-  *add_op.y.strides = {s1, af::ops::One};
-
-  af::ascir_op::Data data1("data1", graph);
-  data1.y.dtype = ge::DT_FLOAT;
-  data1.attr.sched.axis = {z0.id, z1.id};
-  *data1.y.axis = {z0.id, z1.id};
-  data1.attr.api.compute_type = af::ComputeType::kComputeInvalid;
-  *data1.y.repeats = {af::ops::One, af::ops::One};
-  *data1.y.strides = {af::ops::Zero, af::ops::Zero};
-  data1.ir_attr.SetIndex(1);
-
-  af::ascir_op::Load load1("load1");
-  load1.x = data1.y;
-  load1.attr.sched.axis = {z0.id, z1.id};
-  load1.y.dtype = ge::DT_FLOAT;
-  *load1.y.axis = {z0.id, z1.id};
-  *load1.y.strides = {af::ops::Zero, af::ops::Zero};
-  *load1.y.repeats = {af::ops::One, af::ops::One};
-
-  af::ascir_op::Broadcast broadcast2("broadcast2");
-  broadcast2.x = load1.y;
-  broadcast2.attr.sched.axis = {z0.id, z1.id};
-  *broadcast2.y.axis = {z0.id, z1.id};
-  broadcast2.y.dtype = ge::DT_FLOAT;
-  *broadcast2.y.repeats = {af::ops::One, s1};
-  *broadcast2.y.strides = {af::ops::Zero, af::ops::One};
-
-  af::ascir_op::Broadcast broadcast3("broadcast3");
-  broadcast3.x = broadcast2.y;
-  broadcast3.attr.sched.axis = {z0.id, z1.id};
-  *broadcast3.y.axis = {z0.id, z1.id};
-  broadcast3.y.dtype = ge::DT_FLOAT;
-  *broadcast3.y.repeats = {s0, s1};
-  *broadcast3.y.strides = {s1, af::ops::One};
-
-  af::ascir_op::Mul mul("mul");
-  mul.attr.sched.axis = {z0.id, z1.id};
-  mul.x1 = add_op.y;
-  mul.x2 = broadcast3.y;
-  mul.y.dtype = ge::DT_FLOAT;
-  *mul.y.axis = {z0.id, z1.id};
-  *mul.y.repeats = {s0, s1};
-  *mul.y.strides = {s1, af::ops::One};
-
-  af::ascir_op::Store store_op("store");
-  store_op.attr.sched.axis = {z0.id, z1.id};
-  store_op.x = mul.y;
-  *store_op.y.axis = {z0.id, z1.id};
-  store_op.y.dtype = ge::DT_FLOAT;
-  *store_op.y.strides = {s1, af::ops::One};
-  *store_op.y.repeats = {s0, s1};
-
-  af::ascir_op::Output output_op("output");
-  output_op.x = store_op.y;
-  output_op.y.dtype = ge::DT_FLOAT;
-  output_op.ir_attr.SetIndex(0);
-  optimize::AscGraphInfoComplete::CompleteApiInfo(graph);
-
-  auto x1Local = graph.FindNode("data0");
-  x1Local->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
-  x1Local->outputs[0].attr.mem.hardware = af::MemHardware::kMemHardwareUB;
-  x1Local->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  CreateMatmulElemwiseGraph(graph, false);
 
   af::AscGraph mm_graph("mutmul");
   CreateMatmulGraph(mm_graph);
@@ -3910,7 +3850,6 @@ TEST_F(TestCodegenTiling, TestMatmulElemwiseFuse) {
   schedule_group2.impl_graphs.push_back(mm_graph);
   fused_schedule_result.node_idx_to_scheduled_results[0][0].schedule_groups.push_back(schedule_group2);
   fused_schedule_result.node_idx_to_scheduled_results[0][0].cube_type = ascir::CubeTemplateType::kUBFuse;
-  ;
   const std::map<std::string, std::string> shape_info;
   auto res = this->Generate(fused_schedule_result, shape_info, "", "0");
 
@@ -3920,11 +3859,16 @@ TEST_F(TestCodegenTiling, TestMatmulElemwiseFuse) {
   ASSERT_NE(vector_entry, std::string::npos);
   ASSERT_NE(cube_workspace, std::string::npos);
   EXPECT_LT(cube_workspace, vector_entry);
-  EXPECT_EQ(source.find("CUBE_WORKSPACE_SIZE", vector_entry), std::string::npos);
+  EXPECT_EQ(source.find("CheckedWorkspaceAdd(workspace_size, CUBE_WORKSPACE_SIZE", vector_entry), std::string::npos);
+  EXPECT_EQ(
+      CountOccurrences(source, "EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, CUBE_WORKSPACE_SIZE)"),
+      2U);
+  EXPECT_EQ(CountOccurrences(source, "CUBE_WORKSPACE_SIZE, workspace_size"), 1U);
+  EXPECT_EQ(source.find("16 * 1024 * 1024"), std::string::npos);
 
   std::fstream tiling_func("Mutmul_fuse_tiling_func.cpp", std::ios::out);
   EXPECT_EQ(res.at(codegen::kTilingDefAndConstIdentify).find("api_workspace_size"), std::string::npos);
-  EXPECT_EQ(res.at(codegen::kTilingDefAndConstIdentify).find("GetLibApiWorkSpaceSize"), std::string::npos);
+  EXPECT_NE(res.at(codegen::kTilingDefAndConstIdentify).find("GetLibApiWorkSpaceSize"), std::string::npos);
   tiling_func << res["tiling_def_and_tiling_const"];
 
   auto pos = res["tiling_def_and_tiling_const"].find("extern \"C\" int64_t FindBestTilingKey");
@@ -4948,7 +4892,7 @@ TEST_F(TestCodegenTiling, MultiGroupInductorShouldContainReprAbi) {
 
 TEST_F(TestCodegenTiling, TestMatmulElemwiseDynamicShapeFuse) {
   af::AscGraph graph("matmul_elemwise_pro");
-  CreateMatmulElemwiseDynamicGraph(graph);
+  CreateMatmulElemwiseGraph(graph, true);
 
   af::AscGraph mm_graph("mutmul");
   CreateMatmulGraph(mm_graph, true);
@@ -4966,14 +4910,19 @@ TEST_F(TestCodegenTiling, TestMatmulElemwiseDynamicShapeFuse) {
   shape_info["s1"] = "64";
   auto res = this->Generate(fused_schedule_result, shape_info, "", "0");
 
-  EXPECT_EQ(res.at("tiling_def_and_tiling_const").find("CUBE_WORKSPACE_SIZE"), std::string::npos);
+  const auto &source = res.at("tiling_def_and_tiling_const");
+  EXPECT_EQ(source.find("CUBE_WORKSPACE_SIZE"), std::string::npos);
+  EXPECT_EQ(source.find("api_workspace_size"), std::string::npos);
+  EXPECT_NE(source.find("GetLibApiWorkSpaceSize"), std::string::npos);
+  EXPECT_EQ(source.find("workspace_with_api_size"), std::string::npos);
+  EXPECT_EQ(CountOccurrences(source, "*context->GetWorkspaceSizes(1) = workspace_size;"), 1U);
 
   std::fstream tiling_func("Mutmul_fuse_tiling_func.cpp", std::ios::out);
-  tiling_func << res["tiling_def_and_tiling_const"];
+  tiling_func << source;
 
-  auto pos = res["tiling_def_and_tiling_const"].find("TilingResult result = wrapper.DoMatMulTiling(");
+  auto pos = source.find("TilingResult result = wrapper.DoMatMulTiling(");
   ASSERT_NE(pos, std::string::npos);
-  EXPECT_NE(res["tiling_def_and_tiling_const"].find("std::memcpy(&tiling_data->matmul_tiling_data"), std::string::npos);
+  EXPECT_NE(source.find("std::memcpy(&tiling_data->matmul_tiling_data"), std::string::npos);
 }
 
 TEST_F(TestCodegenTiling, CvCommonOnlyAttInputExcludesCubeGroups) {
@@ -5414,7 +5363,7 @@ int main() {
 namespace {
 void CreateMultiCandidateCvStageGraph(ascir::FusedScheduledResult &fused, af::AscGraph &original) {
   af::AscGraph graph("matmul_multi_candidates");
-  CreateMatmulElemwiseDynamicGraph(graph);
+  CreateMatmulElemwiseGraph(graph, true);
   optimize::Optimizer optimizer(optimize::OptimizerOptions{});
   ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
   auto &ub = fused.node_idx_to_scheduled_results[0][0];
@@ -5442,6 +5391,25 @@ void CreateMultiCandidateCvStageGraph(ascir::FusedScheduledResult &fused, af::As
   auto common = ub;
   common.cube_type = ascir::CubeTemplateType::kCommon;
   fused.node_idx_to_scheduled_results[0].push_back(common);
+}
+
+void CheckCvCommonWorkspaceBeforeKeyRebase(const std::string &host) {
+  const auto begin = host.find("uint64_t vec_wss = 0U;");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = host.find("*blockDim = is_cv_safety_aiv_only", begin);
+  ASSERT_NE(end, std::string::npos);
+  // Four UB cases precede Common. Only ATT key 5 (device key 1) needs a workspace.
+  const std::string fixture = R"(
+int main() {
+  Tiling data{};
+  auto *tiling = &data;
+  tiling->tiling_data.set_tiling_key(5U);
+)";
+  const std::string check = R"(
+  return vec_wss == 4096U && tiling->tiling_data.get_tiling_key() == 1U ? 0 : 1;
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(kInductorAivOnlyLaunchStubs + fixture + host.substr(begin, end - begin) + check));
 }
 
 void CheckCvUbStageSizeSelection(const std::string &host, const std::string &stage_field) {
@@ -5476,7 +5444,7 @@ TEST_F(TestCodegenTiling, GeDynamicCvPreservesAllUbCandidatesAndCommonBoundary) 
   EXPECT_NE(host.find("const bool non_db_cases[] = {true, true, false, false}"), std::string::npos);
   EXPECT_NE(host.find("ub_case < 4U"), std::string::npos);
   EXPECT_NE(host.find("for (size_t i = 4U; i < 8; i++)"), std::string::npos);
-  EXPECT_NE(host.find("get_tiling_key() - 4"), std::string::npos);
+  CheckCvCommonWorkspaceBeforeKeyRebase(host);
   EXPECT_NE(host.find("ub_mode = (non_db ? 0U : 1U)"), std::string::npos);
   EXPECT_NE(host.find("GetCvUbStageSize(tiling->tiling_data, ub_case)"), std::string::npos);
   std::string stage_field;
@@ -5501,7 +5469,7 @@ TEST_F(TestCodegenTiling, GeDynamicCvPreservesAllUbCandidatesAndCommonBoundary) 
   const auto &inductor_host = inductor_files.at(codegen::kTilingDefAndConstIdentify);
   EXPECT_NE(inductor_host.find("const bool non_db_cases[] = {true, true, false, false}"), std::string::npos);
   EXPECT_NE(inductor_host.find("ub_case < 4U"), std::string::npos);
-  EXPECT_NE(inductor_host.find("get_tiling_key() - 4"), std::string::npos);
+  CheckCvCommonWorkspaceBeforeKeyRebase(inductor_host);
   EXPECT_NE(inductor_host.find("GetCvUbStageSize(tiling->tiling_data, ub_case)"), std::string::npos);
   CheckCvUbStageSizeSelection(inductor_host, stage_field);
 
@@ -5520,9 +5488,9 @@ TEST_F(TestCodegenTiling, GeDynamicCvPreservesAllUbCandidatesAndCommonBoundary) 
 
 TEST_F(TestCodegenTiling, CubeTilingUsesAclrtSocName) {
   const auto tiling_code = GenerateMatmulTilingForSoc(std::make_shared<RuntimeStubWithFullSocName>(), "3510");
-  EXPECT_NE(tiling_code.find("uint64_t api_workspace_size;"), std::string::npos);
-  EXPECT_NE(tiling_code.find("GetLibApiWorkSpaceSize()"), std::string::npos);
-  EXPECT_NE(tiling_code.find("parse->api_workspace_size"), std::string::npos);
+  EXPECT_EQ(tiling_code.find("uint64_t api_workspace_size;"), std::string::npos);
+  EXPECT_EQ(tiling_code.find("GetLibApiWorkSpaceSize()"), std::string::npos);
+  EXPECT_EQ(tiling_code.find("EnsureWorkspacePrefix"), std::string::npos);
 
   EXPECT_NE(tiling_code.find("compile_info.soc_version = \"Ascend910_9591\";"), std::string::npos);
 }
@@ -5641,9 +5609,9 @@ TEST_F(TestCodegenTiling, TestConv2dElemwiseFuse) {
   auto res = this->Generate(fused_schedule_result, shape_info, "", "0");
   const auto &source = res.at(codegen::kTilingDefAndConstIdentify);
   EXPECT_EQ(source.find("api_workspace_size"), std::string::npos);
-  EXPECT_EQ(source.find("GetLibApiWorkSpaceSize"), std::string::npos);
+  EXPECT_NE(source.find("GetLibApiWorkSpaceSize"), std::string::npos);
 
-  EXPECT_EQ(res.at("tiling_def_and_tiling_const").find("CUBE_WORKSPACE_SIZE"), std::string::npos);
+  EXPECT_NE(source.find("CUBE_WORKSPACE_SIZE"), std::string::npos);
 
   std::fstream tiling_func("Conv2d_fuse_tiling_func.cpp", std::ios::out);
   tiling_func << res["tiling_def_and_tiling_const"];
@@ -5675,8 +5643,14 @@ TEST_F(TestCodegenTiling, TestConv2dElemwiseDynamicShapeFuse) {
   shape_info["w"] = "56";
   auto res = this->Generate(fused_schedule_result, shape_info, "", "0");
 
+  const auto &source = res.at("tiling_def_and_tiling_const");
+  // Dynamic Conv accounts for the native payload before deciding whether a prefix is needed.
+  EXPECT_EQ(CountOccurrences(source, "if (!EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, 0U)"), 1U);
+  EXPECT_EQ(source.find("workspace_with_api_size"), std::string::npos);
+  EXPECT_EQ(source.find("api_workspace_size"), std::string::npos);
+
   std::fstream tiling_func("Conv2d_dynamic_fuse_tiling_func.cpp", std::ios::out);
-  tiling_func << res["tiling_def_and_tiling_const"];
+  tiling_func << source;
 
   VerifyDynamicShapeTiling(res);
 
@@ -6236,8 +6210,7 @@ TEST_F(TestCodegenTiling, GenerateForPgoShouldUseTensorArgsForProfilingSignature
   codegen::PgoShapeStringStream pgo_shape_dim;
   const auto pgo_tiling_code =
       this->GenPgoAutofuseTiling(fused_schedule_result, pgo_shape_dim, "AutofuseTilingData", false);
-  EXPECT_NE(pgo_tiling_code.find("CheckedWorkspaceAdd(*workspaceSize, 16ULL * 1024ULL * 1024ULL, *workspaceSize)"),
-            std::string::npos);
+  EXPECT_EQ(pgo_tiling_code.find("16ULL * 1024ULL * 1024ULL"), std::string::npos);
   EXPECT_EQ(tiling_code.find("WrapperOnlyLaunch(PgoTensorArgs *tensor_args"), std::string::npos);
   EXPECT_EQ(tiling_code.find("ProfilingBatchProcess(PgoTensorArgs *tensor_args"), std::string::npos);
   EXPECT_NE(tiling_code.find("uint64_t input1;"), std::string::npos);
@@ -6245,6 +6218,172 @@ TEST_F(TestCodegenTiling, GenerateForPgoShouldUseTensorArgsForProfilingSignature
   EXPECT_NE(tiling_code.find("uint64_t tiling_addr;"), std::string::npos);
   EXPECT_NE(tiling_code.find("g_kernel_name + \"_\""), std::string::npos);
   EXPECT_EQ(tiling_code.find("AutofuseTilingData tiling_data;"), std::string::npos);
+}
+
+TEST_F(TestCodegenTiling, GeMatmulSsbufMatchesStaticAndDynamicWorkspaceEntries) {
+  const codegen::Codegen generator(codegen::CodegenOptions{});
+  for (const bool is_batch : {false, true}) {
+    for (const bool dynamic : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "batch=" << is_batch << ", dynamic=" << dynamic);
+      ge::PlatformContext::GetInstance().SetPlatform("3510");
+      auto graph = is_batch ? ascir::ShareGraph::LoadBatchMatmulElewiseBrcFusedGraph(dynamic)
+                            : ascir::ShareGraph::LoadMatmulElewiseBrcFusedGraph(dynamic);
+      optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+      ascir::FusedScheduledResult fused;
+      ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+      ASSERT_TRUE(ascgen_utils::IsCubeFusedScheduled(fused));
+      std::string device;
+      ASSERT_EQ(generator.GenerateKernel(fused, device), af::SUCCESS);
+      const auto ssbuf = device.find("#define ENABLE_CV_COMM_VIA_SSBUF 1");
+      ASSERT_NE(ssbuf, std::string::npos);
+      EXPECT_LT(ssbuf, device.find("#include"));
+      EXPECT_NE(device.find("#define AF_MATMUL_CV_SSBUF 1"), std::string::npos);
+      EXPECT_EQ(device.find("workspace = GetSysWorkSpacePtr();"), std::string::npos);
+      const auto host = GenExternTilingFunc(fused, fused, {}, "AutofuseTilingData", "", "0");
+      EXPECT_EQ(host.find("workspace_prefix"), std::string::npos);
+      EXPECT_EQ(host.find("GetLibApiWorkSpaceSize"), std::string::npos);
+      EXPECT_EQ(host.find("EnsureWorkspacePrefix"), std::string::npos);
+      if (dynamic) {
+        EXPECT_NE(host.find("static_cast<uint64_t>(ws_size)"), std::string::npos);
+      } else {
+        const auto vec = host.find("ge::graphStatus TilingFuncVec(");
+        ASSERT_NE(vec, std::string::npos);
+        EXPECT_LT(host.find("CheckedWorkspaceAdd(workspace_size, CUBE_WORKSPACE_SIZE"), vec);
+        EXPECT_EQ(host.find("CUBE_WORKSPACE_SIZE", vec), std::string::npos);
+      }
+      std::string inductor;
+      ASSERT_EQ(generator.GenerateKernel(fused, inductor, true), af::SUCCESS);
+      EXPECT_EQ(inductor.find("#define ENABLE_CV_COMM_VIA_SSBUF"), std::string::npos);
+      for (const auto *arch : {"5102", "9201", "9202"}) {
+        SCOPED_TRACE(arch);
+        ge::PlatformContext::GetInstance().SetPlatform(arch);
+        const auto other_host = GenExternTilingFunc(fused, fused, {}, "AutofuseTilingData", "", "0");
+        EXPECT_NE(other_host.find("EnsureWorkspacePrefix"), std::string::npos);
+        const auto other = codegen::Kernel::IncludeAndDefines(fused, codegen::GetKernelTaskType(fused), false, false);
+        EXPECT_EQ(other.find("#define ENABLE_CV_COMM_VIA_SSBUF"), std::string::npos);
+      }
+    }
+  }
+}
+
+TEST_F(TestCodegenTiling, SsbufBmmPreservesTheCubeOffsetWhenTheStubIgnoresItsArgument) {
+  auto &registry = codegen::AscendCApiRegistry::GetInstance();
+  const auto &headers = registry.GetFileContent("batch_matmul_include_headers.h");
+  const auto begin = headers.find("__aicore__ inline GM_ADDR GetBmmUserWorkspace");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = headers.find("\n}", begin);
+  ASSERT_NE(end, std::string::npos);
+  const auto helper = headers.substr(begin, end + 2U - begin);
+  EXPECT_EQ(CountOccurrences(registry.GetFileContent("batch_matmul.h"), "GetBmmUserWorkspace(workspaceGM)"), 1U);
+  EXPECT_EQ(CountOccurrences(registry.GetFileContent("batch_matmul_dynamic.h"), "GetBmmUserWorkspace(workspaceGM)"),
+            3U);
+  const std::string stub = R"(
+#define __aicore__
+using GM_ADDR = unsigned char *;
+unsigned char buffer[8192];
+namespace AscendC {
+GM_ADDR GetUserWorkspace(GM_ADDR) { return buffer; }
+}
+)";
+  ASSERT_TRUE(CompileAndRunCode(stub + "\n#define AF_MATMUL_CV_SSBUF 1\n" + helper +
+                                "\nint main() { return GetBmmUserWorkspace(buffer + 4096) != buffer + 4096; }"));
+  ASSERT_TRUE(
+      CompileAndRunCode(stub + helper + "\nint main() { return GetBmmUserWorkspace(buffer + 4096) != buffer; }"));
+}
+
+TEST_F(TestCodegenTiling, V35GeVvUsesAllocationBaseAndUserBytesForBothPgoCallbacks) {
+  ASSERT_EQ(
+      att::soc_perf_test::SetSocPerfTestPlatform(att::soc_perf_test::kV35AltNpuArch, att::soc_perf_test::kSocEmpty),
+      af::SUCCESS);
+  af::AscGraph graph("relu_graph");
+  CreateElemwiseGraphWithRelu(graph);
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{});
+  ascir::FusedScheduledResult fused;
+  ASSERT_EQ(optimizer.Optimize(graph, fused), af::SUCCESS);
+  const codegen::Codegen codegen(codegen::CodegenOptions{});
+  std::string kernel;
+  ASSERT_EQ(codegen.GenerateKernel(fused, kernel), af::SUCCESS);
+  EXPECT_EQ(CountOccurrences(kernel, "workspace = GetSysWorkSpacePtr();"), 1U);
+  EXPECT_NE(kernel.find("#if defined(AUTO_FUSE_DEVICE) && !defined(ASCENDC_CPU_DEBUG)"), std::string::npos);
+  std::string inductor;
+  ASSERT_EQ(codegen.GenerateKernel(fused, inductor, true), af::SUCCESS);
+  EXPECT_EQ(inductor.find("GetSysWorkSpacePtr()"), std::string::npos);
+
+  const auto host = GenExternTilingFunc(fused, fused, {}, "AutofuseTilingData", "", "0");
+  EXPECT_EQ(host.find("workspace_prefix"), std::string::npos);
+  EXPECT_EQ(host.find("GetLibApiWorkSpaceSize"), std::string::npos);
+  EXPECT_NE(host.find("*context->GetWorkspaceSizes(1) = workspace_size;"), std::string::npos);
+  const auto pgo = GenerateForPgo(fused, "/tmp");
+  EXPECT_EQ(pgo.find("PreparePgoWorkspace"), std::string::npos);
+  EXPECT_EQ(pgo.find("GetLibApiWorkSpaceSize"), std::string::npos);
+  EXPECT_EQ(CountOccurrences(pgo, "aclrtMalloc(&g_workspace, workspace_size,"), 2U);
+  EXPECT_EQ(CountOccurrences(pgo, "if (workspace_size > 0)"), 2U);
+}
+
+constexpr char kLegacyWorkspaceChecks[] = R"(
+int main() {
+  uint64_t size = 0;
+  if (!PreparePgoWorkspace(size) || size != 0) { return 1; }
+  constexpr uint64_t user = (1ULL << 32) + 123;
+  size = user;
+  if (PreparePgoWorkspace(size)) { return 2; }
+  platform_ascendc::PlatformAscendCManager platform{16U << 20};
+  platform_ascendc::PlatformAscendCManager::instance = &platform;
+  if (!PreparePgoWorkspace(size) || size != user + platform.prefix) { return 3; }
+  platform.prefix = UINT32_MAX;
+  if (PreparePgoWorkspace(size)) { return 4; }
+  platform.prefix = 4096;
+  size = UINT64_MAX;
+  if (PreparePgoWorkspace(size)) { return 5; }
+  size = 0;
+  if (!EnsureWorkspacePrefix(size, UINT32_MAX, 0U) || size != 0U) { return 6; }
+  // Native workspace is payload even if it is smaller than the prefix (e.g. a 7 MiB Split-K buffer).
+  constexpr uint64_t cube = 7U << 20;
+  constexpr uint32_t prefix = 16U << 20;
+  if (!EnsureWorkspacePrefix(size, prefix, cube) || size != prefix) { return 7; }
+  size = user;
+  if (!EnsureWorkspacePrefix(size, prefix, cube) || size != user + prefix) { return 8; }
+  size = user + cube;
+  if (!EnsureWorkspacePrefix(size, prefix, 0U) || size != user + prefix + cube) { return 9; }
+  size = UINT64_MAX - prefix;
+  if (EnsureWorkspacePrefix(size, prefix, cube)) { return 10; }
+  size = user;
+  if (!EnsureWorkspacePrefix(size, 4096U, 0U) || size != user + 4096U) { return 11; }
+  return 0;
+}
+)";
+
+static void VerifyLegacyPgoWorkspace(const std::string &source) {
+  const auto begin = source.find("inline bool EnsureWorkspacePrefix(");
+  ASSERT_NE(begin, std::string::npos);
+  const auto prepare = source.find("inline bool PreparePgoWorkspace(", begin);
+  ASSERT_NE(prepare, std::string::npos);
+  const auto end = source.find("\n}\n", prepare);
+  ASSERT_NE(end, std::string::npos);
+  const std::string platform = R"(
+#include <cstdint>
+namespace platform_ascendc {
+struct PlatformAscendCManager {
+  static inline PlatformAscendCManager *instance = nullptr;
+  static PlatformAscendCManager *GetInstance() { return instance; }
+  uint32_t GetLibApiWorkSpaceSize() const { return prefix; }
+  uint32_t prefix;
+};
+}
+)";
+  EXPECT_TRUE(CompileAndRunCode(platform + source.substr(begin, end + 3U - begin) + kLegacyWorkspaceChecks));
+}
+
+TEST_F(TestCodegenTiling, LegacyGeVvKeepsWorkspacePrefixAtAllocation) {
+  ge::PlatformContext::GetInstance().SetPlatform("2201");
+  auto fused = this->GenBasicFusedScheduleResult({}, af::Symbol(64));
+  const auto host = GenExternTilingFunc(fused, fused, {}, "AutofuseTilingData", "", "0");
+  EXPECT_NE(host.find("workspace_prefix = ascendc_platform.GetLibApiWorkSpaceSize()"), std::string::npos);
+  EXPECT_NE(host.find("if (!EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, 0U)"), std::string::npos);
+  const auto source = GenerateForPgo(fused, "/tmp");
+  EXPECT_EQ(CountOccurrences(source, "if (!PreparePgoWorkspace(workspace_size))"), 2U);
+  EXPECT_EQ(GenInductorPgoRunner(fused).find("PreparePgoWorkspace"), std::string::npos);
+  VerifyLegacyPgoWorkspace(source);
 }
 
 TEST_F(TestCodegenTiling, TfAndInductorPgoShouldSortAclDurationsConsistently) {
@@ -6545,7 +6684,7 @@ int main() {
   for (const int32_t alignment : {1, 32, 4096}) {
     runtime_alignment = alignment;
     if (AutofuseTiling(&tiling, &workspace, &blocks, 56U, 262144U) != 0 ||
-        runtime_alignment != alignment || blocks != 56U || workspace != 16U * 1024U * 1024U + 8U) { return 1; }
+        runtime_alignment != alignment || blocks != 56U || workspace != 8U) { return 1; }
   }
   return 0;
 }
@@ -8024,13 +8163,12 @@ bool PGOByCoreNumSearchTilingKey(std::vector<AutofuseTilingDataPerf> &candidates
 
 constexpr char kPgoSearchChecks[] = R"(
 int main() {
-  constexpr uint64_t kWorkspaceReserve = 16ULL * 1024ULL * 1024ULL;
   auto &config = PgoConfig::Instance();
   config.batch_callback = +[](PgoTensorArgs *, void *stream, uint64_t workspace,
                               std::vector<AutofuseTilingDataPerf> *profiles) -> long {
     auto &state = *static_cast<std::pair<bool, int> *>(stream);
     ++state.second;
-    assert(workspace == 2048 + kWorkspaceReserve);
+    assert(workspace == 2048);
     if (state.first) {
       profiles->at(0).best_perf = 5.0;
       profiles->at(1).best_perf = 3.0;
@@ -8044,7 +8182,7 @@ int main() {
   uint32_t block_dim = 99;
   assert(PgoTilingSearchPGO(nullptr, config_path, &tiling, &workspace, &block_dim) == 0);
   assert(tiling.get_block_dim() == 7 && block_dim == 7);
-  assert(workspace == 512 + kWorkspaceReserve);
+  assert(workspace == 512);
   assert(saved_winner.tiling_data.get_block_dim() == 7 && saved_winner.tiling_data.workspace == 512);
   assert(saved_winner.best_perf == 3.0);
 
@@ -8064,7 +8202,7 @@ int main() {
   assert(PgoTilingSearchByCoreNum(nullptr, config_path, &tiling, &workspace, &block_dim,
                                    nullptr, nullptr, &state) == 0);
   assert(state.second == 2 && tiling.get_block_dim() == 7 && block_dim == 7);
-  assert(workspace == 512 + kWorkspaceReserve);
+  assert(workspace == 512);
   assert(saved_winner.tiling_data.get_block_dim() == 7 && saved_winner.tiling_data.workspace == 512);
   assert(saved_winner.best_perf == 3.0);
 }
@@ -8987,6 +9125,18 @@ TEST_F(TestCodegenTiling, GeDynamicFixpipeKeepsTheSameNativeKeyOnHostAndDevice) 
     const codegen::Codegen codegen(codegen::CodegenOptions{});
     ASSERT_EQ(codegen.GenerateKernel(fused, device), af::SUCCESS);
     EXPECT_NE(host.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
+    EXPECT_NE(host.find("if (ws_size < 0) { return ge::GRAPH_FAILED; }"), std::string::npos);
+    EXPECT_EQ(device.find("workspace = GetSysWorkSpacePtr();"), std::string::npos);
+    const auto fixpipe_workspace = host.find("workspace_size = static_cast<uint64_t>(ws_size);");
+    ASSERT_NE(fixpipe_workspace, std::string::npos);
+    EXPECT_LT(host.find("EnsureWorkspacePrefix(workspace_size, parse->workspace_prefix, 0U)", fixpipe_workspace),
+              host.find("return ge::GRAPH_SUCCESS;", fixpipe_workspace));
+    ge::PlatformContext::GetInstance().SetPlatform("3510");
+    const auto ssbuf_host = GenCubeFusionTilingBody(fused, fused, "");
+    EXPECT_NE(ssbuf_host.find("workspace_size = static_cast<uint64_t>(ws_size);"), std::string::npos);
+    EXPECT_EQ(ssbuf_host.find("EnsureWorkspacePrefix"), std::string::npos);
+    ge::PlatformContext::GetInstance().SetPlatform(att::soc_perf_test::kV35NpuArch);
+    EXPECT_EQ(host.find("parse->api_workspace_size"), std::string::npos);
     EXPECT_NE(host.find("context->SetTilingKey(static_cast<uint64_t>(cube_tiling_key));"), std::string::npos);
     EXPECT_NE(device.find(codegen::kCvFixpipeReluKeyExpr), std::string::npos);
     EXPECT_NE(device.find("if constexpr (const int64_t key = cv_cube_tiling_key;"), std::string::npos);
@@ -9906,7 +10056,7 @@ TEST_F(TestCodegenTiling, TransposeApiCallGetTransposeTypeInvalid) {
 
 TEST_F(TestCodegenTiling, CacheExecutionHostOnlyAndDeviceHostUseTheSameBroadcastGraph) {
   af::AscGraph graph("cache_execution_broadcast");
-  CreateMatmulElemwiseDynamicGraph(graph);
+  CreateMatmulElemwiseGraph(graph, true);
   optimize::Optimizer optimizer(optimize::OptimizerOptions{});
   ascir::FusedScheduledResult scheduled;
   ASSERT_EQ(optimizer.Optimize(graph, scheduled), af::SUCCESS);
@@ -10857,6 +11007,9 @@ TEST_F(TestCodegenTiling, CvCoreLimitRatioMatchesTheGeneratedKernelType) {
     EXPECT_NE(source.str().find("constexpr uint32_t kCvTaskRatio = " + std::to_string(target.second) + "U;"),
               std::string::npos);
     EXPECT_EQ(codegen::GetKernelTaskType(fused), "KERNEL_TYPE_MIX_AIC_1_" + std::to_string(target.second));
+    EXPECT_FALSE(codegen::UseGeMatmulSsbuf(fused));
+    const auto cv_host = GenExternTilingFunc(fused, fused, {}, "AutofuseTilingData", "", "0");
+    EXPECT_NE(cv_host.find("EnsureWorkspacePrefix"), std::string::npos);
     const std::string check = R"(
 int main() {
   uint32_t c = 8, v = 1;

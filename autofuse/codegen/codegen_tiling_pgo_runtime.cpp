@@ -9,6 +9,7 @@
  */
 
 #include "codegen_tiling.h"
+#include "codegen_tiling_utils.h"
 
 namespace codegen {
 void TilingLib::GenSharedPgoRuntimeLaunch(const ascir::FusedScheduledResult &fused_schedule_result,
@@ -21,8 +22,25 @@ void TilingLib::GenSharedPgoRuntimeProfiling(const ascir::FusedScheduledResult &
                                              std::stringstream &ss, bool direct_link) const {
   GenPgoAclProfiling(ss, direct_link);
   GenPgoBatchProcess(ss);
-  GenPgoGetProfilingBatch(fused_schedule_result, ss, direct_link);
-  GenPgoGetProfiling(fused_schedule_result, ss, direct_link);
+  std::string prologue;
+  if (!direct_link) {
+    prologue = "  PgoDsoCallGuard dso_guard;\n  if (!dso_guard) { return FAILED; }\n";
+    if (!UseVvWorkspaceBase(fused_schedule_result)) {
+      ss << kWorkspacePrefixHelper;
+      ss << R"(
+inline bool PreparePgoWorkspace(uint64_t &size) {
+  if (size == 0U) {
+    return true;
+  }
+  auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+  return platform != nullptr && EnsureWorkspacePrefix(size, platform->GetLibApiWorkSpaceSize(), 0U);
+}
+)";
+      prologue += "  if (!PreparePgoWorkspace(workspace_size)) { return FAILED; }\n";
+    }
+  }
+  GenPgoGetProfilingBatch(fused_schedule_result, ss, prologue);
+  GenPgoGetProfiling(fused_schedule_result, ss, prologue);
 }
 
 std::string TilingLib::GenerateForPgo(const ascir::FusedScheduledResult &fused_schedule_result,

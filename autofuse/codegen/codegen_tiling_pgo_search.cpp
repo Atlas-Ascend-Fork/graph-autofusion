@@ -44,7 +44,7 @@ inline std::vector<AutofuseTilingDataPerf> NormalizePgoMeasuredCandidates(
 }
 )";
 }
-void AppendPgoSearchResult(std::stringstream &ss, const std::string &candidates, bool is_inductor_scene) {
+void AppendPgoSearchResult(std::stringstream &ss, const std::string &candidates) {
   ss << "  const auto *winner = FindBestPgoCandidate(" << candidates << ", best_perf);" << std::endl;
   ss << "  uint64_t winner_workspace_size = 0U;" << std::endl;
   ss << "  if (winner == nullptr || winner->tiling_data.get_block_dim() == 0U ||"
@@ -52,12 +52,6 @@ void AppendPgoSearchResult(std::stringstream &ss, const std::string &candidates,
      << std::endl;
   ss << "    return -1;" << std::endl;
   ss << "  }" << std::endl;
-  if (!is_inductor_scene) {
-    ss << "  if (!CheckedWorkspaceAdd(winner_workspace_size, 16ULL * 1024ULL * 1024ULL, winner_workspace_size)) {"
-       << std::endl;
-    ss << "    return -1;" << std::endl;
-    ss << "  }" << std::endl;
-  }
   ss << "  *tiling = winner->tiling_data;" << std::endl;
   ss << "  *blockDim = tiling->get_block_dim();" << std::endl;
   ss << "  *workspaceSize = winner_workspace_size;" << std::endl;
@@ -134,9 +128,7 @@ void TilingLib::GenPgoAutofuseTilingPgoWorkspace(std::stringstream &ss, bool tra
     return;
   }
   ss << "  uint64_t pgo_workspace_size = 0U;" << std::endl;
-  ss << "  if (use_pgo_tiling && (!GetWorkspaceSize(pgo_tiling, pgo_workspace_size) ||"
-        " !CheckedWorkspaceAdd(pgo_workspace_size, 16ULL * 1024ULL * 1024ULL, pgo_workspace_size))) {"
-     << std::endl;
+  ss << "  if (use_pgo_tiling && !GetWorkspaceSize(pgo_tiling, pgo_workspace_size)) {" << std::endl;
   ss << "    OP_LOGW(OP_NAME, \"Loaded PGO workspace size is invalid.\");" << std::endl;
   ss << "    use_pgo_tiling = false;" << std::endl;
   ss << "  }" << std::endl;
@@ -212,7 +204,7 @@ void TilingLib::GenPgoAutofuseTilingPgoSelection(const ascir::FusedScheduledResu
   GenPgoAutofuseTilingPgoFallback(ss);
 }
 
-void TilingLib::GenPgoAutofuseTilingWorkspace(std::stringstream &ss, bool track_config, bool is_inductor_scene) const {
+void TilingLib::GenPgoAutofuseTilingWorkspace(std::stringstream &ss, bool track_config) const {
   if (track_config) {
     ss << "  if (g_pgo_config_applied) {" << std::endl;
     ss << "    *workspaceSize = pgo_workspace_size;" << std::endl;
@@ -222,11 +214,6 @@ void TilingLib::GenPgoAutofuseTilingWorkspace(std::stringstream &ss, bool track_
   ss << "  if (!GetWorkspaceSize(*tiling, *workspaceSize)) {" << std::endl;
   ss << "    return -1;" << std::endl;
   ss << "  }" << std::endl;
-  if (!is_inductor_scene) {
-    ss << "  if (!CheckedWorkspaceAdd(*workspaceSize, 16ULL * 1024ULL * 1024ULL, *workspaceSize)) {" << std::endl;
-    ss << "    return -1;" << std::endl;
-    ss << "  }" << std::endl;
-  }
   ss << std::endl;
 
   ss << "  return 0;" << std::endl;
@@ -245,14 +232,13 @@ std::string TilingLib::GenPgoAutofuseTiling(const ascir::FusedScheduledResult &f
   GenPgoAutofuseTilingLimits(ss, pgo_shape_dim, is_inductor_scene, track_config,
                              is_inductor_scene ? GenInductorPolicyReserveDeduct(fused_schedule_result, " ") : "");
   GenPgoAutofuseTilingSelection(fused_schedule_result, ss, track_config);
-  GenPgoAutofuseTilingWorkspace(ss, track_config, is_inductor_scene);
+  GenPgoAutofuseTilingWorkspace(ss, track_config);
   return ss.str();
 }
 
 std::string TilingLib::GenProfilingAllTilingData(std::string tiling_data_list_name,
                                                  std::string tiling_data_perf_list_name,
-                                                 const ascir::FusedScheduledResult &fused_schedule_result,
-                                                 bool is_inductor_scene) const {
+                                                 const ascir::FusedScheduledResult &fused_schedule_result) const {
   std::stringstream ss;
   ss << "  auto normalized_search_candidates = NormalizePgoMeasuredCandidates(std::move(" << tiling_data_list_name
      << "));" << std::endl;
@@ -267,12 +253,6 @@ std::string TilingLib::GenProfilingAllTilingData(std::string tiling_data_list_na
   ss << "    }" << std::endl;
   ss << "    profiling_workspace_size = std::max(candidate_workspace_size, profiling_workspace_size);" << std::endl;
   ss << "  }" << std::endl;
-  if (!is_inductor_scene) {
-    ss << "  if (!CheckedWorkspaceAdd(profiling_workspace_size, 16ULL * 1024ULL * 1024ULL, profiling_workspace_size)) {"
-       << std::endl;
-    ss << "    return -1;" << std::endl;
-    ss << "  }" << std::endl;
-  }
   ss << "  PgoConfig::Instance().batch_callback(" << PGOSearchFuncInputOutputCall(fused_schedule_result)
      << "stream, profiling_workspace_size, &" << tiling_data_perf_list_name << ");" << std::endl;
   return ss.str();
@@ -323,11 +303,10 @@ std::string TilingLib::GenPgoTilingSearchByCoreNum(const ascir::FusedScheduledRe
   ss << "    }" << std::endl;
   ss << "    PgoConfig::Instance().pgo_threshold_index++;" << std::endl;
   ss << "  }" << std::endl;
-  ss << GenProfilingAllTilingData("tiling_data_list", "tiling_data_perf_list", fused_schedule_result,
-                                  is_inductor_scene);
+  ss << GenProfilingAllTilingData("tiling_data_list", "tiling_data_perf_list", fused_schedule_result);
   ss << "  const double best_perf = DBL_MAX;" << std::endl;
   ss << "  SavePGOSearchTilingData(search_file, tiling_data_perf_list);" << std::endl;
-  AppendPgoSearchResult(ss, "tiling_data_perf_list", is_inductor_scene);
+  AppendPgoSearchResult(ss, "tiling_data_perf_list");
   ss << "  return 0;" << std::endl;
   ss << "}" << std::endl;
   return ss.str();
@@ -460,7 +439,7 @@ std::string TilingLib::GenPgoTilingSearchPGO(const ascir::FusedScheduledResult &
   ss << "  tiling->set_block_dim(max_block_dim);" << std::endl;
   GenPgoTilingKeySearch(fused_schedule_result, ss, is_inductor_scene);
   ss << "  SavePGOSearchTilingData(search_file, tiling_data_list);" << std::endl;
-  AppendPgoSearchResult(ss, "tiling_data_list", is_inductor_scene);
+  AppendPgoSearchResult(ss, "tiling_data_list");
   ss << "  OP_LOGD(OP_NAME, \"pgo solution best perf is %lf\", best_perf);" << std::endl;
   ss << std::endl;
 

@@ -40,6 +40,10 @@ class E2E_LoadAbsStore : public ::testing::Test {
         att::soc_perf_test::SetSocPerfTestPlatform(att::soc_perf_test::kV35NpuArch, att::soc_perf_test::kSocEmpty),
         af::SUCCESS);
   }
+
+  void TearDown() override {
+    ge::PlatformContext::GetInstance().Reset();
+  }
 };
 
 std::map<std::string, std::string> MakeDefaultShapeInfo() {
@@ -81,8 +85,7 @@ static std::string WithoutFinalTilingMetadata(std::string value) {
   return value;
 }
 
-static std::string GetCodegenTilingWithLambdaExpectCode() {
-  return R"rawliteral(#include <stdexcept>
+constexpr char kTilingWithLambdaExpectCode[] = R"rawliteral(#include <stdexcept>
 #include <sstream>
 #include <cmath>
 #include <cstdint>
@@ -160,7 +163,6 @@ extern "C" int64_t AutofuseTiling(AutofuseTilingData* tiling, uint64_t* workspac
   }
   *blockDim = tiling->get_block_dim();
   *workspaceSize = GetWorkspaceSize(*tiling);
-  *workspaceSize += 16 * 1024 * 1024;
 
   return 0;
 }
@@ -176,7 +178,6 @@ extern "C" int64_t AutofuseTilingWithConfig(const char *config_file, AutofuseTil
   *blockDim = tiling->get_block_dim();
   using namespace optiling;
   *workspaceSize = GetWorkspaceSize(*tiling);
-  *workspaceSize += 16 * 1024 * 1024;
 
   return 0;
 }
@@ -393,7 +394,6 @@ extern "C" const char* GetTilingKeyKernelTypeForStatic()
 }
 #endif
 )rawliteral";
-}
 
 static std::string GetCodegenPGOCodeExpectCode() {
   return R"rawliteral(#include <cinttypes>
@@ -1180,8 +1180,7 @@ static void AssertPgoCodegenContract(const std::string &pgo_codes) {
   EXPECT_NE(pgo_codes.find("RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE"), std::string::npos);
 }
 
-static std::string GetCodegenTilingWithLambdaWithPGOExpectCode() {
-  return R"rawliteral(#include <stdexcept>
+constexpr char kTilingWithLambdaPgoExpectCode[] = R"rawliteral(#include <stdexcept>
 #include <sstream>
 #include <cmath>
 #include <cstdint>
@@ -1315,7 +1314,6 @@ extern "C" int64_t AutofuseTiling(AutofuseTilingData* tiling, uint64_t* workspac
   }
   *blockDim = tiling->get_block_dim();
   *workspaceSize = GetWorkspaceSize(*tiling);
-  *workspaceSize += 16 * 1024 * 1024;
 
   return 0;
 }
@@ -1376,7 +1374,6 @@ extern "C" int64_t AutofuseTilingWithConfig(const char *config_file, AutofuseTil
   *blockDim = tiling->get_block_dim();
   using namespace optiling;
   *workspaceSize = GetWorkspaceSize(*tiling);
-  *workspaceSize += 16 * 1024 * 1024;
 
   return 0;
 }
@@ -1469,7 +1466,6 @@ extern "C" int64_t PgoTilingSearchByCoreNum(char *search_file, char *config_file
     tiling_data_perf.best_perf = DBL_MAX;
     tiling_data_perf_list.push_back(tiling_data_perf);
   }
-  *workspaceSize += 16 * 1024 * 1024;
   PgoConfig::Instance().batch_callback(tensor_args, stream, *workspaceSize, &tiling_data_perf_list);
   best_perf = DBL_MAX;
   SavePGOSearchTilingData(search_file, tiling_data_perf_list);
@@ -1742,7 +1738,6 @@ extern "C" const char* GetTilingKeyKernelTypeForStatic()
 }
 #endif
 )rawliteral";
-}
 
 TEST_F(E2E_LoadAbsStore, ConstructGraphWithAscir) {
   af::AscGraph test_graph("test_load_abs_store");
