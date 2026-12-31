@@ -3060,26 +3060,10 @@ Status IndirectLoadRegApiCall::EmitEmbeddingBagRowsInvocation(const TPipe &tpipe
 }
 
 namespace simt_vector_tail {
-enum class SimtVectorTailLoadKind {
-  kDense,
-  kGroupDense,
-  kGroupStrided2D,
-};
-
-struct SimtVectorTailGroupDim {
-  uint64_t size{0ULL};
-  uint64_t divisor{1ULL};
-  uint64_t stride{0ULL};
-};
-
 // 输出链上 Load 的向量形态分类。
 struct SimtVectorTailLoad {
-  SimtVectorTailLoadKind kind{SimtVectorTailLoadKind::kDense};
+  bool dense{false};
   std::string gm;
-  uint32_t block_count{0U};
-  uint32_t block_len{0U};
-  uint32_t src_stride{0U};
-  std::vector<SimtVectorTailGroupDim> group_dims;
 };
 
 struct SimtVectorTailOp {
@@ -3088,44 +3072,14 @@ struct SimtVectorTailOp {
   bool is_result{false};
 };
 
-// 输出链的向量执行计划：稠密/分组搬运 Load、轴局部 Load（一行进 UB 后按行复制）、逐点二元运算。
+// 输出链的向量执行计划：稠密 Load（整块搬运）、轴局部 Load（一行进 UB 后按行复制）、逐点二元运算。
 struct SimtVectorTailPlan {
   std::vector<SimtVectorTailLoad> dense_loads;
   std::vector<SimtVectorTailLoad> local_loads;
   std::vector<SimtVectorTailOp> ops;
   uint32_t span{0U};
   uint32_t cache_bytes{0U};
-  uint32_t repeat_factor{1U};
-  size_t repeat_begin{0UL};
-  bool uses_group_mode{false};
 };
-
-bool GetStaticUint64(const af::Expression &expr, uint64_t &value) {
-  int64_t constant = 0L;
-  if (!expr.GetConstValue(constant) || constant < 0L) {
-    return false;
-  }
-  value = static_cast<uint64_t>(constant);
-  return true;
-}
-
-bool IsSimtBroadcastDim(const ascgen_utils::indirect_load::LogicalTensorView &view, size_t dim) {
-  return af::SymbolicUtils::StaticCheckEq(view.sizes[dim], af::Symbol(1)) == af::TriBool::kTrue ||
-         af::SymbolicUtils::StaticCheckEq(view.strides[dim], af::sym::kSymbolZero) == af::TriBool::kTrue;
-}
-
-bool IsSimtContiguousRange(const ascgen_utils::indirect_load::LogicalTensorView &view,
-                           const ascgen_utils::indirect_load::LogicalTensorView &output, size_t begin, size_t end) {
-  af::Expression expected = af::sym::kSymbolOne;
-  for (size_t dim = end; dim-- > begin;) {
-    if (af::SymbolicUtils::StaticCheckEq(view.sizes[dim], output.sizes[dim]) != af::TriBool::kTrue ||
-        af::SymbolicUtils::StaticCheckEq(view.strides[dim], expected) != af::TriBool::kTrue) {
-      return false;
-    }
-    expected = expected * view.sizes[dim];
-  }
-  return true;
-}
 
 // 视图在 gather 轴之前各维不随坐标变化、之后各维与输出同形且稠密：不同取值共后缀积个。
 bool IsSimtSuffixLocalView(const ascgen_utils::indirect_load::LogicalTensorView &view,
@@ -3133,11 +3087,20 @@ bool IsSimtSuffixLocalView(const ascgen_utils::indirect_load::LogicalTensorView 
   if (view.sizes.size() != output.sizes.size() || axis < 0L || static_cast<size_t>(axis) >= view.sizes.size()) {
     return false;
   }
-  if (!IsSimtContiguousRange(view, output, static_cast<size_t>(axis), view.sizes.size())) {
-    return false;
+  af::Expression suffix = af::sym::kSymbolOne;
+  for (size_t dim = view.sizes.size(); dim-- > static_cast<size_t>(axis);) {
+    const auto dense_stride = suffix;
+    suffix = suffix * view.sizes[dim];
+    if (af::SymbolicUtils::StaticCheckEq(view.sizes[dim], output.sizes[dim]) != af::TriBool::kTrue ||
+        af::SymbolicUtils::StaticCheckEq(view.strides[dim], dense_stride) != af::TriBool::kTrue) {
+      return false;
+    }
   }
-  for (size_t dim = 0UL; dim < static_cast<size_t>(axis); ++dim) {
-    if (!IsSimtBroadcastDim(view, dim)) {
+  for (int64_t dim = axis; dim > 0L; --dim) {
+    const auto size = view.sizes[static_cast<size_t>(dim - 1L)];
+    const auto stride = view.strides[static_cast<size_t>(dim - 1L)];
+    if (af::SymbolicUtils::StaticCheckEq(size, af::Symbol(1)) != af::TriBool::kTrue &&
+        af::SymbolicUtils::StaticCheckEq(stride, af::sym::kSymbolZero) != af::TriBool::kTrue) {
       return false;
     }
   }
@@ -3150,307 +3113,6 @@ bool IsSimtDenseLoad(const ascgen_utils::indirect_load::SimtLoadMetadata &load,
   const bool by_address = !load.use_logical_offset &&
                           load.address_source == ascgen_utils::indirect_load::SimtLoadAddressSource::kOutputOffset;
   return by_address || ascgen_utils::indirect_load::IsDenseEquivalentView(load.physical_view, output);
-}
-
-bool AreRepeatDimsBroadcast(const ascgen_utils::indirect_load::LogicalTensorView &view, size_t repeat_begin,
-                            size_t axis) {
-  for (size_t dim = repeat_begin; dim < axis; ++dim) {
-    if (!IsSimtBroadcastDim(view, dim)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// 剔除 [repeat_begin, axis) 公共广播维后，[0, repeat_begin) 与 [axis, rank) 物理连续。
-bool IsSimtGroupDenseView(const ascgen_utils::indirect_load::LogicalTensorView &view,
-                          const ascgen_utils::indirect_load::LogicalTensorView &output, size_t repeat_begin,
-                          size_t axis, uint32_t span) {
-  if (view.sizes.size() != output.sizes.size() || view.strides.size() != output.sizes.size() ||
-      !IsSimtContiguousRange(view, output, axis, view.sizes.size()) ||
-      !AreRepeatDimsBroadcast(view, repeat_begin, axis)) {
-    return false;
-  }
-  af::Expression expected = af::Symbol(static_cast<int64_t>(span));
-  for (size_t dim = repeat_begin; dim-- > 0UL;) {
-    if (af::SymbolicUtils::StaticCheckEq(view.sizes[dim], output.sizes[dim]) != af::TriBool::kTrue ||
-        af::SymbolicUtils::StaticCheckEq(view.strides[dim], expected) != af::TriBool::kTrue) {
-      return false;
-    }
-    expected = expected * view.sizes[dim];
-  }
-  return true;
-}
-
-bool BuildSimtGroupDims(const ascgen_utils::indirect_load::LogicalTensorView &view,
-                        const ascgen_utils::indirect_load::LogicalTensorView &output, size_t repeat_begin,
-                        uint32_t elem_bytes, std::vector<SimtVectorTailGroupDim> &group_dims) {
-  constexpr uint64_t kAlignBytes = 32ULL;
-  group_dims.clear();
-  std::vector<uint64_t> sizes(repeat_begin, 0ULL);
-  std::vector<uint64_t> strides(repeat_begin, 0ULL);
-  for (size_t dim = 0UL; dim < repeat_begin; ++dim) {
-    const bool has_size = GetStaticUint64(output.sizes[dim], sizes[dim]);
-    if ((dim > 0UL && !has_size) || (has_size && sizes[dim] == 0ULL)) {
-      return false;
-    }
-    if (IsSimtBroadcastDim(view, dim)) {
-      strides[dim] = 0ULL;
-      continue;
-    }
-    if (af::SymbolicUtils::StaticCheckEq(view.sizes[dim], output.sizes[dim]) != af::TriBool::kTrue ||
-        !GetStaticUint64(view.strides[dim], strides[dim]) || (strides[dim] * elem_bytes) % kAlignBytes != 0ULL) {
-      return false;
-    }
-  }
-  uint64_t divisor = 1ULL;
-  for (size_t dim = repeat_begin; dim-- > 0UL;) {
-    if (strides[dim] != 0ULL && (dim == 0UL || sizes[dim] > 1ULL)) {
-      group_dims.push_back(SimtVectorTailGroupDim{dim == 0UL ? 0ULL : sizes[dim], divisor, strides[dim]});
-    }
-    if (dim > 0UL) {
-      divisor *= sizes[dim];
-    }
-  }
-  return !group_dims.empty();
-}
-
-bool CalcSimtStridedOuterBlock(const ascgen_utils::indirect_load::LogicalTensorView &view,
-                               const ascgen_utils::indirect_load::LogicalTensorView &output, size_t axis,
-                               size_t inner_begin, uint64_t &block_count, uint64_t &block_stride) {
-  block_count = 1ULL;
-  if (!GetStaticUint64(view.strides[inner_begin - 1UL], block_stride)) {
-    return false;
-  }
-  uint64_t expected_outer = block_stride;
-  for (size_t dim = inner_begin; dim-- > axis;) {
-    uint64_t sz = 0ULL;
-    uint64_t st = 0ULL;
-    if (!GetStaticUint64(output.sizes[dim], sz) || sz == 0ULL ||
-        af::SymbolicUtils::StaticCheckEq(view.sizes[dim], output.sizes[dim]) != af::TriBool::kTrue ||
-        !GetStaticUint64(view.strides[dim], st) || st != expected_outer) {
-      return false;
-    }
-    expected_outer *= sz;
-    block_count *= sz;
-  }
-  return true;
-}
-
-bool TryMatchSimtStrided2DAtSplit(const ascgen_utils::indirect_load::LogicalTensorView &view,
-                                  const ascgen_utils::indirect_load::LogicalTensorView &output, size_t axis,
-                                  size_t inner_begin, uint32_t elem_bytes, SimtVectorTailLoad &info) {
-  constexpr uint64_t kAlignBytes = 32ULL;
-  constexpr uint64_t kMaxBlockCount = 4095ULL;
-  constexpr uint64_t kMaxBlockParam = 65535ULL;
-  const size_t rank = output.sizes.size();
-  if (!IsSimtContiguousRange(view, output, inner_begin, rank)) {
-    return false;
-  }
-  uint64_t inner_elems = 1ULL;
-  for (size_t dim = inner_begin; dim < rank; ++dim) {
-    uint64_t sz = 0ULL;
-    if (!GetStaticUint64(output.sizes[dim], sz) || sz == 0ULL) {
-      return false;
-    }
-    inner_elems *= sz;
-  }
-  uint64_t block_count = 1ULL;
-  uint64_t block_stride = 0ULL;
-  if (!CalcSimtStridedOuterBlock(view, output, axis, inner_begin, block_count, block_stride) ||
-      block_stride < inner_elems || block_count == 0ULL || block_count > kMaxBlockCount) {
-    return false;
-  }
-  const uint64_t inner_bytes = inner_elems * elem_bytes;
-  const uint64_t gap_bytes = (block_stride - inner_elems) * elem_bytes;
-  if (inner_bytes % kAlignBytes != 0ULL || gap_bytes % kAlignBytes != 0ULL ||
-      inner_bytes / kAlignBytes > kMaxBlockParam || gap_bytes / kAlignBytes > kMaxBlockParam) {
-    return false;
-  }
-  info.kind = SimtVectorTailLoadKind::kGroupStrided2D;
-  info.block_count = static_cast<uint32_t>(block_count);
-  info.block_len = static_cast<uint32_t>(inner_bytes / kAlignBytes);
-  info.src_stride = static_cast<uint32_t>(gap_bytes / kAlignBytes);
-  return true;
-}
-
-// 匹配后缀可由单条 2D DataCopyParams 搬运的转置/步长视图（如 K: [256,4,1,10,64] strides=[2560,64,0,256,1]）。
-bool TryMatchSimtGroupStrided2D(const ascgen_utils::indirect_load::LogicalTensorView &view,
-                                const ascgen_utils::indirect_load::LogicalTensorView &output, size_t repeat_begin,
-                                size_t axis, uint32_t elem_bytes, SimtVectorTailLoad &info) {
-  const size_t rank = output.sizes.size();
-  if (view.sizes.size() != rank || view.strides.size() != rank || axis + 1UL >= rank || elem_bytes == 0U ||
-      !AreRepeatDimsBroadcast(view, repeat_begin, axis)) {
-    return false;
-  }
-  for (size_t inner_begin = rank - 1UL; inner_begin > axis; --inner_begin) {
-    if (!TryMatchSimtStrided2DAtSplit(view, output, axis, inner_begin, elem_bytes, info)) {
-      continue;
-    }
-    return BuildSimtGroupDims(view, output, repeat_begin, elem_bytes, info.group_dims);
-  }
-  return false;
-}
-
-// 查找紧邻 gather 轴之前的公共外轴广播段 [repeat_begin, axis)，并计算 repeat_factor。
-void ResolveSimtVectorTailRepeat(const std::vector<af::AscNodePtr> &chain_nodes, const SimtLoadMetadataMap &loads,
-                                 const ascgen_utils::indirect_load::LogicalTensorView &output, int64_t axis,
-                                 SimtVectorTailPlan &plan) {
-  plan.repeat_factor = 1U;
-  plan.repeat_begin = axis > 0L ? static_cast<size_t>(axis) : 0UL;
-  if (axis <= 0L || static_cast<size_t>(axis) >= output.sizes.size()) {
-    return;
-  }
-  std::vector<ascgen_utils::indirect_load::LogicalTensorView> varying_views;
-  for (const auto &n : chain_nodes) {
-    const auto it = loads.find(n->GetName());
-    if (it == loads.end()) {
-      continue;
-    }
-    const auto view = ReorderSimtViewToOutput(it->second.physical_view, output);
-    if (!IsSimtSuffixLocalView(view, output, axis)) {
-      varying_views.emplace_back(view);
-    }
-  }
-  if (varying_views.empty()) {
-    return;
-  }
-  uint64_t factor = 1ULL;
-  for (size_t dim = static_cast<size_t>(axis); dim-- > 0UL;) {
-    uint64_t out_size = 0ULL;
-    if (!GetStaticUint64(output.sizes[dim], out_size) || out_size <= 1ULL) {
-      break;
-    }
-    const bool all_brc = std::all_of(varying_views.begin(), varying_views.end(), [dim, &output](const auto &v) {
-      return v.sizes.size() == output.sizes.size() && v.strides.size() == output.sizes.size() &&
-             IsSimtBroadcastDim(v, dim);
-    });
-    if (!all_brc || factor * out_size > 256ULL) {
-      break;
-    }
-    factor *= out_size;
-    plan.repeat_begin = dim;
-  }
-  plan.repeat_factor = static_cast<uint32_t>(factor);
-  plan.uses_group_mode = plan.repeat_factor > 1U;
-}
-
-std::string FormatSimtGroupOffsetExpr(const std::vector<SimtVectorTailGroupDim> &dims) {
-  std::string expr;
-  for (const auto &dim : dims) {
-    if (!expr.empty()) {
-      expr += " + ";
-    }
-    std::string coord = "vt_cg";
-    if (dim.divisor > 1ULL) {
-      coord = "(" + coord + " / " + std::to_string(dim.divisor) + "U)";
-    }
-    if (dim.size > 0ULL) {
-      coord = "(" + coord + " % " + std::to_string(dim.size) + "U)";
-    }
-    expr += "static_cast<uint64_t>(" + coord + ") * " + std::to_string(dim.stride) + "ULL";
-  }
-  return expr.empty() ? "0ULL" : expr;
-}
-
-void EmitSimtVectorTailLoadCopy(std::stringstream &ss, const std::string &ind, const std::string &input_dtype,
-                                const SimtVectorTailLoad &load, size_t index) {
-  ss << ind << "  LocalTensor<" << input_dtype << "> vt_d" << index << " = vt_qd" << index << ".AllocTensor<"
-     << input_dtype << ">();" << std::endl;
-  if (load.kind == SimtVectorTailLoadKind::kDense) {
-    ss << ind << "  DataCopy(vt_d" << index << ", " << load.gm << "[vt_base], vt_count);" << std::endl;
-  } else if (load.kind == SimtVectorTailLoadKind::kGroupDense) {
-    ss << ind << "  DataCopy(vt_d" << index << ", " << load.gm << "[static_cast<uint64_t>(vt_g0) * vt_span], vt_count);"
-       << std::endl;
-  } else {
-    ss << ind << "  AscendC::DataCopyParams vt_p" << index << ";" << std::endl;
-    ss << ind << "  vt_p" << index << ".blockCount = " << load.block_count << "U;" << std::endl;
-    ss << ind << "  vt_p" << index << ".blockLen = " << load.block_len << "U;" << std::endl;
-    ss << ind << "  vt_p" << index << ".srcStride = " << load.src_stride << "U;" << std::endl;
-    ss << ind << "  vt_p" << index << ".dstStride = 0U;" << std::endl;
-    ss << ind << "  for (uint32_t vt_grp = 0U; vt_grp < vt_rows; ++vt_grp) {" << std::endl;
-    ss << ind << "    const uint32_t vt_cg = vt_g0 + vt_grp;" << std::endl;
-    ss << ind << "    const uint64_t vt_off = " << FormatSimtGroupOffsetExpr(load.group_dims) << ";" << std::endl;
-    ss << ind << "    DataCopy(vt_d" << index << "[vt_grp * vt_span], " << load.gm << "[vt_off], vt_p" << index << ");"
-       << std::endl;
-    ss << ind << "  }" << std::endl;
-  }
-  ss << ind << "  vt_qd" << index << ".EnQue(vt_d" << index << ");" << std::endl;
-}
-
-void EmitSimtVectorTailStoreCopy(std::stringstream &ss, const std::string &ind, const std::string &out_gm,
-                                 const SimtVectorTailPlan &plan) {
-  if (plan.repeat_factor == 1U) {
-    ss << ind << "  DataCopy(" << out_gm << "[vt_base], vt_o, vt_count);" << std::endl;
-    return;
-  }
-  ss << ind << "  for (uint32_t vt_grp = 0U; vt_grp < vt_rows; ++vt_grp) {" << std::endl;
-  ss << ind << "    const uint64_t vt_dst_g = vt_base + static_cast<uint64_t>(vt_grp) * "
-     << "(vt_span * " << plan.repeat_factor << "U);" << std::endl;
-  ss << ind << "    for (uint32_t vt_r = 0U; vt_r < " << plan.repeat_factor << "U; ++vt_r) {" << std::endl;
-  ss << ind << "      DataCopy(" << out_gm << "[vt_dst_g + static_cast<uint64_t>(vt_r) * vt_span], "
-     << "vt_o[vt_grp * vt_span], vt_span);" << std::endl;
-  ss << ind << "    }" << std::endl;
-  ss << ind << "  }" << std::endl;
-}
-
-void EmitSimtVectorTailHoistRepeats(std::stringstream &ss, const std::string &ind, const SimtVectorTailPlan &plan) {
-  ss << ind << "for (uint32_t vt_r = 0U; vt_r < vt_rows; ++vt_r) {" << std::endl;
-  ss << ind << "  Copy(vt_g[vt_r * vt_span], vt_cache, vt_span);" << std::endl;
-  for (size_t i = 0UL; i < plan.local_loads.size(); ++i) {
-    ss << ind << "  Copy(vt_l" << i << "[vt_r * vt_span], vt_l" << i << "_row, vt_span);" << std::endl;
-  }
-  ss << ind << "}" << std::endl;
-  ss << ind << "AscendC::PipeBarrier<PIPE_V>();" << std::endl;
-}
-
-bool TryClassifySimtGroupLoad(const ascgen_utils::indirect_load::LogicalTensorView &view,
-                              const ascgen_utils::indirect_load::LogicalTensorView &output, int64_t axis,
-                              uint32_t elem_bytes, SimtVectorTailLoad &info, SimtVectorTailPlan &plan) {
-  if (axis < 0L || static_cast<size_t>(axis) >= output.sizes.size() || elem_bytes == 0U ||
-      (static_cast<uint64_t>(plan.span) * elem_bytes) % 32ULL != 0ULL) {
-    return false;
-  }
-  const size_t gather_axis = static_cast<size_t>(axis);
-  if (IsSimtGroupDenseView(view, output, plan.repeat_begin, gather_axis, plan.span)) {
-    info.kind = SimtVectorTailLoadKind::kGroupDense;
-    plan.uses_group_mode = true;
-    return true;
-  }
-  if (TryMatchSimtGroupStrided2D(view, output, plan.repeat_begin, gather_axis, elem_bytes, info)) {
-    plan.uses_group_mode = true;
-    return true;
-  }
-  return false;
-}
-
-uint32_t SelectSimtVectorTailRows(const SimtVectorTailPlan &plan) {
-  constexpr uint32_t kVectorTailUbBudgetBytes = 160U * 1024U;
-  constexpr uint32_t kVectorTailMaxRows = 8U;
-  const uint32_t tile_count = static_cast<uint32_t>(plan.dense_loads.size()) * 2U + 2U + 1U +
-                              static_cast<uint32_t>(plan.local_loads.size()) + static_cast<uint32_t>(plan.ops.size());
-  uint32_t rows = kVectorTailMaxRows;
-  while (rows > 1U && tile_count * rows * plan.cache_bytes > kVectorTailUbBudgetBytes) {
-    rows /= 2U;
-  }
-  return rows;
-}
-
-void EmitSimtVectorTailLoopHeader(std::stringstream &ss, const std::string &ind, const std::string &actual_size_expr,
-                                  const std::string &output_offset_expr, const SimtVectorTailPlan &plan,
-                                  uint64_t group_out_span) {
-  ss << ind << "const uint32_t vt_tiles = static_cast<uint32_t>(" << actual_size_expr << ") / vt_out_tile;"
-     << std::endl;
-  if (plan.uses_group_mode) {
-    ss << ind << "const uint32_t vt_base_group = static_cast<uint32_t>(static_cast<uint64_t>(" << output_offset_expr
-       << ") / " << group_out_span << "ULL);" << std::endl;
-  }
-  ss << ind << "for (uint32_t vt_i = 0U; vt_i < vt_tiles; ++vt_i) {" << std::endl;
-  ss << ind << "  const uint64_t vt_base = static_cast<uint64_t>(" << output_offset_expr
-     << ") + static_cast<uint64_t>(vt_i) * vt_out_tile;" << std::endl;
-  if (plan.uses_group_mode) {
-    ss << ind << "  const uint32_t vt_g0 = vt_base_group + vt_i * vt_rows;" << std::endl;
-  }
 }
 
 const char *SimtVectorOpName(const af::AscNodePtr &node) {
@@ -3474,6 +3136,7 @@ bool IndirectLoadRegApiCall::ClassifySimtVectorTailLoad(const af::AscNodePtr &no
   }
   const auto load = simt_output_loads_.find(node->GetName());
   GE_ASSERT_TRUE(load != simt_output_loads_.end(), "SIMT load[%s] metadata is missing.", node->GetNamePtr());
+  // 整块搬运只能从缓冲区起点读取：带常量偏移、或偏移不能静态确定的读取保持逐元素形态。
   af::Expression load_offset = af::ops::Zero;
   if (node->attr.ir_attr != nullptr) {
     (void)node->attr.ir_attr->GetAttrValue("offset", load_offset);
@@ -3483,25 +3146,18 @@ bool IndirectLoadRegApiCall::ClassifySimtVectorTailLoad(const af::AscNodePtr &no
   }
   SimtVectorTailLoad info;
   info.gm = gm_name;
-  const auto view = ReorderSimtViewToOutput(load->second.physical_view, logical_view_.output);
-  if (IsSimtSuffixLocalView(view, logical_view_.output, axis_)) {
-    names[tensor->attr.mem.tensor_id] = "vt_l" + std::to_string(plan.local_loads.size());
-    plan.local_loads.emplace_back(info);
-    return true;
-  }
-  if (plan.repeat_factor == 1U && IsSimtDenseLoad(load->second, logical_view_.output)) {
-    info.kind = SimtVectorTailLoadKind::kDense;
+  if (IsSimtDenseLoad(load->second, logical_view_.output)) {
+    info.dense = true;
     names[tensor->attr.mem.tensor_id] = "vt_d" + std::to_string(plan.dense_loads.size());
     plan.dense_loads.emplace_back(info);
     return true;
   }
-  const uint32_t elem_bytes = static_cast<uint32_t>(af::GetSizeByDataType(tensor->attr.dtype));
-  if (!TryClassifySimtGroupLoad(view, logical_view_.output, axis_, elem_bytes, info, plan)) {
-    return false;
+  if (IsSimtSuffixLocalView(load->second.physical_view, logical_view_.output, axis_)) {
+    names[tensor->attr.mem.tensor_id] = "vt_l" + std::to_string(plan.local_loads.size());
+    plan.local_loads.emplace_back(info);
+    return true;
   }
-  names[tensor->attr.mem.tensor_id] = "vt_d" + std::to_string(plan.dense_loads.size());
-  plan.dense_loads.emplace_back(info);
-  return true;
+  return false;
 }
 
 // 逐点二元运算：两个操作数取自定义的名字表（取表值为 vt_g），结果为链尾时直接写输出 tile。
@@ -3533,7 +3189,6 @@ bool IndirectLoadRegApiCall::PlanSimtVectorTailOp(const af::AscNodePtr &node,
 
 bool IndirectLoadRegApiCall::PlanSimtVectorTail(const std::string &input_dtype, SimtVectorTailPlan &plan) const {
   const auto &chain = output_chains_[0];
-  ResolveSimtVectorTailRepeat(chain.nodes, simt_output_loads_, logical_view_.output, axis_, plan);
   std::map<ascir::TensorId, std::string> names;
   for (const auto &node : chain.nodes) {
     if (af::ops::IsOps<af::ascir_op::Store>(node)) {
@@ -3615,7 +3270,6 @@ void IndirectLoadRegApiCall::EmitSimtVectorTailBuffers(std::stringstream &ss, co
   for (size_t i = 0UL; i < plan.local_loads.size(); ++i) {
     EmitSimtVectorTailLocalLoad(ss, ind, input_dtype, plan, i);
   }
-  EmitSimtVectorTailHoistRepeats(ss, ind, plan);
   size_t tmp_index = 0UL;
   for (const auto &op : plan.ops) {
     if (op.is_result) {
@@ -3630,13 +3284,22 @@ void IndirectLoadRegApiCall::EmitSimtVectorTailBuffers(std::stringstream &ss, co
   }
 }
 
-// 单个 tile：搬运输入，向量计算，结果写回 GM（含公共外轴广播时按 repeat_factor 重复写出）。
+// 单个 tile：搬运稠密输入，取表值/轴局部行按行复制展开，向量计算，结果写回 GM。
 void IndirectLoadRegApiCall::EmitSimtVectorTailTile(std::stringstream &ss, const std::string &ind,
                                                     const std::string &input_dtype,
                                                     const SimtVectorTailPlan &plan) const {
   for (size_t i = 0UL; i < plan.dense_loads.size(); ++i) {
-    EmitSimtVectorTailLoadCopy(ss, ind, input_dtype, plan.dense_loads[i], i);
+    ss << ind << "  LocalTensor<" << input_dtype << "> vt_d" << i << " = vt_qd" << i << ".AllocTensor<" << input_dtype
+       << ">();" << std::endl;
+    ss << ind << "  DataCopy(vt_d" << i << ", " << plan.dense_loads[i].gm << "[vt_base], vt_count);" << std::endl;
+    ss << ind << "  vt_qd" << i << ".EnQue(vt_d" << i << ");" << std::endl;
   }
+  ss << ind << "  for (uint32_t vt_r = 0U; vt_r < vt_rows; ++vt_r) {" << std::endl;
+  ss << ind << "    Copy(vt_g[vt_r * vt_span], vt_cache, vt_span);" << std::endl;
+  for (size_t i = 0UL; i < plan.local_loads.size(); ++i) {
+    ss << ind << "    Copy(vt_l" << i << "[vt_r * vt_span], vt_l" << i << "_row, vt_span);" << std::endl;
+  }
+  ss << ind << "  }" << std::endl;
   for (size_t i = 0UL; i < plan.dense_loads.size(); ++i) {
     ss << ind << "  vt_d" << i << " = vt_qd" << i << ".DeQue<" << input_dtype << ">();" << std::endl;
   }
@@ -3657,8 +3320,8 @@ void IndirectLoadRegApiCall::EmitSimtVectorTailTile(std::stringstream &ss, const
     ss << ind << "  vt_qd" << i << ".FreeTensor(vt_d" << i << ");" << std::endl;
   }
   ss << ind << "  vt_o = vt_qo.DeQue<" << input_dtype << ">();" << std::endl;
-  const std::string out_gm = std::string(kGlobalTensorNamePrefix) + std::to_string(output_chains_[0].target_tensor_id);
-  EmitSimtVectorTailStoreCopy(ss, ind, out_gm, plan);
+  ss << ind << "  DataCopy(" << std::string(kGlobalTensorNamePrefix)
+     << std::to_string(output_chains_[0].target_tensor_id) << "[vt_base], vt_o, vt_count);" << std::endl;
   ss << ind << "  vt_qo.FreeTensor(vt_o);" << std::endl;
 }
 
@@ -3705,23 +3368,32 @@ bool IndirectLoadRegApiCall::GenerateSimtVectorTail(
       !PlanSimtVectorTail(input_dtype, plan)) {
     return false;
   }
-  const uint32_t rows = SelectSimtVectorTailRows(plan);
-  const uint64_t group_out_span = static_cast<uint64_t>(plan.span) * plan.repeat_factor;
-  const uint64_t out_tile = group_out_span * rows;
+  // tile = 行数 × 后缀积；所有片上缓冲合计不超过 kVectorTailUbBudgetBytes 时，从 8 行起逐次减半。
+  constexpr uint32_t kVectorTailUbBudgetBytes = 160U * 1024U;
+  constexpr uint32_t kVectorTailMaxRows = 8U;
+  const uint32_t tile_count = static_cast<uint32_t>(plan.dense_loads.size()) * 2U + 2U + 1U +
+                              static_cast<uint32_t>(plan.local_loads.size()) + static_cast<uint32_t>(plan.ops.size());
+  uint32_t rows = kVectorTailMaxRows;
+  while (rows > 1U && tile_count * rows * plan.cache_bytes > kVectorTailUbBudgetBytes) {
+    rows /= 2U;
+  }
   const std::string ind = indent + "  ";
   const auto neg = [this]() { return negative_index_support_ ? ", true" : ""; };
   ss << indent << "TBuf<TPosition::VECCALC> vt_cache_buf;" << std::endl;
   ss << indent << "GetTPipePtr()->InitBuffer(vt_cache_buf, " << plan.cache_bytes << "U);" << std::endl;
   ss << indent << "auto vt_cache = vt_cache_buf.Get<" << input_dtype << ">();" << std::endl;
-  ss << indent << "if (static_cast<uint32_t>(" << actual_size_expr << ") % " << out_tile
-     << "U == 0U && static_cast<uint64_t>(" << output_offset_expr << ") % " << group_out_span << "U == 0U) {"
-     << std::endl;
+  // 本核元素范围按 tile 对齐时取表一次进缓存、输出链按 tile 用向量指令计算；否则回退逐元素形态。
+  ss << indent << "if (static_cast<uint32_t>(" << actual_size_expr << ") % (" << rows << "U * " << plan.span
+     << "U) == 0U && static_cast<uint64_t>(" << output_offset_expr << ") % " << plan.span << "U == 0U) {" << std::endl;
   ss << ind << "AscendC::IndirectLoadSimtFillGatherCache<" << input_dtype << ", " << body_ref << ", " << case_ref
      << neg() << ">(input_ptr, vt_cache, context, " << params_ref << ");" << std::endl;
   ss << ind << "constexpr uint32_t vt_span = " << plan.span << "U, vt_rows = " << rows
-     << "U, vt_count = vt_span * vt_rows, vt_out_tile = " << out_tile << "U;" << std::endl;
+     << "U, vt_count = vt_span * vt_rows;" << std::endl;
   EmitSimtVectorTailBuffers(ss, indent, input_dtype, plan);
-  EmitSimtVectorTailLoopHeader(ss, ind, actual_size_expr, output_offset_expr, plan, group_out_span);
+  ss << ind << "const uint32_t vt_tiles = static_cast<uint32_t>(" << actual_size_expr << ") / vt_count;" << std::endl;
+  ss << ind << "for (uint32_t vt_i = 0U; vt_i < vt_tiles; ++vt_i) {" << std::endl;
+  ss << ind << "  const uint64_t vt_base = static_cast<uint64_t>(" << output_offset_expr << ") + vt_i * vt_count;"
+     << std::endl;
   EmitSimtVectorTailTile(ss, ind, input_dtype, plan);
   ss << ind << "}" << std::endl;
   ss << indent << "} else {" << std::endl;
