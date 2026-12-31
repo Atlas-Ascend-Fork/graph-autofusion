@@ -375,7 +375,7 @@ ApiCall 的创建采用静态自注册工厂模式（autofuse/codegen/api_call/u
 | 比较与选择 | `CompareApiCall`、`WhereApiCall`、`ClipByValueApiCall` |
 | 归约 | `ReduceApiCall` |
 | 数据重排 | `TransposeApiCall`、`BroadcastApiCall`、`ConcatApiCall`、`GatherApiCall` |
-| 其他 | `PadApiCall`、`RemovePadApiCall`、`Ub2UbApiCall` 等 |
+| 其他 | `PadApiCall`、`RemovePadApiCall`、`Ub2ubApiCall` 等 |
 
 ### 6.5 v35 平台扩展层
 

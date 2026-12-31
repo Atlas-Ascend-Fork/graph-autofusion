@@ -144,6 +144,8 @@ class Tensor : public Variable {
   bool isAr{false};
   mutable bool no_need_realloc = false;
 
+  // 常量标量定义；int4x2_t 不支持标量构造，寄存器常量以 half 承载。
+  std::string DefineScalarConst(const std::string &const_value) const;
   Status InitUbScalar(std::string &result) const;
   Status GenDuplicateValueOfUbScalar(std::string &result) const;
   Status DefineUbScalar(std::string &result) const;

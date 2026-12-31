@@ -6848,7 +6848,11 @@ TEST_F(TestOptimizer, PowEqiv) {
   auto pow4_node = graph.FindNode("pow4");
   EXPECT_EQ(pow4_node, nullptr);
   auto cg = af::AscGraphUtils::GetComputeGraph(graph);
-  EXPECT_EQ(cg->GetAllNodesSize(), 25UL);
+  // New CsePass (registered at the end of the graph-pass runner, after
+  // ScalarBroadcastOptimizationPass) merges the remaining equivalent nodes in this graph
+  // (e.g. identical Loads/Scalars/Broadcast shares), so the total node count drops from 25
+  // to 19; keep the behavioral assertions above (pow0..pow4 all eliminated).
+  EXPECT_EQ(cg->GetAllNodesSize(), 19UL);
 }
 
 TEST_F(TestOptimizer, PowEqivCase2) {

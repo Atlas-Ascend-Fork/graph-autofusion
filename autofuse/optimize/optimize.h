@@ -81,6 +81,12 @@ class Optimizer {
    */
   Status OptimizeForHintGraph(af::AscGraph &hint_graph, std::vector<::ascir::ScheduledResult> &scheduled_results) const;
   /**
+   * 图优化 pass 全部跑完后的后端适配阶段（对应 GE AscBackendSchedulerAdapter::DoAfterPass）：
+   * SplitCombineForBackend 等「不是优化、只是后端约束适配」的步骤统一放这里，便于后续
+   * GE DoAfterPass 的其它适配（CompleteIndexAttr 等）迁入时只加调用不加散落的调用点。
+   */
+  Status OptimizeAfterPass(af::AscGraph &graph) const;
+  /**
    * 对单张图做优化以及schedule
    * @param fused_graph 带ascgraph或者ascbackend节点的计算图
    * @param fused_scheduled_result fusedgraph的schedule返回值

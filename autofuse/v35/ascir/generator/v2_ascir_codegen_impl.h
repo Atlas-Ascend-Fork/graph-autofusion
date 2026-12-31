@@ -497,6 +497,9 @@ class CastAscIrCodegenImplV2 : public AscIrCodegenV2 {
   [[nodiscard]] std::vector<std::string> LoadApiHeaderFiles([[maybe_unused]] bool is_dynamic) const override {
     return {std::string("cast") + std::string("_reg_base.h")};
   }
+  [[nodiscard]] std::vector<std::unique_ptr<TmpBufDesc>> CalcTmpBufSize(const AscNode &node) override {
+    return CalcCastTmpSizeV2(node);
+  }
 
   [[nodiscard]] std::string GetMicroApiCallName() const override {
     return "MicroCastApiCall";

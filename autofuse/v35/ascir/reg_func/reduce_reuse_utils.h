@@ -10,6 +10,8 @@
 #ifndef __AUTOFUSE_REDUCE_REUSE_UTILS_H__
 #define __AUTOFUSE_REDUCE_REUSE_UTILS_H__
 
+#include <algorithm>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -77,6 +79,84 @@ inline bool IsBroadcastReduceAxis(const AscNode &broadcast, const AscNode &reduc
     }
   }
   return false;
+}
+
+constexpr int64_t kBinaryAccMaxSlots = 20;
+
+inline bool IsAccumulationReduce(const AscNode &node) {
+  const std::string type = node.GetType();
+  return type == "Sum" || type == "Mean" || type == "Prod";
+}
+
+inline bool IsAxisValid(const AscGraphAttr &attr, int64_t axis_id) {
+  return axis_id >= 0 && static_cast<size_t>(axis_id) < attr.axis.size() && attr.axis[axis_id] != nullptr;
+}
+
+inline bool IsReduceAxisInOutput(const AscTensorAttr &input, const AscTensorAttr &output, int64_t axis_id,
+                                 int64_t &total_count, int64_t &valid_count) {
+  const auto pos = std::find(output.axis.begin(), output.axis.end(), axis_id);
+  if (pos == output.axis.end()) {
+    return false;
+  }
+  const size_t index = static_cast<size_t>(std::distance(output.axis.begin(), pos));
+  ++total_count;
+  if (index >= input.strides.size() || index >= input.repeats.size() || index >= output.strides.size()) {
+    return true;
+  }
+  const bool is_reduced = SymbolicUtils::StaticCheckEq(output.strides[index], sym::kSymbolZero) == TriBool::kTrue &&
+                          (SymbolicUtils::StaticCheckEq(input.strides[index], sym::kSymbolZero) != TriBool::kTrue ||
+                           SymbolicUtils::StaticCheckEq(input.repeats[index], sym::kSymbolOne) != TriBool::kTrue);
+  valid_count += is_reduced ? 1 : 0;
+  return true;
+}
+
+inline bool IsNeedMultiReduceInSchedule(const AscNode &node, int64_t loop_axis_id) {
+  const auto graph = node.GetOwnerComputeGraph();
+  if (graph == nullptr) {
+    return false;
+  }
+  AscNodeInputs node_inputs = node.inputs;
+  AscNodeOutputs node_outputs = node.outputs;
+  if (node_inputs.Size() <= 0 || node_outputs().empty()) {
+    return false;
+  }
+  const auto attr = graph->GetOrCreateAttrsGroup<AscGraphAttr>();
+  if (attr == nullptr || !IsAxisValid(*attr, loop_axis_id)) {
+    return false;
+  }
+  const AscTensorAttr &input = node_inputs[0].attr;
+  const AscTensorAttr &output = node_outputs[0].attr;
+  int64_t total_count = 0;
+  int64_t valid_count = 0;
+  std::function<void(int64_t)> visit = [&](int64_t axis_id) {
+    if (!IsAxisValid(*attr, axis_id)) {
+      return;
+    }
+    if (IsReduceAxisInOutput(input, output, axis_id, total_count, valid_count)) {
+      return;
+    }
+    for (const int64_t from_id : attr->axis[axis_id]->from) {
+      if (!IsAxisValid(*attr, from_id)) {
+        continue;
+      }
+      if (IsReduceAxisInOutput(input, output, from_id, total_count, valid_count)) {
+        return;
+      }
+      if (attr->axis[from_id]->type == Axis::Type::kAxisTypeOriginal) {
+        continue;
+      }
+      for (const int64_t origin_id : attr->axis[from_id]->from) {
+        visit(origin_id);
+      }
+    }
+  };
+  visit(loop_axis_id);
+  return total_count == valid_count;
+}
+
+inline bool IsBinaryAccumEnabled(const AscNode &node) {
+  const int64_t loop_axis_id = node.attr.sched.loop_axis;
+  return IsAccumulationReduce(node) && IsNeedMultiReduceInSchedule(node, loop_axis_id);
 }
 
 inline bool HasUpstreamBroadcastOnReduceAxisImpl(const AscNode &current, const AscNode &reduce,

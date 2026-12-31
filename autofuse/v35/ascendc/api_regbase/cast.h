@@ -149,45 +149,44 @@ __simd_callee__ inline void CastExtendCommon(__ubuf__ OutT *dstUb, __ubuf__ InT 
 
 template <typename InT, typename OutT, AscendC::RoundMode roundMode>
 __simd_callee__ inline void CastExtendB4(__ubuf__ OutT *dstUb, __ubuf__ InT *srcUb, const int64_t count,
-                                         uint32_t repeatTimes, uint32_t innerLoopStride) {
+                                         [[maybe_unused]] uint32_t repeatTimes,
+                                         [[maybe_unused]] uint32_t innerLoopStride) {
+  // int4 成对打包存放（每个 int4x2_t 含 2 个 int4），不能按元素直接 Cast，寄存器级序列与官方 arch35 regbase 一致：
+  // half -> int4x2_t 参照 rms_norm_quant_v2：Cast<int4x2_t, half> 的输出为每个 32bit 槽 1 个 int4x2_t，单次最多处理
+  //   GetVecLen()/sizeof(int32_t) 个 half，再按 PACK4_B32 压缩成字节存储。Store 掩码必须使用编译期 H 模式
+  //   （真机验证：Cast 与 PACK4_B32 Store 同时使用运行时掩码时结果错误），尾块多写的字节落在 int4 缓冲 32B 对齐的
+  //   padding 内（32 * repeats <= Align(ceil(count / 2), 32)）。
+  // int4x2_t -> half 参照 vf_antiquant_w4：按 UNPACK4_B8 加载（64B -> 128 个 int4）后直接 Cast 为紧凑 half。
   static constexpr AscendC::Reg::CastTrait cast_trait = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
                                                          AscendC::Reg::MaskMergeMode::ZEROING, roundMode};
-
-  AscendC::Reg::MaskReg ldMaskReg, stMaskReg, exMaskReg, dumpMaskReg;
-  uint32_t sreg = static_cast<uint32_t>(count);
-  AscendC::Reg::RegTensor<InT> srcVreg;
-  AscendC::Reg::RegTensor<OutT> dstVreg;
-  exMaskReg = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
-
-  for (uint32_t i = 0; i < repeatTimes; i++) {
-    if constexpr (sizeof(InT) < sizeof(OutT)) {
-      stMaskReg = AscendC::Reg::UpdateMask<OutT>(sreg);
-      exMaskReg = stMaskReg;
-      AscendC::Reg::MaskPack(ldMaskReg, stMaskReg);
-      if constexpr ((SupportType<OutT, int4x2_t>() && sizeof(InT) == 2)) {
-        AscendC::Reg::MaskPack(ldMaskReg, ldMaskReg);
-        AscendC::Reg::MaskUnPack(stMaskReg, ldMaskReg);
-        AscendC::Reg::MaskUnPack(exMaskReg, stMaskReg);
-        AscendC::Reg::MaskInterleave<uint16_t>(stMaskReg, dumpMaskReg, stMaskReg, stMaskReg);
-      }
-    } else if constexpr (sizeof(InT) > sizeof(OutT)) {
-      ldMaskReg = AscendC::Reg::UpdateMask<InT>(sreg);
-      exMaskReg = ldMaskReg;
-      AscendC::Reg::MaskPack(stMaskReg, ldMaskReg);
-      if constexpr ((SupportType<OutT, int4x2_t>() && sizeof(InT) == 2)) {
-        AscendC::Reg::MaskPack(stMaskReg, stMaskReg);
-      }
+  if constexpr (std::is_same_v<OutT, int4x2_t>) {
+    constexpr uint32_t stride = static_cast<uint32_t>(GetVecLen() / sizeof(int32_t));
+    const uint32_t repeats = static_cast<uint32_t>((count + stride - 1) / stride);
+    AscendC::Reg::MaskReg stMask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::H>();
+    AscendC::Reg::RegTensor<InT> srcVreg;
+    AscendC::Reg::RegTensor<OutT> dstVreg;
+    for (uint32_t i = 0; i < repeats; i++) {
+      const int64_t remain = count - static_cast<int64_t>(stride) * i;
+      uint32_t elems = static_cast<uint32_t>(remain < stride ? remain : stride);
+      AscendC::Reg::MaskReg preg = AscendC::Reg::UpdateMask<InT>(elems);
+      GenLoadInstr<InT, OutT>(srcVreg, srcUb + stride * i);
+      AscendC::Reg::Cast<OutT, InT, cast_trait>(dstVreg, srcVreg, preg);
+      AscendC::Reg::DataCopy<uint8_t, AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+          (__ubuf__ uint8_t *)(dstUb + stride * i / 2), (AscendC::Reg::RegTensor<uint8_t> &)dstVreg, stMask);
     }
-    if constexpr (std::is_same_v<InT, int4x2_t>) {
-      GenLoadInstr<InT, OutT>(srcVreg, srcUb + innerLoopStride * i / 2);
-    } else {
-      GenLoadInstr<InT, OutT>(srcVreg, srcUb + innerLoopStride * i);
-    }
-    AscendC::Reg::Cast<OutT, InT, cast_trait>(dstVreg, srcVreg, exMaskReg);
-    if constexpr (std::is_same_v<OutT, int4x2_t>) {
-      GenStoreInstr<InT, OutT>(dstUb + innerLoopStride * i / 2, dstVreg, stMaskReg);
-    } else {
-      GenStoreInstr<InT, OutT>(dstUb + innerLoopStride * i, dstVreg, stMaskReg);
+  } else {
+    constexpr uint32_t stride = static_cast<uint32_t>(GetVecLen() / sizeof(OutT));
+    const uint32_t repeats = static_cast<uint32_t>((count + stride - 1) / stride);
+    AscendC::Reg::RegTensor<InT> srcVreg;
+    AscendC::Reg::RegTensor<OutT> dstVreg;
+    for (uint32_t i = 0; i < repeats; i++) {
+      const int64_t remain = count - static_cast<int64_t>(stride) * i;
+      uint32_t elems = static_cast<uint32_t>(remain < stride ? remain : stride);
+      AscendC::Reg::MaskReg preg = AscendC::Reg::UpdateMask<OutT>(elems);
+      AscendC::Reg::DataCopy<uint8_t, AscendC::Reg::LoadDist::DIST_UNPACK4_B8>(
+          (AscendC::Reg::RegTensor<uint8_t> &)srcVreg, (__ubuf__ uint8_t *)(srcUb + stride * i / 2));
+      AscendC::Reg::Cast<OutT, InT, cast_trait>(dstVreg, srcVreg, preg);
+      GenStoreInstr<InT, OutT>(dstUb + stride * i, dstVreg, preg);
     }
   }
 }
@@ -201,6 +200,27 @@ __simd_callee__ inline void CastExtendB8(__ubuf__ OutT *dstUb, __ubuf__ InT *src
   static constexpr AscendC::Reg::CastTrait cast_trait_out = {
       AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
       GetCastRoundMode<half, OutT>()};
+  if constexpr (SupportType<OutT, int4x2_t>()) {
+    // uint8 -> int4x2_t：先转 half，再复用 half -> int4x2_t 的寄存器级序列（同 CastExtendB4）：单次最多处理
+    // GetVecLen()/sizeof(int32_t) 个元素，Store 使用编译期 H 模式掩码，尾块多写字节落在 32B 对齐 padding 内。
+    constexpr uint32_t stride = static_cast<uint32_t>(GetVecLen() / sizeof(int32_t));
+    const uint32_t repeats = static_cast<uint32_t>((count + stride - 1) / stride);
+    AscendC::Reg::MaskReg stMask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::H>();
+    AscendC::Reg::RegTensor<InT> srcVreg;
+    AscendC::Reg::RegTensor<half> tmpVreg;
+    AscendC::Reg::RegTensor<OutT> dstVreg;
+    for (uint32_t i = 0; i < repeats; i++) {
+      const int64_t remain = count - static_cast<int64_t>(stride) * i;
+      uint32_t elems = static_cast<uint32_t>(remain < stride ? remain : stride);
+      AscendC::Reg::MaskReg preg = AscendC::Reg::UpdateMask<half>(elems);
+      GenLoadInstr<InT, half>(srcVreg, srcUb + stride * i);
+      AscendC::Reg::Cast<half, InT, cast_trait_in>(tmpVreg, srcVreg, preg);
+      AscendC::Reg::Cast<OutT, half, cast_trait_out>(dstVreg, tmpVreg, preg);
+      AscendC::Reg::DataCopy<uint8_t, AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+          (__ubuf__ uint8_t *)(dstUb + stride * i / 2), (AscendC::Reg::RegTensor<uint8_t> &)dstVreg, stMask);
+    }
+    return;
+  }
 
   uint32_t sreg = static_cast<uint32_t>(count);
   AscendC::Reg::RegTensor<InT> srcVreg;
@@ -222,11 +242,8 @@ __simd_callee__ inline void CastExtendB8(__ubuf__ OutT *dstUb, __ubuf__ InT *src
                                                (AscendC::Reg::RegTensor<uint16_t> &)tmpVreg);
     }
     AscendC::Reg::Cast<OutT, half, cast_trait_out>(dstVreg, tmpVreg, exMaskReg);
-    if constexpr (SupportType<OutT, int4x2_t>()) {
-      GenStoreInstr<half, OutT>(dstUb + innerLoopStride * i / 2, dstVreg, stMaskReg);
-    } else {
-      GenStoreInstr<half, OutT>(dstUb + innerLoopStride * i, dstVreg, stMaskReg);
-    }
+    // int4x2_t 目标已在函数开头提前返回，此处 OutT 不再是打包类型
+    GenStoreInstr<half, OutT>(dstUb + innerLoopStride * i, dstVreg, stMaskReg);
   }
 }
 

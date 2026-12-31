@@ -779,6 +779,88 @@ TEST(CodegenKernel, TPipe_ScalarBlkTensorDedup) {
   EXPECT_FALSE(result.empty());
 }
 
+namespace {
+void ExpectInt4ScalarFillGenerated(const std::string &text, const std::string &init_buf, const std::string &tensor_decl,
+                                   const std::string &half_decl) {
+  EXPECT_NE(text.find(init_buf), std::string::npos);
+  EXPECT_NE(text.find(tensor_decl), std::string::npos);
+  EXPECT_NE(text.find(half_decl), std::string::npos);
+  EXPECT_NE(text.find("Duplicate(local_blk_tensor_of_scalar_0_half[0], static_cast<half>(0), "
+                      "static_cast<uint64_t>(64));\nAscendC::PipeBarrier<PIPE_V>();\n"
+                      "CastExtend(local_blk_tensor_of_scalar_0[0], local_blk_tensor_of_scalar_0_half[0], {64}, {1}, "
+                      "{1});"),
+            std::string::npos);
+  EXPECT_EQ(text.find("static_cast<int4x2_t>"), std::string::npos);
+}
+}  // namespace
+
+TEST(CodegenKernel, Int4ScalarBlkTensorMaterializedFromHalf) {
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  af::AscGraph graph("scalar_int4");
+  af::ascir_op::Scalar scalar0("scalar0", graph);
+  af::ascir_op::Scalar scalar1("scalar1", graph);
+  graph.AddNode(scalar0);
+  graph.AddNode(scalar1);
+  auto asc_tensor = graph.FindNode("scalar0")->outputs[0];
+  asc_tensor.attr.dtype = ge::DT_INT4;
+  asc_tensor.attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  asc_tensor.attr.mem.tensor_id = 0;
+  asc_tensor.attr.buf.id = 0;
+  std::string int4_dtype = "int4x2_t";
+  codegen::Tensor tensor(asc_tensor, int4_dtype);
+  ASSERT_EQ(tensor.Init(), 0);
+  tensor.const_value = "0";
+  // int4x2_t 不支持标量构造：寄存器常量以 half 承载
+  EXPECT_EQ(tensor.DefineScalarConst("0"), std::string("const half scalar_0 = 0;"));
+  auto float_attr = graph.FindNode("scalar1")->outputs[0];
+  float_attr.attr.dtype = ge::DT_FLOAT;
+  float_attr.attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  float_attr.attr.mem.tensor_id = 1;
+  float_attr.attr.buf.id = 1;
+  std::string float_dtype = "float";
+  codegen::Tensor float_tensor(float_attr, float_dtype);
+  EXPECT_EQ(float_tensor.DefineScalarConst("1.0"), std::string("const float scalar_1 = 1.0;"));
+
+  ASSERT_EQ(tpipe.AddTensor(tensor), af::SUCCESS);
+  tpipe.need_gen_blk_tensors.push_back(tensor.id);
+  std::string result;
+  ASSERT_EQ(tpipe.BlkTensorAllocAndInit(result), af::SUCCESS);
+  // tbuf = 32B int4 块 + 256B half 暂存（按整寄存器加载宽度分配）；64 个 half 经 CastExtend 铺满 32B 的 64 个 int4
+  ExpectInt4ScalarFillGenerated(result, "tpipe.InitBuffer(scalar_0_tbuf, 288);",
+                                "LocalTensor<int4x2_t> local_blk_tensor_of_scalar_0 = scalar_0_tbuf.Get<int4x2_t>();",
+                                "LocalTensor<half> local_blk_tensor_of_scalar_0_half = scalar_0_tbuf.Get<half>()[16];");
+}
+
+TEST(CodegenKernel, Int4ScalarBlkTensorTwoStageDefineAssign) {
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  af::AscGraph graph("scalar_int4_two_stage");
+  af::ascir_op::Scalar scalar0("scalar0", graph);
+  graph.AddNode(scalar0);
+  auto asc_tensor = graph.FindNode("scalar0")->outputs[0];
+  asc_tensor.attr.dtype = ge::DT_INT4;
+  asc_tensor.attr.mem.alloc_type = af::AllocType::kAllocTypeBuffer;
+  asc_tensor.attr.mem.tensor_id = 0;
+  asc_tensor.attr.buf.id = 0;
+  std::string int4_dtype = "int4x2_t";
+  codegen::Tensor tensor(asc_tensor, int4_dtype);
+  ASSERT_EQ(tensor.Init(), 0);
+  tensor.const_value = "0";
+  ASSERT_EQ(tpipe.AddTensor(tensor), af::SUCCESS);
+  tpipe.need_gen_blk_tensors.push_back(tensor.id);
+
+  // two-stage（CV/UBFuse）路径：Define 声明与 Assign 赋值分离，填充逻辑与 one-shot 路径一致
+  std::string define, assign;
+  ASSERT_EQ(tpipe.BlkTensorDefine(define), af::SUCCESS);
+  EXPECT_NE(define.find("LocalTensor<int4x2_t> local_blk_tensor_of_scalar_0;"), std::string::npos);
+  EXPECT_NE(define.find("LocalTensor<half> local_blk_tensor_of_scalar_0_half;"), std::string::npos);
+  ASSERT_EQ(tpipe.BlkTensorAssign(assign), af::SUCCESS);
+  ExpectInt4ScalarFillGenerated(assign, "tpipe.InitBuffer(scalar_0_tbuf, 288);",
+                                "local_blk_tensor_of_scalar_0 = scalar_0_tbuf.Get<int4x2_t>();",
+                                "local_blk_tensor_of_scalar_0_half = scalar_0_tbuf.Get<half>()[16];");
+}
+
 TEST(CodegenKernel, ReduceTensorForceNonUbScalar) {
   af::AscGraph graph("test");
   auto s0 = graph.CreateSizeVar("s0");

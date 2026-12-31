@@ -14,6 +14,7 @@
 #include "optimize/platform/common/pass_runner.h"
 #include "optimize/graph_pass/bool_select_cast_elimination_pass.h"
 #include "optimize/graph_pass/broadcast_backward_pass.h"
+#include "optimize/graph_pass/cse_pass.h"
 #include "optimize/graph_pass/redundant_broadcast_eliminate_pass.h"
 #include "optimize/graph_pass/broadcast_const_to_store.h"
 #include "optimize/graph_pass/scalar_to_1d_tensor.h"
@@ -56,6 +57,7 @@ class PassRunnerV2 final : public BasePassRunner {
     this->RegisterPass<FloorDivOperandDtypeConsistencyPass>();
     // 依赖 BroadcastBackwardPass 先插入透传 Broadcast，折叠后再由本 pass 触发拓扑排序。
     this->RegisterPass<FoldRandOffsetArangePass>();
+    this->RegisterPass<CsePass>();
   }
 };
 }  // namespace optimize

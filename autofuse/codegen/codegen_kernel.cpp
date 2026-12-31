@@ -69,6 +69,52 @@ std::string Int64DupScratchArg(ge::DataType dtype) {
   return NeedInt64DupScratch(dtype) ? std::string(", ") + kInt64DupScratchTensor : "";
 }
 
+// 标量常量块张量固定 32B，按“铺满整块”语义填充。int4x2_t 为打包类型，不支持从标量构造：
+// 先把常量以 half 广播到 tbuf 后半段的暂存区，再 CastExtend 成 int4 写入块内（64 个 int4 = 32B）。
+// 暂存区按向量寄存器宽度（256B）分配，使 CastExtend 内部的整寄存器加载不越出 tbuf。
+constexpr uint32_t kScalarBlkTensorBytes = 32U;
+constexpr uint32_t kInt4ScalarFillElems = kScalarBlkTensorBytes * 2U;
+constexpr uint32_t kInt4ScalarHalfStagingBytes = 256U;
+constexpr uint32_t kInt4ScalarHalfStagingOffset = kScalarBlkTensorBytes / sizeof(uint16_t);
+
+bool IsInt4ScalarBlkTensor(const Tensor &tensor) {
+  return tensor.dtype == ge::DT_INT4;
+}
+
+uint32_t ScalarBlkTensorTBufBytes(const Tensor &tensor) {
+  return IsInt4ScalarBlkTensor(tensor) ? kScalarBlkTensorBytes + kInt4ScalarHalfStagingBytes : kScalarBlkTensorBytes;
+}
+
+std::string ScalarBlkTensorHalfStagingName(const std::string &blk_tensor_name) {
+  return blk_tensor_name + "_half";
+}
+
+// half 暂存区绑定到 tbuf 后半段；two-stage 路径声明与赋值分离，one-shot 路径合并为一条定义。
+void EmitScalarBlkTensorHalfStaging(std::stringstream &ss, const std::string &tbuf_name,
+                                    const std::string &blk_tensor_name, bool with_decl) {
+  const std::string half_name = ScalarBlkTensorHalfStagingName(blk_tensor_name);
+  ss << (with_decl ? "LocalTensor<half> " : "") << half_name << " = " << tbuf_name << ".Get<half>()["
+     << kInt4ScalarHalfStagingOffset << "];" << std::endl;
+}
+
+// 块张量填充语句。声明与 tbuf 初始化由调用方负责，AllocAndInit 与 two-stage 的 Define/Assign 共用。
+void EmitScalarBlkTensorFill(std::stringstream &ss, const Tensor &tensor, const std::string &blk_tensor_name,
+                             const std::string &const_value) {
+  if (IsInt4ScalarBlkTensor(tensor)) {
+    const std::string half_name = ScalarBlkTensorHalfStagingName(blk_tensor_name);
+    ss << "Duplicate(" << half_name << "[0], static_cast<half>(" << const_value << "), static_cast<uint64_t>("
+       << kInt4ScalarFillElems << "));" << std::endl;
+    ss << "AscendC::PipeBarrier<PIPE_V>();" << std::endl;
+    ss << "CastExtend(" << blk_tensor_name << "[0], " << half_name << "[0], {" << kInt4ScalarFillElems
+       << "}, {1}, {1});" << std::endl;
+  } else {
+    ss << "Duplicate(" << blk_tensor_name << "[0], static_cast<" << tensor.type << ">(" << const_value
+       << "), static_cast<uint64_t>(32/"
+       << "sizeof(" << tensor.type << "))" << Int64DupScratchArg(tensor.dtype) << ");" << std::endl;
+  }
+  ss << "AscendC::PipeBarrier<PIPE_V>();" << std::endl;
+}
+
 // 检查当前内核是否真的会生成 64 位整数 Duplicate，避免无用地申请片上内存。
 bool NeedInt64DupScratchAlloc(const TPipe &tpipe) {
   for (const auto &id : tpipe.need_gen_blk_tensors) {
@@ -1125,6 +1171,13 @@ Status Tensor::Init() {
          static_cast<int32_t>(is_ub_scalar));
 
   return af::SUCCESS;
+}
+
+std::string Tensor::DefineScalarConst(const std::string &const_value) const {
+  if (dtype == ge::DT_INT4) {
+    return "const half " + name + " = " + const_value + ";";
+  }
+  return DefineConst(const_value.c_str());
 }
 
 Status Tensor::InitUbScalar(std::string &result) const {
@@ -2590,18 +2643,20 @@ Status TPipe::BlkTensorAllocAndInit(std::string &result) const {
     }
     // const_value 可能为空，此时需要由 const_value_expr 生成常量表达式，不能直接使用空串
     const auto const_value = this->ScalarBlkTensorConstValue(*tensor_ptr);
+    const bool is_int4 = IsInt4ScalarBlkTensor(*tensor_ptr);
+    const uint32_t tbuf_size = ScalarBlkTensorTBufBytes(*tensor_ptr);
     ss << "TBuf<TPosition::VECCALC> " << scalar_t_buf_name << ";" << std::endl;
     if (using_global_tpipe_) {
-      ss << "GetTPipePtr()->InitBuffer(" << scalar_t_buf_name << ", 32);" << std::endl;
+      ss << "GetTPipePtr()->InitBuffer(" << scalar_t_buf_name << ", " << tbuf_size << ");" << std::endl;
     } else {
-      ss << "tpipe.InitBuffer(" << scalar_t_buf_name << ", 32);" << std::endl;
+      ss << "tpipe.InitBuffer(" << scalar_t_buf_name << ", " << tbuf_size << ");" << std::endl;
     }
     ss << "LocalTensor<" << tensor_ptr->type << "> " << scalar_local_blk_tensor_name << " = " << scalar_t_buf_name
        << ".Get<" << tensor_ptr->type << ">();" << std::endl;
-    ss << "Duplicate(" << scalar_local_blk_tensor_name << "[0], static_cast<" << tensor_ptr->type << ">(" << const_value
-       << "), static_cast<uint64_t>(32/"
-       << "sizeof(" << tensor_ptr->type << "))" << Int64DupScratchArg(tensor_ptr->dtype) << ");" << std::endl;
-    ss << "AscendC::PipeBarrier<PIPE_V>();" << std::endl;
+    if (is_int4) {
+      EmitScalarBlkTensorHalfStaging(ss, scalar_t_buf_name, scalar_local_blk_tensor_name, true);
+    }
+    EmitScalarBlkTensorFill(ss, *tensor_ptr, scalar_local_blk_tensor_name, const_value);
   }
   result = ss.str();
   return af::SUCCESS;
@@ -3414,7 +3469,7 @@ Status Kernel::AppendConstTensorInit(std::stringstream &ss) const {
 
     string const_value = tensor->second.const_value.empty() ? tiler.Size(tensor->second.const_value_expr, true)
                                                             : tensor->second.const_value;
-    ss << tensor->second.DefineConst(const_value.c_str()) << std::endl;
+    ss << tensor->second.DefineScalarConst(const_value) << std::endl;
     GELOGD("Define ss value: %s", ss.str().c_str());
   }
   return af::SUCCESS;
@@ -6651,7 +6706,7 @@ Status Kernel::GlobalTensorDefine(std::string &result) const {
 
     string const_value = tensor->second.const_value.empty() ? tiler.Size(tensor->second.const_value_expr, true)
                                                             : tensor->second.const_value;
-    ss << "    " << tensor->second.DefineConst(const_value.c_str()) << std::endl;
+    ss << "    " << tensor->second.DefineScalarConst(const_value) << std::endl;
     GELOGD("Define ss value: %s", ss.str().c_str());
   }
 
@@ -6920,6 +6975,10 @@ Status TPipe::BlkTensorDefine(std::string &result) const {
       ss << "    TBuf<TPosition::VECCALC> " << scalar_t_buf_name << ";" << std::endl;
     }
     ss << "    LocalTensor<" << tensor_ptr->type << "> " << scalar_local_blk_tensor_name << ";" << std::endl;
+    if (IsInt4ScalarBlkTensor(*tensor_ptr)) {
+      ss << "    LocalTensor<half> " << ScalarBlkTensorHalfStagingName(scalar_local_blk_tensor_name) << ";"
+         << std::endl;
+    }
   }
   ss << std::endl;
   result = ss.str();
@@ -6944,18 +7003,14 @@ Status TPipe::BlkTensorAssign(std::string &result) const {
       ss << scalar_local_blk_tensor_name << " = local_blk_tensor_of_" << first_ptr->name << ";" << std::endl;
       continue;
     }
-    if (using_global_tpipe_) {
-      ss << "GetTPipePtr()->InitBuffer(" << scalar_t_buf_name << ", 32);" << std::endl;
-    } else {
-      ss << "tpipe.InitBuffer(" << scalar_t_buf_name << ", 32);" << std::endl;
-    }
+    ss << (using_global_tpipe_ ? "GetTPipePtr()->InitBuffer(" : "tpipe.InitBuffer(") << scalar_t_buf_name << ", "
+       << ScalarBlkTensorTBufBytes(*tensor_ptr) << ");" << std::endl;
     ss << scalar_local_blk_tensor_name << " = " << scalar_t_buf_name << ".Get<" << tensor_ptr->type << ">();"
        << std::endl;
-
-    ss << "Duplicate(" << scalar_local_blk_tensor_name << "[0], static_cast<" << tensor_ptr->type << ">("
-       << tensor_ptr->const_value << "), static_cast<uint64_t>(32/"
-       << "sizeof(" << tensor_ptr->type << "))" << Int64DupScratchArg(tensor_ptr->dtype) << ");" << std::endl;
-    ss << "AscendC::PipeBarrier<PIPE_V>();" << std::endl;
+    if (IsInt4ScalarBlkTensor(*tensor_ptr)) {
+      EmitScalarBlkTensorHalfStaging(ss, scalar_t_buf_name, scalar_local_blk_tensor_name, false);
+    }
+    EmitScalarBlkTensorFill(ss, *tensor_ptr, scalar_local_blk_tensor_name, tensor_ptr->const_value);
   }
   ss << std::endl;
   result = ss.str();

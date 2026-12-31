@@ -35,6 +35,7 @@
 #include "node_utils.h"
 #include "optimize/graph_pass/pass_runner_handler.h"
 #include "optimize/graph_pass/cast_reorder_pass.h"
+#include "optimize/graph_pass/split_combine_pass.h"
 #include "graph/symbolizer/symbolic_utils.h"
 #include "optimize/graph_completeness/dtype_consistency.h"
 #include "pre_process/pre_process.h"
@@ -1434,6 +1435,14 @@ Status Optimizer::MergeContinuousAxis(ascir::ImplGraph &impl_graph, ascir::CubeT
   return af::SUCCESS;
 }
 
+Status Optimizer::OptimizeAfterPass(af::AscGraph &graph) const {
+  // 对齐 GE AscBackendSchedulerAdapter::DoAfterPass：所有图优化 pass 跑完之后的「后端适配」。
+  // 1) 后端只认「一个 Load 挂一个多输出 Split」，前端 lowering 给出的多个单输出 Split 必须合并
+  GE_ASSERT_SUCCESS(optimize::SplitCombineForBackend(graph), "Split combine for backend failed.");
+  // 后续 GE DoAfterPass 的其它适配（CompleteIndexAttr 等）若迁移，在此追加
+  return af::SUCCESS;
+}
+
 Status Optimizer::OptimizeForHintGraph(af::AscGraph &hint_graph,
                                        std::vector<ascir::ScheduledResult> &scheduled_results) const {
   ScheduleUtils::NormalizeAxisIds(hint_graph);
@@ -1466,6 +1475,8 @@ Status Optimizer::OptimizeForHintGraph(af::AscGraph &hint_graph,
   GE_CHK_STATUS_RET(AscGraphInfoComplete::CompleteApiInfo(optimize_graph), "CompleteApiInfo failed");
   GE_ASSERT_GRAPH_SUCCESS(ScheduleUtils::TopologicalSorting(optimize_graph));
   utils::DumpGraph(optimize_graph, "AfterGraphPass");
+  GE_CHK_STATUS_RET(OptimizeAfterPass(optimize_graph), "Run after-pass adaptation failed");
+  utils::DumpGraph(optimize_graph, "AfterAfterPass");
   // cube拆分后再做合轴
   if (!ScheduleUtils::HasComputeType(optimize_graph, af::ComputeType::kComputeCube)) {
     // 前端显式 1D Arange -> Broadcast: 合轴前补齐退化前缀轴, 保持输入输出同轴数
