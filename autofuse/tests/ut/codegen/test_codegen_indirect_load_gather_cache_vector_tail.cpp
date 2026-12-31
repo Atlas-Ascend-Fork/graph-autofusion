@@ -349,6 +349,165 @@ std::string CodegenRopeKernel(const RopeOptions &options) {
   return result.kernel;
 }
 
+struct GroupedRopeOptions {
+  int64_t head_dim{64L};
+  int64_t repeat_dim{8L};
+  int64_t k_outer_stride_pad{0L};
+};
+
+// K-RoPE + GQA 5D 形态：[256, 4, g, 10, d]（a2=g 为公共外轴广播维，K 含 a1<->a3 转置）。
+struct GroupedRopeShape {
+  GroupedRopeShape(af::AscGraph &graph, const GroupedRopeOptions &options)
+      : b(af::Symbol(256L)),
+        h(af::Symbol(4L)),
+        g(af::Symbol(options.repeat_dim)),
+        j(af::Symbol(10L)),
+        d(af::Symbol(options.head_dim)),
+        rows(af::Symbol(2048L)),
+        k_outer_stride(j * h * d + af::Symbol(options.k_outer_stride_pad)),
+        a0(graph.CreateAxis("a0", b).id),
+        a1(graph.CreateAxis("a1", h).id),
+        a2(graph.CreateAxis("a2", g).id),
+        a3(graph.CreateAxis("a3", j).id),
+        a4(graph.CreateAxis("a4", d).id),
+        axes({a0, a1, a2, a3, a4}),
+        out({axes, {b, h, g, j, d}, {h * g * j * d, g * j * d, j * d, d, one}}),
+        k_src({{a0, a3, a2, a1, a4}, {b, j, one, h, d}, {k_outer_stride, h * d, zero, d, one}}),
+        k_trans({axes, {b, h, one, j, d}, {h * j * d, j * d, zero, d, one}}),
+        cat_src({axes, {b, h, one, j, d}, {h * j * d, j * d, zero, d, one}}),
+        idx_src({axes, {one, one, one, j, one}, {zero, zero, zero, one, zero}}),
+        idx_b1({axes, {b, one, one, j, one}, {j, zero, zero, one, zero}}),
+        idx_b2({axes, {b, h, one, j, one}, {h * j, j, zero, one, zero}}),
+        idx_b3({axes, {b, h, g, j, one}, {h * g * j, g * j, j, one, zero}}),
+        tbl_src({axes, {one, one, one, rows, d}, {zero, zero, zero, d, one}}),
+        tbl_b1({axes, {b, one, one, rows, d}, {rows * d, zero, zero, d, one}}),
+        tbl_b2({axes, {b, h, one, rows, d}, {h * rows * d, rows * d, zero, d, one}}),
+        tbl_b3({axes, {b, h, g, rows, d}, {h * g * rows * d, g * rows * d, rows * d, d, one}}),
+        w_src({axes, {one, one, one, j, d}, {zero, zero, zero, d, one}}),
+        w_b1({axes, {b, one, one, j, d}, {j * d, zero, zero, d, one}}),
+        w_b2({axes, {b, h, one, j, d}, {h * j * d, j * d, zero, d, one}}) {}
+
+  af::Expression b;
+  af::Expression h;
+  af::Expression g;
+  af::Expression j;
+  af::Expression d;
+  af::Expression rows;
+  af::Expression k_outer_stride;
+  af::Expression one = af::sym::kSymbolOne;
+  af::Expression zero = af::sym::kSymbolZero;
+  af::AxisId a0;
+  af::AxisId a1;
+  af::AxisId a2;
+  af::AxisId a3;
+  af::AxisId a4;
+  std::vector<af::AxisId> axes;
+  RopeViews out;
+  RopeViews k_src;
+  RopeViews k_trans;
+  RopeViews cat_src;
+  RopeViews idx_src;
+  RopeViews idx_b1;
+  RopeViews idx_b2;
+  RopeViews idx_b3;
+  RopeViews tbl_src;
+  RopeViews tbl_b1;
+  RopeViews tbl_b2;
+  RopeViews tbl_b3;
+  RopeViews w_src;
+  RopeViews w_b1;
+  RopeViews w_b2;
+};
+
+RopeOperands AddGroupedRopeOperands(RopeGraphBuilder &builder, const GroupedRopeShape &shape) {
+  const af::AscOpOutput load_k = builder.AddGmLoad("load_k", 2, ge::DT_FLOAT, shape.k_src);
+  auto &transpose = builder.Keep(std::make_shared<Transpose>("transpose_k"));
+  transpose.x = load_k;
+  SetView(transpose, ge::DT_FLOAT, shape.k_trans.axes, shape.k_trans.sizes, shape.k_trans.strides);
+  const af::AscOpOutput val_k = builder.AddBroadcasts("bcast_k", transpose.y, ge::DT_FLOAT, {shape.out});
+
+  const af::AscOpOutput load_idx = builder.AddGmLoad("load_index", 1, ge::DT_INT64, shape.idx_src);
+  const af::AscOpOutput idx = builder.AddBroadcasts("bcast_index", load_idx, ge::DT_INT64,
+                                                    {shape.idx_b1, shape.idx_b2, shape.idx_b3, shape.out});
+  const af::AscOpOutput load_tbl = builder.AddGmLoad("load_table", 0, ge::DT_FLOAT, shape.tbl_src);
+  const af::AscOpOutput tbl =
+      builder.AddBroadcasts("bcast_table", load_tbl, ge::DT_FLOAT, {shape.tbl_b1, shape.tbl_b2, shape.tbl_b3});
+  auto &il = builder.Keep(std::make_shared<IndirectLoad>("indirect_load"));
+  il.x1 = tbl;
+  il.x2 = idx;
+  il.ir_attr.SetAxis(3L);
+  SetView(il, ge::DT_FLOAT, shape.out.axes, shape.out.sizes, shape.out.strides);
+
+  const af::AscOpOutput load_cat = builder.AddGmLoad("load_cat", 3, ge::DT_FLOAT, shape.cat_src);
+  const af::AscOpOutput val_cat = builder.AddBroadcasts("bcast_cat", load_cat, ge::DT_FLOAT, {shape.out});
+  const af::AscOpOutput load_w = builder.AddGmLoad("load_weight", 4, ge::DT_FLOAT, shape.w_src);
+  const af::AscOpOutput w =
+      builder.AddBroadcasts("bcast_weight", load_w, ge::DT_FLOAT, {shape.w_b1, shape.w_b2, shape.out});
+  return RopeOperands{val_k, il.y, val_cat, w};
+}
+
+std::shared_ptr<af::AscGraph> BuildGroupedRopeGraph(const GroupedRopeOptions &options) {
+  auto graph = std::make_shared<af::AscGraph>("grouped_rope_vector_tail_ut_graph");
+  RopeGraphBuilder builder(*graph);
+  const GroupedRopeShape shape(*graph, options);
+  const auto compute_graph = af::AscGraphUtils::GetComputeGraph(*graph);
+  if (compute_graph != nullptr) {
+    const auto graph_attr = compute_graph->GetOrCreateAttrsGroup<af::AscGraphAttr>();
+    if (graph_attr != nullptr) {
+      graph_attr->sched.axis = shape.axes;
+    }
+  }
+  const RopeOperands ops = AddGroupedRopeOperands(builder, shape);
+  Mul mul0("mul0");
+  graph->AddNode(mul0);
+  mul0.x1 = ops.value_a;
+  mul0.x2 = ops.gathered;
+  SetView(mul0, ge::DT_FLOAT, shape.out.axes, shape.out.sizes, shape.out.strides);
+  Mul mul1("mul1");
+  graph->AddNode(mul1);
+  mul1.x1 = ops.value_b;
+  mul1.x2 = ops.weight;
+  SetView(mul1, ge::DT_FLOAT, shape.out.axes, shape.out.sizes, shape.out.strides);
+  Add add("add");
+  graph->AddNode(add);
+  add.x1 = mul0.y;
+  add.x2 = mul1.y;
+  SetView(add, ge::DT_FLOAT, shape.out.axes, shape.out.sizes, shape.out.strides);
+  Store store("store");
+  graph->AddNode(store);
+  store.x = add.y;
+  SetView(store, ge::DT_FLOAT, shape.out.axes, shape.out.sizes, shape.out.strides);
+  Output output("output");
+  graph->AddNode(output);
+  output.ir_attr.SetIndex(0);
+  output.x = store.y;
+  output.y.dtype = ge::DT_FLOAT;
+  return graph;
+}
+
+std::string CodegenGroupedRopeKernel(const GroupedRopeOptions &options) {
+  ge::PlatformContext::GetInstance().Reset();
+  ge::PlatformInfo platform_info;
+  platform_info.soc_ver = "3510";
+  platform_info.ub_size = 256 * 1024;
+  platform_info.aiv_num = 64;
+  ge::PlatformContext::GetInstance().SetPlatformInfo(platform_info);
+  AscBackendGraph backend("grouped_rope_vector_tail_ut_host",
+                          {ge::DT_FLOAT, ge::DT_INT64, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}, {ge::DT_FLOAT});
+  const auto graph = backend.Finalize(BuildGroupedRopeGraph(options));
+  EXPECT_NE(graph, nullptr);
+  if (graph == nullptr) {
+    return "";
+  }
+  optimize::Optimizer optimizer(optimize::OptimizerOptions{.graph_type = optimize::GraphType::kFusedAscBackend});
+  ascir::FusedScheduledResult scheduled_result;
+  EXPECT_EQ(optimizer.Optimize(graph, scheduled_result), af::SUCCESS);
+  codegen::Codegen codegen(codegen::CodegenOptions{});
+  codegen::CodegenResult result;
+  EXPECT_EQ(codegen.Generate({}, scheduled_result, result), af::SUCCESS);
+  return result.kernel;
+}
+
 }  // namespace
 
 // 取表值可缓存、输出链为逐点乘加：发射「填充 UB 缓存 + 按 tile 的向量乘加」，主线的逐元素
@@ -422,4 +581,59 @@ TEST(IndirectLoadCodegenGatherCacheVectorTailTest, KeepsScalarFormWhenChainHasCa
   EXPECT_EQ(kernel.find("IndirectLoadSimtFillGatherCache<"), std::string::npos);
   EXPECT_EQ(kernel.find("vt_tiles"), std::string::npos);
   EXPECT_NE(kernel.find("AscendC::IndirectLoadSimt<"), std::string::npos);
+}
+
+// K-RoPE + GQA repeat_kv 5D 形态（a2=8 公共外轴广播 + K 含 a1<->a3 转置）：
+// 向量尾链按 (a0, a1) 分组搬运（K 用 2D DataCopyParams 吸收转置、cat_1 连续搬运），算完后沿 a2 写 8 份。
+TEST(IndirectLoadCodegenGatherCacheVectorTailTest, EmitsGroupedVectorTailForBroadcastAndTransposedRopeChain) {
+  PlatformContextReset platform_reset;
+  const std::string kernel = CodegenGroupedRopeKernel(GroupedRopeOptions{});
+  ASSERT_FALSE(kernel.empty());
+  const auto fill = kernel.find("AscendC::IndirectLoadSimtFillGatherCache<");
+  const auto scalar = kernel.find("AscendC::IndirectLoadSimt<");
+  ASSERT_NE(fill, std::string::npos);
+  ASSERT_NE(scalar, std::string::npos);
+  EXPECT_LT(fill, scalar);
+  EXPECT_NE(kernel.find("vt_rows = 4U, vt_count = vt_span * vt_rows, vt_out_tile = 20480U;"), std::string::npos);
+  EXPECT_NE(kernel.find("const uint32_t vt_g0 = vt_base_group + vt_i * vt_rows;"), std::string::npos);
+  EXPECT_NE(kernel.find(".blockCount = 10U;"), std::string::npos);
+  EXPECT_NE(kernel.find(".blockLen = 8U;"), std::string::npos);
+  EXPECT_NE(kernel.find(".srcStride = 24U;"), std::string::npos);
+  EXPECT_NE(kernel.find("for (uint32_t vt_grp = 0U; vt_grp < vt_rows; ++vt_grp)"), std::string::npos);
+  EXPECT_EQ(kernel.find("uint32_t vt_g ="), std::string::npos);
+  EXPECT_NE(kernel.find("static_cast<uint64_t>((vt_cg / 4U)) * 2560ULL"), std::string::npos);
+  EXPECT_NE(kernel.find("[static_cast<uint64_t>(vt_g0) * vt_span], vt_count);"), std::string::npos);
+  EXPECT_NE(kernel.find("for (uint32_t vt_r = 0U; vt_r < 8U; ++vt_r)"), std::string::npos);
+}
+
+// 转置 Load 的最内连续段字节数未按 32B 对齐（d=60 -> 240B）：2D DataCopyParams 不可用，保持逐元素形态。
+TEST(IndirectLoadCodegenGatherCacheVectorTailTest, KeepsScalarFormWhenStridedLoadBlockNot32BAligned) {
+  PlatformContextReset platform_reset;
+  const std::string kernel = CodegenGroupedRopeKernel(GroupedRopeOptions{.head_dim = 60L});
+  ASSERT_FALSE(kernel.empty());
+  EXPECT_EQ(kernel.find("vt_out_tile"), std::string::npos);
+  EXPECT_EQ(kernel.find("IndirectLoadSimtFillGatherCache<"), std::string::npos);
+  EXPECT_NE(kernel.find("AscendC::IndirectLoadSimt<"), std::string::npos);
+}
+
+// 转置 Load 的外层组步长未按 32B 对齐（a0 步长 +4 元素 -> +16B）：GM 基址无法保证 32B 对齐，保持逐元素形态。
+TEST(IndirectLoadCodegenGatherCacheVectorTailTest, KeepsScalarFormWhenGroupStrideNot32BAligned) {
+  PlatformContextReset platform_reset;
+  const std::string kernel = CodegenGroupedRopeKernel(GroupedRopeOptions{.k_outer_stride_pad = 4L});
+  ASSERT_FALSE(kernel.empty());
+  EXPECT_EQ(kernel.find("vt_out_tile"), std::string::npos);
+  EXPECT_EQ(kernel.find("IndirectLoadSimtFillGatherCache<"), std::string::npos);
+  EXPECT_NE(kernel.find("AscendC::IndirectLoadSimt<"), std::string::npos);
+}
+
+// 公共外轴广播倍数超过 256 上限（a2=512）：不再展开重复写回循环（repeat_factor 保持 1），
+// 而是退回连续整块写回，由 2D 组寻址按 divisor=512 吸收广播维。
+TEST(IndirectLoadCodegenGatherCacheVectorTailTest, SkipsRepeatStoreLoopWhenRepeatFactorExceedsLimit) {
+  PlatformContextReset platform_reset;
+  const std::string kernel = CodegenGroupedRopeKernel(GroupedRopeOptions{.repeat_dim = 512L});
+  ASSERT_FALSE(kernel.empty());
+  EXPECT_NE(kernel.find("vt_out_tile = 2560U;"), std::string::npos);
+  EXPECT_EQ(kernel.find("vt_dst_g"), std::string::npos);
+  EXPECT_NE(kernel.find("((vt_cg / 512U) % 4U)"), std::string::npos);
+  EXPECT_NE(kernel.find("[vt_base], vt_o, vt_count);"), std::string::npos);
 }
