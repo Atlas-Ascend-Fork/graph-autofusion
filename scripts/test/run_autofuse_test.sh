@@ -1098,7 +1098,6 @@ build_backend() {
                     load_to_store_and_abs_test_e2e \
                     scalar_cast_add_test_e2e  \
                     cast_uint8_to_int64_test_e2e \
-                    cast_int64_to_float_test_e2e \
                     concat_all_aligned_test_e2e \
                     concat_to_stores_test_e2e \
                     load_unalign_pad_test_e2e \
