@@ -1638,7 +1638,7 @@ std::string codegen::Tiler::Size(const ascir::SizeExpr &size, bool using_int_til
     GELOGE(af::FAILED, "Tiler::Size Replace(sizes) failed, size=%s", const_expr_str.c_str());
     return "";
   }
-  auto replaced_str = replaced.Str(af::StrType::kStrCodegen);
+  auto replaced_str = replaced.Str();
   if (replaced_str == nullptr) {
     GELOGE(af::FAILED, "Tiler::Size Str() returned null after replace, size=%s", const_expr_str.c_str());
     return "";
@@ -1664,7 +1664,7 @@ std::string codegen::Tiler::ActualSize(const ascir::SizeExpr &size, bool using_i
     GELOGE(af::FAILED, "Tiler::ActualSize Replace(sizes) failed");
     return "";
   }
-  auto cstr = replaced.Str(af::StrType::kStrCodegen);
+  auto cstr = replaced.Str();
   if (cstr == nullptr) {
     GELOGE(af::FAILED, "Tiler::ActualSize Str() returned null after replace");
     return "";

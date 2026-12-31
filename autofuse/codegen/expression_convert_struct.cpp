@@ -44,8 +44,12 @@ std::string ExpressionItem::ToStr(const Tiler &tiler) const {
     case ExpressionConvertMethod::kNone:
       // 直接输出表达式字符串（空指针保护）
       {
-        auto str_ptr = expr.Str(af::StrType::kStrCodegen);
-        result = str_ptr ? str_ptr.get() : "";  // 空指针时返回空字符串作为默认值
+        auto str_ptr = expr.Str(af::StrType::kStrCpp);
+        if (str_ptr) {
+          result = str_ptr.get();
+        } else {
+          result = "";  // 空指针时返回空字符串作为默认值
+        }
       }
       break;
 

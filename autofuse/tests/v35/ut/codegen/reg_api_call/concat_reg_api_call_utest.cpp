@@ -671,9 +671,9 @@ TEST_F(ConcatRegApiCallUTest, Unaligned_B32_padded_concat_last_dim) {
           dst_stride +
           "),\n  .num_srcs_cols = "
           "{static_cast<uint32_t>((t->s2_1)/(1)), 16, },\n  .src_row_strides = "
-          "{static_cast<uint32_t>(((8 * CeilDiv(t->s2_1, 8)))/(1)), 16, "
-          "},\n  .src_second_last_dim_strides = {static_cast<uint32_t>((8 * CeilDiv(t->s2_1, 8))), 0, "
-          "},\n  .gather_mask_dim_sizes = {static_cast<uint32_t>(t->s2_1), 0, "
+          "{static_cast<uint32_t>(((8 * Ceiling((Rational(1 , 8) * t->s2_1))))/(1)), 16, "
+          "},\n  .src_second_last_dim_strides = {static_cast<uint32_t>(((8 * Ceiling((Rational(1 "
+          ", 8) * t->s2_1))))/(1)), 0, },\n  .gather_mask_dim_sizes = {static_cast<uint32_t>(t->s2_1), 0, "
           "},\n};\n__ubuf__ "
           "int32_t "
           "*concat_src_addrs[] { (__ubuf__ int32_t *)local_0.GetPhyAddr(), (__ubuf__ int32_t *)local_2.GetPhyAddr(), "

@@ -29,12 +29,22 @@ std::vector<std::string> splitString(const std::string &input, char delimiter) {
 
 class LoadWhereStoreTest : public testing::Test {};
 
-namespace {
-bool GenerateLoadWhereStoreCodegen(std::vector<af::AscGraph> &test_impl_graphs) {
+TEST_F(LoadWhereStoreTest, LoadWhereStoreCodegen) {
+  bool gen_success = true;
+  af::AscGraph test_graph("load_where_store");
   std::string tilig_stub = R"(
 #define REGISTER_TILING_DEFAULT(tiling)
 #define GET_TILING_DATA(t, tiling)  AutofuseTilingData t = *(AutofuseTilingData*)tiling;
 )";
+  LoadWhereStore_BeforeAutofuse(test_graph);
+  LoadWhereStore_AfterInferOutput(test_graph);
+
+  std::vector<af::AscGraph> test_impl_graphs = {af::AscGraph("load_where_store_general_0_nil_0_nil")};
+  test_impl_graphs[0].CopyFrom(test_graph);
+  LoadWhereStore_AfterGetApiInfo(test_impl_graphs[0]);
+  LoadWhereStore_AfterScheduler(test_impl_graphs[0]);
+  LoadWhereStore_AfterQueBufAlloc(test_impl_graphs[0]);
+
   std::vector<std::string> parts = splitString(KERNEL_SRC_LIST, ':');
   std::string kernel_src_file_name = parts[0];       // load_where_store_kernel.cpp
   std::string tiling_src_file_name = parts[1];       // load_where_store_tiling.cpp
@@ -62,27 +72,13 @@ bool GenerateLoadWhereStoreCodegen(std::vector<af::AscGraph> &test_impl_graphs) 
     EXPECT_NE(kernel.find("Where<false, false>(local_6[0], local_3[0], local_4[0], local_5[0], z1t_actual_size, "
                           "t->s2"),
               std::string::npos);
-    EXPECT_NE(kernel.find("(8 * CeilDiv(t->s2, 8))"), std::string::npos);
+    EXPECT_NE(kernel.find("((8 * Ceiling((Rational(1 , 8) * t->s2))))/(1)"), std::string::npos);
     kernel_file << tilig_stub << kernel;
     tiling_file << result.tiling;
     tiling_data_file << result.tiling_data;
   } catch (...) {
-    return false;
+    gen_success = false;
   }
-  return true;
-}
-}  // namespace
 
-TEST_F(LoadWhereStoreTest, LoadWhereStoreCodegen) {
-  af::AscGraph test_graph("load_where_store");
-  LoadWhereStore_BeforeAutofuse(test_graph);
-  LoadWhereStore_AfterInferOutput(test_graph);
-
-  std::vector<af::AscGraph> test_impl_graphs = {af::AscGraph("load_where_store_general_0_nil_0_nil")};
-  test_impl_graphs[0].CopyFrom(test_graph);
-  LoadWhereStore_AfterGetApiInfo(test_impl_graphs[0]);
-  LoadWhereStore_AfterScheduler(test_impl_graphs[0]);
-  LoadWhereStore_AfterQueBufAlloc(test_impl_graphs[0]);
-
-  EXPECT_EQ(GenerateLoadWhereStoreCodegen(test_impl_graphs), true);
+  EXPECT_EQ(gen_success, true);
 }

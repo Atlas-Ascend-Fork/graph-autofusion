@@ -1040,7 +1040,7 @@ TEST(CodegenKernel, LoadGatherApiCall_WhenLastAxisOutputIsPadded) {
   EXPECT_EQ(status, af::SUCCESS);
   EXPECT_EQ(result, std::string{"GatherExtend(local_2, global_0[0 * (s4)/(1)], global_1[(int64_t)z5z6T * "
                                 "(int64_t)z5z6t_size], (s4)/(1), (z0z1z2z3b_size * z5z6t_size), tmp_buf_0, "
-                                "z5z6t_size, (8 * CeilDiv(z5z6t_size, 8)));\n"});
+                                "z5z6t_size, ((8 * Ceiling((Rational(1 , 8) * z5z6t_size))))/(1));\n"});
 }
 
 // 与上一用例同布局，但 current_axis 保留 block_inner（真实 split 场景）：
@@ -1084,7 +1084,7 @@ TEST(CodegenKernel, LoadGatherApiCall_WhenLastAxisOutputIsPaddedWithBlockInnerAx
   EXPECT_EQ(status, af::SUCCESS);
   EXPECT_EQ(result, std::string{"GatherExtend(local_2, global_0[z0z1z2z3 * (s4)/(1)], global_1[(int64_t)z5z6T * "
                                 "(int64_t)z5z6t_size], (s4)/(1), (z0z1z2z3b_size * z5z6t_size), tmp_buf_0, "
-                                "z5z6t_size, (8 * CeilDiv(z5z6t_size, 8)));\n"});
+                                "z5z6t_size, ((8 * Ceiling((Rational(1 , 8) * z5z6t_size))))/(1));\n"});
 }
 
 // A3（910C，V1 向量路径）回归：输出为 3 轴向量化视图（行组 stride = 行步进×中间轴 size、

@@ -181,7 +181,7 @@ ExpressionImpl::~ExpressionImpl() {}
 
 std::string ExpressionImpl::Str(const StrType type) const {
   GE_ASSERT_TRUE(!sym_expr_.is_null());
-  if (type == StrType::kStrCpp || type == StrType::kStrCodegen) {
+  if (type == StrType::kStrCpp) {
     if (SymEngine::is_a<SymEngine::Rational>(*sym_expr_)) {
       const auto &x = SymEngine::down_cast<const SymEngine::Rational &>(*sym_expr_);
       auto dens = x.get_den();

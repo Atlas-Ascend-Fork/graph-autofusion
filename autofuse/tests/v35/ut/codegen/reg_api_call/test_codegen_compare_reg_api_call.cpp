@@ -23,127 +23,6 @@ using namespace codegen;
 using namespace af::ascir_op;
 using namespace testing;
 
-namespace {
-void InitCompareV2LoadAttrs(af::AscGraph &graph, const char *node_name, af::AxisId loop_axis,
-                            const std::vector<af::AxisId> &vectorized_axis, const std::vector<af::Expression> &strides,
-                            af::DataType dtype, int64_t tensor_id) {
-  auto load = graph.FindNode(node_name);
-  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
-  load->attr.api.type = af::ApiType::kAPITypeCompute;
-  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
-  load->attr.sched.loop_axis = loop_axis;
-  load->outputs[0].attr.vectorized_axis = vectorized_axis;
-  load->outputs[0].attr.vectorized_strides = strides;
-  load->outputs[0].attr.dtype = dtype;
-  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
-  load->outputs[0].attr.mem.tensor_id = tensor_id;
-  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
-  load->outputs[0].attr.que.id = 1;
-  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
-}
-
-void InitCompareV2GeAttrs(af::AscGraph &graph, af::AxisId loop_axis, const std::vector<af::AxisId> &vectorized_axis,
-                          const std::vector<af::Expression> &strides, af::DataType dtype, int64_t tensor_id) {
-  auto ge = graph.FindNode("ge");
-  ge->attr.api.compute_type = af::ComputeType::kComputeElewise;
-  ge->attr.api.type = af::ApiType::kAPITypeCompute;
-  ge->attr.api.unit = af::ComputeUnit::kUnitVector;
-  ge->attr.sched.loop_axis = loop_axis;
-  ge->outputs[0].attr.vectorized_axis = vectorized_axis;
-  ge->outputs[0].attr.vectorized_strides = strides;
-  ge->outputs[0].attr.dtype = dtype;
-  ge->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
-  ge->outputs[0].attr.mem.tensor_id = tensor_id;
-  ge->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
-  ge->outputs[0].attr.que.id = 2;
-  ge->outputs[0].attr.opt.merge_scope = af::kIdNone;
-}
-
-void BuildCompareV2ScalarGraph(af::AscGraph &graph, const af::Expression &s0, const af::Expression &s1,
-                               const af::Expression &s2, const af::Axis &z0, const af::Axis &z1, const af::Axis &z2) {
-  Data x_op1("x1", graph);
-  Scalar constant_op("constant");
-  constant_op.ir_attr.SetValue("1.0");
-  Load load_op1("load1");
-  af::ascir_op::Ge ge_op("ge");
-  graph.AddNode(load_op1);
-  graph.AddNode(constant_op);
-  graph.AddNode(ge_op);
-
-  load_op1.x = x_op1.y;
-  load_op1.attr.sched.axis = {z0.id, z1.id, z2.id};
-  *load_op1.y.axis = {z0.id, z1.id, z2.id};
-  *load_op1.y.repeats = {s0, s1, s2};
-  *load_op1.y.strides = {s1 * s2, s2, One};
-
-  ge_op.x1 = load_op1.y;
-  ge_op.x2 = constant_op.y;
-  *ge_op.y.axis = {z0.id, z1.id, z2.id};
-  *ge_op.y.repeats = {s0, s1, s2};
-  *ge_op.y.strides = {s1 * s2 + s1 * s2 + s1 * s2, s2 + s2, One};
-}
-
-void BuildCompareV2NormalGraph(af::AscGraph &graph, const af::Expression &s0, const af::Expression &s1,
-                               const af::Expression &s2, const af::Axis &z0, const af::Axis &z1, const af::Axis &z2) {
-  Data x_op1("x1", graph);
-  Data x_op2("x2", graph);
-  Load load_op1("load1");
-  Load load_op2("load2");
-  af::ascir_op::Ge ge_op("ge");
-  graph.AddNode(load_op1);
-  graph.AddNode(load_op2);
-  graph.AddNode(ge_op);
-
-  load_op1.x = x_op1.y;
-  load_op1.attr.sched.axis = {z0.id, z1.id, z2.id};
-  *load_op1.y.axis = {z0.id, z1.id, z2.id};
-  *load_op1.y.repeats = {s0, s1, s2};
-  *load_op1.y.strides = {s1 * s2, s2, One};
-
-  load_op2.x = x_op2.y;
-  load_op2.attr.sched.axis = {z0.id, z1.id, z2.id};
-  *load_op2.y.axis = {z0.id, z1.id, z2.id};
-  *load_op2.y.repeats = {s0, s1, s2};
-  *load_op2.y.strides = {s1 * s2, s2, One};
-
-  ge_op.x1 = load_op1.y;
-  ge_op.x2 = load_op2.y;
-  *ge_op.y.axis = {z0.id, z1.id, z2.id};
-  *ge_op.y.repeats = {s0, s1, s2};
-  *ge_op.y.strides = {s1 * s2 + s1 * s2 + s1 * s2, s2 + s2, One};
-}
-
-std::string RunCompareV2ApiCall(af::AscGraph &graph, af::AxisId loop_axis, const std::vector<const char *> &inputs,
-                                bool scalar_second_input) {
-  codegen::Tiler tiler;
-  codegen::TPipe tpipe("tpipe", tiler);
-  tpipe.AddTensor(graph.FindNode(inputs[0])->outputs[0]);
-  if (scalar_second_input) {
-    tpipe.AddTensor("1.0", graph.FindNode("constant")->outputs[0], "const_y");
-  } else {
-    tpipe.AddTensor(graph.FindNode(inputs[1])->outputs[0]);
-  }
-  tpipe.AddTensor(graph.FindNode("ge")->outputs[0]);
-  for (const auto &axis : graph.GetAllAxis()) {
-    tiler.AddAxis(*axis);
-  }
-  for (const auto &size_var : graph.GetAllSizeVar()) {
-    tiler.AddSizeVar(af::SizeVar(size_var->expr));
-  }
-  codegen::ApiTensor x1, x2;
-  x1.id = graph.FindNode(inputs[0])->outputs[0].attr.mem.tensor_id;
-  x2.id = scalar_second_input ? graph.FindNode("constant")->outputs[0].attr.mem.tensor_id
-                              : graph.FindNode(inputs[1])->outputs[0].attr.mem.tensor_id;
-  codegen::CompareV2ApiCall call("ge");
-  EXPECT_EQ(call.Init(graph.FindNode("ge")), 0);
-  call.inputs.push_back(&x1);
-  call.inputs.push_back(&x2);
-  std::string result;
-  EXPECT_EQ(call.Generate(tpipe, std::vector<af::AxisId>{loop_axis}, result), 0);
-  return result;
-}
-}  // namespace
-
 class CompareV2ApicallTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -496,30 +375,102 @@ TEST(CompareV2ApiCallTest, CompareV2ApiCall_Scalar_Normal) {
   auto z0 = graph.CreateAxis("z0", s0);
   auto z1 = graph.CreateAxis("z1", s1);
   auto z2 = graph.CreateAxis("z2", s2);
-  BuildCompareV2ScalarGraph(graph, s0, s1, s2, z0, z1, z2);
 
-  auto stride = af::sym::Align(z2.size, 8);
-  auto stride1 = af::sym::Align(z2.size, 32);
-  InitCompareV2LoadAttrs(graph, "load1", z0.id, {z0.id, z1.id, z2.id}, {stride * z1.size, stride, One}, af::DT_FLOAT16,
-                         0);
+  Data x_op1("x1", graph);
+  Scalar constant_op("constant");
+  constant_op.ir_attr.SetValue("1.0");
+  Load load_op1("load1");
+  af::ascir_op::Ge ge_op("ge");
+  graph.AddNode(load_op1);
+  graph.AddNode(constant_op);
+  graph.AddNode(ge_op);
+
+  load_op1.x = x_op1.y;
+  load_op1.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op1.y.axis = {z0.id, z1.id, z2.id};
+  *load_op1.y.repeats = {s0, s1, s2};
+  *load_op1.y.strides = {s1 * s2, s2, One};
+
+  ge_op.x1 = load_op1.y;
+  ge_op.x2 = constant_op.y;
+  *ge_op.y.axis = {z0.id, z1.id, z2.id};
+  *ge_op.y.repeats = {s0, s1, s2};
+  *ge_op.y.strides = {s1 * s2 + s1 * s2 + s1 * s2, s2 + s2, One};
+
+  auto load1 = graph.FindNode("load1");
+  auto size = af::GetSizeByDataType(af::DT_FLOAT);
+  auto stride = af::sym::Align(z2.size, 32 / size);
+  load1->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load1->attr.api.type = af::ApiType::kAPITypeCompute;
+  load1->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load1->attr.sched.loop_axis = z0.id;
+  load1->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  load1->outputs[0].attr.vectorized_strides = {stride * z1.size, stride, One};
+  load1->outputs[0].attr.dtype = af::DT_FLOAT16;
+  load1->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load1->outputs[0].attr.mem.tensor_id = 0;
+  load1->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load1->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load1->outputs[0].attr.que.id = 1;
+  load1->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
   auto constant_node = graph.FindNode("constant");
   constant_node->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeInvalid;
   constant_node->outputs[0].attr.mem.tensor_id = 1;
   constant_node->outputs[0].attr.mem.position = af::Position::kPositionInvalid;
   constant_node->outputs[0].attr.dtype = af::DT_FLOAT;
-  InitCompareV2GeAttrs(graph, z0.id, {z0.id, z1.id, z2.id}, {stride1 * z1.size + stride1 * z1.size, stride1, One},
-                       af::DT_UINT8, 2);
 
-  std::string result = RunCompareV2ApiCall(graph, z0.id, {"load1", "constant"}, true);
+  auto ge = graph.FindNode("ge");
+  auto size1 = af::GetSizeByDataType(af::DT_UINT8);
+  auto stride1 = af::sym::Align(z2.size, 32 / size1);
+  ge->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  ge->attr.api.type = af::ApiType::kAPITypeCompute;
+  ge->attr.api.unit = af::ComputeUnit::kUnitVector;
+  ge->attr.sched.loop_axis = z0.id;
+  ge->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  ge->outputs[0].attr.vectorized_strides = {stride1 * z1.size + stride1 * z1.size, stride1, One};
+  ge->outputs[0].attr.dtype = af::DT_UINT8;
+  ge->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  ge->outputs[0].attr.mem.tensor_id = 2;
+  ge->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  ge->outputs[0].attr.que.id = 2;
+  ge->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(load1->outputs[0]);
+  tpipe.AddTensor("1.0", constant_node->outputs[0], "const_y");
+  tpipe.AddTensor(ge->outputs[0]);
+
+  tiler.AddAxis(z0);
+  tiler.AddAxis(z1);
+  tiler.AddAxis(z2);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.AddSizeVar(af::SizeVar(s1));
+  tiler.AddSizeVar(af::SizeVar(s2));
+  std::vector<af::AxisId> current_axis;
+  current_axis.push_back(z0.id);
+
+  codegen::ApiTensor x1, x2;
+  x1.id = load1->outputs[0].attr.mem.tensor_id;
+  x2.id = constant_node->outputs[0].attr.mem.tensor_id;
+
+  codegen::CompareV2ApiCall call("ge");
+  EXPECT_EQ(call.Init(ge), 0);
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+
+  std::string result;
+  EXPECT_EQ(call.Generate(tpipe, current_axis, result), 0);
   std::cout << result << std::endl;
   EXPECT_EQ(result,
             std::string{"for(int outer_for_0 = 0; outer_for_0 < t->s0; outer_for_0++) {\nCompareExtend<float,2, "
-                        "CMPMODE::ge>(local_2[outer_for_0 * (64 * CeilDiv(t->s2, 32) * t->s1)], "
-                        "local_0[outer_for_0 * (8 * CeilDiv(t->s2, 8) * t->s1)], "
+                        "CMPMODE::ge>(local_2[outer_for_0 * ((64 * Ceiling((Rational(1 , 32) * t->s2)) * t->s1))/(1)], "
+                        "local_0[outer_for_0 * ((8 * Ceiling((Rational(1 , 8) * t->s2)) * t->s1))/(1)], "
                         "local_blk_tensor_of_scalar_1[0], {static_cast<uint16_t>(t->s1), "
-                        "static_cast<uint16_t>(t->s2)}, {static_cast<uint16_t>((32 * CeilDiv(t->s2, 32))), "
-                        "static_cast<uint16_t>(1)}, {static_cast<uint16_t>((8 * CeilDiv(t->s2, 8))), "
-                        "static_cast<uint16_t>(1)});\n\n}\n"});
+                        "static_cast<uint16_t>(t->s2)}, {static_cast<uint16_t>(((32 * Ceiling((Rational(1 , 32) * "
+                        "t->s2))))/(1)), static_cast<uint16_t>(1)}, {static_cast<uint16_t>(((8 * Ceiling((Rational(1 , "
+                        "8) * t->s2))))/(1)), static_cast<uint16_t>(1)});\n\n}\n"});
 }
 
 TEST(CompareV2ApiCallTest, CompareV2ApiCall_Normal) {
@@ -530,27 +481,118 @@ TEST(CompareV2ApiCallTest, CompareV2ApiCall_Normal) {
   auto z0 = graph.CreateAxis("z0", s0);
   auto z1 = graph.CreateAxis("z1", s1);
   auto z2 = graph.CreateAxis("z2", s2);
-  BuildCompareV2NormalGraph(graph, s0, s1, s2, z0, z1, z2);
 
-  auto stride = af::sym::Align(z2.size, 8);
-  auto stride1 = af::sym::Align(z2.size, 32);
-  InitCompareV2LoadAttrs(graph, "load1", z0.id, {z0.id, z1.id, z2.id}, {stride * z1.size, stride, One}, af::DT_FLOAT,
-                         0);
-  InitCompareV2LoadAttrs(graph, "load2", z0.id, {z0.id, z1.id, z2.id}, {stride * z1.size, stride, One}, af::DT_FLOAT,
-                         0);
-  InitCompareV2GeAttrs(graph, z0.id, {z0.id, z1.id, z2.id}, {stride1 * z1.size + stride1 * z1.size, stride1, One},
-                       af::DT_UINT8, 2);
+  Data x_op1("x1", graph);
+  Data x_op2("x2", graph);
+  Load load_op1("load1");
+  Load load_op2("load2");
+  af::ascir_op::Ge ge_op("ge");
+  graph.AddNode(load_op1);
+  graph.AddNode(load_op2);
+  graph.AddNode(ge_op);
 
-  std::string result = RunCompareV2ApiCall(graph, z0.id, {"load1", "load2"}, false);
+  load_op1.x = x_op1.y;
+  load_op1.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op1.y.axis = {z0.id, z1.id, z2.id};
+  *load_op1.y.repeats = {s0, s1, s2};
+  *load_op1.y.strides = {s1 * s2, s2, One};
+
+  load_op2.x = x_op2.y;
+  load_op2.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op2.y.axis = {z0.id, z1.id, z2.id};
+  *load_op2.y.repeats = {s0, s1, s2};
+  *load_op2.y.strides = {s1 * s2, s2, One};
+
+  ge_op.x1 = load_op1.y;
+  ge_op.x2 = load_op2.y;
+  *ge_op.y.axis = {z0.id, z1.id, z2.id};
+  *ge_op.y.repeats = {s0, s1, s2};
+  *ge_op.y.strides = {s1 * s2 + s1 * s2 + s1 * s2, s2 + s2, One};
+
+  auto load1 = graph.FindNode("load1");
+  auto size = af::GetSizeByDataType(af::DT_FLOAT);
+  auto stride = af::sym::Align(z2.size, 32 / size);
+  load1->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load1->attr.api.type = af::ApiType::kAPITypeCompute;
+  load1->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load1->attr.sched.loop_axis = z0.id;
+  load1->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  load1->outputs[0].attr.vectorized_strides = {stride * z1.size, stride, One};
+  load1->outputs[0].attr.dtype = af::DT_FLOAT;
+  load1->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load1->outputs[0].attr.mem.tensor_id = 0;
+  load1->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load1->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load1->outputs[0].attr.que.id = 1;
+  load1->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  auto load2 = graph.FindNode("load2");
+  load2->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load2->attr.api.type = af::ApiType::kAPITypeCompute;
+  load2->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load2->attr.sched.loop_axis = z0.id;
+  load2->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  load2->outputs[0].attr.vectorized_strides = {stride * z1.size, stride, One};
+  load2->outputs[0].attr.dtype = af::DT_FLOAT;
+  load2->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load2->outputs[0].attr.mem.tensor_id = 0;
+  load2->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load2->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load2->outputs[0].attr.que.id = 1;
+  load2->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  auto ge = graph.FindNode("ge");
+  auto size1 = af::GetSizeByDataType(af::DT_UINT8);
+  auto stride1 = af::sym::Align(z2.size, 32 / size1);
+  ge->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  ge->attr.api.type = af::ApiType::kAPITypeCompute;
+  ge->attr.api.unit = af::ComputeUnit::kUnitVector;
+  ge->attr.sched.loop_axis = z0.id;
+  ge->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  ge->outputs[0].attr.vectorized_strides = {stride1 * z1.size + stride1 * z1.size, stride1, One};
+  ge->outputs[0].attr.dtype = af::DT_UINT8;
+  ge->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  ge->outputs[0].attr.mem.tensor_id = 2;
+  ge->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  ge->outputs[0].attr.que.id = 2;
+  ge->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(load1->outputs[0]);
+  tpipe.AddTensor(load2->outputs[0]);
+  tpipe.AddTensor(ge->outputs[0]);
+
+  tiler.AddAxis(z0);
+  tiler.AddAxis(z1);
+  tiler.AddAxis(z2);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.AddSizeVar(af::SizeVar(s1));
+  tiler.AddSizeVar(af::SizeVar(s2));
+  std::vector<af::AxisId> current_axis;
+  current_axis.push_back(z0.id);
+
+  codegen::ApiTensor x1, x2;
+  x1.id = load1->outputs[0].attr.mem.tensor_id;
+  x2.id = load2->outputs[0].attr.mem.tensor_id;
+
+  codegen::CompareV2ApiCall call("ge");
+  EXPECT_EQ(call.Init(ge), 0);
+  call.inputs.push_back(&x1);
+  call.inputs.push_back(&x2);
+
+  std::string result;
+  EXPECT_EQ(call.Generate(tpipe, current_axis, result), 0);
   std::cout << result << std::endl;
-  EXPECT_EQ(result,
-            std::string{"for(int outer_for_0 = 0; outer_for_0 < t->s0; outer_for_0++) {\nCompareExtend<float, 2, "
-                        "CMPMODE::ge>(local_2[outer_for_0 * (64 * CeilDiv(t->s2, 32) * t->s1)], "
-                        "local_0[outer_for_0 * (8 * CeilDiv(t->s2, 8) * t->s1)], local_0[outer_for_0 "
-                        "* (8 * CeilDiv(t->s2, 8) * t->s1)], {static_cast<uint16_t>(t->s1), "
-                        "static_cast<uint16_t>(t->s2)}, {static_cast<uint16_t>((32 * CeilDiv(t->s2, 32))), "
-                        "static_cast<uint16_t>(1)}, {static_cast<uint16_t>((8 * CeilDiv(t->s2, 8))), "
-                        "static_cast<uint16_t>(1)});\n\n}\n"});
+  EXPECT_EQ(
+      result,
+      std::string{"for(int outer_for_0 = 0; outer_for_0 < t->s0; outer_for_0++) {\nCompareExtend<float, 2, "
+                  "CMPMODE::ge>(local_2[outer_for_0 * ((64 * Ceiling((Rational(1 , 32) * t->s2)) * t->s1))/(1)], "
+                  "local_0[outer_for_0 * ((8 * Ceiling((Rational(1 , 8) * t->s2)) * t->s1))/(1)], local_0[outer_for_0 "
+                  "* ((8 * Ceiling((Rational(1 , 8) * t->s2)) * t->s1))/(1)], {static_cast<uint16_t>(t->s1), "
+                  "static_cast<uint16_t>(t->s2)}, {static_cast<uint16_t>(((32 * Ceiling((Rational(1 , 32) * "
+                  "t->s2))))/(1)), static_cast<uint16_t>(1)}, {static_cast<uint16_t>(((8 * Ceiling((Rational(1 , 8) * "
+                  "t->s2))))/(1)), static_cast<uint16_t>(1)});\n\n}\n"});
 }
 
 namespace {

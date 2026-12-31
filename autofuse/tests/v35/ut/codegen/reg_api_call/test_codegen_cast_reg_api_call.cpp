@@ -128,81 +128,6 @@ void ExpectToIntCvStageUsesDtypeAwareStrides(const std::string &api_name, const 
                 "{ConvertToUint32(((curAivN + 8 - 1) / 8 * 8)), ConvertToUint32(1)}, "
                 "{ConvertToUint32(((curAivN + 16 - 1) / 16 * 16)), ConvertToUint32(1)});\n");
 }
-void BuildCastV2Graph3D(af::AscGraph &graph, const af::Expression &s0, const af::Expression &s1,
-                        const af::Expression &s2, const af::Axis &z0, const af::Axis &z1, const af::Axis &z2,
-                        const af::Expression &cast_stride0, const af::Expression &cast_stride1) {
-  Data x_op("x", graph);
-  Load load_op("load");
-  af::ascir_op::Cast cast_op("cast");
-  graph.AddNode(load_op);
-  graph.AddNode(cast_op);
-
-  load_op.x = x_op.y;
-  load_op.attr.sched.axis = {z0.id, z1.id, z2.id};
-  *load_op.y.axis = {z0.id, z1.id, z2.id};
-  *load_op.y.repeats = {s0, s1, s2};
-  *load_op.y.strides = {s1 * s2, s2, One};
-  cast_op.x = load_op.y;
-  *cast_op.y.axis = {z0.id, z1.id, z2.id};
-  *cast_op.y.repeats = {s0, s1, s2};
-  *cast_op.y.strides = {cast_stride0, cast_stride1, One};
-}
-
-void InitCastV2NodeAttrs(af::AscGraph &graph, af::AxisId loop_axis, const std::vector<af::AxisId> &vectorized_axis,
-                         const std::vector<af::Expression> &load_strides,
-                         const std::vector<af::Expression> &cast_strides, af::DataType load_dtype,
-                         af::DataType cast_dtype) {
-  auto load = graph.FindNode("load");
-  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
-  load->attr.api.type = af::ApiType::kAPITypeCompute;
-  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
-  load->attr.sched.loop_axis = loop_axis;
-  load->outputs[0].attr.vectorized_axis = vectorized_axis;
-  load->outputs[0].attr.vectorized_strides = load_strides;
-  load->outputs[0].attr.dtype = load_dtype;
-  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
-  load->outputs[0].attr.mem.tensor_id = 0;
-  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
-  load->outputs[0].attr.que.id = 1;
-  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
-
-  auto cast = graph.FindNode("cast");
-  cast->attr.api.compute_type = af::ComputeType::kComputeElewise;
-  cast->attr.api.type = af::ApiType::kAPITypeCompute;
-  cast->attr.api.unit = af::ComputeUnit::kUnitVector;
-  cast->attr.sched.loop_axis = loop_axis;
-  cast->outputs[0].attr.vectorized_axis = vectorized_axis;
-  cast->outputs[0].attr.vectorized_strides = cast_strides;
-  cast->outputs[0].attr.dtype = cast_dtype;
-  cast->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
-  cast->outputs[0].attr.mem.tensor_id = 1;
-  cast->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
-  cast->outputs[0].attr.que.id = 2;
-  cast->outputs[0].attr.opt.merge_scope = af::kIdNone;
-}
-
-std::string RunCastV2ApiCall(af::AscGraph &graph, af::AxisId loop_axis, const std::string &api_name) {
-  auto load = graph.FindNode("load");
-  auto cast = graph.FindNode("cast");
-  codegen::Tiler tiler;
-  codegen::TPipe tpipe("tpipe", tiler);
-  tpipe.AddTensor(load->outputs[0]);
-  tpipe.AddTensor(cast->outputs[0]);
-  for (const auto &axis : graph.GetAllAxis()) {
-    tiler.AddAxis(*axis);
-  }
-  for (const auto &size_var : graph.GetAllSizeVar()) {
-    tiler.AddSizeVar(af::SizeVar(size_var->expr));
-  }
-  codegen::ApiTensor x1;
-  x1.id = load->outputs[0].attr.mem.tensor_id;
-  codegen::CastV2ApiCall call(api_name);
-  EXPECT_EQ(call.Init(cast), 0);
-  call.inputs.push_back(&x1);
-  std::string result;
-  call.Generate(tpipe, std::vector<af::AxisId>{loop_axis}, result);
-  return result;
-}
 }  // namespace
 
 TEST(ToIntApiCallTest, RoundToIntCvStageUsesDtypeAwareStrides) {
@@ -327,18 +252,65 @@ TEST(CastV2ApiCallTest, CastV2ApiCallTwoDimension) {
   auto z1 = graph.CreateAxis("z1", s1);
   BuildCastCvUbFuseGraph(graph, s0, s1, z0, z1, s1 + s1);
 
+  auto load = graph.FindNode("load");
   auto size = af::GetSizeByDataType(af::DT_FLOAT16);
   auto stride = af::sym::Align(z1.size, 32 / size);
+  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load->attr.api.type = af::ApiType::kAPITypeCompute;
+  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load->attr.sched.loop_axis = z0.id;
+  load->outputs[0].attr.vectorized_axis = {z0.id, z1.id};
+  load->outputs[0].attr.vectorized_strides = {stride, One};
+  load->outputs[0].attr.dtype = af::DT_FLOAT16;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.tensor_id = 0;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load->outputs[0].attr.que.id = 1;
+  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  auto cast = graph.FindNode("cast");
   auto size1 = af::GetSizeByDataType(af::DT_FLOAT);
   auto stride1 = af::sym::Align(z1.size, 32 / size1);
-  InitCastV2NodeAttrs(graph, z0.id, {z0.id, z1.id}, {stride, One}, {stride1, One}, af::DT_FLOAT16, af::DT_FLOAT);
+  cast->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  cast->attr.api.type = af::ApiType::kAPITypeCompute;
+  cast->attr.api.unit = af::ComputeUnit::kUnitVector;
+  cast->attr.sched.loop_axis = z0.id;
+  cast->outputs[0].attr.vectorized_axis = {z0.id, z1.id};
+  cast->outputs[0].attr.vectorized_strides = {stride1, One};
+  cast->outputs[0].attr.dtype = af::DT_FLOAT;
+  cast->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  cast->outputs[0].attr.mem.tensor_id = 1;
+  cast->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  cast->outputs[0].attr.que.id = 2;
+  cast->outputs[0].attr.opt.merge_scope = af::kIdNone;
 
-  std::string result = RunCastV2ApiCall(graph, z0.id, "CastExtend");
-  EXPECT_EQ(result, std::string{"CastExtend(local_1[0], local_0[0], {ConvertToUint32(t->s0), ConvertToUint32(t->s1)}, "
-                                "{ConvertToUint32((8 * CeilDiv(t->s1, 8))), ConvertToUint32(1)}, "
-                                "{ConvertToUint32((16 * CeilDiv(t->s1, 16))), ConvertToUint32(1)});\n"});
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(load->outputs[0]);
+  tpipe.AddTensor(cast->outputs[0]);
 
-  const auto params = ascir_param::GetAscirNodeParams(graph.FindNode("cast"));
+  tiler.AddAxis(z0);
+  tiler.AddAxis(z1);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.AddSizeVar(af::SizeVar(s1));
+  std::vector<af::AxisId> current_axis;
+  current_axis.push_back(z0.id);
+
+  codegen::ApiTensor x1;
+  x1.id = load->outputs[0].attr.mem.tensor_id;
+  codegen::CastV2ApiCall call("CastExtend");
+  EXPECT_EQ(call.Init(cast), 0);
+  call.inputs.push_back(&x1);
+
+  std::string result;
+  call.Generate(tpipe, current_axis, result);
+  EXPECT_EQ(result,
+            std::string{"CastExtend(local_1[0], local_0[0], {ConvertToUint32(t->s0), ConvertToUint32(t->s1)}, "
+                        "{ConvertToUint32(((8 * Ceiling((Rational(1 , 8) * t->s1))))/(1)), ConvertToUint32(1)}, "
+                        "{ConvertToUint32(((16 * Ceiling((Rational(1 , 16) * t->s1))))/(1)), ConvertToUint32(1)});\n"});
+
+  const auto params = ascir_param::GetAscirNodeParams(cast);
   ASSERT_NE(params, nullptr);
   const auto *cast_params = std::get_if<ascir_param::CastNodeParams>(&params->specific_params);
   ASSERT_NE(cast_params, nullptr);
@@ -456,25 +428,87 @@ TEST(CastV2ApiCallTest, CastV2ApiCallThreeDimension) {
   auto z0 = graph.CreateAxis("z0", s0);
   auto z1 = graph.CreateAxis("z1", s1);
   auto z2 = graph.CreateAxis("z2", s2);
-  BuildCastV2Graph3D(graph, s0, s1, s2, z0, z1, z2, s1 * s2 + s1 * s2 + s1 * s2, s2 + s2);
 
+  Data x_op("x", graph);
+  Load load_op("load");
+  af::ascir_op::Cast cast_op("cast");
+  graph.AddNode(load_op);
+  graph.AddNode(cast_op);
+
+  load_op.x = x_op.y;
+  load_op.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.repeats = {s0, s1, s2};
+  *load_op.y.strides = {s1 * s2, s2, One};
+  cast_op.x = load_op.y;
+  *cast_op.y.axis = {z0.id, z1.id, z2.id};
+  *cast_op.y.repeats = {s0, s1, s2};
+  *cast_op.y.strides = {s1 * s2 + s1 * s2 + s1 * s2, s2 + s2, One};
+
+  auto load = graph.FindNode("load");
   auto size = af::GetSizeByDataType(af::DT_FLOAT16);
   auto stride = af::sym::Align(z2.size, 32 / size);
+  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load->attr.api.type = af::ApiType::kAPITypeCompute;
+  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load->attr.sched.loop_axis = z0.id;
+  load->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  load->outputs[0].attr.vectorized_strides = {stride * z1.size, stride, One};
+  load->outputs[0].attr.dtype = af::DT_FLOAT16;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.tensor_id = 0;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load->outputs[0].attr.que.id = 1;
+  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  auto cast = graph.FindNode("cast");
   auto size1 = af::GetSizeByDataType(af::DT_FLOAT);
   auto stride1 = af::sym::Align(z2.size, 32 / size1);
-  InitCastV2NodeAttrs(graph, z0.id, {z0.id, z1.id, z2.id}, {stride * z1.size, stride, One},
-                      {stride1 * z1.size + stride1 * z1.size, stride1, One}, af::DT_FLOAT16, af::DT_FLOAT);
+  cast->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  cast->attr.api.type = af::ApiType::kAPITypeCompute;
+  cast->attr.api.unit = af::ComputeUnit::kUnitVector;
+  cast->attr.sched.loop_axis = z0.id;
+  cast->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  cast->outputs[0].attr.vectorized_strides = {stride1 * z1.size + stride1 * z1.size, stride1, One};
+  cast->outputs[0].attr.dtype = af::DT_FLOAT;
+  cast->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  cast->outputs[0].attr.mem.tensor_id = 1;
+  cast->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  cast->outputs[0].attr.que.id = 2;
+  cast->outputs[0].attr.opt.merge_scope = af::kIdNone;
 
-  std::string result = RunCastV2ApiCall(graph, z0.id, "CastExtend");
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(load->outputs[0]);
+  tpipe.AddTensor(cast->outputs[0]);
+
+  tiler.AddAxis(z0);
+  tiler.AddAxis(z1);
+  tiler.AddAxis(z2);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.AddSizeVar(af::SizeVar(s1));
+  tiler.AddSizeVar(af::SizeVar(s2));
+  std::vector<af::AxisId> current_axis;
+  current_axis.push_back(z0.id);
+
+  codegen::ApiTensor x1;
+  x1.id = load->outputs[0].attr.mem.tensor_id;
+  codegen::CastV2ApiCall call("CastExtend");
+  EXPECT_EQ(call.Init(cast), 0);
+  call.inputs.push_back(&x1);
+
+  std::string result;
+  call.Generate(tpipe, current_axis, result);
   EXPECT_EQ(result,
             std::string{
-                "for(int outer_for_0 = 0; outer_for_0 < t->s0; outer_for_0++) {\nCastExtend(local_1[outer_for_0 * (16 "
-                "* CeilDiv(t->s2, 8) * t->s1)], local_0[outer_for_0 * (16 * CeilDiv(t->s2, 16) * t->s1)], "
-                "{ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, "
-                "{ConvertToUint32((8 * CeilDiv(t->s2, 8))), ConvertToUint32(1)}, "
-                "{ConvertToUint32((16 * CeilDiv(t->s2, 16))), ConvertToUint32(1)});\n\n}\n"});
+                "for(int outer_for_0 = 0; outer_for_0 < t->s0; outer_for_0++) {\nCastExtend(local_1[outer_for_0 * ((16 "
+                "* Ceiling((Rational(1 , 8) * t->s2)) * t->s1))/(1)], local_0[outer_for_0 * ((16 * Ceiling((Rational(1 "
+                ", 16) * t->s2)) * t->s1))/(1)], {ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, "
+                "{ConvertToUint32(((8 * Ceiling((Rational(1 , 8) * t->s2))))/(1)), ConvertToUint32(1)}, "
+                "{ConvertToUint32(((16 * Ceiling((Rational(1 , 16) * t->s2))))/(1)), ConvertToUint32(1)});\n\n}\n"});
 
-  const auto params = ascir_param::GetAscirNodeParams(graph.FindNode("cast"));
+  const auto params = ascir_param::GetAscirNodeParams(cast);
   ASSERT_NE(params, nullptr);
   const auto *cast_params = std::get_if<ascir_param::CastNodeParams>(&params->specific_params);
   ASSERT_NE(cast_params, nullptr);
@@ -492,16 +526,81 @@ TEST(CastV2ApiCallTest, CastV2ApiCall_Offset) {
   auto z0 = graph.CreateAxis("z0", s0);
   auto z1 = graph.CreateAxis("z1", s1);
   auto z2 = graph.CreateAxis("z2", s2);
-  BuildCastV2Graph3D(graph, s0, s1, s2, z0, z1, z2, s1 * s2, s2);
+
+  Data x_op("x", graph);
+  Load load_op("load");
+  af::ascir_op::Cast cast_op("cast");
+  graph.AddNode(load_op);
+  graph.AddNode(cast_op);
+
+  load_op.x = x_op.y;
+  load_op.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.repeats = {s0, s1, s2};
+  *load_op.y.strides = {s1 * s2, s2, One};
+  cast_op.x = load_op.y;
+  *cast_op.y.axis = {z0.id, z1.id, z2.id};
+  *cast_op.y.repeats = {s0, s1, s2};
+  *cast_op.y.strides = {s1 * s2, s2, One};
+
+  auto load = graph.FindNode("load");
+  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load->attr.api.type = af::ApiType::kAPITypeCompute;
+  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load->attr.sched.loop_axis = z0.id;
 
   auto size = af::GetSizeByDataType(af::DT_FLOAT16);
   auto stride = af::sym::Align(z2.size, 32 / size);
-  InitCastV2NodeAttrs(graph, z0.id, {z1.id, z2.id}, {stride, One}, {stride, One}, af::DT_FLOAT, af::DT_INT16);
+  load->outputs[0].attr.vectorized_axis = {z1.id, z2.id};
+  load->outputs[0].attr.vectorized_strides = {stride, One};
+  load->outputs[0].attr.dtype = af::DT_FLOAT;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.tensor_id = 0;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load->outputs[0].attr.que.id = 1;
+  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
 
-  std::string result = RunCastV2ApiCall(graph, z0.id, "CastExtend");
-  EXPECT_EQ(result, std::string{"CastExtend(local_1[0], local_0[0], {ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, "
-                                "{ConvertToUint32((16 * CeilDiv(t->s2, 16))), ConvertToUint32(1)}, "
-                                "{ConvertToUint32((16 * CeilDiv(t->s2, 16))), ConvertToUint32(1)});\n"});
+  auto cast = graph.FindNode("cast");
+  cast->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  cast->attr.api.type = af::ApiType::kAPITypeCompute;
+  cast->attr.api.unit = af::ComputeUnit::kUnitVector;
+  cast->attr.sched.loop_axis = z0.id;
+  cast->outputs[0].attr.vectorized_axis = {z1.id, z2.id};
+  cast->outputs[0].attr.vectorized_strides = {stride, One};
+  cast->outputs[0].attr.dtype = af::DT_INT16;
+  cast->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  cast->outputs[0].attr.mem.tensor_id = 1;
+  cast->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  cast->outputs[0].attr.que.id = 2;
+  cast->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(load->outputs[0]);
+  tpipe.AddTensor(cast->outputs[0]);
+
+  tiler.AddAxis(z0);
+  tiler.AddAxis(z1);
+  tiler.AddAxis(z2);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.AddSizeVar(af::SizeVar(s1));
+  tiler.AddSizeVar(af::SizeVar(s2));
+  std::vector<af::AxisId> current_axis;
+  current_axis.push_back(z0.id);
+
+  codegen::ApiTensor x1;
+  x1.id = load->outputs[0].attr.mem.tensor_id;
+  codegen::CastV2ApiCall call("CastExtend");
+  EXPECT_EQ(call.Init(cast), 0);
+  call.inputs.push_back(&x1);
+
+  std::string result;
+  call.Generate(tpipe, current_axis, result);
+  EXPECT_EQ(result,
+            std::string{"CastExtend(local_1[0], local_0[0], {ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, "
+                        "{ConvertToUint32(((16 * Ceiling((Rational(1 , 16) * t->s2))))/(1)), ConvertToUint32(1)}, "
+                        "{ConvertToUint32(((16 * Ceiling((Rational(1 , 16) * t->s2))))/(1)), ConvertToUint32(1)});\n"});
 }
 
 TEST(CastV2ApiCallTest, CastV2ApiCallThreeDimensionNotSupportNormal) {
@@ -513,53 +612,114 @@ TEST(CastV2ApiCallTest, CastV2ApiCallThreeDimensionNotSupportNormal) {
   auto z0 = graph.CreateAxis("z0", s0);
   auto z1 = graph.CreateAxis("z1", s1);
   auto z2 = graph.CreateAxis("z2", s2);
-  BuildCastV2Graph3D(graph, s0, s1, s2, z0, z1, z2, s1 * s2 + s1 * s2 + s1 * s2, s2 + s2);
 
+  Data x_op("x", graph);
+  Load load_op("load");
+  af::ascir_op::Cast cast_op("cast");
+  graph.AddNode(load_op);
+  graph.AddNode(cast_op);
+
+  load_op.x = x_op.y;
+  load_op.attr.sched.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.axis = {z0.id, z1.id, z2.id};
+  *load_op.y.repeats = {s0, s1, s2};
+  *load_op.y.strides = {s1 * s2, s2, One};
+  cast_op.x = load_op.y;
+  *cast_op.y.axis = {z0.id, z1.id, z2.id};
+  *cast_op.y.repeats = {s0, s1, s2};
+  *cast_op.y.strides = {s1 * s2 + s1 * s2 + s1 * s2, s2 + s2, One};
+
+  auto load = graph.FindNode("load");
   auto size = af::GetSizeByDataType(af::DT_INT64);
   auto stride = af::sym::Align(z2.size, 32 / size);
+  load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+  load->attr.api.type = af::ApiType::kAPITypeCompute;
+  load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+  load->attr.sched.loop_axis = z0.id;
+  load->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  load->outputs[0].attr.vectorized_strides = {stride * z1.size, stride, One};
+  load->outputs[0].attr.dtype = af::DT_INT64;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.tensor_id = 0;
+  load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+  load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  load->outputs[0].attr.que.id = 1;
+  load->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+  auto cast = graph.FindNode("cast");
   auto size1 = af::GetSizeByDataType(af::DT_UINT8);
   auto stride1 = af::sym::Align(z2.size, 32 / size1);
-  InitCastV2NodeAttrs(graph, z0.id, {z0.id, z1.id, z2.id}, {stride * z1.size, stride, One},
-                      {stride1 * z1.size + stride1 * z1.size, stride1, One}, af::DT_INT64, af::DT_UINT8);
+  cast->attr.api.compute_type = af::ComputeType::kComputeElewise;
+  cast->attr.api.type = af::ApiType::kAPITypeCompute;
+  cast->attr.api.unit = af::ComputeUnit::kUnitVector;
+  cast->attr.sched.loop_axis = z0.id;
+  cast->outputs[0].attr.vectorized_axis = {z0.id, z1.id, z2.id};
+  cast->outputs[0].attr.vectorized_strides = {stride1 * z1.size + stride1 * z1.size, stride1, One};
+  cast->outputs[0].attr.dtype = af::DT_UINT8;
+  cast->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+  cast->outputs[0].attr.mem.tensor_id = 1;
+  cast->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+  cast->outputs[0].attr.que.id = 2;
+  cast->outputs[0].attr.opt.merge_scope = af::kIdNone;
 
-  std::string result = RunCastV2ApiCall(graph, z0.id, "CastExtend");
+  codegen::Tiler tiler;
+  codegen::TPipe tpipe("tpipe", tiler);
+  tpipe.AddTensor(load->outputs[0]);
+  tpipe.AddTensor(cast->outputs[0]);
+
+  tiler.AddAxis(z0);
+  tiler.AddAxis(z1);
+  tiler.AddAxis(z2);
+  tiler.AddSizeVar(af::SizeVar(s0));
+  tiler.AddSizeVar(af::SizeVar(s1));
+  tiler.AddSizeVar(af::SizeVar(s2));
+  std::vector<af::AxisId> current_axis;
+  current_axis.push_back(z0.id);
+
+  codegen::ApiTensor x1;
+  x1.id = load->outputs[0].attr.mem.tensor_id;
+  codegen::CastV2ApiCall call("CastExtend");
+  EXPECT_EQ(call.Init(cast), 0);
+  call.inputs.push_back(&x1);
+
+  std::string result;
+  call.Generate(tpipe, current_axis, result);
+  std::cout << "=============search me============" << "\n";
+  std::cout << result << "\n";
   EXPECT_EQ(result,
             std::string{
-                "for(int outer_for_0 = 0; outer_for_0 < t->s0; outer_for_0++) {\nCastExtend(local_1[outer_for_0 * (64 "
-                "* CeilDiv(t->s2, 32) * t->s1)], local_0[outer_for_0 * (4 * CeilDiv(t->s2, 4) * t->s1)], "
-                "{ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, "
-                "{ConvertToUint32((32 * CeilDiv(t->s2, 32))), ConvertToUint32(1)}, "
-                "{ConvertToUint32((4 * CeilDiv(t->s2, 4))), ConvertToUint32(1)});\n\n}\n"});
+                "for(int outer_for_0 = 0; outer_for_0 < t->s0; outer_for_0++) {\nCastExtend(local_1[outer_for_0 * ((64 "
+                "* Ceiling((Rational(1 , 32) * t->s2)) * t->s1))/(1)], local_0[outer_for_0 * ((4 * Ceiling((Rational(1 "
+                ", 4) * t->s2)) * t->s1))/(1)], {ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, "
+                "{ConvertToUint32(((32 * Ceiling((Rational(1 , 32) * t->s2))))/(1)), ConvertToUint32(1)}, "
+                "{ConvertToUint32(((4 * Ceiling((Rational(1 , 4) * t->s2))))/(1)), ConvertToUint32(1)});\n\n}\n"});
 }
 
-namespace {
-const std::vector<std::tuple<af::DataType, af::DataType, std::string>> kCastV2MaskModeCases = {
-    // x_dtype, y_dtype, max_dtype_size
-    std::make_tuple(af::DT_UINT8, af::DT_FLOAT16, "2"),
-
-    std::make_tuple(af::DT_INT64, af::DT_FLOAT, "8"),   std::make_tuple(af::DT_INT64, af::DT_INT32, "8"),
-
-    std::make_tuple(af::DT_FLOAT16, af::DT_FLOAT, "4"), std::make_tuple(af::DT_FLOAT16, af::DT_INT32, "4"),
-    std::make_tuple(af::DT_FLOAT16, af::DT_INT16, "2"), std::make_tuple(af::DT_FLOAT16, af::DT_INT8, "2"),
-    std::make_tuple(af::DT_FLOAT16, af::DT_UINT8, "2"), std::make_tuple(af::DT_FLOAT16, af::DT_INT4, "2"),
-
-    std::make_tuple(af::DT_FLOAT, af::DT_FLOAT16, "4"), std::make_tuple(af::DT_FLOAT, af::DT_INT64, "8"),
-    std::make_tuple(af::DT_FLOAT, af::DT_INT32, "4"),   std::make_tuple(af::DT_FLOAT, af::DT_INT16, "4"),
-    std::make_tuple(af::DT_FLOAT, af::DT_BF16, "4"),
-
-    std::make_tuple(af::DT_INT4, af::DT_FLOAT16, "2"),
-
-    std::make_tuple(af::DT_INT16, af::DT_FLOAT16, "2"), std::make_tuple(af::DT_INT16, af::DT_FLOAT, "4"),
-
-    std::make_tuple(af::DT_INT32, af::DT_FLOAT, "4"),   std::make_tuple(af::DT_INT32, af::DT_INT64, "8"),
-    std::make_tuple(af::DT_INT32, af::DT_INT16, "4"),   std::make_tuple(af::DT_INT32, af::DT_FLOAT16, "4"),
-
-    std::make_tuple(af::DT_FLOAT16, af::DT_FLOAT, "4"), std::make_tuple(af::DT_FLOAT16, af::DT_INT32, "4"),
-};
-}  // namespace
-
 TEST(CastV2ApiCallTest, CastV2ApiCall_WithMaskMode) {
-  for (const auto &t : kCastV2MaskModeCases) {
+  std::vector<std::tuple<af::DataType, af::DataType, std::string>> x_y_max_size_list = {
+      // x_dtype, y_dtype, max_dtype_size
+      std::make_tuple(af::DT_UINT8, af::DT_FLOAT16, "2"),
+
+      std::make_tuple(af::DT_INT64, af::DT_FLOAT, "8"),   std::make_tuple(af::DT_INT64, af::DT_INT32, "8"),
+
+      std::make_tuple(af::DT_FLOAT16, af::DT_FLOAT, "4"), std::make_tuple(af::DT_FLOAT16, af::DT_INT32, "4"),
+      std::make_tuple(af::DT_FLOAT16, af::DT_INT16, "2"), std::make_tuple(af::DT_FLOAT16, af::DT_INT8, "2"),
+      std::make_tuple(af::DT_FLOAT16, af::DT_UINT8, "2"), std::make_tuple(af::DT_FLOAT16, af::DT_INT4, "2"),
+
+      std::make_tuple(af::DT_FLOAT, af::DT_FLOAT16, "4"), std::make_tuple(af::DT_FLOAT, af::DT_INT64, "8"),
+      std::make_tuple(af::DT_FLOAT, af::DT_INT32, "4"),   std::make_tuple(af::DT_FLOAT, af::DT_INT16, "4"),
+      std::make_tuple(af::DT_FLOAT, af::DT_BF16, "4"),
+
+      std::make_tuple(af::DT_INT4, af::DT_FLOAT16, "2"),
+
+      std::make_tuple(af::DT_INT16, af::DT_FLOAT16, "2"), std::make_tuple(af::DT_INT16, af::DT_FLOAT, "4"),
+
+      std::make_tuple(af::DT_INT32, af::DT_FLOAT, "4"),   std::make_tuple(af::DT_INT32, af::DT_INT64, "8"),
+      std::make_tuple(af::DT_INT32, af::DT_INT16, "4"),   std::make_tuple(af::DT_INT32, af::DT_FLOAT16, "4"),
+
+      std::make_tuple(af::DT_FLOAT16, af::DT_FLOAT, "4"), std::make_tuple(af::DT_FLOAT16, af::DT_INT32, "4"),
+  };
+  for (const auto &t : x_y_max_size_list) {
     af::AscGraph graph("test_graph");
     std::string max_size = std::get<2>(t);
     auto s0 = graph.CreateSizeVar("s0");
@@ -568,17 +728,82 @@ TEST(CastV2ApiCallTest, CastV2ApiCall_WithMaskMode) {
     auto z0 = graph.CreateAxis("z0", s0);
     auto z1 = graph.CreateAxis("z1", s1);
     auto z2 = graph.CreateAxis("z2", s2);
-    BuildCastV2Graph3D(graph, s0, s1, s2, z0, z1, z2, s1 * s2, s2);
+
+    Data x_op("x", graph);
+    Load load_op("load");
+    af::ascir_op::Cast cast_op("cast");
+    graph.AddNode(load_op);
+    graph.AddNode(cast_op);
+
+    load_op.x = x_op.y;
+    load_op.attr.sched.axis = {z0.id, z1.id, z2.id};
+    *load_op.y.axis = {z0.id, z1.id, z2.id};
+    *load_op.y.repeats = {s0, s1, s2};
+    *load_op.y.strides = {s1 * s2, s2, One};
+    cast_op.x = load_op.y;
+    *cast_op.y.axis = {z0.id, z1.id, z2.id};
+    *cast_op.y.repeats = {s0, s1, s2};
+    *cast_op.y.strides = {s1 * s2, s2, One};
+
+    auto load = graph.FindNode("load");
+    load->attr.api.compute_type = af::ComputeType::kComputeLoad;
+    load->attr.api.type = af::ApiType::kAPITypeCompute;
+    load->attr.api.unit = af::ComputeUnit::kUnitMTE2;
+    load->attr.sched.loop_axis = z0.id;
 
     auto size = af::GetSizeByDataType(af::DT_FLOAT16);
     auto stride = af::sym::Align(z2.size, 32 / size);
-    InitCastV2NodeAttrs(graph, z0.id, {z1.id, z2.id}, {stride, One}, {stride, One}, std::get<0>(t), std::get<1>(t));
+    load->outputs[0].attr.vectorized_axis = {z1.id, z2.id};
+    load->outputs[0].attr.vectorized_strides = {stride, One};
+    load->outputs[0].attr.dtype = std::get<0>(t);
+    load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+    load->outputs[0].attr.mem.tensor_id = 0;
+    load->outputs[0].attr.mem.position = af::Position::kPositionVecIn;
+    load->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+    load->outputs[0].attr.que.id = 1;
+    load->outputs[0].attr.opt.merge_scope = af::kIdNone;
 
-    std::string result = RunCastV2ApiCall(graph, z0.id, "Cast");
+    auto cast = graph.FindNode("cast");
+    cast->attr.api.compute_type = af::ComputeType::kComputeElewise;
+    cast->attr.api.type = af::ApiType::kAPITypeCompute;
+    cast->attr.api.unit = af::ComputeUnit::kUnitVector;
+    cast->attr.sched.loop_axis = z0.id;
+    cast->outputs[0].attr.vectorized_axis = {z1.id, z2.id};
+    cast->outputs[0].attr.vectorized_strides = {stride, One};
+    cast->outputs[0].attr.dtype = std::get<1>(t);
+    cast->outputs[0].attr.mem.position = af::Position::kPositionVecOut;
+    cast->outputs[0].attr.mem.tensor_id = 1;
+    cast->outputs[0].attr.mem.alloc_type = af::AllocType::kAllocTypeQueue;
+    cast->outputs[0].attr.que.id = 2;
+    cast->outputs[0].attr.opt.merge_scope = af::kIdNone;
+
+    codegen::Tiler tiler;
+    codegen::TPipe tpipe("tpipe", tiler);
+
+    tpipe.AddTensor(load->outputs[0]);
+    tpipe.AddTensor(cast->outputs[0]);
+
+    tiler.AddAxis(z0);
+    tiler.AddAxis(z1);
+    tiler.AddAxis(z2);
+    tiler.AddSizeVar(af::SizeVar(s0));
+    tiler.AddSizeVar(af::SizeVar(s1));
+    tiler.AddSizeVar(af::SizeVar(s2));
+    std::vector<af::AxisId> current_axis;
+    current_axis.push_back(z0.id);
+
+    codegen::ApiTensor x1;
+    x1.id = load->outputs[0].attr.mem.tensor_id;
+    codegen::CastV2ApiCall call("Cast");
+    EXPECT_EQ(call.Init(cast), 0);
+    call.inputs.push_back(&x1);
+
+    std::string result;
+    call.Generate(tpipe, current_axis, result);
     std::string expect =
-        "Cast(local_1[0], local_0[0], {ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, "
-        "{ConvertToUint32((16 * CeilDiv(t->s2, 16))), ConvertToUint32(1)}, "
-        "{ConvertToUint32((16 * CeilDiv(t->s2, 16))), ConvertToUint32(1)});\n";
+        "Cast(local_1[0], local_0[0], {ConvertToUint32(t->s1), ConvertToUint32(t->s2)}, {ConvertToUint32(((16 * "
+        "Ceiling((Rational(1 , 16) * t->s2))))/(1)), ConvertToUint32(1)}, {ConvertToUint32(((16 * Ceiling((Rational(1 "
+        ", 16) * t->s2))))/(1)), ConvertToUint32(1)});\n";
     EXPECT_EQ(result, expect);
   }
 }

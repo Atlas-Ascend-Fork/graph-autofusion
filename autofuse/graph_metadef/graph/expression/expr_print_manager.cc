@@ -13,9 +13,6 @@
 #include <set>
 #include <symengine/basic.h>
 #include <symengine/constants.h>
-#include <symengine/functions.h>
-#include <symengine/integer.h>
-#include <symengine/real_double.h>
 #include <symengine/rational.h>
 #include <symengine/symengine_casts.h>
 #include <symengine/pow.h>
@@ -68,47 +65,7 @@ std::string PrintArgs(const std::vector<SymEngineExprPtr> &args, const std::stri
   return res;
 }
 
-bool ContainsRealDouble(const SymEngineExprPtr &expr) {
-  if (expr.is_null()) {
-    return true;
-  }
-  if (SymEngine::is_a<SymEngine::RealDouble>(*expr)) {
-    return true;
-  }
-  for (const auto &arg : expr->get_args()) {
-    if (ContainsRealDouble(arg)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool TryGetCeilDivOperands(const SymEngineExprPtr &arg, SymEngineExprPtr &numer, SymEngineExprPtr &denom) {
-  if (arg.is_null()) {
-    return false;
-  }
-  SymEngine::as_numer_denom(arg, SymEngine::outArg(numer), SymEngine::outArg(denom));
-  if (numer.is_null() || denom.is_null()) {
-    return false;
-  }
-  if (SymEngine::is_a<SymEngine::Integer>(*denom)) {
-    const auto &den_int = SymEngine::down_cast<const SymEngine::Integer &>(*denom);
-    if (!den_int.is_positive() || den_int.as_uint() <= 1U) {
-      return false;
-    }
-  }
-  return !ContainsRealDouble(numer) && !ContainsRealDouble(denom);
-}
-
 std::string DefaultCeilPrinter(const std::vector<SymEngineExprPtr> &args, StrType type) {
-  if (type == StrType::kStrCodegen && args.size() == 1U) {
-    SymEngineExprPtr numer;
-    SymEngineExprPtr denom;
-    if (TryGetCeilDivOperands(args[0], numer, denom)) {
-      return "CeilDiv(" + ExpressionImpl::SymExprToExpressionImplRef(numer).Str(type) + ", " +
-             ExpressionImpl::SymExprToExpressionImplRef(denom).Str(type) + ")";
-    }
-  }
   return kPrintCeil + kPrintBracket_L + PrintArgs(args, kPrintDelim, type) + kPrintBracket_R;
 }
 REGISTER_EXPR_DEFAULT_PRINTER(OperationType::kOpCeil, DefaultCeilPrinter);
