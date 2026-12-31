@@ -179,9 +179,9 @@ REG_ASC_IR(Nop)
                             {{"T", TensorType{DT_INT8, DT_UINT8, DT_INT16, DT_UINT16, DT_INT32, DT_UINT32, DT_UINT64,
                                               DT_FLOAT16, DT_FLOAT}}}});
 
-/* cast 暂时先放开int64->float, 以下类型, 暂不放开
- * T1:DT_INT64, DT_INT64, DT_INT64, DT_INT64,
- * T2:DT_FLOAT, DT_UINT8, DT_FLOAT16, DT_UINT64,
+/* cast 以 int64 为源的类型中，以下类型暂不放开
+ * T1:DT_INT64, DT_INT64, DT_INT64,
+ * T2:DT_UINT8, DT_FLOAT16, DT_UINT64,
  */
 constexpr std::pair<ge::DataType, ge::DataType> kCastTypePairs[] = {
     {DT_FLOAT, DT_FLOAT},
@@ -222,6 +222,7 @@ constexpr std::pair<ge::DataType, ge::DataType> kCastTypePairs[] = {
     {DT_UINT32, DT_INT32},
     {DT_UINT16, DT_INT16},
     {DT_UINT64, DT_INT64},
+    {DT_INT64, DT_FLOAT},
 };
 REG_ASC_IR(Cast)
     .Input("x", "T1")
