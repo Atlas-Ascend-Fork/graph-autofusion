@@ -34,9 +34,6 @@ struct SkNodeInfo {
 // ==================== 常量定义 ====================
 constexpr uint32_t SK_EVENT_MAX_DEVICE_NUM = 16;
 constexpr uint32_t SK_EVENT_DEFAULT_CORE_SIZE = 1024 * 1024;  // 默认每个 core 1MB
-// Temporary thresholds until the A6 core ID mappings are confirmed.
-constexpr int SK_EVENT_DAV_9201_AIV_START_ID = 64;
-constexpr int SK_EVENT_DAV_9202_AIV_START_ID = 64;
 constexpr uint32_t SHAPE_MAX_TENSOR_NUM = 800;
 
 // 打点环境变量名称
@@ -197,13 +194,15 @@ std::string GetSkFuncName(const std::vector<SuperKernelBaseNode *> &nodes, uint1
 
 inline bool CoreIsAiv(int coreId) {
   const auto arch = GetSkRuntimeConfig().kernelArch;
-  if (arch == SkKernelArch::DAV_9201) {
-    return coreId >= SK_EVENT_DAV_9201_AIV_START_ID;
-  }
-  if (arch == SkKernelArch::DAV_9202) {
-    return coreId >= SK_EVENT_DAV_9202_AIV_START_ID;
+  if (arch == SkKernelArch::DAV_9201 || arch == SkKernelArch::DAV_9202) {
+    // 9201：AIC: 0-34, 70-104  AIV: 35-69, 105-139
+    // 9202目前尚未完全适配，当前配置为占位使用，暂与9201不区分
+    return (coreId >= 35 && coreId <= 69) || (coreId >= 105 && coreId <= 139);
   }
   if (arch == SkKernelArch::DAV_3510) {
+    // 950PR：AIC: 0-17, 54-71  AIV: 18-53, 72-107
+    // 950DT：AIC: 0-15, 54-69  AIV: 18-49, 72-103
+    // 对 950PR/950DT，可根据coreId是否落在以下AIV区间判断核类型，区间外的有效coreId属于AIC
     return (coreId >= 18 && coreId <= 53) || (coreId >= 72 && coreId <= 107);
   }
   return coreId >= 25;

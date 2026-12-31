@@ -516,6 +516,75 @@ TEST(SkEventRecorderDav3510Test, CoreIsAiv_DoesNotFallThroughToAscend910Rule) {
       ::testing::ExitedWithCode(0), "");
 }
 
+// ==================== CoreIsAiv DAV_9201/DAV_9202 分支 ====================
+// A6 的物理 core ID 使用两段 AIV 区间 [35,69] 和 [105,139]，两个 A6 架构共用该映射。
+namespace {
+void InitA6RuntimeConfigForCoreIsAiv(const char *socName) {
+  SkUtResetTestControls();
+  SkUtSetAclrtGetSocName(socName);
+  InitSkRuntimeConfig();
+}
+}  // namespace
+
+TEST(SkEventRecorderA6Test, CoreIsAiv_UsesTwoAivRangesFor960DtAnd960Pr) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  for (const char *socName : {"Ascend960DT", "Ascend960PR"}) {
+    SCOPED_TRACE(socName);
+    ASSERT_EXIT(
+        {
+          InitA6RuntimeConfigForCoreIsAiv(socName);
+          for (int i = 35; i <= 69; ++i) {
+            EXPECT_TRUE(CoreIsAiv(i)) << "expected AIV for core " << i;
+          }
+          for (int i = 105; i <= 139; ++i) {
+            EXPECT_TRUE(CoreIsAiv(i)) << "expected AIV for core " << i;
+          }
+          ExitIsolatedCoreIsAivTest();
+        },
+        ::testing::ExitedWithCode(0), "");
+  }
+}
+
+TEST(SkEventRecorderA6Test, CoreIsAiv_RejectsAicGapsAndOutOfRangeIds) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  for (const char *socName : {"Ascend960DT", "Ascend960PR"}) {
+    SCOPED_TRACE(socName);
+    ASSERT_EXIT(
+        {
+          InitA6RuntimeConfigForCoreIsAiv(socName);
+          for (int i = 0; i <= 34; ++i) {
+            EXPECT_FALSE(CoreIsAiv(i)) << "expected AIC for core " << i;
+          }
+          for (int i = 70; i <= 104; ++i) {
+            EXPECT_FALSE(CoreIsAiv(i)) << "expected AIC for core " << i;
+          }
+          EXPECT_FALSE(CoreIsAiv(-1));
+          EXPECT_FALSE(CoreIsAiv(140));
+          EXPECT_FALSE(CoreIsAiv(255));
+          ExitIsolatedCoreIsAivTest();
+        },
+        ::testing::ExitedWithCode(0), "");
+  }
+}
+
+TEST(SkEventRecorderA6Test, CoreIsAivChecksAllA6RangeBoundaries) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        InitA6RuntimeConfigForCoreIsAiv("Ascend960DT");
+        EXPECT_FALSE(CoreIsAiv(34));
+        EXPECT_TRUE(CoreIsAiv(35));
+        EXPECT_TRUE(CoreIsAiv(69));
+        EXPECT_FALSE(CoreIsAiv(70));
+        EXPECT_FALSE(CoreIsAiv(104));
+        EXPECT_TRUE(CoreIsAiv(105));
+        EXPECT_TRUE(CoreIsAiv(139));
+        EXPECT_FALSE(CoreIsAiv(140));
+        ExitIsolatedCoreIsAivTest();
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
 // Test 17: GetGmAddrForDevice 在未启用时返回 nullptr
 TEST_F(SkEventRecorderTest, GetGmAddrForDeviceReturnsNullWhenDisabled) {
   void *addr = nullptr;
