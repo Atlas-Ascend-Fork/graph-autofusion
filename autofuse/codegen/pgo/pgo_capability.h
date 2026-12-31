@@ -18,11 +18,14 @@ namespace codegen::pgo {
 
 enum class PgoReporterOwnership : uint8_t { kUnknown = 0, kExclusive = 1, kExternal = 2 };
 
+// HAL chip IDs from bits [15:8] of the device version.
 enum class PgoPlatformType : uint8_t {
   kUnknown = 0,
   kAscend910B = 5,
   kAscend310B = 7,
   kAscendV6 = 15,
+  kAscend960DT = 16,  // CHIP_CLOUD_V5 (9201)
+  kAscend960PR = 22,  // CHIP_CLOUD_V6 (9202)
 };
 
 struct PgoCapability {

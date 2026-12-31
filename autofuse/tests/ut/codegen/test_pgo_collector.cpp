@@ -8,11 +8,14 @@
  * LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include "codegen/pgo/pgo_capability.h"
 #include "codegen/pgo/pgo_collector.h"
 #include "codegen/pgo/pgo_profapi_adapter.h"
+#include "codegen/pgo/pgo_runtime_track.h"
 #include "codegen/pgo/pgo_task_record.h"
 #include "../../depends/profiling/pgo_profiler_stub.h"
 
+#include <array>
 #include <dlfcn.h>
 #include <memory>
 
@@ -44,6 +47,9 @@ class PgoCollectorWithStub : public testing::Test {
     set_failure_ = reinterpret_cast<SetPgoStubFailureFn>(dlsym(library_, "SetPgoStubFailure"));
     ASSERT_NE(set_failure_, nullptr);
     set_failure_(PgoStubFailure::None);
+    set_profile_ = reinterpret_cast<SetPgoStubProfileFn>(dlsym(library_, "SetPgoStubProfile"));
+    ASSERT_NE(set_profile_, nullptr);
+    set_profile_(kPgoStubLegacyChipVersion, nullptr, 0U);
     SetPgoProfilerStubPath(PGO_PROFILER_STUB_PATH);
   }
 
@@ -62,8 +68,8 @@ class PgoCollectorWithStub : public testing::Test {
     collector_.reset(collector);
   }
 
-  void RecordCandidate() {
-    ASSERT_EQ(AutofusePgoCollectorBegin(collector_.get(), "candidate"), PGO_SUCCESS);
+  void RecordCandidate(const char *key = "candidate") {
+    ASSERT_EQ(AutofusePgoCollectorBegin(collector_.get(), key), PGO_SUCCESS);
     for (uint64_t launch = 1; launch <= kPgoMeasureSamples; ++launch) {
       ASSERT_EQ(AutofusePgoCollectorRecordLaunch(collector_.get(), launch), PGO_SUCCESS);
     }
@@ -71,12 +77,125 @@ class PgoCollectorWithStub : public testing::Test {
   }
 
   SetPgoStubFailureFn set_failure_ = nullptr;
+  SetPgoStubProfileFn set_profile_ = nullptr;
   std::unique_ptr<void, decltype(&AutofusePgoCollectorDestroy)> collector_{nullptr, &AutofusePgoCollectorDestroy};
 
  private:
   void *library_ = nullptr;
   int stream_ = 0;
 };
+
+struct RawStarsV6 {
+  uint32_t func_type;
+  uint32_t task_id;
+  uint64_t timestamp;
+  uint32_t reserved[4];
+};
+static_assert(sizeof(RawStarsV6) == 32U, "Unexpected V6 STARS record size");
+
+TEST_F(PgoCollectorWithStub, MeasuresV6CandidatesWithGlobalTaskIds) {
+  constexpr uint32_t kTaskId = 0x12340007U;
+  std::array<RawStarsV6, 4U * kPgoMeasureSamples + 2U> records{};
+  // An unrelated task with the same low 16 bits must be filtered out.
+  records[0] = {0U, kTaskId & 0xffffU, 1U, {}};
+  records[1] = {1U, kTaskId & 0xffffU, 2U, {}};
+  for (size_t i = 0; i < 2U * kPgoMeasureSamples; ++i) {
+    const uint64_t start = 10U * (i + 1U);
+    records[2U * i + 2U] = {0U, kTaskId, start, {}};
+    // The trailing log write timestamp must not contribute to kernel duration.
+    records[2U * i + 3U] = {1U, kTaskId, start + (i < kPgoMeasureSamples ? 3U : 2U), {0U, 0U, 1000U, 0U}};
+  }
+  for (const int64_t chip_id : {15, 16, 22}) {
+    SCOPED_TRACE(chip_id);
+    set_profile_(chip_id << 8U, records.data(), sizeof(records));
+    ASSERT_NO_FATAL_FAILURE(Create());
+    constexpr char kKernelName[] = "KERNEL_AICORE";
+    ASSERT_EQ(DispatchRuntimeTypeInfo(5000U, 7U, kKernelName, sizeof(kKernelName) - 1U), PGO_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(RecordCandidate("slow"));
+    ASSERT_NO_FATAL_FAILURE(RecordCandidate("fast"));
+    ASSERT_EQ(QueueRuntimeTrack({0U, 9U, kTaskId, 7U}), PGO_SUCCESS);
+    ASSERT_EQ(AutofusePgoCollectorFinalizeBatch(collector_.get()), PGO_SUCCESS);
+    uint64_t duration = 0U;
+    // The stub reports 50 ticks per millisecond.
+    ASSERT_EQ(AutofusePgoCollectorGetCandidateDurationNs(collector_.get(), 0U, &duration), PGO_SUCCESS);
+    EXPECT_EQ(duration, 60000U);
+    ASSERT_EQ(AutofusePgoCollectorGetCandidateDurationNs(collector_.get(), 1U, &duration), PGO_SUCCESS);
+    EXPECT_EQ(duration, 40000U);
+    collector_.reset();
+  }
+}
+
+TEST_F(PgoCollectorWithStub, V6ContinuesProfilingWithFallbackFrequencyOrRawCounters) {
+  std::array<RawStarsV6, 2U * kPgoMeasureSamples> records{};
+  for (size_t i = 0U; i < kPgoMeasureSamples; ++i) {
+    records[2U * i] = {0U, 7U, 3U * i + 1U, {}};
+    records[2U * i + 1U] = {1U, 7U, 3U * i + 3U, {}};
+  }
+  for (const int64_t chip_id : {15, 16, 22}) {
+    SCOPED_TRACE(chip_id);
+    for (const auto failure :
+         {PgoStubFailure::FrequencyQuery, PgoStubFailure::ZeroFrequency, PgoStubFailure::NegativeFrequency}) {
+      SCOPED_TRACE(static_cast<int>(failure));
+      set_profile_(chip_id << 8U, records.data(), sizeof(records));
+      set_failure_(failure);
+      ASSERT_NO_FATAL_FAILURE(Create());
+      ASSERT_NO_FATAL_FAILURE(RecordCandidate());
+      ASSERT_EQ(AutofusePgoCollectorFinalizeBatch(collector_.get()), PGO_SUCCESS);
+      uint64_t duration = 0U;
+      ASSERT_EQ(AutofusePgoCollectorGetCandidateDurationNs(collector_.get(), 0U, &duration), PGO_SUCCESS);
+      // Two ticks at 1000 ticks/ms convert to 2000 ns. A nonpositive HAL value preserves the two raw ticks.
+      EXPECT_EQ(duration, failure == PgoStubFailure::FrequencyQuery ? 2000U : 2U);
+      collector_.reset();
+    }
+  }
+}
+
+TEST_F(PgoCollectorWithStub, V6FrequencyAnomaliesPreserveTaskTracking) {
+  int stream = 0;
+  for (const int64_t chip_id : {15, 16, 22}) {
+    SCOPED_TRACE(chip_id);
+    set_profile_(chip_id << 8U, nullptr, 0U);
+    for (const auto failure :
+         {PgoStubFailure::FrequencyQuery, PgoStubFailure::ZeroFrequency, PgoStubFailure::NegativeFrequency}) {
+      SCOPED_TRACE(static_cast<int>(failure));
+      set_failure_(failure);
+      PgoCapability capability;
+      ASSERT_EQ(ProbePgoCapability(&stream, &capability), PGO_SUCCESS);
+      EXPECT_EQ(capability.profile_status, PGO_SUCCESS);
+      EXPECT_EQ(capability.timestamp_ticks_per_ms, failure == PgoStubFailure::FrequencyQuery ? 1000U : 0U);
+      EXPECT_EQ(capability.device_timestamp_supported, failure == PgoStubFailure::FrequencyQuery);
+      EXPECT_TRUE(capability.stars_task_track_supported);
+      EXPECT_TRUE(capability.serial_stream_supported);
+    }
+  }
+}
+
+TEST_F(PgoCollectorWithStub, LegacyPlatformsRetainFrequencyFallback) {
+  int stream = 0;
+  set_failure_(PgoStubFailure::FrequencyQuery);
+  for (const int64_t chip_id : {5, 7}) {
+    SCOPED_TRACE(chip_id);
+    set_profile_(chip_id << 8U, nullptr, 0U);
+    PgoCapability capability;
+    ASSERT_EQ(ProbePgoCapability(&stream, &capability), PGO_SUCCESS);
+    EXPECT_EQ(capability.timestamp_ticks_per_ms, 50U);
+  }
+}
+
+TEST_F(PgoCollectorWithStub, RejectsTruncatedAscend960PRRecord) {
+  // Even with all samples present, a partial trailing record invalidates the batch.
+  std::array<RawStarsV6, 2U * kPgoMeasureSamples + 1U> records{};
+  for (size_t i = 0; i < kPgoMeasureSamples; ++i) {
+    records[2U * i] = {0U, 7U, 2U * i + 1U, {}};
+    records[2U * i + 1U] = {1U, 7U, 2U * i + 2U, {}};
+  }
+  set_profile_(22LL << 8U, records.data(), sizeof(records) - 1U);
+  ASSERT_NO_FATAL_FAILURE(Create());
+  ASSERT_NO_FATAL_FAILURE(RecordCandidate());
+  EXPECT_EQ(AutofusePgoCollectorFinalizeBatch(collector_.get()), PGO_DATA_UNAVAILABLE);
+  uint64_t duration = 0;
+  EXPECT_NE(AutofusePgoCollectorGetDurationNs(collector_.get(), &duration), PGO_SUCCESS);
+}
 
 TEST_F(PgoCollectorWithStub, AbortsIncompleteCandidateAndRejectsEmptyBatchData) {
   ASSERT_NO_FATAL_FAILURE(Create());

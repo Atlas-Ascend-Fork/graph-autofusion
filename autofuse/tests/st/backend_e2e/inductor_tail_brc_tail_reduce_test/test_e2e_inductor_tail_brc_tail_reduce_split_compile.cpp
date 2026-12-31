@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 
 #include "../common/inductor_split_compile_config.h"
+#include "../common/pgo_split_compile_common.h"
 
 #ifndef PGO_TILING_DEF_FILE
 #define PGO_TILING_DEF_FILE ""
@@ -36,24 +37,6 @@ namespace {
 
 using autofuse::tests::FileExists;
 using autofuse::tests::ReadFile;
-std::string FindGenerationDir(const std::string &tiling_so) {
-  // The internal PGO collector publishes bundles as <tiling>.pgo_v2/<generation>
-  // (cache root name shared with the manifest writer in ascendc_compile.py).
-  const std::filesystem::path output(tiling_so);
-  const std::filesystem::path cache_dir = output.parent_path() / (output.filename().string() + ".pgo_v2");
-  std::error_code ec;
-  if (!std::filesystem::is_directory(cache_dir, ec)) {
-    return {};
-  }
-  std::string result;
-  for (const auto &entry : std::filesystem::directory_iterator(cache_dir, ec)) {
-    if (entry.is_directory()) {
-      if (!result.empty()) return {};
-      result = entry.path().string();
-    }
-  }
-  return result;
-}
 
 constexpr const char *kGraphName = "inductor_tail_brc_tail_reduce";
 
@@ -114,9 +97,6 @@ TEST_F(TestBackendInductorTailBrcTailReduceSplitCompile, SplitCompileChainWorks)
 }
 
 TEST_F(TestBackendInductorTailBrcTailReduceSplitCompile, PgoMultiGroupReduceRCoreRunnerCompiles) {
-  if (!autofuse::tests::MsptiAvailable()) {
-    GTEST_SKIP() << "MSPTI is unavailable, skip PGO runner compile test";
-  }
   const std::string tiling_def = ReadFile(PGO_TILING_DEF_FILE);
   const std::string host_code = ReadFile(PGO_HOST_CODE_FILE);
   const std::string device_code = ReadFile(PGO_DEVICE_CODE_FILE);
@@ -127,7 +107,7 @@ TEST_F(TestBackendInductorTailBrcTailReduceSplitCompile, PgoMultiGroupReduceRCor
   std::filesystem::remove_all(pgo_dir);
   const std::string tiling_so = pgo_dir + "/tiling.so";
   ASSERT_EQ(autofuse::tests::RunHostCompile(tiling_def, host_code, tiling_so, kGraphName, "-Werror"), 0);
-  const std::string generation_dir = FindGenerationDir(tiling_so);
+  const std::string generation_dir = autofuse::tests::FindPgoGenerationDir(tiling_so);
   ASSERT_FALSE(generation_dir.empty());
   const std::string generation_tiling = generation_dir + "/tiling.so";
   const std::string runner = generation_dir + "/tiling.so.pgo_runner";

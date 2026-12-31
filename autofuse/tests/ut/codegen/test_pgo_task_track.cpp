@@ -175,11 +175,16 @@ TEST(PgoStarsParser, RejectsUnknownChipFormatInsteadOfGuessingRecordSize) {
   EXPECT_EQ(ResolvePgoPlatform(0, static_cast<int64_t>(5U << 8U)), PgoPlatformType::kAscend910B);
   EXPECT_EQ(ResolvePgoPlatform(0, static_cast<int64_t>(7U << 8U)), PgoPlatformType::kAscend310B);
   EXPECT_EQ(ResolvePgoPlatform(0, static_cast<int64_t>(15U << 8U)), PgoPlatformType::kAscendV6);
+  EXPECT_EQ(ResolvePgoPlatform(0, static_cast<int64_t>(16U << 8U)), PgoPlatformType::kAscend960DT);
+  EXPECT_EQ(ResolvePgoPlatform(0, (1LL << 16U) | (22LL << 8U) | 3LL), PgoPlatformType::kAscend960PR);
+  EXPECT_EQ(ResolvePgoPlatform(-1, 22LL << 8U), PgoPlatformType::kUnknown);
   EXPECT_EQ(ResolvePgoPlatform(0, static_cast<int64_t>(99U << 8U)), PgoPlatformType::kUnknown);
   EXPECT_EQ(ResolvePgoPlatform(-1, 0), PgoPlatformType::kUnknown);
   EXPECT_EQ(ResolveStarsFormat(PgoPlatformType::kAscend910B), PgoStarsFormat::kLegacy64);
   EXPECT_EQ(ResolveStarsFormat(PgoPlatformType::kAscend310B), PgoStarsFormat::kLegacy64);
   EXPECT_EQ(ResolveStarsFormat(PgoPlatformType::kAscendV6), PgoStarsFormat::kV6_32);
+  EXPECT_EQ(ResolveStarsFormat(PgoPlatformType::kAscend960DT), PgoStarsFormat::kV6_32);
+  EXPECT_EQ(ResolveStarsFormat(PgoPlatformType::kAscend960PR), PgoStarsFormat::kV6_32);
   EXPECT_EQ(ResolveStarsFormat(PgoPlatformType::kUnknown), PgoStarsFormat::kUnsupported);
   EXPECT_EQ(StarsRecordSize(PgoStarsFormat::kLegacy64), 64U);
   EXPECT_EQ(StarsRecordSize(PgoStarsFormat::kV6_32), 32U);

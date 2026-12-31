@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 
 #include "../common/inductor_split_compile_config.h"
+#include "../common/pgo_split_compile_common.h"
 
 #ifndef PGO_TILING_DEF_FILE
 #define PGO_TILING_DEF_FILE ""
@@ -50,44 +51,6 @@ constexpr const char *kGraphName = "pgo_add_abs_inductor";
 int RunKernelCompile(const std::string &tiling_def, const std::string &device_code, const std::string &output_file,
                      const std::string &work_dir, const std::string &tiling_repr) {
   return autofuse::tests::RunKernelCompile(tiling_def, device_code, output_file, work_dir, {kGraphName, tiling_repr});
-}
-
-int RunPgoArtifactCompile(const std::string &tiling_def, const std::string &host_code, const std::string &device_code) {
-  const std::string work_dir = OUTPUT_DIR "/pgo_compile";
-  std::filesystem::remove_all(work_dir);
-  RunCommand("mkdir -p " + work_dir);
-  WriteFile(work_dir + "/tiling_def.h", tiling_def);
-  WriteFile(work_dir + "/host_impl.cpp", host_code);
-  WriteFile(work_dir + "/device_impl.cpp", device_code);
-  const std::string script_path = work_dir + "/run_pgo_compile.py";
-  WriteFile(script_path, PythonPreamble() +
-                             "from autofuse import compile_adapter as ca\n"
-                             "argv = ['--graph_name=pgo_add_abs_inductor',\n"
-                             "        '--output_file=" +
-                             work_dir +
-                             "/tiling.so',\n"
-                             "        '--output_path=" +
-                             work_dir +
-                             "',\n"
-                             "        '--soc_version=Ascend910B']\n"
-                             "td = open('" +
-                             work_dir +
-                             "/tiling_def.h').read()\n"
-                             "hc = open('" +
-                             work_dir +
-                             "/host_impl.cpp').read()\n"
-                             "ca.host_compile(td, hc, argv)\n"
-                             "import glob, os, shutil\n"
-                             "bundles = glob.glob('" +
-                             work_dir +
-                             "/tiling.so.pgo.*')\n"
-                             "assert len(bundles) == 1\n"
-                             "shutil.copy2(os.path.join(bundles[0], 'tiling.so.pgo_runner'), '" +
-                             work_dir +
-                             "/pgo_runner')\n"
-                             "shutil.copy2(os.path.join(bundles[0], 'tiling.so.pgo_kernel.aicore_binary_elf_v1'), '" +
-                             work_dir + "/pgo_kernel.aicore_binary_elf_v1')\n");
-  return RunCommand("ASCEND_HOME_PATH=" + std::string(ASCEND_HOME_PATH) + " python3 " + script_path + " 2>&1");
 }
 
 std::string MeasuredTopnParserScript(const std::string &work_dir) {
@@ -225,9 +188,6 @@ TEST_F(TestBackendPgoAddAbsInductorSplitCompile, SplitCompileChainWorks) {
 }
 
 TEST_F(TestBackendPgoAddAbsInductorSplitCompile, PgoRunnerAndDynamicKernelCompile) {
-  if (!autofuse::tests::MsptiAvailable()) {
-    GTEST_SKIP() << "MSPTI is unavailable, skip PGO runner compile test";
-  }
   const std::string tiling_def = ReadFile(PGO_TILING_DEF_FILE);
   const std::string host_code = ReadFile(PGO_HOST_CODE_FILE);
   const std::string device_code = ReadFile(PGO_DEVICE_CODE_FILE);
@@ -241,12 +201,15 @@ TEST_F(TestBackendPgoAddAbsInductorSplitCompile, PgoRunnerAndDynamicKernelCompil
   EXPECT_EQ(host_code.find("g_kernel_name + \"_\""), std::string::npos);
   EXPECT_EQ(host_code.find("g_launch_params.aiv_args.tiling_addr"), std::string::npos);
   EXPECT_EQ(host_code.find("g_tiling_device_addr"), std::string::npos);
-  ASSERT_EQ(RunPgoArtifactCompile(tiling_def, host_code, device_code), 0);
-
   const std::string work_dir = OUTPUT_DIR "/pgo_compile";
-  const std::string runner = work_dir + "/pgo_runner";
+  std::filesystem::remove_all(work_dir);
   const std::string tiling_so = work_dir + "/tiling.so";
-  const std::string device_binary = work_dir + "/pgo_kernel.aicore_binary_elf_v1";
+  ASSERT_EQ(autofuse::tests::RunHostCompile(tiling_def, host_code, tiling_so, kGraphName, ""), 0);
+  const std::string generation_dir = autofuse::tests::FindPgoGenerationDir(tiling_so);
+  ASSERT_FALSE(generation_dir.empty());
+  const std::string runner = generation_dir + "/tiling.so.pgo_runner";
+  const std::string device_binary = generation_dir + "/tiling.so.pgo_kernel.aicore_binary_elf_v1";
+  ASSERT_TRUE(FileExists(generation_dir + "/tiling.so"));
   ASSERT_TRUE(FileExists(runner));
   ASSERT_TRUE(FileExists(tiling_so));
   ASSERT_TRUE(FileExists(device_binary));

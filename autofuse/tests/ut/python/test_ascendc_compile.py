@@ -152,6 +152,8 @@ def test_get_soc_type_maps_supported_soc_versions(ascendc_compile_module):
     assert get_soc_type(_make_soc_type_args("Ascend910B4")) == "dav-2201"
     assert get_soc_type(_make_soc_type_args("Ascend910_9391")) == "dav-2201"
     assert get_soc_type(_make_soc_type_args("Ascend950PR_9579")) == "dav-3510"
+    assert get_soc_type(_make_soc_type_args("Ascend960DT_968B7")) == "dav-9201"
+    assert get_soc_type(_make_soc_type_args("Ascend960PR")) == "dav-9202"
     assert get_soc_type(_make_soc_type_args("Ascend350_355e")) == "dav-3510"
     assert get_soc_type(_make_soc_type_args("Ascend350_354f")) == "dav-3510"
 

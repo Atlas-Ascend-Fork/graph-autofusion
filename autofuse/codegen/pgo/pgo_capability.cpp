@@ -13,11 +13,14 @@
 #include <link.h>
 
 #include <array>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstddef>
 #include <cstring>
 #include <string>
+
+#include "common/ge_common/debug/log.h"
 
 namespace codegen::pgo {
 namespace {
@@ -95,6 +98,36 @@ bool IsMsptiLoaded() {
   (void)dl_iterate_phdr(FindMspti, &loaded);
   return loaded;
 }
+
+bool IsV6Family(PgoPlatformType platform) {
+  return platform == PgoPlatformType::kAscendV6 || platform == PgoPlatformType::kAscend960DT ||
+         platform == PgoPlatformType::kAscend960PR;
+}
+
+using GetDeviceInfoFn = int (*)(uint32_t, int32_t, int32_t, int64_t *);
+
+void ProbeDeviceTimestamp(uint32_t device_id, GetDeviceInfoFn get_info, PgoCapability &capability) {
+  if (get_info == nullptr) {
+    return;
+  }
+  int64_t ticks_per_ms = 0;
+  const int status = get_info(device_id, static_cast<int32_t>(kSystemModule), static_cast<int32_t>(kDeviceOscFrequency),
+                              &ticks_per_ms);
+  capability.timestamp_ticks_per_ms = ResolvePgoDeviceTicksPerMs(status, ticks_per_ms, capability.platform);
+  capability.device_timestamp_supported = capability.timestamp_ticks_per_ms != 0;
+  if (capability.profile_status != PGO_SUCCESS || !IsV6Family(capability.platform)) {
+    return;
+  }
+  if (status != PGO_SUCCESS) {
+    GELOGW("[PGO] HAL oscillator query failed on device %u (status=%d), using %" PRIu64
+           " ticks/ms. Absolute durations may be inaccurate.",
+           device_id, status, capability.timestamp_ticks_per_ms);
+  } else if (!capability.device_timestamp_supported) {
+    GELOGW("[PGO] Invalid HAL oscillator frequency on device %u (%" PRId64
+           " ticks/ms), using raw device counters instead of nanoseconds.",
+           device_id, ticks_per_ms);
+  }
+}
 }  // namespace
 
 PgoPlatformType ResolvePgoPlatform(int version_status, int64_t version) {
@@ -107,18 +140,25 @@ PgoPlatformType ResolvePgoPlatform(int version_status, int64_t version) {
       return PgoPlatformType::kAscend310B;
     case static_cast<uint32_t>(PgoPlatformType::kAscendV6):
       return PgoPlatformType::kAscendV6;
+    case static_cast<uint32_t>(PgoPlatformType::kAscend960DT):
+      return PgoPlatformType::kAscend960DT;
+    case static_cast<uint32_t>(PgoPlatformType::kAscend960PR):
+      return PgoPlatformType::kAscend960PR;
     default:
       return PgoPlatformType::kUnknown;
   }
 }
 
 uint64_t ResolvePgoDeviceTicksPerMs(int frequency_status, int64_t ticks_per_ms, PgoPlatformType platform) {
-  if (frequency_status == PGO_SUCCESS) return ticks_per_ms > 0 ? static_cast<uint64_t>(ticks_per_ms) : 0U;
-  return platform == PgoPlatformType::kAscendV6 ? 1000U : 50U;
+  if (frequency_status == PGO_SUCCESS) {
+    return ticks_per_ms > 0 ? static_cast<uint64_t>(ticks_per_ms) : 0U;
+  }
+  // Preserve the original platform defaults when the oscillator query fails.
+  return IsV6Family(platform) ? 1000U : 50U;
 }
 
 uint32_t ResolvePgoStarsSamplePeriod(PgoPlatformType platform) {
-  return platform == PgoPlatformType::kAscendV6 ? 0U : 20U;
+  return IsV6Family(platform) ? 0U : 20U;
 }
 
 int ResolvePgoCapabilityStatus(bool profapi_ready, bool channel_symbols_ready, bool stars_channel_present,
@@ -143,7 +183,7 @@ int ProbePgoCapability(PgoReporterOwnership ownership, uint32_t device_id, void 
   const bool profapi_ready =
       dlsym(profapi, "profSetProfCommand") != nullptr && dlsym(profapi, "MsprofRegisterProfileCallback") != nullptr;
   auto get_channels = reinterpret_cast<int (*)(uint32_t, ChannelList *)>(dlsym(hal, "prof_drv_get_channels"));
-  auto get_info = reinterpret_cast<int (*)(uint32_t, int32_t, int32_t, int64_t *)>(dlsym(hal, "halGetDeviceInfo"));
+  auto get_info = reinterpret_cast<GetDeviceInfoFn>(dlsym(hal, "halGetDeviceInfo"));
   const bool channel_symbols = get_channels != nullptr && get_info != nullptr &&
                                dlsym(hal, "prof_drv_start") != nullptr && dlsym(hal, "prof_stop") != nullptr &&
                                dlsym(hal, "prof_channel_read") != nullptr && dlsym(hal, "prof_channel_poll") != nullptr;
@@ -166,21 +206,13 @@ int ProbePgoCapability(PgoReporterOwnership ownership, uint32_t device_id, void 
   capability->profapi_available = profapi_ready;
   capability->platform = platform;
   capability->profile_status = ResolvePgoCapabilityStatus(profapi_ready, channel_symbols, stars_channel, platform);
-  capability->stars_task_track_supported = capability->profile_status == PGO_SUCCESS;
   capability->runtime_kernel_identity_supported = profapi_ready;
   capability->kernel_activity_reporter_supported = false;
+  ProbeDeviceTimestamp(device_id, get_info, *capability);
+  capability->stars_task_track_supported = capability->profile_status == PGO_SUCCESS;
   capability->serial_stream_supported = capability->stars_task_track_supported;
-  if (get_info != nullptr) {
-    int64_t ticks_per_ms = 0;
-    const int frequency_status = get_info(device_id, static_cast<int32_t>(kSystemModule),
-                                          static_cast<int32_t>(kDeviceOscFrequency), &ticks_per_ms);
-    capability->timestamp_ticks_per_ms = ResolvePgoDeviceTicksPerMs(frequency_status, ticks_per_ms, platform);
-  }
-  capability->device_timestamp_supported = capability->timestamp_ticks_per_ms != 0;
   dlclose(profapi);
   dlclose(hal);
-  // Match MSPTI: a failed oscillator query falls back to the platform default
-  // instead of rejecting profiling.
   return capability->profile_status;
 }
 

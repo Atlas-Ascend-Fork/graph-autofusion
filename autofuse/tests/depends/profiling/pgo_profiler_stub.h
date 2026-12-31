@@ -11,8 +11,12 @@
 #ifndef AUTOFUSE_TESTS_PGO_PROFILER_STUB_H_
 #define AUTOFUSE_TESTS_PGO_PROFILER_STUB_H_
 
-enum class PgoStubFailure { None, Start, Stop, Flush, Read };
+#include <cstdint>
+
+constexpr int64_t kPgoStubLegacyChipVersion = 5LL << 8U;
+enum class PgoStubFailure { None, Start, Stop, Flush, Read, FrequencyQuery, ZeroFrequency, NegativeFrequency };
 using SetPgoStubFailureFn = void (*)(PgoStubFailure);
+using SetPgoStubProfileFn = void (*)(int64_t version, const void *records, uint32_t size);
 void SetPgoProfilerStubPath(const char *path);
 
 #endif

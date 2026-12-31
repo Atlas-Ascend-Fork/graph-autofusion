@@ -90,6 +90,8 @@ PgoStarsFormat ResolveStarsFormat(PgoPlatformType platform) {
     case PgoPlatformType::kAscend310B:
       return PgoStarsFormat::kLegacy64;
     case PgoPlatformType::kAscendV6:
+    case PgoPlatformType::kAscend960DT:
+    case PgoPlatformType::kAscend960PR:
       return PgoStarsFormat::kV6_32;
     case PgoPlatformType::kUnknown:
       return PgoStarsFormat::kUnsupported;

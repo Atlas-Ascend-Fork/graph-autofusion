@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 set(TAIL_REDUCE_WORKDIR ${CMAKE_CURRENT_BINARY_DIR})
 set(TAIL_REDUCE_TILING_DEF ${TAIL_REDUCE_WORKDIR}/autofuse_tiling_data.h)
 set(TAIL_REDUCE_HOST_CODE ${TAIL_REDUCE_WORKDIR}/inductor_tail_brc_tail_reduce_host.cpp)
@@ -9,10 +17,6 @@ set(TAIL_REDUCE_OUTPUT_DIR ${TAIL_REDUCE_WORKDIR}/split_compile_out)
 
 set(PYAUTOFUSE_DIR ${CMAKE_BINARY_DIR}/autofuse/tests)
 set(AUTOFUSE_PYTHON_DIR ${CODE_ROOT_DIR}/compiler/python)
-set(AUTOFUSE_TEST_MSPTI_DIR "$ENV{AUTOFUSE_MSPTI_PATH}")
-if(AUTOFUSE_TEST_MSPTI_DIR STREQUAL "")
-    set(AUTOFUSE_TEST_MSPTI_DIR "${ASCEND_INSTALL_PATH}/tools/mspti")
-endif()
 set(INDUCTOR_TAIL_REDUCE_RUNTIME_LD_LIBRARY_PATH
     "${CMAKE_BINARY_DIR}/autofuse/graph_metadef/graph/ascendc_ir/generator:${CMAKE_BINARY_DIR}/autofuse/graph_metadef/graph/ascendc_ir:${CMAKE_BINARY_DIR}/autofuse/graph_metadef/graph/expression:${CMAKE_BINARY_DIR}/autofuse/graph_metadef/graph:${CMAKE_BINARY_DIR}/autofuse/tests:${CMAKE_BINARY_DIR}/autofuse/tests/depends/common:${CMAKE_BINARY_DIR}/autofuse/tests/depends/slog:${CMAKE_BINARY_DIR}/autofuse/tests/depends/trace:${CMAKE_BINARY_DIR}/autofuse/tests/depends/runtime:${CMAKE_BINARY_DIR}/autofuse/ascir/generator:${CMAKE_BINARY_DIR}/autofuse/ascir/meta:${ASCEND_INSTALL_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/lib64:$ENV{LD_LIBRARY_PATH}")
 
@@ -67,7 +71,6 @@ target_compile_definitions(inductor_tail_brc_tail_reduce_test_e2e PRIVATE
     PYAUTOFUSE_DIR="${PYAUTOFUSE_DIR}"
     AUTOFUSE_PYTHON_DIR="${AUTOFUSE_PYTHON_DIR}"
     ASCEND_HOME_PATH="${ASCEND_INSTALL_PATH}"
-    MSPTI_DIR="${AUTOFUSE_TEST_MSPTI_DIR}"
     HOST_HELPER_BIN="$<TARGET_FILE:inductor_tail_brc_tail_reduce_host_abi1_helper>"
 )
 add_test(NAME inductor_tail_brc_tail_reduce_test_e2e

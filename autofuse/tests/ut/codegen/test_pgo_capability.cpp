@@ -46,22 +46,31 @@ TEST(PgoCapability, RequiresExclusiveReporterOwnership) {
 TEST(PgoCapability, ActivityReporterIsNeverInferredFromRuntimeSupport) {
   PgoCapability capability;
   const int status = ProbePgoCapability(&capability);
+  EXPECT_FALSE(capability.kernel_activity_reporter_supported);
   if (status != PGO_SUCCESS) {
-    EXPECT_FALSE(capability.kernel_activity_reporter_supported);
     EXPECT_EQ(capability.profile_status, PGO_PROFILE_UNSUPPORTED);
   }
 }
 
-TEST(PgoCapability, PlatformControlsMsptiFrequencyAndSamplePeriod) {
+TEST(PgoCapability, LegacyPlatformsKeepFrequencyFallbackAndSamplePeriod) {
   EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_DATA_UNAVAILABLE, 0, PgoPlatformType::kAscend910B), 50U);
   EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_DATA_UNAVAILABLE, 0, PgoPlatformType::kAscend310B), 50U);
-  EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_DATA_UNAVAILABLE, 0, PgoPlatformType::kAscendV6), 1000U);
-  EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_SUCCESS, 123, PgoPlatformType::kAscendV6), 123U);
-  EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_SUCCESS, 0, PgoPlatformType::kAscendV6), 0U);
   EXPECT_EQ(ResolvePgoStarsSamplePeriod(PgoPlatformType::kAscend910B), 20U);
   EXPECT_EQ(ResolvePgoStarsSamplePeriod(PgoPlatformType::kAscend310B), 20U);
-  EXPECT_EQ(ResolvePgoStarsSamplePeriod(PgoPlatformType::kAscendV6), 0U);
   EXPECT_EQ(ResolvePgoStarsSamplePeriod(PgoPlatformType::kUnknown), 20U);
+}
+
+TEST(PgoCapability, V6UsesOriginalFrequencyFallback) {
+  for (const auto platform :
+       {PgoPlatformType::kAscendV6, PgoPlatformType::kAscend960DT, PgoPlatformType::kAscend960PR}) {
+    SCOPED_TRACE(static_cast<int>(platform));
+    EXPECT_EQ(ResolvePgoStarsSamplePeriod(platform), 0U);
+    EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_SUCCESS, 1000000, platform), 1000000U);
+    EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_SUCCESS, 123, platform), 123U);
+    EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_SUCCESS, 0, platform), 0U);
+    EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_SUCCESS, -1, platform), 0U);
+    EXPECT_EQ(ResolvePgoDeviceTicksPerMs(PGO_DATA_UNAVAILABLE, 1000000, platform), 1000U);
+  }
 }
 
 TEST(PgoCapability, DistinguishesUnsupportedProfileFromUnavailableCapability) {
